@@ -95,8 +95,8 @@ use std::sync::OnceLock;
 
 use crate::keccak::shake256;
 use crate::secp256k1::{
-    from_be_bytes, hash_scalar, mul_g, mul_g_ct, point_add, random_scalar_from_urandom, scalar_mul,
-    to_be_bytes, AffinePoint, Scalar,
+    from_be_bytes, hash_scalar, mul_g, mul_g_ct, point_add, scalar_mul, to_be_bytes, AffinePoint,
+    Scalar,
 };
 use crate::sha256::Sha256;
 use crate::shielded::SchnorrProof;
@@ -630,6 +630,7 @@ pub fn ed_scalar_mul_ct(k: U256, p: EdPoint) -> EdPoint {
 // T_secp = t * G_secp and T_ed = t * G_ed. Secret-bearing: Debug is
 // redacted and there is deliberately no serialization.
 // ---------------------------------------------------------------------------
+#[allow(dead_code)]
 pub const ADAPTOR_SECRET_BITS: u32 = 192;
 /// DLEQ nonces live in [0, 2^250).
 pub const DLEQ_NONCE_LIMIT: U256 = U256([0, 0, 0, 1 << 58]);

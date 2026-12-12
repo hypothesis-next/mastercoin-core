@@ -1310,4 +1310,167 @@ mod tests {
             assert_eq!(scalar_mul_ct(s, h_pt), scalar_mul(s, h_pt));
         }
     }
+
+    #[test]
+    fn test_p4_f1_f2_wire_oom_and_trailing_bytes_rejected() {
+        use crate::{shielded_m2, shielded_v2};
+        // P4-F1: RingProof allocation bomb (u32::MAX entries in a 36-byte buffer) must error cleanly
+        let mut bomb = vec![0xFFu8; 36];
+        bomb[4..36].copy_from_slice(&Scalar::ONE.to_be_bytes());
+        assert!(RingProof::deserialize(&bomb).is_err());
+
+        // P4-F1: ShieldedTransferV2 / M2 with u16::MAX inputs must error cleanly
+        let mut v2_bomb = vec![shielded_v2::WIRE_VERSION_V2];
+        v2_bomb.extend_from_slice(&[0x11u8; 32]);
+        v2_bomb.extend_from_slice(&u16::MAX.to_be_bytes());
+        assert!(ShieldedTransferV2::deserialize(&v2_bomb).is_err());
+
+        let mut m2_bomb = vec![shielded_m2::WIRE_VERSION_M2];
+        m2_bomb.extend_from_slice(&[0x11u8; 32]);
+        m2_bomb.extend_from_slice(&u16::MAX.to_be_bytes());
+        assert!(shielded_m2::ShieldedTransferM2::deserialize(&m2_bomb).is_err());
+
+        // P4-F2: Trailing bytes on valid ShieldedTransferV2 must be rejected
+        let (_ring, _pool_id, tx_v2, _) = shielded_v2::build_bench_transfer_v2(4, 1);
+        let mut raw_v2 = tx_v2.serialize();
+        assert!(ShieldedTransferV2::deserialize(&raw_v2).is_ok());
+        raw_v2.push(0x00);
+        assert!(ShieldedTransferV2::deserialize(&raw_v2).is_err());
+    }
+
+    #[test]
+    fn test_p4_f3_rejects_linear_proof_on_power_of_two_ring() {
+        use crate::{bulletproofs, shielded_v2};
+        // Craft a transfer on a power-of-two ring (N=4) using InputProofV2::Linear
+        // with linear nullifier I = sk * H_p(P) instead of Triptych J = sk^-1 * U.
+        let pool_id = [0x99u8; 32];
+        let asset_id = 1u32;
+        let sk = random_scalar_from_urandom();
+        let pk = mul_g_ct(sk);
+        let bl = random_scalar_from_urandom();
+        let amt = 1000u64;
+        let c0 = pedersen_commit_asset(amt, bl, asset_id);
+
+        let mut ring = vec![(c0, pk)];
+        for i in 1..4 {
+            ring.push((
+                pedersen_commit_asset(500 + i, random_scalar_from_urandom(), asset_id),
+                mul_g_ct(random_scalar_from_urandom()),
+            ));
+        }
+
+        let delta = random_scalar_from_urandom();
+        let c_in = point_add(c0, mul_g_ct(delta));
+        let nf_linear = compute_nullifier(sk, pk);
+
+        let out_bl = bl.add(delta);
+        let out_pk = mul_g_ct(random_scalar_from_urandom()).to_bytes();
+        let c_out = pedersen_commit_asset(amt, out_bl, asset_id);
+        let h_a = asset_generator(asset_id);
+        let mut rp_ctx = Vec::new();
+        rp_ctx.extend_from_slice(&pool_id);
+        rp_ctx.extend_from_slice(&nf_linear.to_bytes());
+        rp_ctx.extend_from_slice(&0u16.to_be_bytes());
+        rp_ctx.extend_from_slice(&out_pk);
+        let bp = bulletproofs::prove_bulletproof_64_with_base(amt, out_bl, h_a, &rp_ctx);
+
+        let mut forged = ShieldedTransferV2 {
+            version: shielded_v2::WIRE_VERSION_V2,
+            pool_id,
+            inputs: vec![shielded_v2::ShieldedInputV2 {
+                ring_size: 4,
+                c_in_blinded: c_in.to_bytes(),
+                nullifier: nf_linear.to_bytes(),
+                proof: shielded_v2::InputProofV2::Linear(RingProof {
+                    c0: Scalar::ONE,
+                    responses: vec![],
+                }),
+            }],
+            outputs: vec![shielded_v2::ShieldedOutputV2 {
+                commitment: c_out.to_bytes(),
+                asset_tag: h_a.to_bytes(),
+                note_pk: out_pk,
+                envelope_bytes: vec![0u8; 96],
+                range_proof: bp,
+            }],
+            exits: vec![],
+            balance_proof: SchnorrProof {
+                r_point: [0u8; 33],
+                s: Scalar::ZERO,
+            },
+        };
+        let msg = forged.digest();
+        let mut inp_msg = Vec::with_capacity(34);
+        inp_msg.extend_from_slice(&msg);
+        inp_msg.extend_from_slice(&0u16.to_be_bytes());
+        forged.inputs[0].proof = shielded_v2::InputProofV2::Linear(prove_ring_spend(
+            &ring, 0, delta, sk, c_in, nf_linear, &inp_msg,
+        ));
+        forged.balance_proof = prove_schnorr(Scalar::ZERO, &msg);
+
+        // Even though the linear ring proof itself is cryptographically valid for N=4,
+        // verify_transfer_v2 MUST reject it because N=4 requires Triptych (P4-F3).
+        assert!(verify_transfer_v2(&ring, &pool_id, &[asset_id], &forged).is_err());
+    }
+
+    #[test]
+    fn test_p4_f4_wal_recover_truncate_allows_safe_append() {
+        use crate::wal;
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join("mastercoin_poc_rs_wal_p4_f4_test.bin");
+        let _ = std::fs::remove_file(&tmp);
+
+        wal::append_wal_record(&tmp, b"tx-1").unwrap();
+        wal::append_wal_record(&tmp, b"tx-2").unwrap();
+
+        // Inject torn crash tail
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+        f.write_all(&wal::WAL_MAGIC).unwrap();
+        f.write_all(&50u32.to_be_bytes()).unwrap();
+        f.write_all(b"half").unwrap();
+        drop(f);
+
+        let (recs, torn) = wal::recover_wal_truncate(&tmp).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(torn, 12);
+
+        // Appending after truncate must now succeed and replay cleanly
+        wal::append_wal_record(&tmp, b"tx-3").unwrap();
+        let (recs_after, tail_after) = wal::replay_wal(&tmp).unwrap();
+        assert_eq!(tail_after, 0);
+        assert_eq!(
+            recs_after,
+            vec![b"tx-1".to_vec(), b"tx-2".to_vec(), b"tx-3".to_vec()]
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_p4_f5_witness_debug_redacts_secrets() {
+        use crate::shielded_m2::DecoyInputWitnessM2;
+        let secret = Scalar::from_u64(0x1337_cafe_beef);
+        let w_v2 = InputWitnessV2 {
+            secret_index: 0,
+            ring_size: 4,
+            amount: 100,
+            asset_id: 1,
+            blinding: secret,
+            note_sk: secret,
+        };
+        let dbg_v2 = format!("{:?}", w_v2);
+        assert!(dbg_v2.contains("[redacted]"));
+        assert!(!dbg_v2.contains("1337"));
+
+        let w_m2 = DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3],
+            secret_pos_in_ring: 0,
+            amount: 100,
+            asset_id: 1,
+            blinding: secret,
+            note_sk: secret,
+        };
+        let dbg_m2 = format!("{:?}", w_m2);
+        assert!(dbg_m2.contains("[redacted]"));
+        assert!(!dbg_m2.contains("1337"));
+    }
 }

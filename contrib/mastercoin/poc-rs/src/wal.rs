@@ -73,8 +73,18 @@ pub fn decode_checkpoint_opreturn(
     }
 }
 
+/// Maximum single WAL record payload size (16 MiB) to prevent u32 truncation / OOM.
+pub const MAX_WAL_RECORD_LEN: usize = 16 * 1024 * 1024;
+
 /// Append a single checksummed record to `path` and fsync.
 pub fn append_wal_record(path: &Path, payload: &[u8]) -> Result<(), String> {
+    if payload.len() > MAX_WAL_RECORD_LEN {
+        return Err(format!(
+            "wal payload {} bytes exceeds MAX_WAL_RECORD_LEN ({})",
+            payload.len(),
+            MAX_WAL_RECORD_LEN
+        ));
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -113,6 +123,9 @@ pub fn replay_wal(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String> {
             data[pos + 6],
             data[pos + 7],
         ]) as usize;
+        if len > MAX_WAL_RECORD_LEN {
+            return Err(format!("WAL record length {} exceeds limit at offset {}", len, pos));
+        }
         let frame_end = pos.saturating_add(8).saturating_add(len).saturating_add(32);
         if frame_end > data.len() {
             return Ok((records, data.len() - pos));
@@ -127,6 +140,24 @@ pub fn replay_wal(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String> {
         pos = frame_end;
     }
     Ok((records, 0))
+}
+
+/// Replay valid WAL records and physically truncate any incomplete trailing crash frame
+/// (plus `sync_all`) so subsequent `append_wal_record` calls never corrupt the file (P4-F4).
+pub fn recover_wal_truncate(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String> {
+    let (records, torn_bytes) = replay_wal(path)?;
+    if torn_bytes > 0 {
+        let meta = std::fs::metadata(path).map_err(|e| format!("wal metadata failed: {}", e))?;
+        let valid_len = meta.len().saturating_sub(torn_bytes as u64);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("wal open for truncate failed: {}", e))?;
+        file.set_len(valid_len)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("wal truncate/sync failed: {}", e))?;
+    }
+    Ok((records, torn_bytes))
 }
 
 #[cfg(test)]

@@ -141,7 +141,7 @@ impl TriptychProof {
             ));
         }
         let mut pos = 1usize;
-        let mut read_pt = |pos: &mut usize| -> [u8; 33] {
+        let read_pt = |pos: &mut usize| -> [u8; 33] {
             let b: [u8; 33] = data[*pos..*pos + 33].try_into().unwrap();
             *pos += 33;
             b
@@ -162,7 +162,7 @@ impl TriptychProof {
         for _ in 0..depth {
             w_pts.push(read_pt(&mut pos));
         }
-        let mut read_scalar = |pos: &mut usize| -> Result<Scalar, String> {
+        let read_scalar = |pos: &mut usize| -> Result<Scalar, String> {
             let b: [u8; 32] = data[*pos..*pos + 32].try_into().unwrap();
             *pos += 32;
             Scalar::from_be_bytes_exact(&b)

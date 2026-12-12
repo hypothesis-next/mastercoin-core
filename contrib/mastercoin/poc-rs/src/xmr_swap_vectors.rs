@@ -26,6 +26,7 @@ pub const ED_BASE7_ENC: &str = "b862409fb5c4c4123df2abf7462b88f041ad36dd6864ce87
 pub const ED_BASE7_MUL_11_ENC: &str = "aa6df914f7a0f04e7f852adf459873f17dba5b1671ea62e82cc10ed6aecc489c";
 pub const ED_BASE7_MUL_0_ENC: &str = "0100000000000000000000000000000000000000000000000000000000000000";
 pub const ED_ENC_Y_EQ_P: &str = "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f";
+#[allow(dead_code)]
 pub const ED_Y_NO_ROOT: u64 = 2;
 pub const ED_ENC_NO_ROOT: &str = "0200000000000000000000000000000000000000000000000000000000000000";
 pub const ED_ENC_ORDER2: &str = "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f";

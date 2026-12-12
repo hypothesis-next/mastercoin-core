@@ -858,6 +858,7 @@ pub fn random_scalar_from_urandom() -> Scalar {
 }
 
 /// Deterministic PRNG for benchmarks if desired, or SHA-256 helper re-export.
+#[allow(dead_code)]
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     sha256(data)
 }

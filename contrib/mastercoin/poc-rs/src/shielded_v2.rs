@@ -121,8 +121,13 @@ pub struct ShieldedTransferV2 {
     pub balance_proof: SchnorrProof,
 }
 
+pub const MAX_WIRE_INPUTS: usize = 256;
+pub const MAX_WIRE_OUTPUTS: usize = 256;
+pub const MAX_WIRE_EXITS: usize = 256;
+pub const MAX_WIRE_ENVELOPE_BYTES: usize = 131_072;
+
 /// Witness for a single input note being spent in `prove_transfer_v2`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct InputWitnessV2 {
     pub secret_index: usize,
     pub ring_size: usize,
@@ -132,14 +137,38 @@ pub struct InputWitnessV2 {
     pub note_sk: Scalar,
 }
 
+impl std::fmt::Debug for InputWitnessV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputWitnessV2")
+            .field("secret_index", &self.secret_index)
+            .field("ring_size", &self.ring_size)
+            .field("amount", &self.amount)
+            .field("asset_id", &self.asset_id)
+            .field("blinding", &"[redacted]")
+            .field("note_sk", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Specification for a single shielded output in `prove_transfer_v2`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OutputSpecV2 {
     pub amount: u64,
     pub asset_id: u32,
     pub blinding: Scalar,
     pub note_pk: [u8; 33],
     pub envelope_bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for OutputSpecV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputSpecV2")
+            .field("amount", &self.amount)
+            .field("asset_id", &self.asset_id)
+            .field("blinding", &"[redacted]")
+            .field("envelope_len", &self.envelope_bytes.len())
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -155,13 +184,27 @@ impl<'a> Cursor<'a> {
         Self { data, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
+        if self.remaining() < n {
             return Err(format!("unexpected EOF at {} (need {})", self.pos, n));
         }
         let s = &self.data[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.pos != self.data.len() {
+            return Err(format!(
+                "trailing {} bytes after deserialized payload",
+                self.data.len() - self.pos
+            ));
+        }
+        Ok(())
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -216,9 +259,13 @@ impl ShieldedOutputV2 {
         let asset_tag = cur.read_33()?;
         let note_pk = cur.read_33()?;
         let ev_len = cur.read_u32()? as usize;
+        if ev_len > MAX_WIRE_ENVELOPE_BYTES {
+            return Err(format!("v2 envelope length {} exceeds limit", ev_len));
+        }
         let envelope_bytes = cur.read_exact(ev_len)?.to_vec();
         let rp_bytes = cur.read_exact(BulletproofRangeProof::BYTE_LEN)?;
         let range_proof = BulletproofRangeProof::deserialize(rp_bytes)?;
+        cur.finish()?;
         Ok(ShieldedOutputV2 {
             commitment,
             asset_tag,
@@ -306,7 +353,10 @@ impl ShieldedTransferV2 {
         let pool_id = cur.read_32()?;
 
         let num_inputs = cur.read_u16()? as usize;
-        let mut inputs = Vec::with_capacity(num_inputs);
+        if num_inputs > MAX_WIRE_INPUTS {
+            return Err(format!("v2 num_inputs {} exceeds limit {}", num_inputs, MAX_WIRE_INPUTS));
+        }
+        let mut inputs = Vec::with_capacity(num_inputs.min(cur.remaining() / 74));
         for _ in 0..num_inputs {
             let ring_size = cur.read_u32()?;
             let c_in_blinded = cur.read_33()?;
@@ -323,7 +373,13 @@ impl ShieldedTransferV2 {
         }
 
         let num_outputs = cur.read_u16()? as usize;
-        let mut outputs = Vec::with_capacity(num_outputs);
+        if num_outputs > MAX_WIRE_OUTPUTS {
+            return Err(format!(
+                "v2 num_outputs {} exceeds limit {}",
+                num_outputs, MAX_WIRE_OUTPUTS
+            ));
+        }
+        let mut outputs = Vec::with_capacity(num_outputs.min(cur.remaining() / 103));
         for _ in 0..num_outputs {
             let ob_len = cur.read_u32()? as usize;
             let ob = cur.read_exact(ob_len)?;
@@ -331,7 +387,10 @@ impl ShieldedTransferV2 {
         }
 
         let num_exits = cur.read_u16()? as usize;
-        let mut exits = Vec::with_capacity(num_exits);
+        if num_exits > MAX_WIRE_EXITS {
+            return Err(format!("v2 num_exits {} exceeds limit {}", num_exits, MAX_WIRE_EXITS));
+        }
+        let mut exits = Vec::with_capacity(num_exits.min(cur.remaining() / 14));
         for _ in 0..num_exits {
             let asset_id = cur.read_u32()?;
             let amount = cur.read_u64()?;
@@ -349,6 +408,7 @@ impl ShieldedTransferV2 {
         let bp_len = cur.read_u32()? as usize;
         let bp_bytes = cur.read_exact(bp_len)?;
         let balance_proof = SchnorrProof::deserialize(bp_bytes)?;
+        cur.finish()?;
 
         Ok(ShieldedTransferV2 {
             version,
@@ -555,7 +615,13 @@ pub fn verify_transfer_v2(
 
         let sub_ring = &ring[..(inp.ring_size as usize)];
         let proof_ok = match &inp.proof {
-            InputProofV2::Linear(rp) => verify_ring_spend(sub_ring, c_in, nf, &inp_msg, rp),
+            InputProofV2::Linear(rp) => {
+                // P4-F3: reject Linear proofs on power-of-two rings so a prover cannot
+                // submit both a Triptych nullifier (J) and a Linear nullifier (I) for
+                // the same ring size.
+                triptych_depth(sub_ring.len()).is_none()
+                    && verify_ring_spend(sub_ring, c_in, nf, &inp_msg, rp)
+            }
             InputProofV2::Triptych(tp) => {
                 (inp.ring_size as usize) == (1usize << tp.depth)
                     && verify_triptych(sub_ring, c_in, nf, &inp_msg, tp)

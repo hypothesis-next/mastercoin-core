@@ -63,6 +63,10 @@ pub struct ShieldedTransfer {
     pub balance_proof: SchnorrProof,
 }
 
+pub const MAX_WIRE_RANGE_BITS: usize = 64;
+pub const MAX_WIRE_RING_SIZE: usize = 65_536;
+pub const MAX_WIRE_ENVELOPE_BYTES: usize = 131_072;
+
 // ---------------------------------------------------------------------------
 // Binary Cursor Reader
 // ---------------------------------------------------------------------------
@@ -76,13 +80,27 @@ impl<'a> Cursor<'a> {
         Self { data, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
+        if self.remaining() < n {
             return Err(format!("unexpected EOF at {} (need {})", self.pos, n));
         }
         let s = &self.data[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.pos != self.data.len() {
+            return Err(format!(
+                "trailing {} bytes after deserialized payload",
+                self.data.len() - self.pos
+            ));
+        }
+        Ok(())
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -130,6 +148,9 @@ impl RangeProof {
     pub fn deserialize(data: &[u8]) -> Result<Self, String> {
         let mut cur = Cursor::new(data);
         let count = cur.read_u16()? as usize;
+        if count > MAX_WIRE_RANGE_BITS || cur.remaining() < count.saturating_mul(129) {
+            return Err(format!("invalid range proof bit count {}", count));
+        }
         let mut bits = Vec::with_capacity(count);
         for _ in 0..count {
             let c_bit = cur.read_33()?;
@@ -138,6 +159,7 @@ impl RangeProof {
             let s1 = cur.read_scalar()?;
             bits.push(BitProof { c_bit, c0, s0, s1 });
         }
+        cur.finish()?;
         Ok(RangeProof { bits })
     }
 }
@@ -157,13 +179,20 @@ impl RingProof {
     pub fn deserialize(data: &[u8]) -> Result<Self, String> {
         let mut cur = Cursor::new(data);
         let n = cur.read_u32()? as usize;
+        if n > MAX_WIRE_RING_SIZE {
+            return Err(format!("ring proof size {} exceeds limit {}", n, MAX_WIRE_RING_SIZE));
+        }
         let c0 = cur.read_scalar()?;
+        if cur.remaining() < n.saturating_mul(64) {
+            return Err(format!("truncated ring proof for {} responses", n));
+        }
         let mut responses = Vec::with_capacity(n);
         for _ in 0..n {
             let sd = cur.read_scalar()?;
             let sk = cur.read_scalar()?;
             responses.push((sd, sk));
         }
+        cur.finish()?;
         Ok(RingProof { c0, responses })
     }
 }
@@ -180,6 +209,7 @@ impl SchnorrProof {
         let mut cur = Cursor::new(data);
         let r_point = cur.read_33()?;
         let s = cur.read_scalar()?;
+        cur.finish()?;
         Ok(SchnorrProof { r_point, s })
     }
 }
@@ -202,10 +232,14 @@ impl ShieldedOutput {
         let commitment = cur.read_33()?;
         let note_pk = cur.read_33()?;
         let ev_len = cur.read_u32()? as usize;
+        if ev_len > MAX_WIRE_ENVELOPE_BYTES {
+            return Err(format!("envelope length {} exceeds limit", ev_len));
+        }
         let rp_len = cur.read_u32()? as usize;
         let envelope_bytes = cur.read_exact(ev_len)?.to_vec();
         let rp_bytes = cur.read_exact(rp_len)?;
         let range_proof = RangeProof::deserialize(rp_bytes)?;
+        cur.finish()?;
         Ok(ShieldedOutput {
             commitment,
             note_pk,
