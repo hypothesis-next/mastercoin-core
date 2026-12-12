@@ -440,6 +440,76 @@ claim a monopoly on vigilance:
   a bond holder can name, that fact — not the service's quality — is
   the risk to report.
 
+### 7.5 Liveness economics: failure must cost more than watching
+
+Sections 7.1–7.4 make a failed watch *visible*. Visibility alone is
+not a price, and a duty that is pure cost will eventually be skipped
+— the verifier's dilemma is the documented industry failure mode.
+This design therefore prices both sides of the duty:
+
+- **Watching pays.** The watcher earns a per-claim verification fee
+  from the peg's operating budget for every claim it verifies inside
+  the §4 budget, clean or not. The fee is an adoption-profile
+  parameter, re-derived with the §5 figures whenever the profile is.
+  The design target is explicit: an honest, live watcher's expected
+  fee income at the adopted bridge's claim cadence exceeds its
+  operating cost. Vigilance is a funded activity with revenue, not a
+  volunteer shift subsidised by goodwill.
+- **Silent failure is slashable.** The watcher posts a bond, held
+  separately from the §5 float. A claim's falsity does not expire
+  with its window — the disproof data proves it indefinitely — so if
+  a false claim pays out unchallenged while the watcher's signed
+  heartbeat (§7.1) asserted liveness, any party may present the late
+  proof and slash the bond. The case is objective and needs no
+  adjudicator: the claim was false, the watcher claimed to be
+  watching, no dispute was filed. In v1 the bond is escrowed and the
+  rule is public; protocol enforcement of the slash is later work,
+  adopted only if the escrow record shows it is needed.
+- **Failure degrades the watched position automatically.** A watcher
+  silent past the §7.1 line is priced by the peg side as a
+  bridge-staleness event (§3.4, step 3): the failure immediately and
+  publicly costs the system the collateral channel, rather than
+  quietly reducing its safety margin.
+- **The record outlives the operator.** The claim ledger's hash-chain
+  head is anchored on-chain daily (one Bitcoin transaction per day),
+  so the evidence a late-proof slash depends on — what the watcher
+  saw, signed, and claimed — persists independently of any operator's
+  storage, and a successor's handover sync (§7.4) verifies against
+  anchored state.
+
+### 7.6 Graceful exit: leaving is a right, silence is the offence
+
+A watch that cannot be left honourably will eventually be left
+silently. The slashing rule of §7.5 is legitimate only because an
+announced, penalty-free exit always exists:
+
+- **Announced exit.** A watcher publishes a signed exit notice in
+  its status output at least two full challenge windows ahead. It
+  keeps every §1 duty for the whole notice period, and for the tail:
+  any claim already inside its window when the notice is published
+  remains that watcher's responsibility until the window closes.
+- **Handover.** During the notice period the exiting watcher serves
+  its pinned bundles and ledger to any successor (§7.4). The exit
+  completes when a successor's first heartbeat is published or the
+  notice period ends, whichever the adoption profile specifies. If
+  no successor appears, the exit still completes: the peg side
+  records the reduced watcher count as a public fact and prices it
+  (§7.5). An honest departure is never punished for the ecosystem's
+  failure to replace it.
+- **Release.** On completion the bond is returned in full and the
+  float settled under §5's accounting, both as line items in the
+  final status output. The final output is marked as final, the
+  ledger is anchored one last time, and the retention duties of
+  §3.3 continue to bind the records after the service stops.
+- **End-of-life exit.** A watch exists for something: a bond
+  position, a bridge instance, a peg. When that thing ends — the
+  position fully redeemed, the instance retired or superseded, the
+  peg wound down — the watch's purpose is complete and the exit is a
+  completion, not a departure: final status output, final anchor,
+  bond and float released, records retained. Nobody is incentivised
+  to guard an empty vault, and nobody is penalised for stopping when
+  the work is done.
+
 ## 8. Phasing
 
 ### 8.1 v1
