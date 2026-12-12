@@ -6,8 +6,6 @@
 //! [`crate::taproot_leg::BitcoinTaprootLeg`].
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
 
 use mastercoin_wire::hex;
 
@@ -211,10 +209,12 @@ pub struct MoneroIncomingTransfer {
 /// Zero-dependency HTTP/1.1 JSON-RPC 2.0 client targeting `monero-wallet-rpc` (`/json_rpc`).
 #[derive(Clone, Debug)]
 pub struct MoneroWalletRpcClient {
-    /// Host and port, e.g. `"127.0.0.1:38083"`.
+    /// Host and port, e.g. `"127.0.0.1:38083"` or an `.onion:38083` address via SOCKS5.
     pub endpoint: String,
     /// Optional HTTP Basic credentials `(username, password)`.
     pub basic_auth: Option<(String, String)>,
+    /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor).
+    pub socks5_proxy: Option<String>,
     pub timeout_ms: u64,
 }
 
@@ -223,12 +223,18 @@ impl MoneroWalletRpcClient {
         Self {
             endpoint: endpoint.into(),
             basic_auth: None,
+            socks5_proxy: None,
             timeout_ms: 10_000,
         }
     }
 
     pub fn with_basic_auth(mut self, user: impl Into<String>, pass: impl Into<String>) -> Self {
         self.basic_auth = Some((user.into(), pass.into()));
+        self
+    }
+
+    pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.socks5_proxy = Some(proxy.into());
         self
     }
 
@@ -250,11 +256,11 @@ impl MoneroWalletRpcClient {
         req.push_str("\r\n");
         req.push_str(&body);
 
-        let mut stream = TcpStream::connect(&self.endpoint)
-            .map_err(|e| SwapError::Rpc(format!("connect {}: {e}", self.endpoint)))?;
-        let timeout = Duration::from_millis(self.timeout_ms);
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let mut stream = crate::btc_rpc::connect_tcp_or_socks5(
+            &self.endpoint,
+            self.socks5_proxy.as_deref(),
+            self.timeout_ms,
+        )?;
         stream
             .write_all(req.as_bytes())
             .map_err(|e| SwapError::Rpc(format!("write {}: {e}", self.endpoint)))?;
