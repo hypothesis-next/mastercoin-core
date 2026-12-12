@@ -1,0 +1,939 @@
+//! Pure-Rust secp256k1 field, scalar, and Jacobian point arithmetic.
+//!
+//! PROTOTYPE — NOT FOR MAINNET KEY HANDLING.
+//!
+//! Constant-time status (M4.1): the scalar-multiplication *ladder* used on
+//! secret-bearing prover paths is fixed-sequence: `mul_g_ct` / `mul_h_ct` /
+//! `scalar_mul_ct` (Montgomery ladder, 256 unconditional double+add steps,
+//! branchless conditional swaps) are used for — Pedersen commitments
+//! (value and blinding), nullifier derivation (v1 ring and Triptych),
+//! ring-spend / Schnorr / surjection prover nonces and secrets, Bulletproof
+//! prover commitments (alpha, rho, tau1, tau2, t1, t2 and the secret-vector
+//! MSMs incl. the IPA rounds), Triptych bit-commitments, polynomial sums,
+//! masks and nullifier, and the v2/M2 transfer blinding deltas and output
+//! blindings. Verifier paths operate on public data only and intentionally
+//! remain variable-time (`mul_g` / `scalar_mul` / `msm` with zero-skip).
+//!
+//! What REMAINS variable-time, honestly:
+//!   - Fe/Scalar field arithmetic: reduction and inversion loops are
+//!     data-dependent at the limb level (no constant-time field layer).
+//!   - Jacobian add/double formulas branch on exceptional cases (infinity,
+//!     equal points); the ladder hides the scalar's bits, not point values.
+//!   - `hash_to_curve` is try-and-increment: its inputs here are public
+//!     (note public keys, generator derivation), but the loop count varies.
+//!   - `prove_range` (v1 40-bit proof) branches on each secret value bit to
+//!     pick the simulated side of the OR-proof; its nonces are CT, the
+//!     branch itself is not.
+//!   - Random scalar generation rejection-samples (data-dependent retries).
+//!   - The Python implementation (poc/crypto.py) has no constant-time
+//!     guarantees at all: CPython big-int arithmetic is inherently
+//!     variable-time. Python signing/decryption paths are therefore NOT
+//!     constant-time and are listed as remaining work, not mitigated.
+//!
+//! Matches the exact secp256k1 parameters, SEC1 encoding, and hash-to-curve
+//! domain separation of contrib/mastercoin/poc/crypto.py so Python and Rust
+//! cross-verify each other's proofs and state roots.
+
+use crate::sha256::{sha256, Sha256};
+use std::sync::OnceLock;
+
+/// Field prime P = 2^256 - 2^32 - 977 (little-endian u64 limbs).
+pub const P: [u64; 4] = [
+    0xFFFFFFFEFFFFFC2F,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+];
+
+/// Group order N (little-endian u64 limbs).
+pub const N: [u64; 4] = [
+    0xBFD25E8CD0364141,
+    0xBAAEDCE6AF48A03B,
+    0xFFFFFFFFFFFFFFFE,
+    0xFFFFFFFFFFFFFFFF,
+];
+
+/// 2^256 - P = 2^32 + 977
+const P_COMPLEMENT: u64 = 0x1000003D1;
+
+/// 2^256 - N (little-endian u64 limbs: 0x1_4551231950b75fc4_402da1732fc9bebf)
+const N_COMPLEMENT: [u64; 3] = [0x402DA1732FC9BEBF, 0x4551231950B75FC4, 1];
+
+pub const GX: [u64; 4] = [
+    0x59F2815B16F81798,
+    0x029BFCDB2DCE28D9,
+    0x55A06295CE870B07,
+    0x79BE667EF9DCBBAC,
+];
+
+pub const GY: [u64; 4] = [
+    0x9C47D08FFB10D4B8,
+    0xFD17B448A6855419,
+    0x5DA4FBFC0E1108A8,
+    0x483ADA7726A3C465,
+];
+
+// ---------------------------------------------------------------------------
+// 256-bit unsigned helpers (little-endian [u64; 4])
+// ---------------------------------------------------------------------------
+#[inline]
+fn cmp_u256(a: &[u64; 4], b: &[u64; 4]) -> std::cmp::Ordering {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+#[inline]
+fn add_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = (a[i] as u128) + (b[i] as u128) + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
+    }
+    (out, carry != 0)
+}
+
+#[inline]
+fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let av = a[i] as u128;
+        let bv = (b[i] as u128) + borrow;
+        if av >= bv {
+            out[i] = (av - bv) as u64;
+            borrow = 0;
+        } else {
+            out[i] = ((1u128 << 64) + av - bv) as u64;
+            borrow = 1;
+        }
+    }
+    (out, borrow != 0)
+}
+
+#[inline]
+fn mul_u256_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for i in 0..4 {
+        let mut carry = 0u128;
+        let ai = a[i] as u128;
+        for j in 0..4 {
+            let prod = ai * (b[j] as u128) + (out[i + j] as u128) + carry;
+            out[i + j] = prod as u64;
+            carry = prod >> 64;
+        }
+        out[i + 4] = carry as u64;
+    }
+    out
+}
+
+pub fn from_be_bytes(bytes: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+        u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+        u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+        u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+    ]
+}
+
+pub fn to_be_bytes(limbs: &[u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&limbs[3].to_be_bytes());
+    out[8..16].copy_from_slice(&limbs[2].to_be_bytes());
+    out[16..24].copy_from_slice(&limbs[1].to_be_bytes());
+    out[24..32].copy_from_slice(&limbs[0].to_be_bytes());
+    out
+}
+
+// ---------------------------------------------------------------------------
+// FieldElement mod P
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fe(pub [u64; 4]);
+
+impl Fe {
+    pub const ZERO: Fe = Fe([0, 0, 0, 0]);
+    pub const ONE: Fe = Fe([1, 0, 0, 0]);
+
+    #[inline]
+    pub fn from_u64(v: u64) -> Self {
+        Fe([v, 0, 0, 0])
+    }
+
+    pub fn from_be_bytes(bytes: &[u8; 32]) -> Option<Self> {
+        let limbs = from_be_bytes(bytes);
+        if cmp_u256(&limbs, &P) == std::cmp::Ordering::Less {
+            Some(Fe(limbs))
+        } else {
+            None
+        }
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 32] {
+        to_be_bytes(&self.0)
+    }
+
+    /// Branchless constant-time check: returns 1 if `self == 0`, else 0.
+    #[inline(always)]
+    pub fn ct_is_zero(self) -> u64 {
+        let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        // Collapse non-zero to bit 63 = 1, then invert.
+        let nz = (or_all | or_all.wrapping_neg()) >> 63;
+        nz ^ 1
+    }
+
+    /// Branchless constant-time equality: returns 1 if `self == rhs`, else 0.
+    #[inline(always)]
+    pub fn ct_eq(self, rhs: Fe) -> u64 {
+        let diff = (self.0[0] ^ rhs.0[0])
+            | (self.0[1] ^ rhs.0[1])
+            | (self.0[2] ^ rhs.0[2])
+            | (self.0[3] ^ rhs.0[3]);
+        let nz = (diff | diff.wrapping_neg()) >> 63;
+        nz ^ 1
+    }
+
+    #[inline]
+    pub fn is_zero(self) -> bool {
+        self.ct_is_zero() == 1
+    }
+
+    #[inline]
+    pub fn is_odd(self) -> bool {
+        (self.0[0] & 1) == 1
+    }
+
+    #[inline]
+    pub fn add(self, rhs: Fe) -> Fe {
+        let (s, carry) = add_u256(&self.0, &rhs.0);
+        let (r, borrow) = sub_u256(&s, &P);
+        // Reduce iff carry == true OR s >= P (borrow == false).
+        let reduce = (carry as u64) | ((!borrow) as u64);
+        ct_select_fe(reduce, Fe(r), Fe(s))
+    }
+
+    #[inline]
+    pub fn sub(self, rhs: Fe) -> Fe {
+        let (d, borrow) = sub_u256(&self.0, &rhs.0);
+        let (r, _) = add_u256(&d, &P);
+        ct_select_fe(borrow as u64, Fe(r), Fe(d))
+    }
+
+    #[inline]
+    pub fn neg(self) -> Fe {
+        let (r, _) = sub_u256(&P, &self.0);
+        ct_select_fe(self.ct_is_zero(), Fe::ZERO, Fe(r))
+    }
+
+    #[inline]
+    pub fn mul(self, rhs: Fe) -> Fe {
+        let t = mul_u256_wide(&self.0, &rhs.0);
+        // Reduce 512-bit t mod P using 2^256 === P_COMPLEMENT (mod P)
+        let c = P_COMPLEMENT as u128;
+        let mut acc = [0u64; 5];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let v = (t[i] as u128) + (t[i + 4] as u128) * c + carry;
+            acc[i] = v as u64;
+            carry = v >> 64;
+        }
+        acc[4] = carry as u64;
+
+        // Second fold: acc[4] * P_COMPLEMENT into acc[0..4]
+        let mut out = [0u64; 4];
+        let prod = (acc[4] as u128) * c;
+        let v0 = (acc[0] as u128) + (prod & 0xFFFFFFFFFFFFFFFF);
+        out[0] = v0 as u64;
+        let mut carry2 = (v0 >> 64) + (prod >> 64);
+        for i in 1..4 {
+            let vi = (acc[i] as u128) + carry2;
+            out[i] = vi as u64;
+            carry2 = vi >> 64;
+        }
+        if carry2 > 0 {
+            let (s, _) = add_u256(&out, &[P_COMPLEMENT * (carry2 as u64), 0, 0, 0]);
+            out = s;
+        }
+        while cmp_u256(&out, &P) != std::cmp::Ordering::Less {
+            let (s, _) = sub_u256(&out, &P);
+            out = s;
+        }
+        Fe(out)
+    }
+
+    #[inline]
+    pub fn sq(self) -> Fe {
+        self.mul(self)
+    }
+
+    pub fn pow(self, exp: &[u64; 4]) -> Fe {
+        let mut res = Fe::ONE;
+        let mut base = self;
+        for limb in exp.iter() {
+            let mut w = *limb;
+            for _ in 0..64 {
+                if (w & 1) == 1 {
+                    res = res.mul(base);
+                }
+                base = base.sq();
+                w >>= 1;
+            }
+        }
+        res
+    }
+
+    pub fn inv(self) -> Fe {
+        // P - 2
+        let exp = [
+            0xFFFFFFFEFFFFFC2D,
+            0xFFFFFFFFFFFFFFFF,
+            0xFFFFFFFFFFFFFFFF,
+            0xFFFFFFFFFFFFFFFF,
+        ];
+        self.pow(&exp)
+    }
+
+    pub fn sqrt(self) -> Option<Fe> {
+        // (P + 1) / 4
+        let exp = [
+            0xFFFFFFFFBFFFFF0C,
+            0xFFFFFFFFFFFFFFFF,
+            0xFFFFFFFFFFFFFFFF,
+            0x3FFFFFFFFFFFFFFF,
+        ];
+        let y = self.pow(&exp);
+        if y.sq() == self {
+            Some(y)
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar mod N
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scalar(pub [u64; 4]);
+
+impl Scalar {
+    pub const ZERO: Scalar = Scalar([0, 0, 0, 0]);
+    pub const ONE: Scalar = Scalar([1, 0, 0, 0]);
+
+    pub fn from_u64(v: u64) -> Self {
+        Scalar([v, 0, 0, 0])
+    }
+
+    pub fn from_be_bytes_mod_n(bytes: &[u8; 32]) -> Self {
+        let mut limbs = from_be_bytes(bytes);
+        while cmp_u256(&limbs, &N) != std::cmp::Ordering::Less {
+            let (s, _) = sub_u256(&limbs, &N);
+            limbs = s;
+        }
+        Scalar(limbs)
+    }
+
+    pub fn from_be_bytes_exact(bytes: &[u8; 32]) -> Option<Self> {
+        let limbs = from_be_bytes(bytes);
+        if cmp_u256(&limbs, &N) == std::cmp::Ordering::Less {
+            Some(Scalar(limbs))
+        } else {
+            None
+        }
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 32] {
+        to_be_bytes(&self.0)
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0 == [0, 0, 0, 0]
+    }
+
+    pub fn add(self, rhs: Scalar) -> Scalar {
+        let (s, carry) = add_u256(&self.0, &rhs.0);
+        if carry || cmp_u256(&s, &N) != std::cmp::Ordering::Less {
+            let (r, _) = sub_u256(&s, &N);
+            Scalar(r)
+        } else {
+            Scalar(s)
+        }
+    }
+
+    pub fn sub(self, rhs: Scalar) -> Scalar {
+        let (d, borrow) = sub_u256(&self.0, &rhs.0);
+        if borrow {
+            let (r, _) = add_u256(&d, &N);
+            Scalar(r)
+        } else {
+            Scalar(d)
+        }
+    }
+
+    pub fn mul(self, rhs: Scalar) -> Scalar {
+        let t = mul_u256_wide(&self.0, &rhs.0);
+        // Reduce 512-bit t mod N using 2^256 === N_COMPLEMENT (129-bit, 3 limbs).
+        // Repeatedly fold limbs 4..8 into limbs 0..4 until upper limbs are 0.
+        let mut acc = [0u64; 8];
+        acc.copy_from_slice(&t);
+        while acc[4] != 0 || acc[5] != 0 || acc[6] != 0 || acc[7] != 0 {
+            let mut next = [0u64; 8];
+            next[0..4].copy_from_slice(&acc[0..4]);
+            for i in 0..4 {
+                let hi = acc[i + 4] as u128;
+                if hi == 0 {
+                    continue;
+                }
+                let mut carry = 0u128;
+                for j in 0..3 {
+                    let prod = hi * (N_COMPLEMENT[j] as u128) + (next[i + j] as u128) + carry;
+                    next[i + j] = prod as u64;
+                    carry = prod >> 64;
+                }
+                let mut k = i + 3;
+                while carry > 0 {
+                    let s = (next[k] as u128) + carry;
+                    next[k] = s as u64;
+                    carry = s >> 64;
+                    k += 1;
+                }
+            }
+            acc = next;
+        }
+        let mut out = [acc[0], acc[1], acc[2], acc[3]];
+        while cmp_u256(&out, &N) != std::cmp::Ordering::Less {
+            let (s, _) = sub_u256(&out, &N);
+            out = s;
+        }
+        Scalar(out)
+    }
+
+    pub fn pow(self, exp: &[u64; 4]) -> Scalar {
+        let mut res = Scalar::ONE;
+        let mut base = self;
+        for limb in exp.iter() {
+            let mut w = *limb;
+            for _ in 0..64 {
+                if (w & 1) == 1 {
+                    res = res.mul(base);
+                }
+                base = base.mul(base);
+                w >>= 1;
+            }
+        }
+        res
+    }
+
+    pub fn inv(self) -> Scalar {
+        // N - 2
+        let exp = [
+            0xBFD25E8CD036413F,
+            0xBAAEDCE6AF48A03B,
+            0xFFFFFFFFFFFFFFFE,
+            0xFFFFFFFFFFFFFFFF,
+        ];
+        self.pow(&exp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jacobian Point on secp256k1 (y^2 = x^3 + 7)
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug)]
+pub struct JacPoint {
+    pub x: Fe,
+    pub y: Fe,
+    pub z: Fe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffinePoint {
+    pub x: Fe,
+    pub y: Fe,
+    pub infinity: bool,
+}
+
+impl AffinePoint {
+    pub const INFINITY: AffinePoint = AffinePoint {
+        x: Fe::ZERO,
+        y: Fe::ZERO,
+        infinity: true,
+    };
+
+    pub const G: AffinePoint = AffinePoint {
+        x: Fe(GX),
+        y: Fe(GY),
+        infinity: false,
+    };
+
+    pub fn is_on_curve(self) -> bool {
+        if self.infinity {
+            return false;
+        }
+        let lhs = self.y.sq();
+        let rhs = self.x.sq().mul(self.x).add(Fe::from_u64(7));
+        lhs == rhs
+    }
+
+    pub fn to_jac(self) -> JacPoint {
+        if self.infinity {
+            JacPoint::INFINITY
+        } else {
+            JacPoint {
+                x: self.x,
+                y: self.y,
+                z: Fe::ONE,
+            }
+        }
+    }
+
+    pub fn neg(self) -> AffinePoint {
+        if self.infinity {
+            AffinePoint::INFINITY
+        } else {
+            AffinePoint {
+                x: self.x,
+                y: self.y.neg(),
+                infinity: false,
+            }
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; 33] {
+        if self.infinity {
+            return [0u8; 33];
+        }
+        let mut out = [0u8; 33];
+        out[0] = if self.y.is_odd() { 0x03 } else { 0x02 };
+        out[1..33].copy_from_slice(&self.x.to_be_bytes());
+        out
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self, &'static str> {
+        if data.len() != 33 {
+            return Err("compressed point must be 33 bytes");
+        }
+        if data.iter().all(|&b| b == 0) {
+            return Ok(AffinePoint::INFINITY);
+        }
+        let prefix = data[0];
+        if prefix != 2 && prefix != 3 {
+            return Err("invalid compressed point prefix");
+        }
+        let x_bytes: [u8; 32] = data[1..33].try_into().unwrap();
+        let x = Fe::from_be_bytes(&x_bytes).ok_or("x out of field range")?;
+        let y_sq = x.sq().mul(x).add(Fe::from_u64(7));
+        let mut y = y_sq.sqrt().ok_or("point not on secp256k1")?;
+        if (y.is_odd() as u8) != (prefix & 1) {
+            y = y.neg();
+        }
+        Ok(AffinePoint {
+            x,
+            y,
+            infinity: false,
+        })
+    }
+}
+
+impl JacPoint {
+    pub const INFINITY: JacPoint = JacPoint {
+        x: Fe::ZERO,
+        y: Fe::ONE,
+        z: Fe::ZERO,
+    };
+
+    #[inline]
+    pub fn double(self) -> JacPoint {
+        if self.z.is_zero() || self.y.is_zero() {
+            return JacPoint::INFINITY;
+        }
+        let y_sq = self.y.sq();
+        let s = self.x.mul(y_sq);
+        let s = s.add(s);
+        let s = s.add(s); // 4 * x * y^2
+        let x_sq = self.x.sq();
+        let m = x_sq.add(x_sq).add(x_sq); // 3 * x^2
+        let x3 = m.sq().sub(s.add(s));
+        let y4 = y_sq.sq();
+        let y4_2 = y4.add(y4);
+        let y4_4 = y4_2.add(y4_2);
+        let y4_8 = y4_4.add(y4_4);
+        let y3 = m.mul(s.sub(x3)).sub(y4_8);
+        let yz = self.y.mul(self.z);
+        let z3 = yz.add(yz);
+        JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    #[inline]
+    pub fn add(self, rhs: JacPoint) -> JacPoint {
+        if self.z.is_zero() {
+            return rhs;
+        }
+        if rhs.z.is_zero() {
+            return self;
+        }
+        let z1_sq = self.z.sq();
+        let z2_sq = rhs.z.sq();
+        let u1 = self.x.mul(z2_sq);
+        let u2 = rhs.x.mul(z1_sq);
+        let s1 = self.y.mul(z2_sq).mul(rhs.z);
+        let s2 = rhs.y.mul(z1_sq).mul(self.z);
+        if u1 == u2 {
+            if s1 != s2 {
+                return JacPoint::INFINITY;
+            }
+            return self.double();
+        }
+        let h = u2.sub(u1);
+        let r = s2.sub(s1);
+        let h_sq = h.sq();
+        let h_cu = h.mul(h_sq);
+        let u1_h_sq = u1.mul(h_sq);
+        let x3 = r.sq().sub(h_cu).sub(u1_h_sq.add(u1_h_sq));
+        let y3 = r.mul(u1_h_sq.sub(x3)).sub(s1.mul(h_cu));
+        let z3 = h.mul(self.z).mul(rhs.z);
+        JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    /// Branchless constant-time Jacobian doubling (eliminates infinity/y==0 branch).
+    #[inline]
+    pub fn double_ct(self) -> JacPoint {
+        let y_sq = self.y.sq();
+        let s = self.x.mul(y_sq);
+        let s = s.add(s);
+        let s = s.add(s);
+        let x_sq = self.x.sq();
+        let m = x_sq.add(x_sq).add(x_sq);
+        let x3 = m.sq().sub(s.add(s));
+        let y4 = y_sq.sq();
+        let y4_2 = y4.add(y4);
+        let y4_4 = y4_2.add(y4_2);
+        let y4_8 = y4_4.add(y4_4);
+        let y3 = m.mul(s.sub(x3)).sub(y4_8);
+        let yz = self.y.mul(self.z);
+        let z3 = yz.add(yz);
+        let res = JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        };
+        let is_inf = self.z.ct_is_zero() | self.y.ct_is_zero();
+        ct_select_jac(is_inf, JacPoint::INFINITY, res)
+    }
+
+    /// Branchless constant-time complete Jacobian addition (eliminates all exceptional-case
+    /// branches: infinity, equal points, and inverse points).
+    #[inline]
+    pub fn add_ct(self, rhs: JacPoint) -> JacPoint {
+        let z1_zero = self.z.ct_is_zero();
+        let z2_zero = rhs.z.ct_is_zero();
+        let z1_sq = self.z.sq();
+        let z2_sq = rhs.z.sq();
+        let u1 = self.x.mul(z2_sq);
+        let u2 = rhs.x.mul(z1_sq);
+        let s1 = self.y.mul(z2_sq).mul(rhs.z);
+        let s2 = rhs.y.mul(z1_sq).mul(self.z);
+
+        let h = u2.sub(u1);
+        let r = s2.sub(s1);
+        let h_sq = h.sq();
+        let h_cu = h.mul(h_sq);
+        let u1_h_sq = u1.mul(h_sq);
+        let x3 = r.sq().sub(h_cu).sub(u1_h_sq.add(u1_h_sq));
+        let y3 = r.mul(u1_h_sq.sub(x3)).sub(s1.mul(h_cu));
+        let z3 = h.mul(self.z).mul(rhs.z);
+        let general = JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        };
+
+        let doubled = self.double_ct();
+        let u_eq = u1.ct_eq(u2);
+        let s_eq = s1.ct_eq(s2);
+        // When u1 == u2: if s1 == s2 -> doubled, else -> INFINITY.
+        let eq_case = ct_select_jac(s_eq, doubled, JacPoint::INFINITY);
+        let mut out = ct_select_jac(u_eq, eq_case, general);
+        // Handle identity operands branchlessly.
+        out = ct_select_jac(z2_zero, self, out);
+        out = ct_select_jac(z1_zero, rhs, out);
+        out
+    }
+
+    pub fn to_affine(self) -> AffinePoint {
+        if self.z.is_zero() {
+            return AffinePoint::INFINITY;
+        }
+        let z_inv = self.z.inv();
+        let z_inv2 = z_inv.sq();
+        let z_inv3 = z_inv2.mul(z_inv);
+        AffinePoint {
+            x: self.x.mul(z_inv2),
+            y: self.y.mul(z_inv3),
+            infinity: false,
+        }
+    }
+}
+
+pub fn point_add(a: AffinePoint, b: AffinePoint) -> AffinePoint {
+    if a.infinity {
+        return b;
+    }
+    if b.infinity {
+        return a;
+    }
+    a.to_jac().add(b.to_jac()).to_affine()
+}
+
+pub fn point_sub(a: AffinePoint, b: AffinePoint) -> AffinePoint {
+    point_add(a, b.neg())
+}
+
+pub fn scalar_mul(k: Scalar, pt: AffinePoint) -> AffinePoint {
+    if k.is_zero() || pt.infinity {
+        return AffinePoint::INFINITY;
+    }
+    let mut res = JacPoint::INFINITY;
+    let mut addend = pt.to_jac();
+    for limb in k.0.iter() {
+        let mut w = *limb;
+        for _ in 0..64 {
+            if (w & 1) == 1 {
+                res = res.add(addend);
+            }
+            addend = addend.double();
+            w >>= 1;
+        }
+    }
+    res.to_affine()
+}
+
+// ---------------------------------------------------------------------------
+// Domain-separated hashing & generators (exact match with Python crypto.py)
+// ---------------------------------------------------------------------------
+pub fn hash_scalar(domain: &[u8], parts: &[&[u8]]) -> Scalar {
+    let mut h = Sha256::new();
+    h.update(domain);
+    for p in parts {
+        h.update(&(p.len() as u32).to_be_bytes());
+        h.update(p);
+    }
+    let digest = h.finalize();
+    let s = Scalar::from_be_bytes_mod_n(&digest);
+    if s.is_zero() {
+        Scalar::ONE
+    } else {
+        s
+    }
+}
+
+pub fn hash_to_curve(domain: &[u8], data: &[u8]) -> AffinePoint {
+    let mut counter: u32 = 0;
+    loop {
+        let mut h = Sha256::new();
+        h.update(domain);
+        h.update(data);
+        h.update(&counter.to_be_bytes());
+        let digest = h.finalize();
+        if let Some(x) = Fe::from_be_bytes(&digest) {
+            let y_sq = x.sq().mul(x).add(Fe::from_u64(7));
+            if let Some(mut y) = y_sq.sqrt() {
+                if y.is_odd() {
+                    y = y.neg();
+                }
+                return AffinePoint {
+                    x,
+                    y,
+                    infinity: false,
+                };
+            }
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+pub fn generator_h() -> AffinePoint {
+    static H_PT: OnceLock<AffinePoint> = OnceLock::new();
+    *H_PT.get_or_init(|| hash_to_curve(b"Mastercoin:Pedersen:H:v1", b"secp256k1"))
+}
+
+fn g_table() -> &'static [JacPoint; 256] {
+    static TBL: OnceLock<[JacPoint; 256]> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let mut arr = [JacPoint::INFINITY; 256];
+        let mut cur = AffinePoint::G.to_jac();
+        for slot in arr.iter_mut() {
+            *slot = cur;
+            cur = cur.double();
+        }
+        arr
+    })
+}
+
+fn h_table() -> &'static [JacPoint; 256] {
+    static TBL: OnceLock<[JacPoint; 256]> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let mut arr = [JacPoint::INFINITY; 256];
+        let mut cur = generator_h().to_jac();
+        for slot in arr.iter_mut() {
+            *slot = cur;
+            cur = cur.double();
+        }
+        arr
+    })
+}
+
+pub fn mul_g(k: Scalar) -> AffinePoint {
+    if k.is_zero() {
+        return AffinePoint::INFINITY;
+    }
+    let tbl = g_table();
+    let mut res = JacPoint::INFINITY;
+    for (limb_idx, &limb) in k.0.iter().enumerate() {
+        let mut w = limb;
+        let base = limb_idx * 64;
+        for bit in 0..64 {
+            if (w & 1) == 1 {
+                res = res.add(tbl[base + bit]);
+            }
+            w >>= 1;
+        }
+    }
+    res.to_affine()
+}
+
+pub fn mul_h(k: Scalar) -> AffinePoint {
+    if k.is_zero() {
+        return AffinePoint::INFINITY;
+    }
+    let tbl = h_table();
+    let mut res = JacPoint::INFINITY;
+    for (limb_idx, &limb) in k.0.iter().enumerate() {
+        let mut w = limb;
+        let base = limb_idx * 64;
+        for bit in 0..64 {
+            if (w & 1) == 1 {
+                res = res.add(tbl[base + bit]);
+            }
+            w >>= 1;
+        }
+    }
+    res.to_affine()
+}
+
+/// Constant-time select: returns `a` if `choice == 1`, `b` if `choice == 0` (branchless).
+#[inline(always)]
+fn ct_select_u64(choice: u64, a: u64, b: u64) -> u64 {
+    let mask = 0u64.wrapping_sub(choice & 1);
+    (a & mask) | (b & !mask)
+}
+
+#[inline(always)]
+fn ct_select_fe(choice: u64, a: Fe, b: Fe) -> Fe {
+    Fe([
+        ct_select_u64(choice, a.0[0], b.0[0]),
+        ct_select_u64(choice, a.0[1], b.0[1]),
+        ct_select_u64(choice, a.0[2], b.0[2]),
+        ct_select_u64(choice, a.0[3], b.0[3]),
+    ])
+}
+
+#[inline(always)]
+fn ct_select_jac(choice: u64, a: JacPoint, b: JacPoint) -> JacPoint {
+    JacPoint {
+        x: ct_select_fe(choice, a.x, b.x),
+        y: ct_select_fe(choice, a.y, b.y),
+        z: ct_select_fe(choice, a.z, b.z),
+    }
+}
+
+/// Constant-time fixed-256-bit basepoint multiplication (branchless field + Jacobian ops).
+pub fn mul_g_ct(k: Scalar) -> AffinePoint {
+    let tbl = g_table();
+    let mut res = JacPoint::INFINITY;
+    for (limb_idx, &limb) in k.0.iter().enumerate() {
+        let base = limb_idx * 64;
+        for bit in 0..64 {
+            let b = (limb >> bit) & 1;
+            let added = res.add_ct(tbl[base + bit]);
+            res = ct_select_jac(b, added, res);
+        }
+    }
+    res.to_affine()
+}
+
+/// Constant-time fixed-256-bit variable-base scalar multiplication (branchless field + Jacobian ops).
+pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
+    let mut acc = JacPoint::INFINITY;
+    let mut cur = p.to_jac();
+    for &limb in k.0.iter() {
+        for bit in 0..64 {
+            let b = (limb >> bit) & 1;
+            let added = acc.add_ct(cur);
+            acc = ct_select_jac(b, added, acc);
+            cur = cur.double_ct();
+        }
+    }
+    acc.to_affine()
+}
+
+/// Constant-time multiplication by the Pedersen generator H (`scalar_mul_ct` ladder).
+pub fn mul_h_ct(k: Scalar) -> AffinePoint {
+    scalar_mul_ct(k, generator_h())
+}
+
+pub fn pedersen_commit(value: u64, blinding: Scalar) -> AffinePoint {
+    point_add(mul_h_ct(Scalar::from_u64(value)), mul_g_ct(blinding))
+}
+
+/// Nothing-up-my-sleeve Confidential Asset generator for an Omni property ID.
+pub fn asset_generator(asset_id: u32) -> AffinePoint {
+    hash_to_curve(b"Mastercoin:AssetGen:v1", &asset_id.to_be_bytes())
+}
+
+/// Asset-bound Pedersen commitment: C = value * H_{asset_id} + blinding * G.
+pub fn pedersen_commit_asset(value: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
+    let h_a = asset_generator(asset_id);
+    point_add(scalar_mul_ct(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
+}
+
+pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {
+    hash_to_curve(b"Mastercoin:Nullifier:Hp:v1", &pub_pt.to_bytes())
+}
+
+pub fn compute_nullifier(note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {
+    scalar_mul_ct(note_sk, hash_point_for_nullifier(note_pk))
+}
+
+pub fn random_scalar_from_urandom() -> Scalar {
+    use std::fs::File;
+    use std::io::Read;
+    let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
+    let mut buf = [0u8; 32];
+    loop {
+        f.read_exact(&mut buf).expect("failed to read /dev/urandom");
+        let s = Scalar::from_be_bytes_mod_n(&buf);
+        if !s.is_zero() {
+            return s;
+        }
+    }
+}
+
+/// Deterministic PRNG for benchmarks if desired, or SHA-256 helper re-export.
+#[allow(dead_code)]
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    sha256(data)
+}

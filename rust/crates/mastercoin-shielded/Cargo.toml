@@ -1,0 +1,10 @@
+[package]
+name = "mastercoin-shielded"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency production Mastercoin Phase 4 shielded pool engine, constant-time secp256k1/Triptych/Bulletproofs/ML-KEM-768, and Rust federation operator signer daemon"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }

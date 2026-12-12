@@ -1,0 +1,28 @@
+//! `mastercoin-shielded` — Production zero-dependency Mastercoin Phase 4 Shielded Pool Crate.
+//!
+//! Graduated from `contrib/mastercoin/poc-rs` under Phase 4 security gate **P4-F8**:
+//! - [`zeroize`]: volatile memory scrubbing (`Drop` zeroization) & constant-time comparison.
+//! - [`secp256k1`]: branchless constant-time field reduction, Jacobian addition/doubling,
+//!   and fixed-256-bit `mul_g_ct` / `scalar_mul_ct`.
+//! - [`shielded_m2`]: single-nullifier Triptych-only (`P4-F7`) Blinded Confidential Asset
+//!   transfers with 64-bit Bulletproofs and 1-of-K Asset Surjection Proofs.
+//! - [`pq_kem`]: FIPS 203 ML-KEM-768 + X25519 hybrid post-quantum note envelopes.
+//! - [`wal`]: crash-safe checksummed WAL with torn-tail truncation (`recover_wal_truncate`)
+//!   and 48-byte pool-bound `MSC1` L1 checkpoint codec.
+//! - [`operator`]: production Rust federation operator signer HTTP daemon and M-of-N
+//!   `QuorumCoordinator` retiring CPython from live secret-handling paths.
+
+pub mod bulletproofs;
+pub mod keccak;
+pub mod merkle;
+pub mod operator;
+pub mod pq_kem;
+pub mod secp256k1;
+pub mod sha256;
+pub mod shielded;
+pub mod shielded_m2;
+pub mod shielded_v2;
+pub mod surjection;
+pub mod triptych;
+pub mod wal;
+pub mod zeroize;
