@@ -15,14 +15,13 @@ Guix reproducibility, and minimal supply-chain surface.
     `src/omnicore/test/script_dust_tests.cpp`.
   - Bitcoin BIP141 transaction serialization/deserialization, `txid`, `weight`, `vsize`,
     and the modeled fee estimator ported from `contrib/mastercoin/size.py`.
-  - Class C `OP_RETURN` (`"omni"`) and Privacy Foundation 40-byte `MSC1` checkpoint codecs.
+  - Class C `OP_RETURN` (`"omni"`), Privacy Foundation 40-byte `MSC1` checkpoint codecs,
+    and QSB (`TX_QSB_BARE` recognition + `qs1`/`qst1`/`qsrt1` Bech32 addresses, matching PR #52).
 - **`mastercoin-tx`** (`crates/mastercoin-tx`): Phase 2b offline Class C transaction
   builder & signer (`doc/mastercoin/OMNILAB-EVAL.md` §2(b)).
-  - `payload simple-send` / `payload decode`
-  - `estimate-fee`
-  - `build-send` with P2SH-P2WPKH (`3...`) inputs, `--fee-utxo` (`omni_funded_send` rule),
+  - Generalized `build_class_c_tx` (all Omni payloads) + `build_checkpoint_tx` (`MSC1`) + `build-send` CLI.
+  - P2SH-P2WPKH (`3...`) inputs, `--fee-utxo` (`omni_funded_send` rule),
     enforced 3× Omni dust discipline, and offline RFC 6979 low-S ECDSA signing (BIP 143 + legacy).
-  - `decode-tx`
 - **`mastercoin-proxy`** (`crates/mastercoin-proxy`): Phase 2a hardened read+broadcast
   JSON-RPC/ZMQ proxy (`doc/mastercoin/OMNILAB-EVAL.md` §2(a)).
   - Constant-time SHA-256 per-client API key auth (`read` vs `broadcast` classes), zero default creds.
@@ -30,6 +29,13 @@ Guix reproducibility, and minimal supply-chain surface.
   - Per-key and per-IP token-bucket rate limits, global `max_inflight` cap, 1 MB req / 8 MB resp caps.
   - Local `sendrawtransaction` tx decode/size validation via `mastercoin-wire`, zero broadcast retries.
   - Read-only ZMQ `rawblock`/`rawtx` topic filter with rate cap and slow-consumer drop policy.
+- **`mastercoin-issuer`** (`crates/mastercoin-issuer`): Phase 5 #11 managed-property &
+  private stablecoin issuer operational layer.
+  - Authenticated `mastercoin-proxy` JSON-RPC client and live compliance/reserve reporting
+    (including Phase 4 auditor view-key binding).
+  - Offline-signed issuer lifecycle workflows: `issue-managed` (Type 54), `enable-freezing` (71),
+    `mint` (55), `burn` (56), `freeze`/`unfreeze` (185/186), `change-issuer` (70),
+    `add-delegate`/`remove-delegate` (73/74), and `MSC1` checkpoint anchoring.
 
 ## Build & Test
 

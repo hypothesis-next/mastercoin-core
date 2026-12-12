@@ -10,6 +10,7 @@ pub mod error;
 pub mod hash;
 pub mod hex;
 pub mod payload;
+pub mod qsb;
 pub mod script;
 pub mod tx;
 pub mod vsize;
@@ -21,6 +22,7 @@ pub use dust::{
 };
 pub use error::WireError;
 pub use payload::OmniPayload;
+pub use qsb::{decode_qsb_address, encode_qsb_address, recognize_qsb_bare, QsbRecognition};
 pub use script::{
     msc1_checkpoint_script, omni_class_c_script, parse_msc1_checkpoint_script,
     parse_omni_class_c_script, MAX_OP_RETURN_RELAY, MSC1_CHECKPOINT_MARKER, OMNI_MARKER,
