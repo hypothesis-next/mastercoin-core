@@ -360,6 +360,11 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
 
     case TxoutType::WITNESS_V1_TAPROOT:
         return SignTaproot(provider, creator, WitnessV1Taproot(XOnlyPubKey{vSolutions[0]}), sigdata, ret);
+    case TxoutType::QSB_BARE:
+        // QSB spends are assembled by the QSB wallet tooling (HORS signature
+        // material + hash-to-signature puzzle), not by the standard ECDSA
+        // signing machinery. The standard signer cannot produce them.
+        return false;
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }

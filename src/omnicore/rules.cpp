@@ -245,6 +245,9 @@ CMainConsensusParams::CMainConsensusParams()
     // v0.12.0.1 never allows witness outputs/inputs on mainnet; keep that, do not use the 999999 sentinel
     WITNESS_V0_BLOCK = NEVER_ACTIVATED_BLOCK;
     WITNESS_V1_BLOCK = NEVER_ACTIVATED_BLOCK;
+    // Quantum-Safe Bitcoin (QSB) bare script support.
+    // Mainnet activation height stays unset until a separate activation decision.
+    QSB_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 249498;
@@ -299,6 +302,7 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     NULLDATA_BLOCK = 0;
     WITNESS_V0_BLOCK = 0;
     WITNESS_V1_BLOCK = 0;
+    QSB_BLOCK = 0; // QSB enabled immediately on testnet
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 0;
@@ -353,6 +357,7 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     NULLDATA_BLOCK = 0;
     WITNESS_V0_BLOCK = 0;
     WITNESS_V1_BLOCK = 0;
+    QSB_BLOCK = 0; // QSB enabled immediately on regtest
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 0;
@@ -460,6 +465,9 @@ bool IsAllowedInputType(TxoutType whichType, int nBlock)
         case TxoutType::WITNESS_V1_TAPROOT:
             return (params.WITNESS_V1_BLOCK <= nBlock);
 
+        case TxoutType::QSB_BARE:
+            return (params.QSB_BLOCK <= nBlock);
+
         default:
             return false;
     }
@@ -517,6 +525,9 @@ bool IsAllowedOutputType(TxoutType whichType, int nBlock)
 
         case TxoutType::WITNESS_V1_TAPROOT:
             return (params.WITNESS_V1_BLOCK <= nBlock);
+
+        case TxoutType::QSB_BARE:
+            return (params.QSB_BLOCK <= nBlock);
 
         default:
             return false;

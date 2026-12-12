@@ -130,6 +130,8 @@ public:
     int WITNESS_V0_BLOCK;
     //! Block to enable witness v1 support (taproot)
     int WITNESS_V1_BLOCK;
+    //! Block to enable Quantum-Safe Bitcoin (QSB) bare script support
+    int QSB_BLOCK;
 
     //! Block to enable alerts and notifications
     int MSC_ALERT_BLOCK;

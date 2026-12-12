@@ -17,6 +17,25 @@ bool GetOutputType(const CScript& scriptPubKey, TxoutType& whichTypeRet);
 /** Extracts the pushed data as hex-encoded string from a script. */
 bool GetScriptPushes(const CScript& script, std::vector<std::string>& vstrRet, bool fSkipFirst = false);
 
+/**
+ * Checks if a script matches the QSB bare script template.
+ *
+ * QSB scripts contain:
+ * - A pinning section with the OP_OVER/OP_CHECKSIGVERIFY/hash-op/OP_SWAP/
+ *   OP_CHECKSIGVERIFY opcode fingerprint (hash op: OP_RIPEMD160 or OP_SHA256)
+ * - HORS hash commitments (20-byte pushes) following the pinning section
+ * - Total size 5,000-10,000 bytes (Levy, "Quantum-Safe Bitcoin Transactions
+ *   Without Softforks", Config A)
+ *
+ * @param scriptPubKey[in]    The script to check
+ * @param commitmentsRet[out] Extracted HORS commitments (20-byte hashes)
+ * @return True if the script matches the QSB template
+ */
+bool SolverQSB(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& commitmentsRet);
+
+/** Serializes HORS commitments for address derivation (Hash160). */
+std::vector<unsigned char> SerializeHORSCommitments(const std::vector<std::vector<unsigned char>>& commitments);
+
 /** Returns public keys or hashes from scriptPubKey, for standard transaction types. */
 bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std::vector<unsigned char> >& vSolutionsRet);
 

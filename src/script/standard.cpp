@@ -12,6 +12,8 @@
 #include <script/script.h>
 #include <util/strencodings.h>
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 
 typedef std::vector<unsigned char> valtype;
@@ -54,6 +56,7 @@ std::string GetTxnOutputType(TxoutType t)
     case TxoutType::SCRIPTHASH: return "scripthash";
     case TxoutType::MULTISIG: return "multisig";
     case TxoutType::NULL_DATA: return "nulldata";
+    case TxoutType::QSB_BARE: return "qsb_bare";
     case TxoutType::WITNESS_V0_KEYHASH: return "witness_v0_keyhash";
     case TxoutType::WITNESS_V0_SCRIPTHASH: return "witness_v0_scripthash";
     case TxoutType::WITNESS_V1_TAPROOT: return "witness_v1_taproot";
@@ -131,6 +134,71 @@ static bool MatchMultisig(const CScript& script, int& required_sigs, std::vector
     if (pubkeys.size() != static_cast<unsigned long>(*num_keys)) return false;
 
     return (it + 1 == script.end());
+}
+
+/**
+ * Match a Quantum-Safe Bitcoin (QSB) bare script.
+ *
+ * QSB scripts are large (5,000-10,000 bytes) and carry a distinctive pinning
+ * section with the opcode sequence:
+ *   OP_OVER OP_CHECKSIGVERIFY <hash-op> OP_SWAP OP_CHECKSIGVERIFY
+ * where <hash-op> is OP_RIPEMD160 (0xa6) or OP_SHA256 (0xa8), depending on the
+ * script's hash mode (Levy, "Quantum-Safe Bitcoin Transactions Without
+ * Softforks", April 2026, Config A).
+ *
+ * If matched, vSolutionsRet receives a single 20-byte element: the Hash160 of
+ * the concatenated HORS commitments extracted from the script.
+ */
+static bool MatchQSBBare(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& vSolutionsRet)
+{
+    // Size gate: QSB scripts are large bare scripts (Config A baseline ~9,650 bytes)
+    if (scriptPubKey.size() < 5000 || scriptPubKey.size() > 10000) {
+        return false;
+    }
+
+    // Scan for the pinning-section fingerprint within the first 200 bytes:
+    // OP_OVER(0x78) OP_CHECKSIGVERIFY(0xad) <hash-op> OP_SWAP(0x7c) OP_CHECKSIGVERIFY(0xad)
+    static constexpr unsigned char PIN_PATTERN_RIPEMD[] = { 0x78, 0xad, 0xa6, 0x7c, 0xad };
+    static constexpr unsigned char PIN_PATTERN_SHA256[] = { 0x78, 0xad, 0xa8, 0x7c, 0xad };
+    bool found = false;
+    size_t pinEnd = 0;
+    size_t limit = std::min<size_t>(scriptPubKey.size(), 200);
+    for (size_t i = 0; i + 5 <= limit; ++i) {
+        if (memcmp(&scriptPubKey[i], PIN_PATTERN_RIPEMD, 5) == 0
+            || memcmp(&scriptPubKey[i], PIN_PATTERN_SHA256, 5) == 0) {
+            found = true;
+            pinEnd = i + 5;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    // Extract HORS commitments after the pinning section: 20-byte pushes
+    // (opcode 0x14) up to the end of the script.
+    std::vector<std::vector<unsigned char>> commitments;
+    CScript::const_iterator pc = scriptPubKey.begin() + pinEnd;
+    while (pc < scriptPubKey.end() && commitments.size() < 400) {
+        opcodetype opcode;
+        std::vector<unsigned char> data;
+        if (!scriptPubKey.GetOp(pc, opcode, data)) break;
+        if (data.size() == 20 && opcode == 0x14) {
+            commitments.push_back(data);
+        }
+    }
+
+    // Need a minimum number of commitments to confirm QSB structure
+    if (commitments.size() < 20) return false;
+
+    // Deterministic identifier: Hash160 of the serialized commitments
+    std::vector<unsigned char> serialized;
+    serialized.reserve(commitments.size() * 20);
+    for (const auto& c : commitments) {
+        serialized.insert(serialized.end(), c.begin(), c.end());
+    }
+    uint160 qsbId = Hash160(serialized);
+    vSolutionsRet.clear();
+    vSolutionsRet.push_back(std::vector<unsigned char>(qsbId.begin(), qsbId.end()));
+    return true;
 }
 
 std::optional<std::pair<int, std::vector<Span<const unsigned char>>>> MatchMultiA(const CScript& script)
@@ -232,6 +300,13 @@ TxoutType Solver(const CScript& scriptPubKey, std::vector<std::vector<unsigned c
         return TxoutType::MULTISIG;
     }
 
+    // QSB bare script detection: large scripts (5-10KB) with the distinctive
+    // pinning section opcode pattern. QSB is a bare output (not P2SH) because
+    // the script exceeds the 520-byte P2SH push limit.
+    if (MatchQSBBare(scriptPubKey, vSolutionsRet)) {
+        return TxoutType::QSB_BARE;
+    }
+
     vSolutionsRet.clear();
     return TxoutType::NONSTANDARD;
 }
@@ -282,6 +357,11 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
         std::copy(vSolutions[1].begin(), vSolutions[1].end(), unk.program);
         unk.length = vSolutions[1].size();
         addressRet = unk;
+        return true;
+    }
+    case TxoutType::QSB_BARE: {
+        // QSB address: Hash160 of serialized HORS commitments (computed by Solver)
+        addressRet = QSBHash(uint160(vSolutions[0]));
         return true;
     }
     case TxoutType::MULTISIG:
@@ -369,6 +449,14 @@ public:
     CScript operator()(const WitnessUnknown& id) const
     {
         return CScript() << CScript::EncodeOP_N(id.version) << std::vector<unsigned char>(id.program, id.program + id.length);
+    }
+
+    // QSB bare scripts are too large to reconstruct from the hash alone.
+    // GetScriptForDestination returns an empty script for QSBHash — callers
+    // must use the original on-chain bare script directly.
+    CScript operator()(const QSBHash& id) const
+    {
+        return CScript();
     }
 };
 } // namespace

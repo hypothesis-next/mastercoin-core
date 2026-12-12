@@ -71,6 +71,7 @@ struct DataVisitor
     std::vector<unsigned char> operator()(const WitnessV0KeyHash& witnessKeyHash) const { return {witnessKeyHash.begin(), witnessKeyHash.end()}; }
     std::vector<unsigned char> operator()(const WitnessV1Taproot& witnessTaproot) const { return {witnessTaproot.begin(), witnessTaproot.end()}; }
     std::vector<unsigned char> operator()(const WitnessUnknown& witnessUnknown) const { return {}; }
+    std::vector<unsigned char> operator()(const QSBHash& qsbHash) const { return {qsbHash.begin(), qsbHash.end()}; }
 };
 
 std::optional<std::pair<unsigned int, uint256>> ScriptToUint(const CScript& scriptPubKey)

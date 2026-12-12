@@ -5,6 +5,7 @@
 
 #include <bech32.h>
 #include <consensus/amount.h>
+#include <hash.h>
 #include <key_io.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
@@ -14,6 +15,8 @@
 #include <util/strencodings.h>
 
 #include <string>
+#include <algorithm>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -168,6 +171,23 @@ bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std
         }
     }
 
+    // QSB bare script detection: large scripts (5-10KB) with the distinctive
+    // pinning-section opcode pattern. Checked before the template scan because
+    // QSB scripts never match the small fixed templates; checked here so the
+    // early witness/OP_RETURN branches above take precedence unchanged.
+    if (scriptPubKey.size() >= 5000 && scriptPubKey.size() <= 10000) {
+        std::vector<std::vector<unsigned char>> qsbCommitments;
+        if (SolverQSB(scriptPubKey, qsbCommitments)) {
+            typeRet = TxoutType::QSB_BARE;
+            // The "solution" is the Hash160 of the serialized commitments,
+            // matching script/standard Solver's QSB_BARE output.
+            std::vector<unsigned char> serialized = SerializeHORSCommitments(qsbCommitments);
+            uint160 qsbId = Hash160(serialized);
+            vSolutionsRet.push_back(std::vector<unsigned char>(qsbId.begin(), qsbId.end()));
+            return true;
+        }
+    }
+
     // Scan templates
     const CScript& script1 = scriptPubKey;
     for(const auto& tplate : mTemplates)
@@ -251,6 +271,100 @@ bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std
     vSolutionsRet.clear();
     typeRet = TxoutType::NONSTANDARD;
     return false;
+}
+
+/**
+ * Checks if a script matches the QSB bare script template.
+ *
+ * Detection strategy:
+ * 1. Size gate: QSB scripts are 5,000-10,000 bytes (Config A baseline ~9,650)
+ * 2. Structural markers: the pinning section uses the opcode sequence
+ *    <sig_nonce> OP_OVER OP_CHECKSIGVERIFY <hash-op> OP_SWAP OP_CHECKSIGVERIFY
+ *    where <hash-op> is OP_RIPEMD160 (0xa6) or OP_SHA256 (0xa8)
+ * 3. HORS commitments: 20-byte hash pushes following the pinning section
+ */
+bool SolverQSB(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& commitmentsRet)
+{
+    commitmentsRet.clear();
+
+    // Size gate: QSB scripts are large bare scripts
+    if (scriptPubKey.size() < 5000 || scriptPubKey.size() > 10000) {
+        return false;
+    }
+
+    // Scan for the pinning section's distinctive opcode sequence:
+    // OP_OVER(0x78) OP_CHECKSIGVERIFY(0xad) <hash-op> OP_SWAP(0x7c) OP_CHECKSIGVERIFY(0xad)
+    static constexpr unsigned char PIN_PATTERN_RIPEMD[] = {
+        0x78, // OP_OVER
+        0xad, // OP_CHECKSIGVERIFY
+        0xa6, // OP_RIPEMD160
+        0x7c, // OP_SWAP
+        0xad  // OP_CHECKSIGVERIFY
+    };
+    static constexpr unsigned char PIN_PATTERN_SHA256[] = {
+        0x78, // OP_OVER
+        0xad, // OP_CHECKSIGVERIFY
+        0xa8, // OP_SHA256
+        0x7c, // OP_SWAP
+        0xad  // OP_CHECKSIGVERIFY
+    };
+    const size_t PIN_PATTERN_LEN = sizeof(PIN_PATTERN_RIPEMD);
+
+    bool foundPinning = false;
+    size_t pinEnd = 0;
+
+    // Search within the first 200 bytes (the pinning section is near the start)
+    size_t searchLimit = std::min<size_t>(scriptPubKey.size(), 200);
+    for (size_t i = 0; i + PIN_PATTERN_LEN <= searchLimit; ++i) {
+        if (memcmp(&scriptPubKey[i], PIN_PATTERN_RIPEMD, PIN_PATTERN_LEN) == 0
+            || memcmp(&scriptPubKey[i], PIN_PATTERN_SHA256, PIN_PATTERN_LEN) == 0) {
+            foundPinning = true;
+            pinEnd = i + PIN_PATTERN_LEN;
+            break;
+        }
+    }
+
+    if (!foundPinning) {
+        return false;
+    }
+
+    // Walk the script from after the pinning section and collect 20-byte pushes.
+    CScript::const_iterator pc = scriptPubKey.begin() + pinEnd;
+    const int MIN_COMMITMENTS = 20;  // minimum to recognize as QSB
+    const int MAX_COMMITMENTS = 400; // 2 rounds x 150 max + margin
+
+    while (pc < scriptPubKey.end() && commitmentsRet.size() < size_t(MAX_COMMITMENTS)) {
+        opcodetype opcode;
+        std::vector<unsigned char> data;
+        if (!scriptPubKey.GetOp(pc, opcode, data)) {
+            break;
+        }
+
+        // HORS commitments are exactly 20 bytes pushed with a direct push opcode
+        if (data.size() == 20 && opcode == 0x14) { // 0x14 = push exactly 20 bytes
+            commitmentsRet.push_back(data);
+        }
+    }
+
+    // Require a minimum number of commitments to confirm QSB structure
+    if (commitmentsRet.size() < size_t(MIN_COMMITMENTS)) {
+        commitmentsRet.clear();
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * Serializes HORS commitments into a contiguous byte vector for Hash160.
+ */
+std::vector<unsigned char> SerializeHORSCommitments(const std::vector<std::vector<unsigned char>>& commitments)
+{
+    std::vector<unsigned char> result;
+    for (const auto& c : commitments) {
+        result.insert(result.end(), c.begin(), c.end());
+    }
+    return result;
 }
 
 using mastercore::ConsensusParams;

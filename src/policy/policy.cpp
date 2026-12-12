@@ -86,6 +86,10 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
         if (!max_datacarrier_bytes || scriptPubKey.size() > *max_datacarrier_bytes) {
             return false;
         }
+    } else if (whichType == TxoutType::QSB_BARE) {
+        // QSB bare scripts are policy-standard by template match (the size and
+        // structure gates in the solver are the standardness criteria).
+        return true;
     }
 
     return true;
