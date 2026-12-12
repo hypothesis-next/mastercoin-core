@@ -1,0 +1,11 @@
+[package]
+name = "mastercoin-escrow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency wallet-level 2-of-3 / 3-of-5 P2SH multisig escrow, pre-signed nLockTime refunds, and portable agent cards/receipts for Mastercoin (COMMERCE-PRIMITIVES.md §1)"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }

@@ -1,0 +1,411 @@
+//! Zero-dependency wallet-level Mastercoin escrow library implementing
+//! `doc/mastercoin/COMMERCE-PRIMITIVES.md` §1.1–§1.8 (zero consensus changes):
+//!
+//! - Canonical BIP-67 2-of-3 (`Standard2Of3`) and 3-of-5 (`Panel3Of5`) P2SH multisig
+//! - Ordinary Class C `SimpleSend` funding + pre-signed `nLockTime` buyer refund (§1.6.1)
+//! - Happy-path release (agent never signs), dispute release/refund, and `SendToMany` splits/fees
+//! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`) and counterparty-signed
+//!   `TradeReceipt` (§1.7 / issue #70)
+
+pub mod flow;
+pub mod multisig;
+pub mod reputation;
+
+pub use flow::{
+    build_funding_tx, build_refund_tx, build_release_tx, build_split_tx, finalize_escrow_spend,
+    sign_escrow_input, EscrowFundingResult, EscrowSpendDraft, EscrowTerms,
+    LOCKTIME_ENABLED_SEQUENCE,
+};
+pub use multisig::{
+    assemble_p2sh_multisig_script_sig, build_multisig_redeem_script,
+    estimate_p2sh_multisig_input_bytes, legacy_p2sh_sighash, sign_p2sh_multisig_input,
+    verify_p2sh_multisig_script_sig, EscrowScript, EscrowTopology, PartialSig,
+};
+pub use reputation::{AgentCard, ReceiptOutcome, TradeReceipt};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_tx::builder::{SpendingKind, UtxoInput};
+    use mastercoin_tx::crypto::SecretKey;
+    use mastercoin_wire::address::{Address, Network};
+    use mastercoin_wire::payload::OmniPayload;
+    use mastercoin_wire::script::parse_omni_class_c_script;
+    use mastercoin_wire::tx::OutPoint;
+
+    fn key(seed: u8) -> SecretKey {
+        let mut bytes = [0u8; 32];
+        bytes[31] = seed;
+        SecretKey::from_bytes(bytes, Network::Regtest).expect("valid key")
+    }
+
+    fn p2pkh_addr(sk: &SecretKey, net: Network) -> Address {
+        Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), net)
+    }
+
+    fn sample_terms_2of3() -> (EscrowTerms, SecretKey, SecretKey, SecretKey) {
+        let buyer_sk = key(11);
+        let seller_sk = key(22);
+        let agent_sk = key(33);
+        let net = Network::Regtest;
+
+        let terms = EscrowTerms {
+            network: net,
+            property_id: 1, // OMNI
+            amount: 100_000_000,
+            topology: EscrowTopology::Standard2Of3 {
+                buyer: buyer_sk.compressed_pubkey(),
+                seller: seller_sk.compressed_pubkey(),
+                agent: agent_sk.compressed_pubkey(),
+            },
+            buyer_address: p2pkh_addr(&buyer_sk, net),
+            seller_address: p2pkh_addr(&seller_sk, net),
+            agent_fee_amount: 0,
+            agent_fee_address: None,
+            refund_locktime: 500_000,
+        };
+        (terms, buyer_sk, seller_sk, agent_sk)
+    }
+
+    #[test]
+    fn happy_path_2of3_buyer_and_seller_agent_never_signs() {
+        let (terms, buyer_sk, seller_sk, agent_sk) = sample_terms_2of3();
+
+        // 1. Fund escrow
+        let buyer_utxo = UtxoInput {
+            outpoint: OutPoint {
+                txid: [0xaa; 32],
+                vout: 0,
+            },
+            value_sats: 50_000,
+            kind: SpendingKind::P2pkh,
+            secret_key: Some(buyer_sk.clone()),
+        };
+        let funded = build_funding_tx(
+            &terms,
+            vec![buyer_utxo],
+            vec![],
+            terms.buyer_address.clone(),
+            5,
+            Some(20_000),
+        )
+        .expect("funding tx");
+        assert!(funded.built.signed);
+        assert_eq!(funded.escrow_script.redeem_script.len(), 105);
+        assert_eq!(funded.escrow_outpoint.vout, 1);
+
+        // 2. Happy-path release: buyer + seller co-sign, agent never touches it
+        let draft = build_release_tx(
+            &terms,
+            funded.escrow_outpoint,
+            funded.escrow_output_value_sats,
+            None,
+            &terms.seller_address,
+            5,
+        )
+        .expect("release draft");
+
+        let sig_buyer = sign_escrow_input(&draft, &buyer_sk).expect("buyer sig");
+        let sig_seller = sign_escrow_input(&draft, &seller_sk).expect("seller sig");
+        let finalized =
+            finalize_escrow_spend(&draft, &[sig_seller, sig_buyer], None).expect("finalize");
+
+        // Verify OP_CHECKMULTISIG independently
+        let signers =
+            verify_p2sh_multisig_script_sig(&finalized, 0, &funded.escrow_script.script_pubkey)
+                .expect("valid 2-of-3 scriptSig");
+        assert_eq!(signers.len(), 2);
+        assert!(!signers.contains(&agent_sk.compressed_pubkey()));
+
+        // Verify Omni Class C SimpleSend payload
+        let raw_payload =
+            parse_omni_class_c_script(&finalized.outputs[0].script_pubkey).expect("class C");
+        assert_eq!(
+            OmniPayload::decode(&raw_payload).expect("decode"),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn release_with_agent_fee_uses_send_to_many_and_fee_utxo() {
+        let (mut terms, buyer_sk, seller_sk, agent_sk) = sample_terms_2of3();
+        terms.agent_fee_amount = 1_000_000; // 1%
+        terms.agent_fee_address = Some(p2pkh_addr(&agent_sk, Network::Regtest));
+
+        let escrow_script = terms.validate_and_script().unwrap();
+        let fee_sk = key(99);
+        let fee_addr = p2pkh_addr(&fee_sk, Network::Regtest);
+        let fee_utxo = UtxoInput {
+            outpoint: OutPoint {
+                txid: [0xbb; 32],
+                vout: 2,
+            },
+            value_sats: 15_000,
+            kind: SpendingKind::P2shP2wpkh,
+            secret_key: Some(fee_sk.clone()),
+        };
+
+        // Escrow holds only Omni dust (1620 sat), fee_utxo pays miner fee
+        let draft = build_release_tx(
+            &terms,
+            OutPoint {
+                txid: [0xcc; 32],
+                vout: 1,
+            },
+            1_620,
+            Some(fee_utxo),
+            &fee_addr,
+            5,
+        )
+        .expect("release draft with agent fee");
+
+        let s1 = sign_escrow_input(&draft, &buyer_sk).unwrap();
+        let s2 = sign_escrow_input(&draft, &seller_sk).unwrap();
+        let finalized = finalize_escrow_spend(&draft, &[s1, s2], Some(&fee_sk)).unwrap();
+
+        verify_p2sh_multisig_script_sig(&finalized, 0, &escrow_script.script_pubkey).unwrap();
+        assert_eq!(finalized.inputs.len(), 2);
+        assert!(!finalized.inputs[1].witness.is_empty());
+
+        let raw_payload = parse_omni_class_c_script(&finalized.outputs[0].script_pubkey).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&raw_payload).unwrap(),
+            OmniPayload::SendToMany {
+                property_id: 1,
+                outputs: vec![(1, 99_000_000), (2, 1_000_000)],
+            }
+        );
+    }
+
+    #[test]
+    fn presigned_nlocktime_refund_enforces_locktime_and_sequence() {
+        let (terms, buyer_sk, seller_sk, _agent_sk) = sample_terms_2of3();
+        let escrow_script = terms.validate_and_script().unwrap();
+
+        let draft = build_refund_tx(
+            &terms,
+            OutPoint {
+                txid: [0xdd; 32],
+                vout: 1,
+            },
+            20_000,
+            None,
+            &terms.buyer_address,
+            5,
+            None,
+        )
+        .expect("refund draft");
+
+        assert_eq!(draft.tx.lock_time, 500_000);
+        assert_eq!(draft.tx.inputs[0].sequence, LOCKTIME_ENABLED_SEQUENCE);
+
+        let s1 = sign_escrow_input(&draft, &buyer_sk).unwrap();
+        let s2 = sign_escrow_input(&draft, &seller_sk).unwrap();
+        let finalized = finalize_escrow_spend(&draft, &[s1, s2], None).unwrap();
+
+        verify_p2sh_multisig_script_sig(&finalized, 0, &escrow_script.script_pubkey).unwrap();
+        assert_eq!(finalized.outputs[1].script_pubkey, terms.buyer_address.script_pubkey());
+    }
+
+    #[test]
+    fn dispute_split_and_agent_resolution() {
+        let (mut terms, buyer_sk, _seller_sk, agent_sk) = sample_terms_2of3();
+        terms.agent_fee_address = Some(p2pkh_addr(&agent_sk, Network::Regtest));
+        let escrow_script = terms.validate_and_script().unwrap();
+
+        let draft = build_split_tx(
+            &terms,
+            OutPoint {
+                txid: [0xee; 32],
+                vout: 1,
+            },
+            25_000,
+            60_000_000,
+            39_000_000,
+            1_000_000,
+            None,
+            &terms.buyer_address,
+            5,
+        )
+        .expect("split draft");
+
+        // Agent + buyer co-sign the ruling
+        let s_agent = sign_escrow_input(&draft, &agent_sk).unwrap();
+        let s_buyer = sign_escrow_input(&draft, &buyer_sk).unwrap();
+        let finalized = finalize_escrow_spend(&draft, &[s_agent, s_buyer], None).unwrap();
+
+        let signers =
+            verify_p2sh_multisig_script_sig(&finalized, 0, &escrow_script.script_pubkey).unwrap();
+        assert!(signers.contains(&agent_sk.compressed_pubkey()));
+        assert!(signers.contains(&buyer_sk.compressed_pubkey()));
+
+        let raw = parse_omni_class_c_script(&finalized.outputs[0].script_pubkey).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&raw).unwrap(),
+            OmniPayload::SendToMany {
+                property_id: 1,
+                outputs: vec![(1, 60_000_000), (2, 39_000_000), (3, 1_000_000)],
+            }
+        );
+    }
+
+    #[test]
+    fn panel_3of5_requires_three_signers_and_rejects_two() {
+        let buyer_sk = key(1);
+        let seller_sk = key(2);
+        let a1 = key(3);
+        let a2 = key(4);
+        let a3 = key(5);
+        let net = Network::Mainnet;
+
+        let terms = EscrowTerms {
+            network: net,
+            property_id: 31,
+            amount: 500_000_000,
+            topology: EscrowTopology::Panel3Of5 {
+                buyer: buyer_sk.compressed_pubkey(),
+                seller: seller_sk.compressed_pubkey(),
+                agents: [
+                    a1.compressed_pubkey(),
+                    a2.compressed_pubkey(),
+                    a3.compressed_pubkey(),
+                ],
+            },
+            buyer_address: p2pkh_addr(&buyer_sk, net),
+            seller_address: p2pkh_addr(&seller_sk, net),
+            agent_fee_amount: 0,
+            agent_fee_address: None,
+            refund_locktime: 900_000,
+        };
+        let escrow_script = terms.validate_and_script().unwrap();
+        assert_eq!(escrow_script.redeem_script.len(), 173);
+        assert!(escrow_script.address.to_base58().starts_with('3'));
+
+        let draft = build_release_tx(
+            &terms,
+            OutPoint {
+                txid: [0x11; 32],
+                vout: 1,
+            },
+            30_000,
+            None,
+            &terms.seller_address,
+            5,
+        )
+        .unwrap();
+
+        // 2 sigs must fail
+        let s_seller = sign_escrow_input(&draft, &seller_sk).unwrap();
+        let s_a1 = sign_escrow_input(&draft, &a1).unwrap();
+        assert!(finalize_escrow_spend(&draft, &[s_seller.clone(), s_a1.clone()], None).is_err());
+
+        // 3 sigs (seller + 2 agents) succeeds
+        let s_a3 = sign_escrow_input(&draft, &a3).unwrap();
+        let finalized = finalize_escrow_spend(&draft, &[s_a3, s_seller, s_a1], None).unwrap();
+        let signers =
+            verify_p2sh_multisig_script_sig(&finalized, 0, &escrow_script.script_pubkey).unwrap();
+        assert_eq!(signers.len(), 3);
+    }
+
+    #[test]
+    fn negative_security_checks() {
+        let (terms, buyer_sk, seller_sk, _agent_sk) = sample_terms_2of3();
+        let escrow_script = terms.validate_and_script().unwrap();
+
+        // Duplicate pubkey rejected
+        let dup = EscrowTopology::Standard2Of3 {
+            buyer: buyer_sk.compressed_pubkey(),
+            seller: buyer_sk.compressed_pubkey(),
+            agent: seller_sk.compressed_pubkey(),
+        };
+        assert!(dup.to_escrow_script(Network::Regtest).is_err());
+
+        let draft = build_release_tx(
+            &terms,
+            OutPoint {
+                txid: [0x22; 32],
+                vout: 1,
+            },
+            20_000,
+            None,
+            &terms.seller_address,
+            5,
+        )
+        .unwrap();
+
+        // Non-member key rejected
+        let outsider = key(77);
+        assert!(sign_escrow_input(&draft, &outsider).is_err());
+
+        // Duplicate signer rejected
+        let s_buyer = sign_escrow_input(&draft, &buyer_sk).unwrap();
+        assert!(finalize_escrow_spend(&draft, &[s_buyer.clone(), s_buyer.clone()], None).is_err());
+
+        // Tampered transaction fails verify_p2sh_multisig_script_sig
+        let s_seller = sign_escrow_input(&draft, &seller_sk).unwrap();
+        let mut finalized = finalize_escrow_spend(&draft, &[s_buyer, s_seller], None).unwrap();
+        finalized.outputs[1].value += 1;
+        assert!(verify_p2sh_multisig_script_sig(
+            &finalized,
+            0,
+            &escrow_script.script_pubkey
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn agent_card_and_trade_receipt_roundtrip_and_verify() {
+        let buyer_sk = key(10);
+        let seller_sk = key(20);
+        let agent_sk = key(30);
+
+        let card = AgentCard::create_signed(
+            &agent_sk,
+            50, // 0.50%
+            Some(p2pkh_addr(&agent_sk, Network::Mainnet).to_base58()),
+            "https://escrow.example/v1".to_string(),
+        )
+        .expect("signed card");
+        assert!(card.verify().unwrap());
+        assert!(card.to_json().contains("\"bond_is_reputational_only\":true"));
+
+        // AnyData Type 200 compact roundtrip
+        let anydata = card.to_anydata_payload().expect("anydata");
+        let encoded = anydata.encode();
+        let decoded_payload = OmniPayload::decode(&encoded).unwrap();
+        let decoded_card = AgentCard::from_anydata_payload(&decoded_payload).unwrap();
+        assert_eq!(decoded_card.pubkey, card.pubkey);
+        assert_eq!(decoded_card.fee_bps, 50);
+        assert_eq!(decoded_card.terms_uri, "https://escrow.example/v1");
+
+        // Tampered card fails verification
+        let mut tampered = card.clone();
+        tampered.fee_bps = 500;
+        assert!(!tampered.verify().unwrap());
+
+        // Happy-path TradeReceipt: buyer + seller sign, agent never needed
+        let mut receipt = TradeReceipt::new(
+            [0xaa; 32],
+            [0xbb; 32],
+            1,
+            100_000_000,
+            buyer_sk.compressed_pubkey(),
+            seller_sk.compressed_pubkey(),
+            agent_sk.compressed_pubkey(),
+            ReceiptOutcome::HappyPath,
+        );
+        receipt.sign_as_buyer(&buyer_sk).unwrap();
+        assert!(!receipt.is_quorum_attested().unwrap());
+        receipt.sign_as_seller(&seller_sk).unwrap();
+        assert!(receipt.is_quorum_attested().unwrap());
+        assert_eq!(receipt.verify_signatures().unwrap(), (true, true, false));
+
+        // Tampered receipt fails verification
+        let mut bad_receipt = receipt.clone();
+        bad_receipt.amount += 1;
+        assert!(bad_receipt.verify_signatures().is_err());
+    }
+}
