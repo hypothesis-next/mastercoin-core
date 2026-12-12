@@ -2,12 +2,15 @@
 
 Status: prior-art record for `doc/mastercoin/PEG-DESIGN.md`, written against
 the **reconciled** PEG-DESIGN.md (job 20261212-0230, PR #50, branch
-`docs/peg-spec-reconciliation`). Docs only; no code, no spec decisions made
-here. The verdicts in the mechanism table are the maintainer decisions from
-the issue #38 discussion — this document records them, it does not re-decide
-them. The one question the #38 round-2 discussion left open (Finding 1,
-staleness escalation) is recorded as open in §4 and is **not** amended into
-the spec by this change.
+`docs/peg-spec-reconciliation`) and updated by the sign-off reconciliation
+of 12 Dec 2026. Docs only; no code. The verdicts in the mechanism table are
+the maintainer decisions from the issue #38 discussion — this document
+records them, it does not re-decide them. All four sign-off items are now
+decided (§3–§4): Finding 1 is adopted as STALE_EXIT, the basket bond is
+deferred, the junior tranche is rejected, and rule 6 gains the §8.5
+`backed_supply` amendment. Issue #38 remains open to the reviewers invited
+there; these are maintainer positions, and a landed counterargument moves
+them through the spec's amendment gates (§7.5).
 
 ## 1. Credit block
 
@@ -55,13 +58,13 @@ what each contributed:
 | Fei PCV | Fei's early design let governance-controlled value and exit mechanics (direct incentives / penalties on selling below peg) punish exit; the lesson the ecosystem took is that exit penalties and movable funds destroy the credibility of the redemption promise. | Any future amendment to this spec must pass the **Fei test**: no amendment may punish exit or let any party move the fund. Written into the spec as a gate (§7.5), not left as folklore. | **ADOPT** — as an amendment-gate test |
 | Terra/UST | UST's backing was reflexive: the redeemable asset (LUNA) derived its value from demand for UST itself, so a fall in confidence contracted both sides at once and coverage-neutrality collapsed in a death spiral. | Any future amendment must pass the **Terra test**: no amendment may break coverage-neutrality or introduce reflexivity; one that does must say so explicitly as a disclosed break. Written into the spec as a gate (§7.5). | **ADOPT** — as an amendment-gate test (negative example) |
 | Reflexer RAI | RAI floats its redemption price and steers it with a feedback-controlled redemption rate, using the rate as a damping controller on the market price. | The damping intuition is sound, but a floating redemption rate makes the redemption promise itself move — the opposite of this design's virtue, which is a **dumb, auditable rule**: par is par, pro-rata is pro-rata, and anyone can recompute a settlement from public state. Opacity of "what will I actually get" is the cost RAI accepts and this design refuses. The damping idea is noted as already present, in cruder form, via the §8.2 circuit breaker on issuance after a >50% price move. | **REJECT** — floating redemption rate rejected for opacity; damping noted as already present via the circuit breaker |
-| Reserve Protocol | Backing can be a **basket** of properties rather than one bond asset, with per-asset tallies, so a single asset's total failure degrades coverage instead of zeroing it. | Directly addresses spec §11.5 (bond-asset failure is total). Cost: per-asset tallies, heavier consensus hash, more settlement arithmetic. Written up as a candidate in §3.1 — **not** a spec amendment. | **CANDIDATE** — decision item for Antony |
-| Money On Chain | A **junior tranche** class (BPro-style) takes first loss, is paid the system's fees for bearing it, and cushions the pegged class; the pegged class's coverage is thereby somebody's explicit, priced risk rather than everyone's implicit one. | A first-loss class earning the peg's fees could absorb the §11.5 residual before peg holders do. Cost: a second claim class and tranche accounting at settlement. Written up as a candidate in §3.2 — **not** a spec amendment. | **CANDIDATE** — decision item for Antony |
+| Reserve Protocol | Backing can be a **basket** of properties rather than one bond asset, with per-asset tallies, so a single asset's total failure degrades coverage instead of zeroing it. | Directly addresses spec §11.5 (bond-asset failure is total). Cost: per-asset tallies, heavier consensus hash, more settlement arithmetic. Written up as a candidate in §3.1. | **DEFERRED** — beyond FEATURE_PEGGED = 22 (maintainer, 12 Dec 2026; §3.1) |
+| Money On Chain | A **junior tranche** class (BPro-style) takes first loss, is paid the system's fees for bearing it, and cushions the pegged class; the pegged class's coverage is thereby somebody's explicit, priced risk rather than everyone's implicit one. | A first-loss class earning the peg's fees could absorb the §11.5 residual before peg holders do. Cost: a second claim class and tranche accounting at settlement. Written up as a candidate in §3.2. | **REJECTED** — maintainer, 12 Dec 2026 (§3.2) |
 
-## 3. Candidates — decision items for Antony (NOT spec amendments)
+## 3. Candidates — decided 12 Dec 2026 (recorded, not spec amendments)
 
-These two are recorded here only. Neither is amended into PEG-DESIGN.md by
-this change; each needs Antony's explicit decision.
+Both candidates were decided by the maintainer on 12 Dec 2026. Neither is
+amended into PEG-DESIGN.md; the decision records follow each write-up.
 
 ### 3.1 Reserve-style multi-property basket bond (CANDIDATE)
 
@@ -81,6 +84,17 @@ that this spec deliberately does not currently have.
 **Decision for Antony:** adopt as a Phase B+ direction, keep single-bond
 simplicity, or reject outright.
 
+**DECISION (maintainer, 12 Dec 2026): DEFERRED** — beyond
+FEATURE_PEGGED = 22. Grounds: a pooled basket's coverage is only as honest
+as its weakest leg's oracle (pooling lowers the strongest collateral's
+security to the weakest feed's bribery cost); mutable basket weights would
+violate the spec's immutability posture and the Fei gate; and there is no
+uncorrelated second collateral asset to hold today. Two pre-commitments
+bind any future revisit: **no mutable basket governance**, and **segmented
+per-leg liability caps** (a peg unit as independent capped sub-claims per
+leg, never a pooled vertical slice). Holders wanting diversification can
+hold two single-bond pegs with zero cross-oracle contamination.
+
 ### 3.2 Money On Chain-style junior tranche (CANDIDATE)
 
 **What it would change:** a junior, first-loss claim class sits beneath the
@@ -99,15 +113,35 @@ tranche nobody wants to hold cushions nothing.
 **Decision for Antony:** adopt as a follow-up spec, or reject and keep the
 single-class fund.
 
-## 4. Open question — recorded, not decided
+**DECISION (maintainer, 12 Dec 2026): REJECTED.** Grounds: the issuer's
+own locked excess bond already *is* the first-loss equity tranche, and
+types 57/60 already let a third-party bond operator deposit and withdraw
+tranches under off-chain fee agreements with zero consensus waterfall — a
+junior class duplicates both; the design charges zero protocol fees, so
+there is no honest stream to pay it (a redemption fee would fail the Fei
+gate); and a redeemable junior claim is a 5–10× leveraged payoff on an
+upward oracle lie, contradicting the settled no-seniority rule and the
+governing axiom. If first-loss depth beyond issuer excess is ever wanted,
+the designated successor pattern is a **stability pool** (Liquity):
+volunteer deposits *of the pegged asset itself* absorbing first loss,
+compensated in seized collateral — alignment long-the-peg rather than
+leveraged on the price. A permissionless issuerless design, if it comes,
+is a separate protocol family, not an amendment to this fund.
 
-**Issue #38 round-2, Finding 1 (OPEN):** after a long oracle stall, should
+## 4. Finding 1 — DECIDED 12 Dec 2026
+
+**Issue #38 round-2, Finding 1:** after a long oracle stall, should
 deferred redemption requests settle at the **last attested price** once the
-stall exceeds some bound (a staleness-escalation rule), rather than waiting
-indefinitely for a fresh round as §8.3 currently specifies? The reconciled
-spec's position today is deferral with no escalation (§8.3, and the §8.3
-amendment in this change preserves it, adding only the known-price cancel
-guarantee). This is a maintainer question for Antony; this document records
-it as open and this change deliberately does **not** amend the spec for it.
+stall exceeds some bound, rather than waiting indefinitely for a fresh
+round? **DECISION (maintainer, 12 Dec 2026): YES — adopted as STALE_EXIT**
+and amended into the spec by the same reconciliation: escalation at
+`10 × staleness_blocks` (1440) to settlement at
+`min(par at the last active price, pro-rata share)`, with type 62
+anti-reset and pending-round precedence (spec §7.3, §8.3), the bounded
+value-neutrality break disclosed under the Terra gate (spec §7.5), and
+the clawback bound plus windfall-sink mitigation direction recorded as a
+residual (spec §11.10). Permanent deferral priced dishonest inaction at
+zero and handed a silent issuer 100% hostage leverage over the fund;
+STALE_EXIT bounds the worst case to the coverage buffer's excess.
 
 *End of record.*

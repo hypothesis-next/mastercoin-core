@@ -81,6 +81,7 @@ future maintainer decision.
 | `coverage_buffer_bps` | Phase B issuance threshold | 12000 (120%) for a volatile bond asset; 10000 is the hard floor the code must reject below |
 | `epoch_blocks` | Redemption epoch length | 6 blocks (~1 hour) |
 | `staleness_blocks` (N) | Max age of last valid attestation for issuance | 144 blocks (~1 day) |
+| `staleness_escalation_blocks` | Age of last completed round at which settlement escalates to STALE_EXIT (§8.3) | Derived: 10 × `staleness_blocks` (1440 blocks, ~10 days) — zero new wire or Entry fields (Item 1, decided 12 Dec 2026) |
 | `withdraw_delay_blocks` | Bond-withdrawal timelock | 144 blocks (~1 day) |
 | `min_redeem` | Minimum redemption size (base units) | Set per property at flag time; code requires > 0. For a 1-USD unit with 8 decimals, 100000000 (1 unit) |
 | `attest_window_blocks` | Window in which t attestations form one price | 6 blocks |
@@ -173,7 +174,12 @@ of the peg. Rules at flag time and at every deposit:
    (`bond_supply_at_deposit`, §9.2). Any later increase in the bond
    property's total supply (e.g. a type 55 grant by its issuer) makes
    type 58 issuance invalid in both phases until the issuer records a new
-   deposit that re-establishes the recorded supply baseline. Printing more
+   deposit that re-establishes the recorded supply baseline. **Re-baseline
+   guard (Item 4, 12 Dec 2026):** in Phase B, a re-baselining deposit is
+   effective only if a price round has completed since the supply increase
+   (`last_attestation_block` at or after the block of the grant that raised
+   the supply) — a nominal 1-satoshi deposit cannot rubber-stamp an
+   unpriced dilution grant. Printing more
    bond therefore visibly freezes the peg's own issuance — the
    supply-adjusted tightening §3.1 requires — instead of silently diluting
    escrowed units. Redemption is never affected.
@@ -182,6 +188,18 @@ of the peg. Rules at flag time and at every deposit:
    a mismatched flag is invalid at creation. (Phase B's §7.2 formula
    normalises by each property's divisibility, so the rule is Phase A only,
    where the fixed unit ratio makes mismatch a confiscation channel.)
+8. **Bridge bonds (Phase B; Item 4, decided 12 Dec 2026).** Where the bond
+   property is itself a bridge-wrapped asset — dynamic supply driven by an
+   external bridge — rule 6's recorded-supply test is administered through
+   `backed_supply` (§5 type 61, §8.5): type 58 is valid only if
+   `getTotalTokens(bond_property)` ≤ the active `backed_supply`. The naive
+   L1 equality (`BTC in vault == wrapped supply`) is **not** a consensus
+   rule: consensus cannot identify vault UTXOs among ordinary P2TR outputs,
+   nor distinguish a bridge mint from a discretionary grant, so backing is
+   *attested* under §8.5, never *measured* on L1. For non-bridge bonds
+   (`backed_supply` = 0 in every round), rules 1–7 apply unmodified, in
+   Phase A exactly as written (Phase A has no oracle set; nothing in this
+   rule introduces one).
 
 Residual collusion between two distinct issuers is real and is disclosed in
 §11; the protocol cannot distinguish colluding keys from honest ones.
@@ -302,12 +320,13 @@ cancels all pending requests (§4.1).
 |---|---|
 | `property` | uint32 (flagged, mode 2) |
 | `price` | uint64 (USD price of one whole bond unit, scaled by 10^8) |
-| `bond_amount_hint` | uint64 — must be 0; reserved, non-zero is invalid |
+| `backed_supply` | uint64 — attested unencumbered net-deliverable backing for a bridge bond (§8.5); must be 0 for non-bridge bonds |
 
 Sender: one of the Entry's oracle addresses. This is a standalone
 transaction, not an attachment to a redeem request — that is the fix for
-the Phase B pricing hole (§8). Semantics in §8.2. Attestations carry no
-fee beyond the ordinary Bitcoin transaction fee and move no balances.
+the Phase B pricing hole (§8). Semantics in §8.2; `backed_supply`
+semantics in §8.5. Attestations carry no fee beyond the ordinary Bitcoin
+transaction fee and move no balances.
 
 ### Type 62 — Oracle-set update (Phase B)
 
@@ -379,7 +398,16 @@ named):**
 | DEx / MetaDEx reserve paths | Not usable as offer/accept reserve; a deposit or trade must not draw on it | Not usable; queued units are claim-locked until settlement or cancellation |
 | RPC balance reporting | Reported as its own field, never folded into available balance | Reported as its own field, never folded into available balance |
 | Consensus hash (§6.2 below) | Included | Included |
+| `getTotalTokens()` | **Included** | **Included** |
 | Protocol settlement (§7.2) | Debited directly (not via the send path, §4.1) | Debited (burn) at settlement |
+
+**`getTotalTokens()` is a named consumer (Item 4, 12 Dec 2026).** The
+current implementation (`src/omnicore/omnicore.cpp`) sums four tally types
+explicitly and does not loop `TALLY_TYPE_COUNT`; the implementing change
+must include both reserves in it (the separate code fix tracks this).
+Otherwise every type 57 deposit would *shrink* the reported supply of the
+bond property and corrupt rule 6's baseline and §8.5's `backed_supply`
+comparison — the two checks this design most depends on.
 
 **Derived state (red-team §3.4).** Coverage and issuance-freeze state are
 **computed from tallies and attestation state at validation time, never
@@ -499,6 +527,13 @@ the current regime is required (§12, item 7).
   pro-rata factor (< par). There is no freeze of redemption, ever, in
   either phase. The failure is loud: the factor is computable by anyone
   from public state.
+- **STALE_EXIT** — no completed attestation round for more than
+  `staleness_escalation_blocks` (§8.3; Item 1, decided 12 Dec 2026),
+  whatever the last computed coverage was. Issuance and bond withdrawal
+  stay frozen; redemptions settle at epoch boundaries at
+  `min(par at the last active price, pro-rata share)`. STALE_EXIT is the
+  escalation that keeps a dead oracle set from bricking the fund forever;
+  its bounds and its one disclosed invariant break are §7.5 and §11.10.
 
 **Graduated issuance in the buffer zone (prior art: Curve LLAMMA's
 graduated response, adapted — PEG-PRIOR-ART.md §2).** Inside CUSHION, a
@@ -583,6 +618,21 @@ Two gates bind any future amendment to this spec:
   in its own text, as a disclosed break of this invariant — it may not
   pass silently as a compatible change.
 
+**Disclosed break, recorded under the Terra test's own terms (Item 1,
+12 Dec 2026).** STALE_EXIT settlement (§8.3) at the last active price
+preserves *downward* coverage-neutrality identically — settling at
+`min(par_last, B · a / S)` never reduces remaining holders' coverage
+(the derivative of post-settlement true coverage in the redeemed fraction
+is ≥ 0 for every true price) — but it breaks *cross-epoch
+value-neutrality* in two bounded directions. In a crash during the
+blackout (true coverage < 100% < attested coverage), early redeemers take
+an excess haircut of at most `(C_last − 1) / C_last` of their pro-rata
+share (16.7% at the decided 12000 bps buffer), the difference accruing to
+later holders or, on revival, to the issuer (bounded in §11.10). In a
+rally during the blackout, redeemers extract depositor excess worth up to
+`B / S − 1 / P_true` per unit. Both bounds shrink with the coverage
+buffer; neither is hidden, and §11.10 prices the worst case.
+
 ## 8. Phase B oracles: the heartbeat (seeded break (d))
 
 The original sketch had price enter only inside the redeem transaction.
@@ -653,11 +703,35 @@ price after the stall, with the same one-epoch known-price guarantee as
 any other settlement: the price was pending, in public, for a full epoch
 before it could settle them. Requests may still be cancelled while
 deferred (the cancel rule of §5 applies until the final block of the
-settling epoch). Holders are told plainly (§11): a dead oracle set means a frozen
-peg — no issuance, no settlement — until the issuer rotates the set by
-type 62 (timelocked) or oracles resume. There is no emergency price and no
-admin override; inventing one would hand the issuer the price, which is
-worse.
+settling epoch).
+
+**Escalation — STALE_EXIT (Item 1, decided 12 Dec 2026).** Deferral is
+not forever. When `current_block − last_attestation_block >
+staleness_escalation_blocks` (10 × `staleness_blocks` = 1440, §2) **and**
+no round is pending (`pending_block == 0`), the property enters the
+STALE_EXIT regime (§7.3): queued requests settle at epoch boundaries at
+`min(par at the last active price, B · a / S)` from §7.2, and type 58
+issuance and type 60 withdrawal remain frozen. Two guards keep the
+escalation honest:
+
+- **Anti-reset.** Type 62 oracle-set updates and sub-threshold (< t)
+  attestations **never** move `last_attestation_block`. Only a completed
+  round does. An issuer cannot rotate the set to dead addresses every
+  ~1,400 blocks and freeze redemption forever at zero cost — the attack
+  permanent deferral invited.
+- **Pending-round precedence.** If a round has completed and is pending
+  its §8.2 one-epoch activation, escalation waits: settlement happens at
+  the fresh price when it activates (≤ `epoch_blocks` later), never at
+  the stale price 5 blocks before a known fresh price lands. The
+  known-price cancel guarantee therefore holds in STALE_EXIT exactly as
+  everywhere else.
+
+Holders are told plainly (§11): a dead oracle set means no issuance, and
+settlement only via STALE_EXIT at the last attested price after the
+escalation bound, until the issuer rotates the set by type 62
+(timelocked) or oracles resume. There is no emergency price and no admin
+override; inventing one would hand the issuer the price, which is worse.
+A bridge halt is never signalled by oracle silence — see §8.5.
 
 ### 8.4 What oracles can and cannot do
 
@@ -672,6 +746,50 @@ skims every redemption and is **not** detectable by the protocol — only by
 comparing attested prices to public markets, which anyone can do because
 every attestation is on-chain. §11 carries this as a residual. t-of-n
 distributes the trust; it does not remove it.
+
+### 8.5 Bridge backing: attested `backed_supply` (Item 4, decided 12 Dec 2026)
+
+For a bridge bond (§4.2 rule 8), the backing question — how much BTC the
+bridge can actually deliver — cannot be answered by consensus from L1
+state (vault UTXOs are indistinguishable from personal wallets; bridge
+mints are ordinary grants). It is therefore **attested**, through the same
+t-of-n machinery as price, by the oracles fed by the watcher service
+(BITVM-BRIDGE.md §7). Source questions: BITVM-BRIDGE.md §9 Q1–Q3.
+
+- **Definition.** `backed_supply` = Σ(verified live vault
+  net-deliverable BTC) − Σ(pending/committed operator peg-out claims +
+  disputed/halted vaults). *Net-deliverable* is after the fixed-denomination
+  carve-outs (miner-fee outputs, dust anchors, challenge bonds) embedded in
+  the bridge's pre-signed graphs — gross vault BTC is never the figure.
+  The round's value is the **median** of the t-or-more attestations, like
+  price.
+- **Activation without the price delay.** A completed round's
+  `backed_supply` becomes active **on round completion**, not after
+  §8.2's one-epoch pending delay. It never affects redemption payouts
+  (settlement reads price and tallies only), so the delay's
+  known-price protection has nothing to protect — and imposing it would
+  let every honest third-party peg-in freeze issuance for 1–12 blocks
+  while supply leads attestation (the Busy-Bridge stutter, §11.11).
+- **Issuance rule.** Type 58 is valid only if
+  `getTotalTokens(bond_property)` ≤ active `backed_supply`, in addition to
+  the coverage and freshness rules. This is a tripwire in both directions:
+  an unbacked grant freezes issuance in the very block it lands (supply
+  jumps past the attested figure), and an L1 drain, dispute, fee skim, or
+  council sweep with *no* Omni supply change freezes issuance at the next
+  round (the attested figure drops below supply). Rule 6 alone saw
+  neither.
+- **Halts are priced, never silent.** During a bridge dispute or halt,
+  oracles **keep attesting**: `price` is the wrapped asset's own
+  secondary-market USD price (discount included), and `backed_supply`
+  excludes the disputed/halted vaults, or is 0. Issuance freezes
+  immediately through `backed_supply`; redemptions continue to settle at
+  live attested prices; and STALE_EXIT (§8.3) is never triggered by a
+  bridge event, because the feed never goes silent — the 1440-block
+  escalation bound is shorter than BitVM2's ~2016-block dispute window,
+  and settling a halted bridge's redemptions at the pre-halt price is
+  precisely the failure this rule exists to prevent.
+- **Non-bridge bonds.** `backed_supply` is 0 in every round; §4.2 rules
+  1–7 govern, and the §8.5 issuance rule is inert.
 
 ## 9. Activation, storage, and DB format
 
@@ -784,9 +902,10 @@ document states the required wording for any user-facing material:
    before it happens in the wild.
 4. **Oracle bias and bribery.** t-of-n + median bounds a single round's
    damage to the fund (§8.4); small sustained bias is undetectable by the
-   protocol, and a dead oracle set freezes the peg (§8.3). Both are
-   priced risks of Phase B. Phase A has neither, which is why Phase A
-   ships first.
+   protocol, and a dead oracle set freezes issuance and escalates
+   settlement to STALE_EXIT after the §8.3 bound (it no longer freezes
+   the peg forever — Item 1). Both are priced risks of Phase B. Phase A
+   has neither, which is why Phase A ships first.
 5. **Bond-asset failure is total.** If the bond property goes to zero
    (its issuer fails, its own peg breaks, its market vanishes), the
    pro-rata factor goes to zero with it and queued redemptions burn at
@@ -825,6 +944,36 @@ document states the required wording for any user-facing material:
 9. **Upgrade cost.** The DB format bump (§9.2) charges every node a
    reindex. There is no way to add Entry state without it in this
    codebase's serialisation scheme; the cost is accepted and disclosed.
+10. **STALE_EXIT's clawback bound (Item 1).** The escalation trades a
+   100% hostage problem for a bounded one. A colluding issuer and
+   `n − t + 1` oracles who cut the feed ahead of a crash and play dead
+   for 1440 blocks can salvage at most `(C_last − 1) / C_last` of the
+   fund — 16.7% at the decided 12000 bps buffer, 0% whenever the peg was
+   already at or below 100% — by settling panicked holders at the stale
+   par and reviving the feed afterwards to reclaim the concentrated
+   buffer. The bound is public and shrinks with the buffer; it is not
+   zero, and it is disclosed rather than latched away, because the latch
+   (permanent forfeiture of type 60/62 at the bound) ruins an *honest*
+   issuer who suffers a long operational outage and is trivially bypassed
+   by a dishonest one holding peg supply. **Mitigation direction
+   (maintainer-approved, 12 Dec 2026; full spec text is a follow-up):**
+   the *windfall sink* — at STALE_EXIT entry, snapshot the issuer's
+   withdrawable excess; type 60 withdrawals after the episode against the
+   pre-episode tranche are capped at that snapshot permanently, so
+   concentration created by the episode can never be withdrawn as profit.
+11. **Bridge backing is attested, not measured (Item 4).** §8.5 routes
+   the backing fact through t-of-n attestation: a colluding t-of-n plus
+   the bridge issuer can sign a false `backed_supply`. Two bounds keep
+   this honest-adjacent: unlike a price lie, a `backed_supply` lie is a
+   permanently recorded, objectively falsifiable integer — watchers
+   holding the bridge's transaction graph can prove it false from public
+   data — and issuance routed through it inherits Phase B's existing
+   t-of-n assumption rather than adding a new one. The accepted liveness
+   cost is the Busy-Bridge stutter: an honest third-party peg-in raises
+   supply immediately but raises `backed_supply` only at the next round,
+   pausing type 58 for the gap (bounded by the attestation cadence,
+   ≤ `attest_window_blocks` plus round completion). Batching bridge
+   mints to the attestation cadence removes most of it operationally.
 
 ## 12. Implementation checklist (for the follow-up code change)
 
@@ -845,11 +994,20 @@ document states the required wording for any user-facing material:
    §6.2's reorg discipline holds.
 7. RPC: create-payload helpers for 57–62 and the 54 trailing block;
    read-only display of coverage, epoch queue, last attestation age, and
-   the current named coverage regime (§7.3: OPEN / CUSHION / RECOVERY),
-   plus the pending price and its activation epoch when one is pending
-   (§8.2).
+   the current named coverage regime (§7.3: OPEN / CUSHION / RECOVERY /
+   STALE_EXIT), plus the pending price and its activation epoch when one
+   is pending (§8.2), plus the active `backed_supply` for bridge bonds
+   (§8.5).
 8. Tests: §11.8's list, plus §6.1 boundary arithmetic and §8.3 staleness
    deferral, plus fuzz targets for the types 57–62 and type 54 trailing
    block parsers (activation precondition, §11.8).
+9. `omnicore.cpp`: `getTotalTokens()` includes `BOND_RESERVE` and
+   `REDEEM_RESERVE` (§6.2) — tracked as its own code fix ahead of the
+   implementing change.
+10. Tests for the 12 Dec 2026 decisions: STALE_EXIT escalation at the
+    exact bound, pending-round precedence, type 62 anti-reset, the
+    §4.2 rule 6 re-baseline guard, and §8.5 tripwire behaviour (grant
+    freeze in-block; drain freeze at next round; halt priced, never
+    silent).
 
 *End of spec.*
