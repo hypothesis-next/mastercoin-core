@@ -2616,6 +2616,11 @@ int CMPTransaction::logicMath_GrantTokens()
         return (PKT_ERROR_TOKENS -42);
     }
 
+    if (sp.peg_flag) {
+        PrintToLog("%s(): rejected: type 55 grant is forbidden on pegged property %d (use type 58)\n", __func__, property);
+        return (PKT_ERROR_TOKENS -48);
+    }
+
     bool authorized = true;
     // check, if there is a delegate and whether the sender is the delegate
     if (!sp.getDelegate(block).empty()) {
@@ -2787,6 +2792,12 @@ int CMPTransaction::logicMath_ChangeIssuer()
         return (PKT_ERROR_TOKENS -43);
     }
 
+    if (sp.peg_flag && (getTotalTokens(property) > 0 || sp.bond_total > 0)) {
+        PrintToLog("%s(): rejected: cannot change issuer of live pegged property %d (supply=%d, bond=%d)\n",
+                __func__, property, getTotalTokens(property), sp.bond_total);
+        return (PKT_ERROR_TOKENS -48);
+    }
+
     if (nullptr != getCrowd(sender)) {
         PrintToLog("%s(): rejected: sender %s has an active crowdsale\n", __func__, sender);
         return (PKT_ERROR_TOKENS -39);
@@ -2843,6 +2854,11 @@ int CMPTransaction::logicMath_EnableFreezing()
     if (!sp.manual) {
         PrintToLog("%s(): rejected: property %d is not managed\n", __func__, property);
         return (PKT_ERROR_TOKENS -42);
+    }
+
+    if (sp.peg_flag) {
+        PrintToLog("%s(): rejected: freezing cannot be enabled on pegged property %d\n", __func__, property);
+        return (PKT_ERROR_TOKENS -48);
     }
 
     if (sender != sp.getIssuer(block)) {
@@ -3074,6 +3090,11 @@ int CMPTransaction::logicMath_AddDelegate()
         return (PKT_ERROR_TOKENS -42);
     }
 
+    if (sp.peg_flag && (getTotalTokens(property) > 0 || sp.bond_total > 0)) {
+        PrintToLog("%s(): rejected: cannot modify delegate of live pegged property %d\n", __func__, property);
+        return (PKT_ERROR_TOKENS -48);
+    }
+
     if (sender != sp.getIssuer(block)) {
         PrintToLog("%s(): rejected: sender %s is not issuer of property %d [issuer=%s]\n", __func__, sender, property, sp.getIssuer(block));
         return (PKT_ERROR_TOKENS -43);
@@ -3126,6 +3147,11 @@ int CMPTransaction::logicMath_RemoveDelegate()
     if (!sp.manual) {
         PrintToLog("%s(): rejected: property %d is not managed\n", __func__, property);
         return (PKT_ERROR_TOKENS -42);
+    }
+
+    if (sp.peg_flag && (getTotalTokens(property) > 0 || sp.bond_total > 0)) {
+        PrintToLog("%s(): rejected: cannot modify delegate of live pegged property %d\n", __func__, property);
+        return (PKT_ERROR_TOKENS -48);
     }
 
     if (sender != sp.getIssuer(block) && sender != sp.getDelegate(block)) {

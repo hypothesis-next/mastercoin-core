@@ -93,6 +93,33 @@ public:
         //   (block, idx) -> delegate
         std::map<std::pair<int, int>, std::string > historicalDelegates;
 
+        // Pegged currency fields (PEG-DESIGN.md §3, §8, §9.2; gated by FEATURE_PEGGED)
+        bool peg_flag;
+        uint8_t peg_mode; // 0=none, 1=Phase A (in-kind), 2=Phase B (USD parity)
+        uint32_t bond_property;
+        uint64_t ratio_num;
+        uint64_t ratio_den;
+        uint16_t coverage_buffer_bps;
+        uint16_t epoch_blocks;
+        uint64_t min_redeem;
+        uint16_t withdraw_delay_blocks;
+        int64_t bond_total;
+        int64_t bond_supply_at_deposit;
+        int64_t rounding_dust_bound;
+        uint64_t last_price;
+        int32_t last_attestation_block;
+        uint64_t pending_price;
+        int32_t pending_block;
+        uint64_t active_backed_supply;
+        bool is_bridge_bond;
+        bool issuance_breaker_active;
+        uint64_t breaker_candidate_price;
+        uint8_t oracle_threshold;
+        std::vector<std::string> oracles;
+        uint8_t pending_oracle_threshold;
+        std::vector<std::string> pending_oracles;
+        int32_t pending_oracle_effective_block;
+
         Entry();
 
         SERIALIZE_METHODS(Entry, obj) {
@@ -124,6 +151,33 @@ public:
             READWRITE(obj.historicalData);
             READWRITE(obj.historicalIssuers);
             READWRITE(obj.historicalDelegates);
+            READWRITE(obj.peg_flag);
+            if (obj.peg_flag) {
+                READWRITE(obj.peg_mode);
+                READWRITE(VARINT(obj.bond_property));
+                READWRITE(obj.ratio_num);
+                READWRITE(obj.ratio_den);
+                READWRITE(obj.coverage_buffer_bps);
+                READWRITE(obj.epoch_blocks);
+                READWRITE(obj.min_redeem);
+                READWRITE(obj.withdraw_delay_blocks);
+                READWRITE(obj.bond_total);
+                READWRITE(obj.bond_supply_at_deposit);
+                READWRITE(obj.rounding_dust_bound);
+                READWRITE(obj.last_price);
+                READWRITE(obj.last_attestation_block);
+                READWRITE(obj.pending_price);
+                READWRITE(obj.pending_block);
+                READWRITE(obj.active_backed_supply);
+                READWRITE(obj.is_bridge_bond);
+                READWRITE(obj.issuance_breaker_active);
+                READWRITE(obj.breaker_candidate_price);
+                READWRITE(obj.oracle_threshold);
+                READWRITE(obj.oracles);
+                READWRITE(obj.pending_oracle_threshold);
+                READWRITE(obj.pending_oracles);
+                READWRITE(obj.pending_oracle_effective_block);
+            }
         }
 
         bool isDivisible() const;
