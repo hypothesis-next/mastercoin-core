@@ -1,0 +1,10 @@
+[package]
+name = "mastercoin-swap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pair-agnostic atomic swap leg architecture, BIP-340/341 Taproot adaptor-signature lock, and Monero wallet-RPC adapter (zero external dependencies)"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }

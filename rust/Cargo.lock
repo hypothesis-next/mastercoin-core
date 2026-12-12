@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-swap"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-tx"
 version = "0.1.0"
 dependencies = [

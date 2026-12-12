@@ -5,6 +5,7 @@ members = [
     "crates/mastercoin-tx",
     "crates/mastercoin-proxy",
     "crates/mastercoin-issuer",
+    "crates/mastercoin-swap",
 ]
 
 [workspace.package]
