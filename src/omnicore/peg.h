@@ -175,6 +175,14 @@ extern std::map<uint32_t, PegOracleRound> g_peg_oracle_rounds;
 
 void ClearPegRuntimeState();
 
+/**
+ * Block-boundary peg state processor (PEG-DESIGN.md §7.1, §7.2, §8.2, §8.3):
+ * Activates timelocked oracle sets, promotes pending prices after one full epoch,
+ * and settles completed redemption epochs pro-rata. Called at block begin ONLY when
+ * FEATURE_PEGGED is active.
+ */
+void ProcessPegEpochSettlement(int nBlock);
+
 } // namespace mastercore
 
 #endif // BITCOIN_OMNICORE_PEG_H

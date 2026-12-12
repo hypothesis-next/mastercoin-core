@@ -1,6 +1,13 @@
 #include <omnicore/peg.h>
 
+#include <omnicore/dbspinfo.h>
+#include <omnicore/log.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/sp.h>
+#include <omnicore/tally.h>
+
 #include <algorithm>
+#include <cassert>
 #include <limits>
 
 namespace mastercore
@@ -255,6 +262,154 @@ bool PegCheckBackedSupplyTripwire(int64_t total_bond_supply, uint64_t active_bac
         return true;
     }
     return static_cast<uint64_t>(total_bond_supply) <= active_backed_supply;
+}
+
+void ProcessPegEpochSettlement(int nBlock)
+{
+    if (pDbSpInfo == nullptr) return;
+
+    for (uint8_t ecosystem = 1; ecosystem <= 2; ++ecosystem) {
+        const uint32_t startId = (ecosystem == 1) ? 1 : TEST_ECO_PROPERTY_1;
+        const uint32_t endId = pDbSpInfo->peekNextSPID(ecosystem);
+
+        for (uint32_t propId = startId; propId < endId; ++propId) {
+            CMPSPInfo::Entry sp;
+            if (!pDbSpInfo->getSP(propId, sp) || !sp.peg_flag || sp.epoch_blocks == 0) continue;
+            if (nBlock <= sp.peg_creation_block) continue;
+
+            bool dirty = false;
+
+            // 1. Activate timelocked oracle-set update (§5 Type 62, §8.1)
+            if (sp.pending_oracle_effective_block > 0 && nBlock >= sp.pending_oracle_effective_block) {
+                sp.oracle_threshold = sp.pending_oracle_threshold;
+                sp.oracles = sp.pending_oracles;
+                sp.pending_oracle_threshold = 0;
+                sp.pending_oracles.clear();
+                sp.pending_oracle_effective_block = 0;
+                g_peg_oracle_rounds.erase(propId);
+                dirty = true;
+            }
+
+            const uint64_t blocksSinceCreation = static_cast<uint64_t>(nBlock - sp.peg_creation_block);
+            const bool isEpochBoundary = (blocksSinceCreation % sp.epoch_blocks) == 0;
+            const uint64_t currentEpoch = blocksSinceCreation / sp.epoch_blocks;
+
+            // 2. Promote pending price at first epoch boundary >= pending_block + epoch_blocks (§8.2)
+            if (isEpochBoundary && sp.pending_block > 0 &&
+                nBlock >= sp.pending_block + static_cast<int32_t>(sp.epoch_blocks)) {
+                sp.last_price = sp.pending_price;
+                sp.last_attestation_block = sp.pending_block;
+                sp.pending_price = 0;
+                sp.pending_block = 0;
+                dirty = true;
+            }
+
+            // 3. Settle completed epochs e < currentEpoch at epoch boundary (§7.1, §7.2, §8.3)
+            if (isEpochBoundary && currentEpoch > 0) {
+                std::vector<PegRedeemKey> dueKeys;
+                for (const auto& kv : g_peg_redeem_queue) {
+                    if (kv.first.property_id == propId && kv.first.epoch < currentEpoch && kv.second > 0) {
+                        dueKeys.push_back(kv.first);
+                    }
+                }
+
+                if (!dueKeys.empty()) {
+                    bool canSettle = true;
+                    if (sp.peg_mode == PEG_MODE_PHASE_B) {
+                        if (sp.last_price == 0 || sp.last_attestation_block == 0) {
+                            canSettle = false;
+                        } else {
+                            const int64_t age = static_cast<int64_t>(nBlock) - static_cast<int64_t>(sp.last_attestation_block);
+                            const int64_t escalation = static_cast<int64_t>(PEG_DEFAULT_STALENESS_BLOCKS) * PEG_STALENESS_ESCALATION_MULT;
+                            // Defer if stale unless escalated to STALE_EXIT (with pending-round precedence §8.3)
+                            if (age > PEG_DEFAULT_STALENESS_BLOCKS) {
+                                if (!(age > escalation && sp.pending_block == 0)) {
+                                    canSettle = false;
+                                }
+                            }
+                        }
+                    }
+
+                    if (canSettle) {
+                        CMPSPInfo::Entry bondSP;
+                        const bool hasBondSP = pDbSpInfo->getSP(sp.bond_property, bondSP);
+                        const int64_t supply = getTotalTokens(propId);
+                        const int64_t bondBefore = sp.bond_total;
+
+                        // Collect deterministic sorted list of depositors holding BOND_RESERVE
+                        std::map<std::string, int64_t> bondHolders;
+                        for (const auto& kv : mp_tally_map) {
+                            int64_t br = kv.second.getMoney(sp.bond_property, BOND_RESERVE);
+                            if (br > 0) bondHolders[kv.first] = br;
+                        }
+
+                        int64_t totalPaid = 0;
+                        int64_t totalBurned = 0;
+
+                        for (const auto& key : dueKeys) {
+                            const int64_t reqAmt = g_peg_redeem_queue[key];
+                            g_peg_redeem_queue.erase(key);
+                            if (reqAmt <= 0) continue;
+
+                            int64_t par = 0;
+                            bool parOk = false;
+                            if (sp.peg_mode == PEG_MODE_PHASE_A) {
+                                parOk = PegPhaseAPar(reqAmt, sp.ratio_num, sp.ratio_den, par);
+                            } else if (hasBondSP) {
+                                parOk = PegPhaseBPar(reqAmt, sp.isDivisible(), sp.last_price, bondSP.isDivisible(), par);
+                            }
+                            if (!parOk) par = 0;
+
+                            int64_t pay = 0;
+                            if (!PegProRataPayout(bondBefore, reqAmt, supply, par, pay)) {
+                                pay = 0;
+                            }
+                            // Clamp defensively against remaining bond pool
+                            if (pay > sp.bond_total - totalPaid) {
+                                pay = sp.bond_total - totalPaid;
+                            }
+
+                            // Burn queued flagged units from REDEEM_RESERVE
+                            assert(update_tally_map(key.address, propId, -reqAmt, REDEEM_RESERVE));
+                            totalBurned += reqAmt;
+
+                            // Credit bond payout directly to redeemer's BALANCE (freeze-proof §4.1)
+                            if (pay > 0) {
+                                int64_t rem = pay;
+                                for (auto& bh : bondHolders) {
+                                    if (rem <= 0) break;
+                                    if (bh.second <= 0) continue;
+                                    int64_t take = std::min(bh.second, rem);
+                                    assert(update_tally_map(bh.first, sp.bond_property, -take, BOND_RESERVE));
+                                    bh.second -= take;
+                                    rem -= take;
+                                }
+                                assert(update_tally_map(key.address, sp.bond_property, pay, BALANCE));
+                                totalPaid += pay;
+                            }
+
+                            // §6.1 rule 6: at most 1 bond base-unit of floor-rounding dust per settled request
+                            if (sp.rounding_dust_bound < std::numeric_limits<int64_t>::max()) {
+                                sp.rounding_dust_bound += 1;
+                            }
+                        }
+
+                        sp.bond_total -= totalPaid;
+                        if (sp.num_tokens >= totalBurned) {
+                            sp.num_tokens -= totalBurned;
+                        } else {
+                            sp.num_tokens = 0;
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+
+            if (dirty) {
+                pDbSpInfo->updateSP(propId, sp, nBlock);
+            }
+        }
+    }
 }
 
 } // namespace mastercore

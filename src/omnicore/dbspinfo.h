@@ -95,6 +95,7 @@ public:
 
         // Pegged currency fields (PEG-DESIGN.md §3, §8, §9.2; gated by FEATURE_PEGGED)
         bool peg_flag;
+        int32_t peg_creation_block;
         uint8_t peg_mode; // 0=none, 1=Phase A (in-kind), 2=Phase B (USD parity)
         uint32_t bond_property;
         uint64_t ratio_num;
@@ -105,6 +106,7 @@ public:
         uint16_t withdraw_delay_blocks;
         int64_t bond_total;
         int64_t bond_supply_at_deposit;
+        int32_t bond_dilution_block;
         int64_t rounding_dust_bound;
         uint64_t last_price;
         int32_t last_attestation_block;
@@ -153,6 +155,7 @@ public:
             READWRITE(obj.historicalDelegates);
             READWRITE(obj.peg_flag);
             if (obj.peg_flag) {
+                READWRITE(obj.peg_creation_block);
                 READWRITE(obj.peg_mode);
                 READWRITE(VARINT(obj.bond_property));
                 READWRITE(obj.ratio_num);
@@ -163,6 +166,7 @@ public:
                 READWRITE(obj.withdraw_delay_blocks);
                 READWRITE(obj.bond_total);
                 READWRITE(obj.bond_supply_at_deposit);
+                READWRITE(obj.bond_dilution_block);
                 READWRITE(obj.rounding_dust_bound);
                 READWRITE(obj.last_price);
                 READWRITE(obj.last_attestation_block);

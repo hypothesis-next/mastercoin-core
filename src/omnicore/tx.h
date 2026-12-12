@@ -144,7 +144,16 @@ private:
     uint32_t activation_block;
     uint32_t min_client_version;
 
-    // Protocol-level pegged currencies (PEG-DESIGN.md, types 57-62)
+    // Protocol-level pegged currencies (PEG-DESIGN.md, type 54 peg block + types 57-62)
+    bool peg_flag;
+    uint8_t peg_mode;
+    uint32_t peg_bond_property;
+    uint64_t peg_ratio_num;
+    uint64_t peg_ratio_den;
+    uint16_t peg_coverage_buffer_bps;
+    uint16_t peg_epoch_blocks;
+    uint64_t peg_min_redeem;
+    uint16_t peg_withdraw_delay_blocks;
     uint8_t peg_withdraw_action;
     uint64_t peg_price;
     uint64_t peg_backed_supply;
@@ -233,6 +242,13 @@ private:
     /**
      * Logic helpers
      */
+    int logicMath_BondDeposit();
+    int logicMath_IssueAgainstBond();
+    int logicMath_RedeemRequest();
+    int logicMath_BondWithdraw();
+    int logicMath_PriceAttestation();
+    int logicMath_OracleSetUpdate();
+
     int logicHelper_CrowdsaleParticipation();
 
 public:
@@ -295,7 +311,16 @@ public:
     uint64_t getNonFungibleDataType() const { return nonfungible_data_type; }
     std::string getNonFungibleData() const { return nonfungible_data; }
 
-    // Protocol-level pegged currencies (PEG-DESIGN.md, types 57-62)
+    // Protocol-level pegged currencies (PEG-DESIGN.md, type 54 peg block + types 57-62)
+    bool isPegFlagged() const { return peg_flag; }
+    uint8_t getPegMode() const { return peg_mode; }
+    uint32_t getPegBondProperty() const { return peg_bond_property; }
+    uint64_t getPegRatioNum() const { return peg_ratio_num; }
+    uint64_t getPegRatioDen() const { return peg_ratio_den; }
+    uint16_t getPegCoverageBufferBps() const { return peg_coverage_buffer_bps; }
+    uint16_t getPegEpochBlocks() const { return peg_epoch_blocks; }
+    uint64_t getPegMinRedeem() const { return peg_min_redeem; }
+    uint16_t getPegWithdrawDelayBlocks() const { return peg_withdraw_delay_blocks; }
     uint8_t getPegWithdrawAction() const { return peg_withdraw_action; }
     uint64_t getPegPrice() const { return peg_price; }
     uint64_t getPegBackedSupply() const { return peg_backed_supply; }
@@ -372,6 +397,15 @@ public:
         numberOfSTMReceivers = 0;
         outputValuesForSTM.clear();
         validOutputAddressesForSTM.clear();
+        peg_flag = false;
+        peg_mode = 0;
+        peg_bond_property = 0;
+        peg_ratio_num = 0;
+        peg_ratio_den = 0;
+        peg_coverage_buffer_bps = 0;
+        peg_epoch_blocks = 0;
+        peg_min_redeem = 0;
+        peg_withdraw_delay_blocks = 0;
         peg_withdraw_action = 0;
         peg_price = 0;
         peg_backed_supply = 0;
