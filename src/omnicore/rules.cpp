@@ -83,6 +83,13 @@ std::vector<TransactionRestriction> CConsensusParams::GetRestrictions() const
         { MSC_TYPE_NONFUNGIBLE_DATA,          MP_TX_PKT_V0,  false,   MSC_NONFUNGIBLE_BLOCK  },
 
         { MSC_TYPE_SEND_TO_MANY,              MP_TX_PKT_V0,  false,   MSC_SEND_TO_MANY_BLOCK  },
+
+        { MSC_TYPE_BOND_DEPOSIT,              MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
+        { MSC_TYPE_ISSUE_AGAINST_BOND,        MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
+        { MSC_TYPE_REDEEM_REQUEST,            MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
+        { MSC_TYPE_BOND_WITHDRAW,             MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
+        { MSC_TYPE_PRICE_ATTESTATION,         MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
+        { MSC_TYPE_ORACLE_SET_UPDATE,         MP_TX_PKT_V0,  false,   PEGGED_FEATURE_BLOCK    },
     };
 
     return vTxRestrictions;
@@ -275,6 +282,7 @@ CMainConsensusParams::CMainConsensusParams()
     FREEDEX_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     NONFUNGIBLETOKEN_ISSUER_DATA = NEVER_ACTIVATED_BLOCK;
     AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+    PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Authority rotation is not scheduled on mainnet yet; the steward sender
     // sets ship inert until a rotation height is set in a future release
     AUTHORITY_ROTATION_BLOCK = NEVER_ACTIVATED_BLOCK;
@@ -331,6 +339,7 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     FREEDEX_FEATURE_BLOCK = 0;
     NONFUNGIBLETOKEN_ISSUER_DATA = 0;
     AMOUNTBOUNDS_FEATURE_BLOCK = 0;
+    PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Authority is rotated from the start on testnet, so the steward sender
     // sets (and the rotation mechanism itself) are exercised by default
     AUTHORITY_ROTATION_BLOCK = 0;
@@ -442,6 +451,7 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     FREEDEX_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     NONFUNGIBLETOKEN_ISSUER_DATA = NEVER_ACTIVATED_BLOCK;
     AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+    PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Authority is rotated from the start on regtest, mirroring testnet
     AUTHORITY_ROTATION_BLOCK = 0;
 }
@@ -702,6 +712,9 @@ bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClient
         case FEATURE_AMOUNTBOUNDS:
             MutableConsensusParams().AMOUNTBOUNDS_FEATURE_BLOCK = activationBlock;
         break;
+        case FEATURE_PEGGED:
+            MutableConsensusParams().PEGGED_FEATURE_BLOCK = activationBlock;
+        break;
         default:
             supported = false;
         break;
@@ -794,6 +807,9 @@ bool DeactivateFeature(uint16_t featureId, int transactionBlock)
         case FEATURE_AMOUNTBOUNDS:
             MutableConsensusParams().AMOUNTBOUNDS_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
         break;
+        case FEATURE_PEGGED:
+            MutableConsensusParams().PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK;
+        break;
         default:
             return false;
         break;
@@ -832,6 +848,7 @@ std::string GetFeatureName(uint16_t featureId)
         case FEATURE_SEND_TO_MANY: return "Activate send-to-many transactions";
         case FEATURE_NFTS: return "Activate NFT transactions";
         case FEATURE_AMOUNTBOUNDS: return "Reject oversized token amounts";
+        case FEATURE_PEGGED: return "Protocol-level pegged currencies";
 
         default: return "Unknown feature";
     }
@@ -899,6 +916,9 @@ bool IsFeatureActivated(uint16_t featureId, int transactionBlock)
         break;
         case FEATURE_AMOUNTBOUNDS:
             activationBlock = params.AMOUNTBOUNDS_FEATURE_BLOCK;
+        break;
+        case FEATURE_PEGGED:
+            activationBlock = params.PEGGED_FEATURE_BLOCK;
         break;
         default:
             return false;

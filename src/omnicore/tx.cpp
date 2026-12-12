@@ -65,6 +65,12 @@ std::string mastercore::strTransactionType(uint16_t txType)
         case MSC_TYPE_CREATE_PROPERTY_MANUAL: return "Create Property - Manual";
         case MSC_TYPE_GRANT_PROPERTY_TOKENS: return "Grant Property Tokens";
         case MSC_TYPE_REVOKE_PROPERTY_TOKENS: return "Revoke Property Tokens";
+        case MSC_TYPE_BOND_DEPOSIT: return "Bond Deposit";
+        case MSC_TYPE_ISSUE_AGAINST_BOND: return "Issue Against Bond";
+        case MSC_TYPE_REDEEM_REQUEST: return "Redeem Request";
+        case MSC_TYPE_BOND_WITHDRAW: return "Bond Withdraw";
+        case MSC_TYPE_PRICE_ATTESTATION: return "Price Attestation";
+        case MSC_TYPE_ORACLE_SET_UPDATE: return "Oracle Set Update";
         case MSC_TYPE_CHANGE_ISSUER_ADDRESS: return "Change Issuer Address";
         case MSC_TYPE_ENABLE_FREEZING: return "Enable Freezing";
         case MSC_TYPE_DISABLE_FREEZING: return "Disable Freezing";
@@ -197,6 +203,24 @@ bool CMPTransaction::interpret_Transaction()
 
         case MSC_TYPE_REVOKE_PROPERTY_TOKENS:
             return interpret_RevokeTokens();
+
+        case MSC_TYPE_BOND_DEPOSIT:
+            return interpret_BondDeposit();
+
+        case MSC_TYPE_ISSUE_AGAINST_BOND:
+            return interpret_IssueAgainstBond();
+
+        case MSC_TYPE_REDEEM_REQUEST:
+            return interpret_RedeemRequest();
+
+        case MSC_TYPE_BOND_WITHDRAW:
+            return interpret_BondWithdraw();
+
+        case MSC_TYPE_PRICE_ATTESTATION:
+            return interpret_PriceAttestation();
+
+        case MSC_TYPE_ORACLE_SET_UPDATE:
+            return interpret_OracleSetUpdate();
 
         case MSC_TYPE_CHANGE_ISSUER_ADDRESS:
             return interpret_ChangeIssuer();
@@ -811,6 +835,123 @@ bool CMPTransaction::interpret_RevokeTokens()
         PrintToLog("\t           value: %s\n", FormatMP(property, nValue));
     }
 
+    return true;
+}
+
+/** Tx 57 — Bond deposit (PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_BondDeposit()
+{
+    if (pkt_size != 16) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    return true;
+}
+
+/** Tx 58 — Issue against bond (PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_IssueAgainstBond()
+{
+    if (pkt_size != 16) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    return true;
+}
+
+/** Tx 59 — Redeem request (amount == 0 cancels; PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_RedeemRequest()
+{
+    if (pkt_size != 16) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    return true;
+}
+
+/** Tx 60 — Bond withdraw (action: 0=request, 1=execute, 2=cancel; PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_BondWithdraw()
+{
+    if (pkt_size != 17) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    peg_withdraw_action = pkt[16];
+    if (peg_withdraw_action > 2) {
+        return false;
+    }
+    return true;
+}
+
+/** Tx 61 — Price attestation (Phase B heartbeat; PEG-DESIGN.md §5 & §8.5) */
+bool CMPTransaction::interpret_PriceAttestation()
+{
+    if (pkt_size != 24) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&peg_price, &pkt[8], 8);
+    SwapByteOrder64(peg_price);
+    memcpy(&peg_backed_supply, &pkt[16], 8);
+    SwapByteOrder64(peg_backed_supply);
+    return true;
+}
+
+/** Tx 62 — Oracle-set update (Phase B; PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_OracleSetUpdate()
+{
+    if (pkt_size < 10) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    peg_oracle_threshold = pkt[8];
+    const uint8_t oracle_count = pkt[9];
+    if (oracle_count == 0 || oracle_count > 15) {
+        return false;
+    }
+    if (peg_oracle_threshold == 0 || peg_oracle_threshold > oracle_count) {
+        return false;
+    }
+    peg_oracles.clear();
+    int offset = 10;
+    for (uint8_t i = 0; i < oracle_count; ++i) {
+        const int start = offset;
+        while (offset < pkt_size && pkt[offset] != '\0') {
+            ++offset;
+        }
+        if (offset >= pkt_size) {
+            peg_oracles.clear();
+            return false;
+        }
+        const int len = offset - start;
+        if (len == 0 || len >= SP_STRING_FIELD_LEN) {
+            peg_oracles.clear();
+            return false;
+        }
+        peg_oracles.emplace_back(reinterpret_cast<const char*>(&pkt[start]), static_cast<size_t>(len));
+        ++offset; // consume NUL terminator
+    }
+    if (offset != pkt_size) {
+        peg_oracles.clear();
+        return false;
+    }
     return true;
 }
 

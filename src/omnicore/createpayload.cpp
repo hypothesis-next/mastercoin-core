@@ -443,6 +443,117 @@ std::vector<unsigned char> CreatePayload_Revoke(uint32_t propertyId, uint64_t am
     return payload;
 }
 
+std::vector<unsigned char> CreatePayload_BondDeposit(uint32_t propertyId, uint64_t amount)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 57;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_IssueAgainstBond(uint32_t propertyId, uint64_t amount)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 58;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_RedeemRequest(uint32_t propertyId, uint64_t amount)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 59;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_BondWithdraw(uint32_t propertyId, uint64_t amount, uint8_t action)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 60;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    PUSH_BACK_BYTES(payload, action);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_PriceAttestation(uint32_t propertyId, uint64_t price, uint64_t backedSupply)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 61;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(price);
+    SwapByteOrder64(backedSupply);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, price);
+    PUSH_BACK_BYTES(payload, backedSupply);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_OracleSetUpdate(uint32_t propertyId, uint8_t oracleThreshold, const std::vector<std::string>& oracles)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 62;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, oracleThreshold);
+    uint8_t count = static_cast<uint8_t>(oracles.size() > 15 ? 15 : oracles.size());
+    PUSH_BACK_BYTES(payload, count);
+    for (size_t i = 0; i < count; ++i) {
+        const std::string& addr = oracles[i];
+        payload.insert(payload.end(), addr.begin(), addr.end());
+        payload.push_back('\0');
+    }
+    return payload;
+}
+
 std::vector<unsigned char> CreatePayload_ChangeIssuer(uint32_t propertyId)
 {
     std::vector<unsigned char> payload;

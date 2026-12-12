@@ -24,6 +24,12 @@ std::vector<unsigned char> CreatePayload_IssuanceManaged(uint8_t ecosystem, uint
 std::vector<unsigned char> CreatePayload_CloseCrowdsale(uint32_t propertyId);
 std::vector<unsigned char> CreatePayload_Grant(uint32_t propertyId, uint64_t amount, std::string info);
 std::vector<unsigned char> CreatePayload_Revoke(uint32_t propertyId, uint64_t amount, std::string memo);
+std::vector<unsigned char> CreatePayload_BondDeposit(uint32_t propertyId, uint64_t amount);
+std::vector<unsigned char> CreatePayload_IssueAgainstBond(uint32_t propertyId, uint64_t amount);
+std::vector<unsigned char> CreatePayload_RedeemRequest(uint32_t propertyId, uint64_t amount);
+std::vector<unsigned char> CreatePayload_BondWithdraw(uint32_t propertyId, uint64_t amount, uint8_t action);
+std::vector<unsigned char> CreatePayload_PriceAttestation(uint32_t propertyId, uint64_t price, uint64_t backedSupply);
+std::vector<unsigned char> CreatePayload_OracleSetUpdate(uint32_t propertyId, uint8_t oracleThreshold, const std::vector<std::string>& oracles);
 std::vector<unsigned char> CreatePayload_ChangeIssuer(uint32_t propertyId);
 std::vector<unsigned char> CreatePayload_EnableFreezing(uint32_t propertyId);
 std::vector<unsigned char> CreatePayload_DisableFreezing(uint32_t propertyId);

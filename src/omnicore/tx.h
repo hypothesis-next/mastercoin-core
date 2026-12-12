@@ -144,6 +144,13 @@ private:
     uint32_t activation_block;
     uint32_t min_client_version;
 
+    // Protocol-level pegged currencies (PEG-DESIGN.md, types 57-62)
+    uint8_t peg_withdraw_action;
+    uint64_t peg_price;
+    uint64_t peg_backed_supply;
+    uint8_t peg_oracle_threshold;
+    std::vector<std::string> peg_oracles;
+
     // Indicates whether the transaction can be used to execute logic
     bool rpcOnly;
 
@@ -171,6 +178,12 @@ private:
     bool interpret_CreatePropertyManaged();
     bool interpret_GrantTokens();
     bool interpret_RevokeTokens();
+    bool interpret_BondDeposit();
+    bool interpret_IssueAgainstBond();
+    bool interpret_RedeemRequest();
+    bool interpret_BondWithdraw();
+    bool interpret_PriceAttestation();
+    bool interpret_OracleSetUpdate();
     bool interpret_ChangeIssuer();
     bool interpret_EnableFreezing();
     bool interpret_DisableFreezing();
@@ -282,6 +295,13 @@ public:
     uint64_t getNonFungibleDataType() const { return nonfungible_data_type; }
     std::string getNonFungibleData() const { return nonfungible_data; }
 
+    // Protocol-level pegged currencies (PEG-DESIGN.md, types 57-62)
+    uint8_t getPegWithdrawAction() const { return peg_withdraw_action; }
+    uint64_t getPegPrice() const { return peg_price; }
+    uint64_t getPegBackedSupply() const { return peg_backed_supply; }
+    uint8_t getPegOracleThreshold() const { return peg_oracle_threshold; }
+    const std::vector<std::string>& getPegOracles() const { return peg_oracles; }
+
     // Send To Many
     // ** Returns number of STM receivers. */
     uint8_t getStmNumberOfReceivers();
@@ -352,6 +372,11 @@ public:
         numberOfSTMReceivers = 0;
         outputValuesForSTM.clear();
         validOutputAddressesForSTM.clear();
+        peg_withdraw_action = 0;
+        peg_price = 0;
+        peg_backed_supply = 0;
+        peg_oracle_threshold = 0;
+        peg_oracles.clear();
     }
 
     /** Sets the given values. */
