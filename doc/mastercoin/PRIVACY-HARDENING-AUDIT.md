@@ -48,53 +48,47 @@ secret leakage, and compiler hygiene).
 | **P4-F4** | **Medium** | `wal.rs` | Appending after a crash-induced torn tail without truncating permanently corrupts the WAL; `payload.len() as u32` lacks upper-bound check | **Fixed in this PR** (`recover_wal_truncate` + `MAX_WAL_RECORD_LEN`) |
 | **P4-F5** | **Medium** | `shielded_v2.rs`, `shielded_m2.rs` | Secret-bearing witness structs (`InputWitnessV2`, `OutputSpecV2`, `DecoyInputWitnessM2`, `BlindedOutputSpecM2`) derive plaintext `Debug` | **Fixed in this PR** (redacted `Debug`) |
 | **P4-F6** | **Low** | `poc-rs/src/*` | 7 compiler warnings in `poc-rs` test/release builds | **Fixed in this PR** (0 warnings) |
-| **P4-F7** | **Critical (Gate)** | Protocol / Pool | Cross-ring-size dual-nullifier attack: a note spent once in a power-of-two ring (`J`) and once in a non-power-of-two ring (`I`) still yields two distinct nullifiers until `Linear` is retired | **Open Gate** (required before real funds) |
+| **P4-F7** | **Critical (Gate)** | `shielded_m2.rs`, `m2_pool.py` | Cross-ring-size dual-nullifier attack: retired `InputProofV2::Linear` unconditionally on M2 (`prove_transfer_m2` / `verify_transfer_m2`) and enforced power-of-two decoy rings ≥ 2 in `ShieldedPoolM2` so every M2 note has a single canonical nullifier `J = sk⁻¹·U` | **Closed** |
 | **P4-F8** | **High (Gate)** | Custody / CT | CPython operator/wallet daemons have no constant-time guarantees; `secp256k1.rs` Fe/Scalar reduction, inversion, Jacobian exceptional branches, and secret zeroization remain PoC-grade | **Open Gate** (graduate to `rust/crates/mastercoin-shielded`) |
-| **P4-F9** | **Medium (Gate)** | L1 Anchoring | `L1AnchorVerifier` must distinguish Bitcoin L1 chain reorganizations from operator equivocation | **Open Gate** (required before real funds) |
+| **P4-F9** | **Medium (Gate)** | `l1_anchor.py` | `L1AnchorVerifier` tracks active-chain `block_hashes`, rolls back orphaned blocks via `rollback_to_height` in `scan_new_blocks`, and enforces `min_confirmations` finality depth | **Closed** |
 
 ---
 
 ## Detailed Findings & Remediations
 
-### P4-F3 — Critical — Dual-Nullifier Double-Spend via `InputProofV2` Kind Switching
-- **Location:** `shielded_v2.rs:557–563`, `shielded_m2.rs:582–588`.
-- **Root Cause:** `InputProofV2` supports two membership proofs with **different nullifier formulas**:
+### P4-F3 & P4-F7 — Critical — Dual-Nullifier Double-Spend via `InputProofV2` Kind Switching
+- **Location:** `shielded_v2.rs:557–563`, `shielded_m2.rs:470–647`, `m2_pool.py:53`.
+- **Root Cause:** `InputProofV2` supported two membership proofs with **different nullifier formulas**:
   - `Triptych`: `J = sk⁻¹ · U`
   - `Linear`: `I = sk · H_p(P)`
-  During verification, `InputProofV2::Linear(rp)` was accepted unconditionally even when `triptych_depth(ring.len()).is_some()`. A malicious prover owning a note in a standard 16-note M2 decoy ring could spend the note once with `Triptych` (recording `J`) and a second time with `Linear` (recording `I ≠ J`), bypassing the spent-nullifier set.
-- **Immediate Fix (this PR):** `verify_transfer_v2` and `verify_transfer_m2` now reject `InputProofV2::Linear` whenever `triptych_depth(ring.len()).is_some()`, enforcing canonical proof-kind selection per ring size.
-- **Remaining Architectural Gate (`P4-F7`):** Because `ShieldedTransferV2` allows arbitrary prefix `ring_size` (and `ShieldedTransferM2` allows arbitrary decoy ring sizes), an attacker could still spend once with `ring_size = 16` (`Triptych`, nullifier `J`) and once with `ring_size = 15` (`Linear`, nullifier `I`). **Before any real-funds deployment**, the pool must enforce a **single nullifier derivation** across all spends by retiring `INPUT_PROOF_KIND_LINEAR` and requiring fixed power-of-two Triptych rings (e.g., `ring_size == 16` or `32`).
+  During verification, `InputProofV2::Linear(rp)` was accepted alongside `Triptych`, allowing a malicious prover to spend the same note twice (either on the same ring size, `P4-F3`, or across power-of-two vs non-power-of-two ring sizes, `P4-F7`).
+- **Fix (CLOSED):**
+  - `verify_transfer_v2` rejects `InputProofV2::Linear` whenever `triptych_depth(ring.len()).is_some()`.
+  - `prove_transfer_m2` and `verify_transfer_m2` **unconditionally retire `InputProofV2::Linear`** and mandate power-of-two decoy rings ≥ 2 (`ShieldedPoolM2` enforces the same invariant on construction), guaranteeing a single canonical nullifier `J = sk⁻¹ · U` across all M2 spends.
 
 ### P4-F1 — High — Unbounded `Vec::with_capacity` OOM Bombs & `Cursor::read_exact` Overflow
 - **Location:** `shielded.rs:80,133,159`, `shielded_v2.rs:159,309,326,334,637`, `shielded_m2.rs:94,214,217,234,256,307`.
-- **Root Cause:** Wire deserializers read attacker-controlled `u16`/`u32` counts (e.g. `RingProof::deserialize` reading `n: u32`) and passed them directly to `Vec::with_capacity(n)`. A 36-byte input with `n = 0xFFFF_FFFF` triggered a ~256 GB allocation abort. `Cursor::read_exact` also computed `self.pos + n > self.data.len()` without checked/saturating arithmetic.
-- **Fix (this PR):**
-  - `Cursor::read_exact` now uses `self.data.len().saturating_sub(self.pos) < n`.
-  - Enforced explicit DoS bounds (`MAX_WIRE_INPUTS = 256`, `MAX_WIRE_OUTPUTS = 256`, `MAX_WIRE_EXITS = 256`, `MAX_WIRE_RING_SIZE = 65_536`, `MAX_WIRE_ENVELOPE_BYTES = 131_072`, `MAX_WIRE_RANGE_BITS = 64`) and capped `Vec::with_capacity` against remaining input bytes before reading.
+- **Fix (CLOSED):** `Cursor::read_exact` uses `saturating_sub`; explicit DoS bounds (`MAX_WIRE_INPUTS = 256`, `MAX_WIRE_OUTPUTS = 256`, `MAX_WIRE_EXITS = 256`, `MAX_WIRE_RING_SIZE = 65_536`, `MAX_WIRE_ENVELOPE_BYTES = 131_072`, `MAX_WIRE_RANGE_BITS = 64`) and remaining-byte capacity caps enforced before allocation.
 
 ### P4-F2 — High — Trailing-Byte Wire Malleability
-- **Location:** `RangeProof::deserialize`, `RingProof::deserialize`, `SchnorrProof::deserialize`, `ShieldedOutputV2::deserialize`, `ShieldedTransferV2::deserialize`, `ShieldedTransferM2::deserialize`.
-- **Root Cause:** Deserializers returned `Ok(...)` without verifying `cur.pos == data.len()`. Appending arbitrary trailing bytes produced a distinct byte string that deserialized to an identical transfer.
-- **Fix (this PR):** Added `Cursor::finish()` enforcing exact buffer consumption (`cur.pos == data.len()`) on all wire deserializers.
+- **Fix (CLOSED):** Added `Cursor::finish()` enforcing exact buffer consumption (`cur.pos == data.len()`) on all wire deserializers.
 
 ### P4-F4 — Medium — WAL Torn-Tail Append Corruption & Length Truncation
-- **Location:** `wal.rs:77–130`.
-- **Root Cause:** `replay_wal` detected incomplete trailing crash frames and returned `truncated_tail_bytes`, but provided no truncation helper before resuming `append_wal_record`. Appending after a torn tail left corrupt bytes mid-file, breaking subsequent replays. `payload.len() as u32` also lacked an upper bound.
-- **Fix (this PR):** Added `MAX_WAL_RECORD_LEN = 16 * 1024 * 1024` check in `append_wal_record` and added `recover_wal_truncate(path)` which replays valid frames, truncates any torn tail via `set_len(valid_end)` + `sync_all()`, and allows safe subsequent appends.
+- **Fix (CLOSED):** Added `MAX_WAL_RECORD_LEN = 16 * 1024 * 1024` check in `append_wal_record` and `recover_wal_truncate(path)` which replays valid frames, truncates any torn tail via `set_len` + `sync_all()`, and allows safe subsequent appends.
 
 ### P4-F5 — Medium — Plaintext Secret Leakage via Derived `Debug`
-- **Location:** `shielded_v2.rs:125,136`, `shielded_m2.rs:61,71`.
-- **Root Cause:** `InputWitnessV2`, `OutputSpecV2`, `DecoyInputWitnessM2`, and `BlindedOutputSpecM2` derived `Debug`, printing raw `note_sk`, `blinding`, `r_a`, and `r_v` scalars.
-- **Fix (this PR):** Implemented manual redacted `fmt::Debug` for all four witness structs (printing `[redacted]` for secret scalars), matching `xmr_swap.rs`.
+- **Fix (CLOSED):** Implemented manual redacted `fmt::Debug` (`[redacted]`) for `InputWitnessV2`, `OutputSpecV2`, `DecoyInputWitnessM2`, and `BlindedOutputSpecM2`.
 
 ### P4-F6 — Low — Compiler Warnings in `poc-rs`
-- **Fix (this PR):** Removed unused imports, redundant `mut` bindings, and dead-code warnings so `poc-rs` compiles cleanly with 0 warnings.
+- **Fix (CLOSED):** Cleared all 7 warnings in `poc-rs` (**0 warnings**).
+
+### P4-F9 — Medium — Bitcoin L1 Reorg Safety in `L1AnchorVerifier`
+- **Location:** `contrib/mastercoin/poc/l1_anchor.py`.
+- **Fix (CLOSED):** Added `block_hash` tracking per height, `rollback_to_height(height)` pruning orphaned anchors, automatic fork-point rewind in `scan_new_blocks`, and `min_confirmations` finality checks in `verify_checkpoint_matches_l1` (pinned by `test_p4_f9_reorg_rollback_and_finality_depth`).
 
 ---
 
-## Remaining Gate Checklist Before Real-Funds Use
+## Remaining Gate Before Real-Funds Use
 
-To move Phase 4 from **PoC** to **Production Real-Funds Ready**:
-1. **[P4-F7] Single-Nullifier Triptych-Only Pool:** Retire `INPUT_PROOF_KIND_LINEAR` and mandate fixed power-of-two decoy rings (e.g., 16 or 32) so every note has exactly one canonical nullifier `J = sk⁻¹ · U`.
-2. **[P4-F8] Rust Production Crate (`rust/crates/mastercoin-shielded`):** Graduate the audited Rust engine out of `contrib/mastercoin/poc-rs` into the main `rust/` workspace, replace CPython operator/wallet secret handling with Rust daemons, implement constant-time field reduction/inversion + complete Jacobian addition, and add explicit secret zeroization (`Drop`).
-3. **[P4-F9] Reorg-Safe L1 Anchoring:** Make `L1AnchorVerifier` reorg-aware (confirmations depth + rollback on orphaned blocks) before mainnet `MSC1` anchoring.
+Only **one** architectural gate remains before real-funds custody:
+1. **[P4-F8] Rust Production Crate (`rust/crates/mastercoin-shielded`):** Graduate the audited Rust engine out of `contrib/mastercoin/poc-rs` into the main `rust/` workspace, replace CPython operator/wallet secret handling with Rust daemons, implement constant-time field reduction/inversion + complete Jacobian addition, and add explicit secret zeroization (`Drop`).

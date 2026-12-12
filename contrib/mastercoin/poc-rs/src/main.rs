@@ -1218,7 +1218,8 @@ mod tests {
         let tx2 = ShieldedTransferM2::deserialize(&tx.serialize()).unwrap();
         assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &tx2).is_ok());
 
-        // 5-member decoy ring -> linear fallback + v1 nullifier
+        // P4-F7: 5-member (non-power-of-two) decoy ring MUST be rejected on M2 so a note
+        // can never be double-spent across Triptych (J) and Linear (I) nullifier domains.
         let witness5 = DecoyInputWitnessM2 {
             ring_indices: vec![0, 1, 2, 5, 6],
             secret_pos_in_ring: 3,
@@ -1227,15 +1228,10 @@ mod tests {
             blinding: bl,
             note_sk: sk,
         };
-        let (tx5, _) =
+        assert!(
             prove_transfer_m2(&pool_notes, pool_id, &assets, &[witness5], &[out_spec], &[])
-                .unwrap();
-        assert!(matches!(tx5.inputs[0].proof, InputProofV2::Linear(_)));
-        assert_eq!(
-            tx5.inputs[0].nullifier,
-            compute_nullifier(sk, pool_notes[5].1).to_bytes()
+                .is_err()
         );
-        assert!(verify_transfer_m2(&pool_notes, &pool_id, &assets, &tx5).is_ok());
     }
 
     fn merkle_stdin_buf(notes: &[([u8; 33], [u8; 33])]) -> Vec<u8> {

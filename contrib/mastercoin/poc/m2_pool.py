@@ -50,6 +50,10 @@ class ShieldedPoolM2:
     ) -> None:
         if len(pool_id) != 32:
             raise ValueError("pool_id must be 32 bytes")
+        if decoy_ring_size < 2 or (decoy_ring_size & (decoy_ring_size - 1)) != 0:
+            raise ValueError(
+                f"decoy_ring_size must be a power of two >= 2 (P4-F7), got {decoy_ring_size}"
+            )
         self.pool_id = pool_id
         self.allowed_assets = list(allowed_assets)
         self.rust_bin = rust_bin or default_rust_bin()

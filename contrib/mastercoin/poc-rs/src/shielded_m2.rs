@@ -10,13 +10,11 @@ use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, compute_nullifier, mul_g_ct, point_add, point_sub,
-    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, Scalar,
+    asset_generator, mul_g_ct, point_add, point_sub, random_scalar_from_urandom, scalar_mul,
+    scalar_mul_ct, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
-use crate::shielded::{
-    prove_ring_spend, prove_schnorr, verify_ring_spend, verify_schnorr, RingProof, SchnorrProof,
-};
+use crate::shielded::{prove_schnorr, verify_schnorr, RingProof, SchnorrProof};
 use crate::shielded_v2::{triptych_depth, InputProofV2, ShieldedExitV2};
 use crate::triptych::{compute_triptych_nullifier, prove_triptych, verify_triptych};
 use crate::surjection::{
@@ -467,14 +465,19 @@ pub fn prove_transfer_m2(
         if real_note_idx >= pool_notes.len() {
             return Err("ring index out of bounds".to_string());
         }
-        let (c_k, p_k) = pool_notes[real_note_idx];
+        let (c_k, _p_k) = pool_notes[real_note_idx];
         let delta = random_scalar_from_urandom();
         let c_in_blinded = point_add(c_k, mul_g_ct(delta));
-        // Power-of-two decoy rings use the Triptych linking tag as nullifier.
-        let nullifier = match triptych_depth(w.ring_indices.len()) {
-            Some(_) => compute_triptych_nullifier(w.note_sk),
-            None => compute_nullifier(w.note_sk, p_k),
-        };
+        // P4-F7: M2 enforces a single canonical nullifier (Triptych linking tag J = sk^-1 * U)
+        // by mandating power-of-two decoy rings >= 2. Non-power-of-two rings are rejected so a
+        // note can never be double-spent across Triptych (J) and Linear (I) nullifier domains.
+        if triptych_depth(w.ring_indices.len()).is_none() {
+            return Err(format!(
+                "M2 decoy ring size {} must be a power of two >= 2 (P4-F7 single-nullifier mandate)",
+                w.ring_indices.len()
+            ));
+        }
+        let nullifier = compute_triptych_nullifier(w.note_sk);
 
         sum_in_blinding = sum_in_blinding.add(w.blinding).add(delta);
         deltas.push(delta);
@@ -556,27 +559,22 @@ pub fn prove_transfer_m2(
         let mut inp_msg = Vec::with_capacity(34);
         inp_msg.extend_from_slice(&msg);
         inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
-        tx.inputs[i].proof = match triptych_depth(decoy_ring.len()) {
-            Some(depth) => InputProofV2::Triptych(prove_triptych(
-                &decoy_ring,
-                depth,
-                w.secret_pos_in_ring,
-                deltas[i],
-                w.note_sk,
-                c_in_pts[i],
-                nf_pts[i],
-                &inp_msg,
-            )?),
-            None => InputProofV2::Linear(prove_ring_spend(
-                &decoy_ring,
-                w.secret_pos_in_ring,
-                deltas[i],
-                w.note_sk,
-                c_in_pts[i],
-                nf_pts[i],
-                &inp_msg,
-            )),
-        };
+        let depth = triptych_depth(decoy_ring.len()).ok_or_else(|| {
+            format!(
+                "M2 decoy ring size {} must be a power of two >= 2 (P4-F7)",
+                decoy_ring.len()
+            )
+        })?;
+        tx.inputs[i].proof = InputProofV2::Triptych(prove_triptych(
+            &decoy_ring,
+            depth,
+            w.secret_pos_in_ring,
+            deltas[i],
+            w.note_sk,
+            c_in_pts[i],
+            nf_pts[i],
+            &inp_msg,
+        )?);
     }
 
     let dr = sum_in_blinding.sub(sum_out_blinding);
@@ -633,15 +631,14 @@ pub fn verify_transfer_m2(
         inp_msg.extend_from_slice(&msg);
         inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
         let proof_ok = match &inp.proof {
-            InputProofV2::Linear(rp) => {
-                // P4-F3: reject Linear proofs on power-of-two decoy rings so a prover
-                // cannot submit both a Triptych nullifier (J) and a Linear nullifier (I)
-                // for the same decoy ring size.
-                triptych_depth(decoy_ring.len()).is_none()
-                    && verify_ring_spend(&decoy_ring, c_in, nf, &inp_msg, rp)
+            InputProofV2::Linear(_) => {
+                // P4-F7: Linear input proofs are retired on M2 so every note has a single
+                // canonical nullifier (Triptych linking tag J = sk^-1 * U) across all spends.
+                false
             }
             InputProofV2::Triptych(tp) => {
-                decoy_ring.len() == (1usize << tp.depth)
+                triptych_depth(decoy_ring.len()).is_some()
+                    && decoy_ring.len() == (1usize << tp.depth)
                     && verify_triptych(&decoy_ring, c_in, nf, &inp_msg, tp)
             }
         };

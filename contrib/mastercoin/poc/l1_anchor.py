@@ -79,6 +79,7 @@ class AnchoredCheckpoint:
     epoch: int
     state_root: bytes
     pool_tag: Optional[bytes] = None  # 8-byte pool tag; None for legacy 40-byte anchors
+    block_hash: str = ""  # L1 block hash anchoring this checkpoint (for reorg detection, P4-F9)
 
 
 class L1CheckpointAnchorer:
@@ -123,15 +124,18 @@ class L1AnchorVerifier:
     same pool at the same epoch) is detected per pool. Legacy 40-byte
     anchors carry pool_tag=None and form their own key space.
 
-    Ingestion paths (M4.1): caller-fed decoded transactions via
-    `ingest_decoded_tx` (original), or direct node scanning via
-    `scan_rpc` / `scan_new_blocks`, which walk blocks through a node's
-    JSON-RPC (`getblockcount` / `getblockhash` / `getblock` verbosity 2).
+    P4-F9 (reorg safety): tracks active-chain `block_hashes[height]` so that
+    `scan_new_blocks` detects Bitcoin L1 chain reorganizations, prunes anchors
+    from orphaned blocks via `rollback_to_height`, and rescans from the fork
+    point without raising false equivocation errors. Optional `min_confirmations`
+    enforces finality depth before `verify_checkpoint_matches_l1` returns True.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, min_confirmations: int = 0) -> None:
         self.anchored: Dict[Tuple[Optional[bytes], int], AnchoredCheckpoint] = {}
+        self.block_hashes: Dict[int, str] = {}
         self.last_scanned_height: int = -1
+        self.min_confirmations: int = min_confirmations
 
     @property
     def anchored_by_epoch(self) -> Dict[int, AnchoredCheckpoint]:
@@ -143,10 +147,28 @@ class L1AnchorVerifier:
             if tag is not None
         }
 
+    def rollback_to_height(self, height: int) -> int:
+        """Prune all tracked block hashes and anchors strictly above `height`.
+
+        Returns the number of orphaned anchors removed.
+        """
+        stale_heights = [h for h in self.block_hashes if h > height]
+        for h in stale_heights:
+            del self.block_hashes[h]
+
+        stale_keys = [k for k, rec in self.anchored.items() if rec.block_height > height]
+        for k in stale_keys:
+            del self.anchored[k]
+
+        if self.last_scanned_height > height:
+            self.last_scanned_height = height
+        return len(stale_keys)
+
     def ingest_decoded_tx(
         self,
         decoded_tx: Dict[str, Any],
         block_height: int = 0,
+        block_hash: str = "",
     ) -> List[AnchoredCheckpoint]:
         """Inspect all vouts of a decoded Bitcoin transaction for MSC1 OP_RETURN anchors."""
         found: List[AnchoredCheckpoint] = []
@@ -175,6 +197,7 @@ class L1AnchorVerifier:
                 epoch=epoch,
                 state_root=state_root,
                 pool_tag=pool_tag,
+                block_hash=block_hash,
             )
             self.anchored[key] = rec
             found.append(rec)
@@ -188,27 +211,70 @@ class L1AnchorVerifier:
     ) -> int:
         """Scan blocks [start_height, end_height] (inclusive; default: chain
         tip) via the node's JSON-RPC and ingest every transaction. Returns
-        the number of MSC1 anchors found. Updates `last_scanned_height`."""
+        the number of MSC1 anchors found. Updates `last_scanned_height`
+        and `block_hashes`."""
         tip = int(rpc.call("getblockcount"))
         last = tip if end_height is None else min(end_height, tip)
         found = 0
         for height in range(start_height, last + 1):
-            block_hash = rpc.call("getblockhash", height)
+            block_hash = str(rpc.call("getblockhash", height))
             block = rpc.call("getblock", block_hash, 2)
             for tx in block.get("tx", []):
-                found += len(self.ingest_decoded_tx(tx, block_height=height))
+                found += len(
+                    self.ingest_decoded_tx(tx, block_height=height, block_hash=block_hash)
+                )
+            self.block_hashes[height] = block_hash
             self.last_scanned_height = height
         return found
 
     def scan_new_blocks(self, rpc: OmniRPC) -> int:
-        """Scan only blocks after `last_scanned_height` up to the chain tip."""
+        """Reorg-safe incremental scan up to the current chain tip (P4-F9).
+
+        Walks back from `last_scanned_height` if any previously scanned block
+        hash no longer matches the node's active chain, prunes orphaned anchors
+        above the fork point, and rescans forward to tip.
+        """
+        tip = int(rpc.call("getblockcount"))
+        # If the chain shortened (deep reorg to lower height), cap rewind start at tip.
+        check_h = min(self.last_scanned_height, tip)
+        if check_h < self.last_scanned_height:
+            self.rollback_to_height(check_h)
+
+        # Walk backward while tracked block hashes disagree with the active chain.
+        while check_h >= 0 and check_h in self.block_hashes:
+            active_hash = str(rpc.call("getblockhash", check_h))
+            if active_hash == self.block_hashes[check_h]:
+                break
+            check_h -= 1
+
+        if check_h < self.last_scanned_height:
+            self.rollback_to_height(check_h)
+
         return self.scan_rpc(rpc, start_height=self.last_scanned_height + 1)
 
-    def verify_checkpoint_matches_l1(self, checkpoint: PoolCheckpoint) -> bool:
-        """Return True iff this pool's (pool_tag, epoch) is anchored on L1
-        with the exact same state_root."""
+    def checkpoint_confirmations(self, checkpoint: PoolCheckpoint) -> int:
+        """Return active-chain confirmations for `checkpoint` (0 if unanchored)."""
         rec = self.anchored.get((compute_pool_tag(checkpoint.pool_id), checkpoint.epoch))
-        return rec is not None and rec.state_root == checkpoint.state_root
+        if rec is None or rec.state_root != checkpoint.state_root:
+            return 0
+        if self.last_scanned_height < rec.block_height:
+            return 0
+        return (self.last_scanned_height - rec.block_height) + 1
+
+    def verify_checkpoint_matches_l1(
+        self,
+        checkpoint: PoolCheckpoint,
+        min_confirmations: Optional[int] = None,
+    ) -> bool:
+        """Return True iff this pool's (pool_tag, epoch) is anchored on L1
+        with the exact same state_root and at least `min_confirmations` depth."""
+        rec = self.anchored.get((compute_pool_tag(checkpoint.pool_id), checkpoint.epoch))
+        if rec is None or rec.state_root != checkpoint.state_root:
+            return False
+        need = self.min_confirmations if min_confirmations is None else min_confirmations
+        if need <= 0:
+            return True
+        return self.checkpoint_confirmations(checkpoint) >= need
 
 
 def main(argv: Optional[List[str]] = None) -> int:

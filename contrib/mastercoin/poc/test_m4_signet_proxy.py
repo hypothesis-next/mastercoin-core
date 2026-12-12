@@ -206,6 +206,63 @@ class TestMilestone4SignetAndQtProxy(unittest.TestCase):
             for srv in op_servers:
                 srv.stop()
 
+    def test_p4_f9_reorg_rollback_and_finality_depth(self) -> None:
+        pool_id = b"\x77" * 32
+        root_ep1 = hashlib.sha256(b"p4-f9-epoch1").digest()
+        root_ep2_orphan = hashlib.sha256(b"p4-f9-epoch2-orphan").digest()
+        root_ep2_canon = hashlib.sha256(b"p4-f9-epoch2-canon").digest()
+
+        cp1 = PoolCheckpoint(pool_id=pool_id, epoch=1, state_root=root_ep1, attestations={})
+        cp2_orphan = PoolCheckpoint(pool_id=pool_id, epoch=2, state_root=root_ep2_orphan, attestations={})
+        cp2_canon = PoolCheckpoint(pool_id=pool_id, epoch=2, state_root=root_ep2_canon, attestations={})
+
+        def _tx(txid: str, cp: PoolCheckpoint) -> dict:
+            return {
+                "txid": txid,
+                "vout": [{"n": 0, "scriptPubKey": {"hex": build_opreturn_script(cp).hex()}}],
+            }
+
+        # Fake RPC representing an active chain that experiences a 1-block reorg at height 101
+        class _ReorgRPC:
+            def __init__(self) -> None:
+                self.chain = {
+                    100: ("hash_100", [_tx("aa" * 32, cp1)]),
+                    101: ("hash_101_orphan", [_tx("bb" * 32, cp2_orphan)]),
+                }
+
+            def call(self, method: str, *params):  # type: ignore[no-untyped-def]
+                if method == "getblockcount":
+                    return max(self.chain.keys())
+                if method == "getblockhash":
+                    return self.chain[int(params[0])][0]
+                if method == "getblock":
+                    bh = params[0]
+                    for h, (h_hash, txs) in self.chain.items():
+                        if h_hash == bh:
+                            return {"hash": bh, "height": h, "tx": txs}
+                    raise KeyError(bh)
+                raise NotImplementedError(method)
+
+        rpc = _ReorgRPC()
+        verifier = L1AnchorVerifier(min_confirmations=2)
+        verifier.scan_rpc(rpc, start_height=100)  # type: ignore[arg-type]
+
+        # At tip 101: cp1 (height 100) has 2 confs (finalized); cp2_orphan (height 101) has 1 conf (not finalized)
+        self.assertTrue(verifier.verify_checkpoint_matches_l1(cp1))
+        self.assertFalse(verifier.verify_checkpoint_matches_l1(cp2_orphan))
+        self.assertEqual(verifier.checkpoint_confirmations(cp2_orphan), 1)
+
+        # Simulate 1-block reorg replacing height 101 and extending to height 102
+        rpc.chain[101] = ("hash_101_canon", [_tx("cc" * 32, cp2_canon)])
+        rpc.chain[102] = ("hash_102_canon", [])
+
+        # scan_new_blocks MUST roll back orphaned height 101 cleanly (NO false EquivocationError!)
+        verifier.scan_new_blocks(rpc)  # type: ignore[arg-type]
+        self.assertEqual(verifier.last_scanned_height, 102)
+        self.assertFalse(verifier.verify_checkpoint_matches_l1(cp2_orphan, min_confirmations=0))
+        self.assertTrue(verifier.verify_checkpoint_matches_l1(cp2_canon))
+        self.assertEqual(verifier.checkpoint_confirmations(cp2_canon), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
