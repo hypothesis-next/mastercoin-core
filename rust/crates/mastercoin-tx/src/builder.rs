@@ -4,7 +4,9 @@
 //!   EnableFreezing/DisableFreezing, Freeze/Unfreeze, ChangeIssuer, Add/RemoveDelegate, etc.)
 //!   plus 40-byte `MSC1` L2 checkpoint `OP_RETURN` anchors
 //! - Sender inputs first, optional fee-address inputs (`--fee-utxo` / `omni_funded_send` rule)
-//! - Exact output ordering: OP_RETURN payload (0 sat) -> optional reference output (>= Omni dust) -> change
+//! - Exact output ordering: OP_RETURN payload (0 sat) -> change -> optional reference output (>= Omni dust)
+//!   so the intended recipient is always the highest non-sender vout (matching `src/omnicore/omnicore.cpp`
+//!   reference identification, including when `change_address` is a separate `--fee-utxo` sponsor).
 //! - Modeled BIP141 vsize fee calculation matching `contrib/mastercoin/size.py`
 //! - Offline BIP 143 (P2SH-P2WPKH) and legacy (P2PKH) signing with self-verification
 
@@ -189,16 +191,19 @@ fn build_op_return_tx(
             value: 0,
             script_pubkey: op_return_script,
         }];
+        // Place change BEFORE the recipient reference output so the recipient is always
+        // the highest non-sender vout (omnicore.cpp selects the last non-sender output
+        // as strReference, which would otherwise misroute tokens to a separate fee sponsor).
+        outs.push(TxOut {
+            value: change,
+            script_pubkey: change_spk,
+        });
         if let Some((spk, sats)) = recipient_out {
             outs.push(TxOut {
                 value: sats,
                 script_pubkey: spk,
             });
         }
-        outs.push(TxOut {
-            value: change,
-            script_pubkey: change_spk,
-        });
         (outs, change, fee_with_change, vsize_with_change)
     } else {
         let vsize_no_change =
@@ -412,7 +417,7 @@ mod tests {
         let req = BuildSimpleSendRequest {
             property_id: 31,
             amount: 100_000_000,
-            recipient: recipient_addr,
+            recipient: recipient_addr.clone(),
             sender_inputs: vec![UtxoInput {
                 outpoint: OutPoint::from_display_hex(
                     "1111111111111111111111111111111111111111111111111111111111111111",
@@ -444,7 +449,12 @@ mod tests {
         assert_eq!(built.tx.inputs.len(), 2);
         assert_eq!(built.tx.inputs[0].witness.len(), 2);
         assert!(built.tx.inputs[1].witness.is_empty());
-        assert_eq!(built.tx.outputs[2].script_pubkey, fee_addr.script_pubkey());
+        // Change must precede recipient so omnicored selects recipient (highest vout) as strReference
+        assert_eq!(built.tx.outputs[1].script_pubkey, fee_addr.script_pubkey());
+        assert_eq!(
+            built.tx.outputs[2].script_pubkey,
+            recipient_addr.script_pubkey()
+        );
         let raw = built.tx.serialize();
         assert_eq!(Transaction::deserialize(&raw).unwrap(), built.tx);
     }
