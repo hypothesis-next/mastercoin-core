@@ -3,8 +3,9 @@
 
 use crate::address::Address;
 use crate::error::WireError;
+use crate::peg::{BondWithdrawAction, PegConfig, MAX_PEG_ORACLES};
 
-/// Standard Omni message type constants (`src/omnicore/omnicore.h`).
+/// Standard Omni message type constants (`src/omnicore/omnicore.h` + `PEG-DESIGN.md` §5).
 pub mod tx_type {
     pub const SIMPLE_SEND: u16 = 0;
     pub const SEND_TO_OWNERS: u16 = 3;
@@ -23,6 +24,12 @@ pub mod tx_type {
     pub const ISSUANCE_MANAGED: u16 = 54;
     pub const GRANT: u16 = 55;
     pub const REVOKE: u16 = 56;
+    pub const BOND_DEPOSIT: u16 = 57;
+    pub const ISSUE_AGAINST_BOND: u16 = 58;
+    pub const REDEEM_REQUEST: u16 = 59;
+    pub const BOND_WITHDRAW: u16 = 60;
+    pub const PRICE_ATTESTATION: u16 = 61;
+    pub const ORACLE_SET_UPDATE: u16 = 62;
     pub const CHANGE_ISSUER: u16 = 70;
     pub const ENABLE_FREEZING: u16 = 71;
     pub const DISABLE_FREEZING: u16 = 72;
@@ -139,6 +146,51 @@ pub enum OmniPayload {
         property_id: u32,
         amount: u64,
         memo: String,
+    },
+    /// Type 54 with the optional peg-flag trailing block (`PEG-DESIGN.md` §3).
+    IssuanceManagedPegged {
+        ecosystem: u8,
+        property_type: u16,
+        previous_property_id: u32,
+        category: String,
+        subcategory: String,
+        name: String,
+        url: String,
+        data: String,
+        peg: PegConfig,
+    },
+    /// Type 57 — Bond deposit (`PEG-DESIGN.md` §5).
+    BondDeposit {
+        property_id: u32,
+        amount: u64,
+    },
+    /// Type 58 — Issue against bond (`PEG-DESIGN.md` §5).
+    IssueAgainstBond {
+        property_id: u32,
+        amount: u64,
+    },
+    /// Type 59 — Redeem request (`amount == 0` cancels; `PEG-DESIGN.md` §5).
+    RedeemRequest {
+        property_id: u32,
+        amount: u64,
+    },
+    /// Type 60 — Bond withdraw (`PEG-DESIGN.md` §5).
+    BondWithdraw {
+        property_id: u32,
+        amount: u64,
+        action: BondWithdrawAction,
+    },
+    /// Type 61 — Price attestation (Phase B heartbeat; `PEG-DESIGN.md` §5 & §8.5).
+    PriceAttestation {
+        property_id: u32,
+        price: u64,
+        backed_supply: u64,
+    },
+    /// Type 62 — Oracle-set update (Phase B; `PEG-DESIGN.md` §5).
+    OracleSetUpdate {
+        property_id: u32,
+        oracle_threshold: u8,
+        oracles: Vec<String>,
     },
     ChangeIssuer {
         property_id: u32,
@@ -515,6 +567,93 @@ impl OmniPayload {
                 p.extend_from_slice(&amount.to_be_bytes());
                 push_cstr_truncated(&mut p, memo);
             }
+            OmniPayload::IssuanceManagedPegged {
+                ecosystem,
+                property_type,
+                previous_property_id,
+                category,
+                subcategory,
+                name,
+                url,
+                data,
+                peg,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::ISSUANCE_MANAGED.to_be_bytes());
+                p.push(*ecosystem);
+                p.extend_from_slice(&property_type.to_be_bytes());
+                p.extend_from_slice(&previous_property_id.to_be_bytes());
+                push_cstr_truncated(&mut p, category);
+                push_cstr_truncated(&mut p, subcategory);
+                push_cstr_truncated(&mut p, name);
+                push_cstr_truncated(&mut p, url);
+                push_cstr_truncated(&mut p, data);
+                peg.encode_into(&mut p);
+            }
+            OmniPayload::BondDeposit {
+                property_id,
+                amount,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::BOND_DEPOSIT.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.extend_from_slice(&amount.to_be_bytes());
+            }
+            OmniPayload::IssueAgainstBond {
+                property_id,
+                amount,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::ISSUE_AGAINST_BOND.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.extend_from_slice(&amount.to_be_bytes());
+            }
+            OmniPayload::RedeemRequest {
+                property_id,
+                amount,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::REDEEM_REQUEST.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.extend_from_slice(&amount.to_be_bytes());
+            }
+            OmniPayload::BondWithdraw {
+                property_id,
+                amount,
+                action,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::BOND_WITHDRAW.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.extend_from_slice(&amount.to_be_bytes());
+                p.push(*action as u8);
+            }
+            OmniPayload::PriceAttestation {
+                property_id,
+                price,
+                backed_supply,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::PRICE_ATTESTATION.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.extend_from_slice(&price.to_be_bytes());
+                p.extend_from_slice(&backed_supply.to_be_bytes());
+            }
+            OmniPayload::OracleSetUpdate {
+                property_id,
+                oracle_threshold,
+                oracles,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::ORACLE_SET_UPDATE.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.push(*oracle_threshold);
+                p.push(oracles.len() as u8);
+                for addr in oracles {
+                    p.extend_from_slice(addr.as_bytes());
+                    p.push(0x00);
+                }
+            }
             OmniPayload::ChangeIssuer { property_id } => {
                 p.extend_from_slice(&0u16.to_be_bytes());
                 p.extend_from_slice(&tx_type::CHANGE_ISSUER.to_be_bytes());
@@ -729,16 +868,41 @@ impl OmniPayload {
             (0, tx_type::CLOSE_CROWDSALE) => Ok(OmniPayload::CloseCrowdsale {
                 property_id: read_u32_be(data, &mut pos)?,
             }),
-            (0, tx_type::ISSUANCE_MANAGED) => Ok(OmniPayload::IssuanceManaged {
-                ecosystem: read_u8(data, &mut pos)?,
-                property_type: read_u16_be(data, &mut pos)?,
-                previous_property_id: read_u32_be(data, &mut pos)?,
-                category: read_cstr(data, &mut pos)?,
-                subcategory: read_cstr(data, &mut pos)?,
-                name: read_cstr(data, &mut pos)?,
-                url: read_cstr(data, &mut pos)?,
-                data: read_cstr(data, &mut pos)?,
-            }),
+            (0, tx_type::ISSUANCE_MANAGED) => {
+                let ecosystem = read_u8(data, &mut pos)?;
+                let property_type = read_u16_be(data, &mut pos)?;
+                let previous_property_id = read_u32_be(data, &mut pos)?;
+                let category = read_cstr(data, &mut pos)?;
+                let subcategory = read_cstr(data, &mut pos)?;
+                let name = read_cstr(data, &mut pos)?;
+                let url = read_cstr(data, &mut pos)?;
+                let info_data = read_cstr(data, &mut pos)?;
+                if pos < data.len() {
+                    let peg = PegConfig::decode_exact(data, &mut pos)?;
+                    Ok(OmniPayload::IssuanceManagedPegged {
+                        ecosystem,
+                        property_type,
+                        previous_property_id,
+                        category,
+                        subcategory,
+                        name,
+                        url,
+                        data: info_data,
+                        peg,
+                    })
+                } else {
+                    Ok(OmniPayload::IssuanceManaged {
+                        ecosystem,
+                        property_type,
+                        previous_property_id,
+                        category,
+                        subcategory,
+                        name,
+                        url,
+                        data: info_data,
+                    })
+                }
+            }
             (0, tx_type::GRANT) => Ok(OmniPayload::Grant {
                 property_id: read_u32_be(data, &mut pos)?,
                 amount: read_u64_be(data, &mut pos)?,
@@ -749,6 +913,94 @@ impl OmniPayload {
                 amount: read_u64_be(data, &mut pos)?,
                 memo: read_cstr(data, &mut pos)?,
             }),
+            (0, tx_type::BOND_DEPOSIT) => {
+                let property_id = read_u32_be(data, &mut pos)?;
+                let amount = read_u64_be(data, &mut pos)?;
+                if pos != data.len() {
+                    return Err(WireError::InvalidPayload("trailing bytes in BondDeposit".into()));
+                }
+                Ok(OmniPayload::BondDeposit {
+                    property_id,
+                    amount,
+                })
+            }
+            (0, tx_type::ISSUE_AGAINST_BOND) => {
+                let property_id = read_u32_be(data, &mut pos)?;
+                let amount = read_u64_be(data, &mut pos)?;
+                if pos != data.len() {
+                    return Err(WireError::InvalidPayload("trailing bytes in IssueAgainstBond".into()));
+                }
+                Ok(OmniPayload::IssueAgainstBond {
+                    property_id,
+                    amount,
+                })
+            }
+            (0, tx_type::REDEEM_REQUEST) => {
+                let property_id = read_u32_be(data, &mut pos)?;
+                let amount = read_u64_be(data, &mut pos)?;
+                if pos != data.len() {
+                    return Err(WireError::InvalidPayload("trailing bytes in RedeemRequest".into()));
+                }
+                Ok(OmniPayload::RedeemRequest {
+                    property_id,
+                    amount,
+                })
+            }
+            (0, tx_type::BOND_WITHDRAW) => {
+                let property_id = read_u32_be(data, &mut pos)?;
+                let amount = read_u64_be(data, &mut pos)?;
+                let action = BondWithdrawAction::from_u8(read_u8(data, &mut pos)?)?;
+                if pos != data.len() {
+                    return Err(WireError::InvalidPayload("trailing bytes in BondWithdraw".into()));
+                }
+                Ok(OmniPayload::BondWithdraw {
+                    property_id,
+                    amount,
+                    action,
+                })
+            }
+            (0, tx_type::PRICE_ATTESTATION) => {
+                let property_id = read_u32_be(data, &mut pos)?;
+                let price = read_u64_be(data, &mut pos)?;
+                let backed_supply = read_u64_be(data, &mut pos)?;
+                if pos != data.len() {
+                    return Err(WireError::InvalidPayload("trailing bytes in PriceAttestation".into()));
+                }
+                Ok(OmniPayload::PriceAttestation {
+                    property_id,
+                    price,
+                    backed_supply,
+                })
+            }
+            (0, tx_type::ORACLE_SET_UPDATE) => {
+                let property_id = read_u32_be(data, &mut pos)?;
+                let oracle_threshold = read_u8(data, &mut pos)?;
+                let oracle_count = read_u8(data, &mut pos)? as usize;
+                if oracle_count == 0 || oracle_count > MAX_PEG_ORACLES {
+                    return Err(WireError::InvalidPayload(format!(
+                        "invalid oracle_count {} in OracleSetUpdate",
+                        oracle_count
+                    )));
+                }
+                if oracle_threshold == 0 || (oracle_threshold as usize) > oracle_count {
+                    return Err(WireError::InvalidPayload(format!(
+                        "invalid oracle_threshold {} for count {}",
+                        oracle_threshold, oracle_count
+                    )));
+                }
+                let mut oracles = Vec::with_capacity(oracle_count);
+                for _ in 0..oracle_count {
+                    oracles.push(read_cstr(data, &mut pos)?);
+                }
+                if pos != data.len() {
+                    return Err(WireError::InvalidPayload("trailing bytes in OracleSetUpdate".into()));
+                }
+                Ok(OmniPayload::OracleSetUpdate {
+                    property_id,
+                    oracle_threshold,
+                    oracles,
+                })
+            }
             (0, tx_type::CHANGE_ISSUER) => Ok(OmniPayload::ChangeIssuer {
                 property_id: read_u32_be(data, &mut pos)?,
             }),
@@ -1123,5 +1375,151 @@ mod tests {
             info: long,
         };
         assert_eq!(g.encode().len(), 272);
+    }
+
+    #[test]
+    fn test_peg_types_57_to_62_and_type54_trailing_block() {
+        use crate::peg::PegMode;
+
+        let vectors: Vec<(OmniPayload, usize)> = vec![
+            (
+                OmniPayload::BondDeposit {
+                    property_id: 42,
+                    amount: 100_000_000,
+                },
+                16,
+            ),
+            (
+                OmniPayload::IssueAgainstBond {
+                    property_id: 42,
+                    amount: 50_000_000,
+                },
+                16,
+            ),
+            (
+                OmniPayload::RedeemRequest {
+                    property_id: 42,
+                    amount: 25_000_000,
+                },
+                16,
+            ),
+            (
+                OmniPayload::RedeemRequest {
+                    property_id: 42,
+                    amount: 0, // cancel
+                },
+                16,
+            ),
+            (
+                OmniPayload::BondWithdraw {
+                    property_id: 42,
+                    amount: 10_000_000,
+                    action: BondWithdrawAction::Request,
+                },
+                17,
+            ),
+            (
+                OmniPayload::BondWithdraw {
+                    property_id: 42,
+                    amount: 10_000_000,
+                    action: BondWithdrawAction::Execute,
+                },
+                17,
+            ),
+            (
+                OmniPayload::BondWithdraw {
+                    property_id: 42,
+                    amount: 0,
+                    action: BondWithdrawAction::Cancel,
+                },
+                17,
+            ),
+            (
+                OmniPayload::PriceAttestation {
+                    property_id: 42,
+                    price: 6_500_000_000_000, // $65,000.00 scaled 1e8
+                    backed_supply: 210_000_000_000,
+                },
+                24,
+            ),
+            (
+                OmniPayload::OracleSetUpdate {
+                    property_id: 42,
+                    oracle_threshold: 2,
+                    oracles: vec![
+                        "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P".into(),
+                        "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh".into(),
+                        "1BitcoinEaterAddressDontSendf59kuE".into(),
+                    ],
+                },
+                4 + 4 + 1 + 1 + (35 * 3),
+            ),
+        ];
+
+        for (payload, expected_len) in vectors {
+            let mut encoded = payload.encode();
+            assert_eq!(encoded.len(), expected_len);
+            assert_eq!(OmniPayload::decode(&encoded).unwrap(), payload);
+
+            // Trailing garbage bytes MUST be rejected per PEG-DESIGN.md §5
+            encoded.push(0x00);
+            assert!(OmniPayload::decode(&encoded).is_err());
+        }
+
+        // Type 54 Phase A pegged issuance
+        let phase_a = OmniPayload::IssuanceManagedPegged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Peg".into(),
+            subcategory: "PhaseA".into(),
+            name: "pBTC".into(),
+            url: "".into(),
+            data: "".into(),
+            peg: PegConfig {
+                mode: PegMode::PhaseA,
+                bond_property: 1,
+                ratio_num: 1,
+                ratio_den: 1,
+                coverage_buffer_bps: 0,
+                epoch_blocks: 144,
+                min_redeem: 100_000,
+                withdraw_delay_blocks: 1008,
+                oracle_threshold: 0,
+                oracles: vec![],
+            },
+        };
+        let enc_a = phase_a.encode();
+        assert_eq!(OmniPayload::decode(&enc_a).unwrap(), phase_a);
+
+        // Type 54 Phase B pegged issuance
+        let phase_b = OmniPayload::IssuanceManagedPegged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Peg".into(),
+            subcategory: "USD".into(),
+            name: "mUSD".into(),
+            url: "".into(),
+            data: "".into(),
+            peg: PegConfig {
+                mode: PegMode::PhaseB,
+                bond_property: 1,
+                ratio_num: 0,
+                ratio_den: 0,
+                coverage_buffer_bps: 15_000,
+                epoch_blocks: 144,
+                min_redeem: 100_000_000,
+                withdraw_delay_blocks: 1008,
+                oracle_threshold: 2,
+                oracles: vec![
+                    "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P".into(),
+                    "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh".into(),
+                    "1BitcoinEaterAddressDontSendf59kuE".into(),
+                ],
+            },
+        };
+        let enc_b = phase_b.encode();
+        assert_eq!(OmniPayload::decode(&enc_b).unwrap(), phase_b);
     }
 }

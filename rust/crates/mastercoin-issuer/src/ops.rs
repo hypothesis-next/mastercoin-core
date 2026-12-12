@@ -223,3 +223,132 @@ pub fn anchor_shielded_checkpoint(
         funding.min_relay_fee_sat_kvb,
     )
 }
+
+/// Type 54 + peg trailing block: Issue a protocol-pegged managed property (`PEG-DESIGN.md` §3).
+#[allow(clippy::too_many_arguments)]
+pub fn issue_pegged_property(
+    ecosystem: u8,
+    property_type: u16,
+    category: &str,
+    subcategory: &str,
+    name: &str,
+    url: &str,
+    data: &str,
+    peg: mastercoin_wire::PegConfig,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    peg.validate().map_err(|e| e.to_string())?;
+    build_with_funding(
+        OmniPayload::IssuanceManagedPegged {
+            ecosystem,
+            property_type,
+            previous_property_id: 0,
+            category: category.to_string(),
+            subcategory: subcategory.to_string(),
+            name: name.to_string(),
+            url: url.to_string(),
+            data: data.to_string(),
+            peg,
+        },
+        None,
+        funding,
+    )
+}
+
+/// Type 57: Deposit bond collateral into `BOND_RESERVE` (`PEG-DESIGN.md` §5).
+pub fn deposit_bond(
+    property_id: u32,
+    amount: u64,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    if amount == 0 {
+        return Err("bond deposit amount must be > 0".to_string());
+    }
+    build_with_funding(OmniPayload::BondDeposit { property_id, amount }, None, funding)
+}
+
+/// Type 58: Issue pegged units against locked bond (`PEG-DESIGN.md` §5).
+pub fn issue_against_bond(
+    property_id: u32,
+    amount: u64,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    if amount == 0 {
+        return Err("issue_against_bond amount must be > 0".to_string());
+    }
+    build_with_funding(
+        OmniPayload::IssueAgainstBond { property_id, amount },
+        None,
+        funding,
+    )
+}
+
+/// Type 59: Queue (amount > 0) or cancel (amount == 0) a redemption request (`PEG-DESIGN.md` §5).
+pub fn redeem_request(
+    property_id: u32,
+    amount: u64,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    build_with_funding(
+        OmniPayload::RedeemRequest { property_id, amount },
+        None,
+        funding,
+    )
+}
+
+/// Type 60: Request, execute, or cancel a timelocked bond withdrawal (`PEG-DESIGN.md` §5).
+pub fn withdraw_bond(
+    property_id: u32,
+    amount: u64,
+    action: mastercoin_wire::BondWithdrawAction,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    build_with_funding(
+        OmniPayload::BondWithdraw {
+            property_id,
+            amount,
+            action,
+        },
+        None,
+        funding,
+    )
+}
+
+/// Type 61: Publish a Phase B oracle price + `backed_supply` heartbeat attestation (`PEG-DESIGN.md` §5 & §8.5).
+pub fn attest_price(
+    property_id: u32,
+    price_1e8: u64,
+    backed_supply: u64,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    if price_1e8 == 0 {
+        return Err("price_1e8 must be > 0".to_string());
+    }
+    build_with_funding(
+        OmniPayload::PriceAttestation {
+            property_id,
+            price: price_1e8,
+            backed_supply,
+        },
+        None,
+        funding,
+    )
+}
+
+/// Type 62: Propose a timelocked Phase B oracle-set update (`PEG-DESIGN.md` §5).
+pub fn update_oracle_set(
+    property_id: u32,
+    oracle_threshold: u8,
+    oracles: Vec<String>,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    build_with_funding(
+        OmniPayload::OracleSetUpdate {
+            property_id,
+            oracle_threshold,
+            oracles,
+        },
+        None,
+        funding,
+    )
+}
