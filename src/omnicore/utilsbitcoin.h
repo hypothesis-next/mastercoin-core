@@ -30,6 +30,7 @@ std::optional<std::pair<unsigned int, uint256>> ScriptToUint(const CScript& scri
 
 bool MainNet();
 bool TestNet();
+bool SigNet();
 bool RegTest();
 bool UnitTest();
 bool isNonMainNet();
