@@ -5,6 +5,41 @@ workstream and its gate. The base line is `maintained` (Bitcoin Core 24.1,
 v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
 `muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ 4c2d24bb.
 
+## Why: the value proposition
+
+There is no MSC economy today: OMNI sits with its original holders, the
+built-in exchange is empty, and the first era's issuers have left. This
+roadmap exists to change that, on one thesis.
+
+What killed the first era was friction. Every protocol action is a
+Bitcoin transaction, and when L1 fees spiked (2017, the inscription era)
+moving a token here cost dollars while the same transfer elsewhere cost
+cents; issuers did the arithmetic and left. The design answer is to
+touch the expensive layer only where one fee is amortized over many
+actions: issuance and settlement stay on L1 (rare, large events),
+distribution is batched into single transactions carrying many
+recipients, and circulation moves to L2 rails that net back to Bitcoin
+occasionally (Phase 5; designed, not yet built). The fee environment
+also helps: the mempool has sat near minimum relay fees for much of the
+past year, so even a plain L1 token send costs cents again.
+
+The offer, to a person or a community: issue your own asset on Bitcoin
+with one transaction — no new chain, no custodian, no listing committee;
+trade it immediately on the built-in MetaDEx, which nobody can delist
+you from because there is no list; trade safely with strangers (escrow
+with dispute rulings that can split a settlement — partial refunds
+included — reversible sends, rate-limited addresses, Phase 3); and hold
+OMNI, the asset protocol fees distribute to pro rata by consensus rule,
+a mechanism that has existed since the beginning and has simply never
+had activity to feed on. Private stablecoins are the expected leading
+edge (Phase 5): a community's own dollar, settled on Bitcoin,
+transacting internally at near-zero marginal cost.
+
+An economy starts with one issuer, one real asset, one community —
+then the second. No airdrops, no listing chase, no price talk. The full
+argument, and the standing invitation to push back on it, lives in
+issue #70.
+
 ## Phase 0 — Credible base (in progress)
 
 1. **Ship the 24.1 line properly.** Guix reproducible builds (5 targets),
