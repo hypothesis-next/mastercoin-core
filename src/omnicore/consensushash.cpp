@@ -43,7 +43,7 @@ bool ShouldConsensusHashBlock(int block) {
 }
 
 // Generates a consensus string for hashing based on a tally object
-std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string& address, const uint32_t propertyId, bool includePegReserves = false)
+std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string& address, const uint32_t propertyId, bool includePegReserves)
 {
     int64_t balance = tallyObj.getMoney(propertyId, BALANCE);
     int64_t sellOfferReserve = tallyObj.getMoney(propertyId, SELLOFFER_RESERVE);
@@ -63,6 +63,11 @@ std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string&
 
     return strprintf("%s|%d|%d|%d|%d|%d",
             address, propertyId, balance, sellOfferReserve, acceptReserve, metaDExReserve);
+}
+
+std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string& address, const uint32_t propertyId)
+{
+    return GenerateConsensusString(tallyObj, address, propertyId, false);
 }
 
 // Generates a Stage 7 consensus string for a flagged pegged property (PEG-DESIGN.md §6.2)
