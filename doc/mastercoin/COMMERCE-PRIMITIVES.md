@@ -187,20 +187,66 @@ strength:
    transaction and no cooperation. This is the strongest recovery and
    the one only a new transaction type can give (grounding §3).
 
-### 1.7 Agent discovery and reputation — OPEN QUESTION
+### 1.7 Agent discovery and reputation — POSITION ADOPTED (12 Dec 2026)
 
-This sketch deliberately does not design a reputation system. Open
-questions for a later document: how a wallet lists candidate agents
-(a published directory? agents advertising via the existing AnyData
-type 200, `interpret_AnyData` in `src/omnicore/tx.cpp`, which can carry
-payloads but has no identity or semantics rules — WHITEPAPER-AUDIT
-§8); what evidence of past performance is verifiable on-chain (only
-dispute releases are visible, and happy-path settlements are
-deliberately indistinguishable, so on-chain history *undercounts* a
-good agent — a reputation system built naively on chain data rewards
-agents who get into disputes); Sybil resistance; and whether
-reputation belongs in-protocol at all rather than in marketplaces
-(§1.8) that already curate sellers. **No answer is proposed here.**
+The earlier draft of this section proposed no answer. The position
+below is adopted, from a design review by Gemini (gemini-4-carbon,
+12 Dec 2026, posted on issue #70) accepted by the maintainer, with one
+maintainer caveat folded in.
+
+**Why on-chain history cannot carry reputation.** Three independent
+reasons, any one of which is sufficient:
+
+1. **Dispute counting is inverted.** Only dispute releases are visible
+   as agent actions, and happy-path settlements are deliberately
+   indistinguishable (§1.2), so an on-chain score built on agent
+   signatures rewards agents who attract disputes and penalizes quiet,
+   well-chosen ones.
+2. **Happy-path counting is wash-tradable.** Nothing stops a user from
+   self-funding a 2-of-3 in which they are buyer, seller *and* agent
+   and co-signing happy-path releases to themselves — roughly 1,620 sat
+   of dust plus fees per fake escrow — farming an arbitrary "500 clean
+   settlements" record.
+3. **Ruling quality is invisible on-chain.** A dispute spend shows who
+   was paid, never whether the ruling was fair. A bribed agent and a
+   dishonest counterparty stealing from an honest one is byte-for-byte
+   indistinguishable from a legitimate refund.
+
+**The adopted position.**
+
+- **Reputation and scoring live in marketplaces** (and communities —
+  §1.8): they hold the listing context, counterparty identity, and
+  appeal history needed to judge fairness, which the chain structurally
+  cannot. This fits the community-first shape of the revival: a
+  stablecoin issuer or trade guild curates its own arbiter set.
+- **Nothing in consensus.** No reputation state, no scoring rule, no
+  agent registry in the protocol.
+- **A light convention, for portability only:** a minimal agent-card
+  format (pubkey, fee schedule, optional bond address per §1.5) and
+  counterparty-signed receipts referencing a settled escrow `txid`, so
+  wallets can consume multiple competing marketplace directories
+  instead of being locked to one. AnyData (type 200) can carry the
+  cards; the convention defines the format, not the trust.
+
+**Maintainer caveat — receipts prove participation, not satisfaction.**
+A signed receipt shows a trade settled with that agent involved; it
+does not show the counterparty left satisfied, and receipts are
+wash-farmable by exactly the attack in point 2 above. The mitigation is
+therefore load-bearing and must be specified as such in any directory
+implementation: rank by *distinct-counterparty graph* (web-of-trust
+distance from known anchors), key age, and the §1.5 bond as a
+reputational hostage — never by raw trade counts or volume.
+
+**Bounding the marketplace failure modes.** The known attacks on this
+design are reputation-harvesting exit scams (farm standing cheaply,
+steal one trade worth more than the farming cost) and marketplace
+capture (a directory listing only agents it secretly controls). The
+bounds: value-tiered 3-of-5 panels (§1.4) above a threshold the parties
+choose, so a single farmed or bribed agent cannot execute an exit scam
+alone; and wallet-overridable agent selection via the agent-card
+convention, so a captured directory can be routed around. These bounds
+reduce the risk; they do not eliminate it, and wallet UI must not claim
+otherwise (the §1.5 honesty rule applies here too).
 
 ### 1.8 Composition with listings: the decentralized marketplace
 
