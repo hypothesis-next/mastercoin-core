@@ -30,11 +30,11 @@ from contrib.mastercoin.poc.xmr_swap import (  # noqa: E402
     adaptor_complete,
     adaptor_extract,
     adaptor_pre_sign,
-    ed_bytes_to_point,
     ed_mul_g,
     ed_point_to_bytes,
     ed_scalar_mul,
     prove_cross_curve_dleq,
+    _adaptor_hedged_nonce,
     _ed_recover_x,
 )
 
@@ -120,10 +120,10 @@ def main() -> None:
     y_nr = next(y for y in range(2, 500) if _ed_recover_x(y, 0) is None)
     lines.append(f"pub const ED_Y_NO_ROOT: u64 = {y_nr};\n")
     lines.append(rust_str("ED_ENC_NO_ROOT", hx(y_nr.to_bytes(32, "little"))))
-    # Order-2 point: y = -1 mod p, x = 0, sign 0 -> decodes fine in Python
+    # Order-2 point: y = -1 mod p, x = 0, sign 0. Since the M8 audit F3
+    # fix, Python REJECTS small-order encodings at decode time; the Rust
+    # tests assert the same rejection for this vector.
     enc_order2 = (ed_p - 1).to_bytes(32, "little")
-    pt = ed_bytes_to_point(enc_order2)
-    assert ed_point_to_bytes(pt) == enc_order2
     lines.append(rust_str("ED_ENC_ORDER2", hx(enc_order2)))
     # Identity encoding
     lines.append(rust_str("ED_ENC_IDENTITY", hx((1).to_bytes(32, "little"))))
@@ -136,7 +136,9 @@ def main() -> None:
     dleq_cases = [
         ("V1", t1, b"swap-ctx-1", 64),
         ("V2", (1 << 192) - 1, hashlib.sha256(b"xmr-usdt-swap-001").digest(), 32),
-        ("V3", 1, b"", 300),
+        # V3 used an empty context before the M8 audit F5 fix made the
+        # context mandatory; it now uses a named domain context.
+        ("V3", 1, b"m8-parity-v3-ctx", 300),
     ]
     for name, t, ctx, rounds in dleq_cases:
         feed = NonceFeed([nonce(i) for i in range(rounds)])
@@ -160,24 +162,29 @@ def main() -> None:
         lines.append(rust_str(f"DLEQ_{name}_BITS", "".join(str(b) for b in bits)))
 
     # ------------------------------------------------------------------
-    # Adaptor signature vectors (deterministic nonce via crypto.random_scalar)
+    # Adaptor signature vectors (deterministic hedged nonce, M8 audit
+    # F7: the CSPRNG input to the hedged derivation is fixed by patching
+    # secrets.token_bytes; ADAPTOR_K records the EFFECTIVE nonce scalar
+    # so the Rust with-nonce entry point reproduces the same signature)
     # ------------------------------------------------------------------
     sk = int.from_bytes(hashlib.sha256(b"m8-parity-maker-sk").digest(), "big") % (crypto.N - 1) + 1
-    k_ad = int.from_bytes(hashlib.sha256(b"m8-parity-adaptor-nonce").digest(), "big") % (crypto.N - 1) + 1
+    fixed_rand = hashlib.sha256(b"m8-parity-adaptor-rand").digest()
     pub = crypto.point_to_bytes(crypto.mul_G(sk))
     lines.append(rust_str("ADAPTOR_SK", u256_hex(sk)))
-    lines.append(rust_str("ADAPTOR_K", u256_hex(k_ad)))
     lines.append(rust_str("ADAPTOR_PUB", hx(pub)))
 
     t1_secp = crypto.point_to_bytes(crypto.mul_G(t1))
-    orig_rs = crypto.random_scalar
-    crypto.random_scalar = lambda: k_ad  # noqa: E731
+    t1_ed = ed_point_to_bytes(ed_mul_g(t1))
+    orig_tb = secrets.token_bytes
+    secrets.token_bytes = lambda n: fixed_rand[:n]  # noqa: E731
     try:
+        k_ad = _adaptor_hedged_nonce(sk, t1_secp, b"Mastercoin adaptor parity message")
         pre1 = adaptor_pre_sign(sk, t1_secp, b"Mastercoin adaptor parity message")
     finally:
-        crypto.random_scalar = orig_rs
+        secrets.token_bytes = orig_tb
+    lines.append(rust_str("ADAPTOR_K", u256_hex(k_ad)))
     comp1 = adaptor_complete(pre1, t1, t1_secp)
-    assert adaptor_extract(pre1, comp1) == t1
+    assert adaptor_extract(pre1, comp1, pub, b"Mastercoin adaptor parity message", t1_secp, t1_ed) == t1
     lines.append(rust_str("ADAPTOR_MSG", hx(b"Mastercoin adaptor parity message")))
     lines.append(rust_str("ADAPTOR_T1_SECP", hx(t1_secp)))
     lines.append(rust_str("ADAPTOR_PRE_R", hx(pre1.r_point)))
@@ -224,14 +231,20 @@ def main() -> None:
     lines.append(rust_str("SPEC_MAKER_MLKEM_EK", hx(maker_addr.pq_view_pk.mlkem768_ek)))
     lines.append(rust_str("SPEC_CLAIM_MESSAGE", hx(spec.claim_message())))
 
-    # Adaptor case A2: pre-sign over the real claim message with t2
-    crypto.random_scalar = lambda: k_ad  # noqa: E731
+    # Adaptor case A2: pre-sign over the real claim message with t2.
+    # The Rust A2 assertion uses adaptor_pre_sign_with_nonce with
+    # ADAPTOR_K, so the Python side must use the same effective nonce:
+    # recompute the hedged nonce for this (sk, T, message) under the
+    # fixed randomness and record it as ADAPTOR2_K.
+    secrets.token_bytes = lambda n: fixed_rand[:n]  # noqa: E731
     try:
+        k_ad2 = _adaptor_hedged_nonce(sk, t2_secp, spec.claim_message())
         pre2 = adaptor_pre_sign(sk, t2_secp, spec.claim_message())
     finally:
-        crypto.random_scalar = orig_rs
+        secrets.token_bytes = orig_tb
+    lines.append(rust_str("ADAPTOR2_K", u256_hex(k_ad2)))
     comp2 = adaptor_complete(pre2, t2, t2_secp)
-    assert adaptor_extract(pre2, comp2) == t2
+    assert adaptor_extract(pre2, comp2, pub, spec.claim_message(), t2_secp, t2_ed) == t2
     lines.append(rust_str("ADAPTOR2_PRE_R", hx(pre2.r_point)))
     lines.append(rust_str("ADAPTOR2_PRE_S_HAT", u256_hex(pre2.s_hat)))
     lines.append(rust_str("ADAPTOR2_COMP_R", hx(comp2.r_point)))

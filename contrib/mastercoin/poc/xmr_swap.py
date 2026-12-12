@@ -24,6 +24,7 @@ with ZERO Monero multisig custody and ZERO L1 consensus changes on Bitcoin or Mo
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
 import struct
 from dataclasses import dataclass
@@ -118,6 +119,12 @@ def ed_point_to_bytes(p: EdPoint) -> bytes:
     return enc.to_bytes(32, "little")
 
 
+def _ed_is_small_order(p: EdPoint) -> bool:
+    """True iff `p` lies in the Ed25519 torsion subgroup (order 1, 2, 4 or 8):
+    exactly the points with [8]P == identity."""
+    return ed_equal(ed_scalar_mul(8, p), ED_IDENTITY)
+
+
 def ed_bytes_to_point(b: bytes) -> EdPoint:
     if len(b) != 32:
         raise ValueError("Ed25519 point must be 32 bytes")
@@ -127,17 +134,27 @@ def ed_bytes_to_point(b: bytes) -> EdPoint:
     x = _ed_recover_x(y, sign)
     if x is None:
         raise ValueError("Invalid Ed25519 point encoding")
-    return (x, y, 1, (x * y) % ED_P)
+    pt = (x, y, 1, (x * y) % ED_P)
+    # M8 audit F3: reject small-order points (identity and the order 2/4/8
+    # torsion points). Decoded points become key material on the Monero
+    # side (T_ed) and proof commitments (R_ed); neither may carry a
+    # small-order component.
+    if _ed_is_small_order(pt):
+        raise ValueError("Ed25519 point has small order (rejected, M8 audit F3)")
+    return pt
 
 
 def ed_equal(p: EdPoint, q: EdPoint) -> bool:
     return ed_point_to_bytes(p) == ed_point_to_bytes(q)
 
 
-# Precomputed power-of-2 tables for fast Ed25519 basepoint mul
+# Precomputed power-of-2 tables for fast Ed25519 basepoint mul.
+# 253 entries: ED_L < 2**253, so a reduced scalar k % ED_L can have bit 252
+# set; a 252-entry table made ed_mul_g raise IndexError for such scalars
+# (e.g. k = ED_L - 1 or k = 2**252) — crash-on-edge-input fix, M8 audit F1.
 _ED_G_POW2: List[EdPoint] = []
 _cur_ed = ED_G
-for _ in range(252):
+for _ in range(253):
     _ED_G_POW2.append(_cur_ed)
     _cur_ed = ed_double(_cur_ed)
 
@@ -171,14 +188,24 @@ class CrossCurveDLEQProof:
     responses: List[int]   # rounds x integer s_j in [0, 2^251)
 
     def challenge_bits(self, t_secp_bytes: bytes, t_ed_bytes: bytes, context: bytes) -> List[int]:
+        # M8 audit F4: every field is length-prefixed (8-byte big-endian)
+        # and the domain separator is bumped to v2, so no field boundary
+        # is ambiguous (the v1 transcript concatenated the variable-length
+        # context directly against the fixed-length points). The Rust port
+        # implements this byte-for-byte identically.
         h = hashlib.sha256()
-        h.update(b"Mastercoin:CrossCurveDLEQ:v1")
-        h.update(context)
-        h.update(t_secp_bytes)
-        h.update(t_ed_bytes)
+
+        def _upd(field: bytes) -> None:
+            h.update(struct.pack(">Q", len(field)))
+            h.update(field)
+
+        _upd(b"Mastercoin:CrossCurveDLEQ:v2")
+        _upd(context)
+        _upd(t_secp_bytes)
+        _upd(t_ed_bytes)
         for rs, re in zip(self.r_secp, self.r_ed):
-            h.update(rs)
-            h.update(re)
+            _upd(rs)
+            _upd(re)
         digest = h.digest()
         # Expand via SHAKE256 if rounds > 256
         stream = hashlib.shake_256(digest).digest((self.rounds + 7) // 8)
@@ -195,10 +222,13 @@ def generate_adaptor_secret() -> Tuple[int, bytes, bytes]:
 
 def prove_cross_curve_dleq(
     t: int,
-    context: bytes = b"",
+    context: bytes,
     rounds: int = DEFAULT_DLEQ_ROUNDS,
 ) -> Tuple[bytes, bytes, CrossCurveDLEQProof]:
     """Prove that T_secp = t*G_secp and T_ed = t*G_ed share the exact same secret scalar t."""
+    # M8 audit F5: context binding is mandatory — no empty default.
+    if not context:
+        raise ValueError("DLEQ context is mandatory and must be non-empty (M8 audit F5)")
     if not (1 <= t < (1 << ADAPTOR_SECRET_BITS)):
         raise ValueError(f"Adaptor secret t must be in [1, 2^{ADAPTOR_SECRET_BITS})")
     t_secp_bytes = crypto.point_to_bytes(crypto.mul_G(t))
@@ -225,9 +255,12 @@ def verify_cross_curve_dleq(
     t_secp_bytes: bytes,
     t_ed_bytes: bytes,
     proof: CrossCurveDLEQProof,
-    context: bytes = b"",
+    context: bytes,
 ) -> bool:
     """Verify a secp256k1 <-> Ed25519 Cross-Curve DLEQ proof."""
+    # M8 audit F5: an empty context never verifies.
+    if not context:
+        return False
     if (
         proof.rounds < 32
         or len(proof.r_secp) != proof.rounds
@@ -280,11 +313,31 @@ def _adaptor_challenge(r_plus_t_bytes: bytes, pub_bytes: bytes, msg: bytes) -> i
     return crypto.hash_scalar(b"Mastercoin:AdaptorSig:v1", msg, pub_bytes, r_plus_t_bytes)
 
 
+def _adaptor_hedged_nonce(sk: int, t_secp_bytes: bytes, msg: bytes) -> int:
+    """Hedged nonce derivation (M8 audit F7): the signing nonce is a hash
+    of the secret key, the message/context and the adaptor point, mixed
+    with fresh CSPRNG randomness. A healthy CSPRNG gives the old purely
+    random behaviour; a broken/repeating CSPRNG can no longer force nonce
+    reuse across different messages, and the secret key in the hash means
+    repeated randomness under one message still separates by key."""
+    randomness = secrets.token_bytes(32)
+    return crypto.hash_scalar(
+        b"Mastercoin:AdaptorNonce:v1",
+        sk.to_bytes(32, "big"),
+        msg,
+        t_secp_bytes,
+        randomness,
+    )
+
+
 def adaptor_pre_sign(sk: int, t_secp_bytes: bytes, msg: bytes) -> AdaptorPreSignature:
     """Create a Schnorr adaptor pre-signature locked to T_secp = t*G."""
+    # M8 audit F7: the secret key is range-checked at the API boundary.
+    if not (1 <= sk < crypto.N):
+        raise ValueError("secret key sk must be in [1, N) (M8 audit F7)")
     t_pt = crypto.bytes_to_point(t_secp_bytes)
     pub_bytes = crypto.point_to_bytes(crypto.mul_G(sk))
-    k = crypto.random_scalar()
+    k = _adaptor_hedged_nonce(sk, t_secp_bytes, msg)
     r_pt = crypto.mul_G(k)
     r_plus_t = crypto.point_add(r_pt, t_pt)
     e = _adaptor_challenge(crypto.point_to_bytes(r_plus_t), pub_bytes, msg)
@@ -313,6 +366,14 @@ def adaptor_pre_verify(
 
 def adaptor_complete(pre_sig: AdaptorPreSignature, t: int, t_secp_bytes: bytes) -> crypto.SchnorrProof:
     """Complete an adaptor pre-signature using secret t -> valid Schnorr signature."""
+    # M8 audit F6: validate t before use — a proper scalar in [1, N) that
+    # actually matches the committed adaptor point. Out-of-range or
+    # mismatched t is an error here, not a silent mod-N wrap producing a
+    # signature that only fails far downstream.
+    if not (1 <= t < crypto.N):
+        raise ValueError("adaptor secret t must be in [1, N) (M8 audit F6)")
+    if crypto.point_to_bytes(crypto.mul_G(t)) != t_secp_bytes:
+        raise ValueError("adaptor secret t does not match T_secp (M8 audit F6)")
     r_pt = crypto.bytes_to_point(pre_sig.r_point)
     t_pt = crypto.bytes_to_point(t_secp_bytes)
     r_final = crypto.point_add(r_pt, t_pt)
@@ -332,9 +393,33 @@ def verify_completed_adaptor_sig(pk_bytes: bytes, msg: bytes, sig: crypto.Schnor
     return lhs == r_pt
 
 
-def adaptor_extract(pre_sig: AdaptorPreSignature, completed_sig: crypto.SchnorrProof) -> int:
-    """Extract secret adaptor scalar t from `(pre_sig, completed_sig)`."""
-    return (completed_sig.s - pre_sig.s_hat) % crypto.N
+def adaptor_extract(
+    pre_sig: AdaptorPreSignature,
+    completed_sig: crypto.SchnorrProof,
+    pk_bytes: bytes,
+    msg: bytes,
+    t_secp_bytes: bytes,
+    t_ed_bytes: bytes,
+) -> int:
+    """Extract secret adaptor scalar t from `(pre_sig, completed_sig)`.
+
+    M8 audit F2: extraction validates internally — the completed
+    signature must verify under `pk_bytes` over `msg`, the recovered
+    scalar must be a plausible adaptor secret in [1, 2^192), and it must
+    re-derive BOTH committed adaptor points (T_secp and T_ed). Any
+    invalid input raises ValueError; a scalar is never returned for an
+    unverified pair.
+    """
+    if not verify_completed_adaptor_sig(pk_bytes, msg, completed_sig):
+        raise ValueError("completed adaptor signature does not verify (M8 audit F2)")
+    t = (completed_sig.s - pre_sig.s_hat) % crypto.N
+    if not (1 <= t < (1 << ADAPTOR_SECRET_BITS)):
+        raise ValueError("extracted adaptor secret out of range [1, 2^192) (M8 audit F2)")
+    if crypto.point_to_bytes(crypto.mul_G(t)) != t_secp_bytes:
+        raise ValueError("extracted secret does not match T_secp (M8 audit F2)")
+    if ed_point_to_bytes(ed_mul_g(t)) != t_ed_bytes:
+        raise ValueError("extracted secret does not match T_ed (M8 audit F2)")
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -383,12 +468,48 @@ class SwapSettlementNote:
     out_spec: BlindedOutputSpecM2
 
 
+class SwapAlreadySettledError(ValueError):
+    """Raised when a claim or refund is attempted on an already-settled swap
+    (M8 audit F9: settlement by claim OR refund voids the other path)."""
+
+
+# ---------------------------------------------------------------------------
+# M8 audit F11 — Python layer is reference/test-only, enforced at runtime.
+# This implementation is NOT constant-time and cannot zeroize secrets
+# (see doc/mastercoin/M8-SECURITY-AUDIT.md section 5), so it must never
+# handle live secrets. The guard below is the enforcement point: the swap
+# engine refuses to construct or lock an escrow when the environment
+# indicates live/mainnet use. It does NOT (and cannot) stop a caller from
+# invoking the standalone cryptographic functions directly — those remain
+# reference implementations; production secrets belong to the Rust port.
+# ---------------------------------------------------------------------------
+_LIVE_ENV_VALUES = frozenset({"live", "mainnet", "production", "prod"})
+
+
+def enforce_test_only_environment() -> None:
+    """Raise RuntimeError if the environment indicates live/mainnet use."""
+    env = os.environ.get("MASTERCOIN_POC_ENV", "test").strip().lower()
+    if env in _LIVE_ENV_VALUES or os.environ.get("MASTERCOIN_ALLOW_LIVE_SECRETS") == "1":
+        raise RuntimeError(
+            "Python PoC swap engine is reference/test-only and refuses to run "
+            "with live/mainnet secrets (M8 audit F11); use the Rust port "
+            "(contrib/mastercoin/poc-rs) for production."
+        )
+
+
 class XMRMastercoinSwapEngine:
     """Manages trustless cross-curve XMR (L1) <-> Mastercoin L2 adaptor-signature escrows."""
 
     def __init__(self, initial_epoch: int = 1) -> None:
+        enforce_test_only_environment()  # M8 audit F11
         self.current_epoch = initial_epoch
         self.swaps: Dict[bytes, XMRSwapEscrow] = {}
+
+    @staticmethod
+    def _require_unsettled(escrow: XMRSwapEscrow) -> None:
+        # M8 audit F9: once settled by claim OR refund, the other path is void.
+        if escrow.claimed or escrow.refunded:
+            raise SwapAlreadySettledError("swap already settled")
 
     def advance_epoch(self, delta: int = 1) -> int:
         self.current_epoch += delta
@@ -401,10 +522,18 @@ class XMRMastercoinSwapEngine:
         pre_sig: AdaptorPreSignature,
     ) -> XMRSwapEscrow:
         """Verify Cross-Curve DLEQ + Adaptor Pre-Signature and lock Maker's L2 funds."""
+        enforce_test_only_environment()  # M8 audit F11
         if spec.swap_id in self.swaps:
             raise ValueError("swap_id already exists")
         if spec.l2_amount <= 0 or spec.xmr_piconeros <= 0:
             raise ValueError("swap amounts must be positive")
+        # M8 audit F8: an escrow whose refund epoch is not in the future is
+        # instantly refundable — never lock it.
+        if spec.refund_epoch <= self.current_epoch:
+            raise ValueError(
+                f"refund_epoch ({spec.refund_epoch}) must be after current epoch "
+                f"({self.current_epoch}) at lock time (M8 audit F8)"
+            )
         if not verify_cross_curve_dleq(spec.t_secp_bytes, spec.t_ed_bytes, dleq_proof, spec.swap_id):
             raise PermissionError("Invalid secp256k1 <-> Ed25519 Cross-Curve DLEQ proof")
         if not adaptor_pre_verify(spec.maker_pk, spec.t_secp_bytes, spec.claim_message(), pre_sig):
@@ -431,13 +560,19 @@ class XMRMastercoinSwapEngine:
         escrow = self.swaps.get(swap_id)
         if escrow is None:
             raise KeyError("unknown swap_id")
-        if escrow.claimed or escrow.refunded:
-            raise ValueError("swap already settled")
+        self._require_unsettled(escrow)  # M8 audit F9
         if not verify_completed_adaptor_sig(escrow.spec.maker_pk, escrow.spec.claim_message(), completed_sig):
             raise PermissionError("Invalid completed adaptor signature")
 
         # Extract secret t and verify it matches BOTH T_secp AND T_ed (cross-curve atomicity!)
-        t_extracted = adaptor_extract(escrow.pre_sig, completed_sig)
+        t_extracted = adaptor_extract(
+            escrow.pre_sig,
+            completed_sig,
+            escrow.spec.maker_pk,
+            escrow.spec.claim_message(),
+            escrow.spec.t_secp_bytes,
+            escrow.spec.t_ed_bytes,
+        )
         if (
             crypto.point_to_bytes(crypto.mul_G(t_extracted)) != escrow.spec.t_secp_bytes
             or ed_point_to_bytes(ed_mul_g(t_extracted)) != escrow.spec.t_ed_bytes
@@ -469,8 +604,7 @@ class XMRMastercoinSwapEngine:
         escrow = self.swaps.get(swap_id)
         if escrow is None:
             raise KeyError("unknown swap_id")
-        if escrow.claimed or escrow.refunded:
-            raise ValueError("swap already settled")
+        self._require_unsettled(escrow)  # M8 audit F9
         if self.current_epoch < escrow.spec.refund_epoch:
             raise PermissionError(
                 f"Refund locked until epoch {escrow.spec.refund_epoch} (current={self.current_epoch})"

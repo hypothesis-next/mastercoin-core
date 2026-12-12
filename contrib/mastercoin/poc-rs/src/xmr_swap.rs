@@ -11,11 +11,16 @@
 //! =====================================================================
 //! PARITY NOTES (Python reference quirks preserved exactly, do not "fix")
 //! =====================================================================
-//! 1. DLEQ challenge derivation hashes the caller `context` RAW (no length
-//!    prefix) between the domain separator `Mastercoin:CrossCurveDLEQ:v1`
-//!    and the fixed-length point encodings, exactly like Python's
-//!    `CrossCurveDLEQProof.challenge_bits`. Challenge bits are expanded
-//!    from SHA-256 via SHAKE-256, least-significant-bit first per byte.
+//! 1. DLEQ challenge derivation (CHANGED by the M8 audit F4 fix,
+//!    job 20261212-0524): every field is length-prefixed with an 8-byte
+//!    big-endian length under the domain separator
+//!    `Mastercoin:CrossCurveDLEQ:v2`, exactly like Python's
+//!    `CrossCurveDLEQProof.challenge_bits`. (The v1 transcript hashed
+//!    the caller `context` RAW between the domain and the points; the
+//!    parity vectors were regenerated when the transcript changed.)
+//!    Challenge bits are expanded from SHA-256 via SHAKE-256,
+//!    least-significant-bit first per byte. The DLEQ context is
+//!    mandatory and non-empty in both implementations (audit F5).
 //! 2. `hash_scalar` (shared with the rest of the crate) maps a zero digest
 //!    to 1 instead of 0; the adaptor challenge inherits this.
 //! 3. Python's `bytes_to_point` maps the all-zero 33-byte encoding to the
@@ -36,12 +41,12 @@
 //!    on every input where the Python function returns, and correct on
 //!    the interval where Python crashes. Flagged for Antony 2026-12-11.
 //! 6. Ed25519 decoding follows Python's `_ed_recover_x` exactly, including
-//!    the `(p + 3) / 8` root candidate, the single multiplication by
-//!    `I = sqrt(-1)` on failure, and acceptance of non-canonical-sign /
-//!    small-order encodings (e.g. the order-2 point y = -1 decodes fine).
-//!    No subgroup check is performed at decode time in either
-//!    implementation; see SECURITY NOTES for why DLEQ verification is
-//!    nevertheless not fooled by small-order components.
+//!    the `(p + 3) / 8` root candidate and the single multiplication by
+//!    `I = sqrt(-1)` on failure. Since the M8 audit F3 fix
+//!    (job 20261212-0524), BOTH implementations additionally reject
+//!    small-order encodings at decode time (identity and the order
+//!    2/4/8 torsion points, via the [8]P == identity cofactor check);
+//!    before the fix the order-2 point y = -1 decoded fine in both.
 //!
 //! =====================================================================
 //! SECURITY NOTES
@@ -488,6 +493,9 @@ pub fn ed_point_to_bytes(p: EdPoint) -> [u8; 32] {
 
 /// Decode a compressed Ed25519 point; mirrors Python `ed_bytes_to_point`
 /// (including rejection of `y >= p` and of y with no square root for x).
+/// M8 audit F3: small-order points (order 1, 2, 4, 8 — exactly those
+/// with [8]P == identity) are rejected, identically in both
+/// implementations.
 pub fn ed_bytes_to_point(b: &[u8]) -> Result<EdPoint, &'static str> {
     if b.len() != 32 {
         return Err("Ed25519 point must be 32 bytes");
@@ -503,12 +511,16 @@ pub fn ed_bytes_to_point(b: &[u8]) -> Result<EdPoint, &'static str> {
     }
     let y = EdFe(y_limbs);
     let x = ed_recover_x(y, sign).ok_or("Invalid Ed25519 point encoding")?;
-    Ok(EdPoint {
+    let pt = EdPoint {
         x,
         y,
         z: EdFe::ONE,
         t: x.mul(y),
-    })
+    };
+    if ed_equal(ed_scalar_mul(U256::from_u64(8), pt), EdPoint::IDENTITY) {
+        return Err("Ed25519 point has small order (rejected, M8 audit F3)");
+    }
+    Ok(pt)
 }
 
 /// Encoding equality, exactly like Python `ed_equal`.
@@ -709,17 +721,22 @@ pub struct CrossCurveDLEQProof {
 
 impl CrossCurveDLEQProof {
     /// Fiat-Shamir challenge bits, byte-for-byte the Python derivation:
-    /// SHA-256 over domain || context || T_secp || T_ed || all (R_secp,
-    /// R_ed) commitments, expanded via SHAKE-256, LSB-first.
+    /// SHA-256 over the v2 domain and every field, each length-prefixed
+    /// with an 8-byte big-endian length (M8 audit F4), expanded via
+    /// SHAKE-256, LSB-first.
     pub fn challenge_bits(&self, t_secp_bytes: &[u8], t_ed_bytes: &[u8], context: &[u8]) -> Vec<u8> {
         let mut h = Sha256::new();
-        h.update(b"Mastercoin:CrossCurveDLEQ:v1");
-        h.update(context);
-        h.update(t_secp_bytes);
-        h.update(t_ed_bytes);
+        fn upd(h: &mut Sha256, field: &[u8]) {
+            h.update(&(field.len() as u64).to_be_bytes());
+            h.update(field);
+        }
+        upd(&mut h, b"Mastercoin:CrossCurveDLEQ:v2");
+        upd(&mut h, context);
+        upd(&mut h, t_secp_bytes);
+        upd(&mut h, t_ed_bytes);
         for (rs, re) in self.r_secp.iter().zip(self.r_ed.iter()) {
-            h.update(rs);
-            h.update(re);
+            upd(&mut h, rs);
+            upd(&mut h, re);
         }
         let digest = h.finalize();
         let nbytes = ((self.rounds as usize) + 7) / 8;
@@ -740,6 +757,10 @@ pub fn prove_cross_curve_dleq_with_nonces(
     rounds: u32,
     nonces: &[U256],
 ) -> Result<([u8; 33], [u8; 32], CrossCurveDLEQProof), &'static str> {
+    // M8 audit F5: context binding is mandatory — no empty context.
+    if context.is_empty() {
+        return Err("DLEQ context is mandatory and must be non-empty (M8 audit F5)");
+    }
     if nonces.len() != rounds as usize {
         return Err("nonce count must equal rounds");
     }
@@ -805,6 +826,10 @@ pub fn verify_cross_curve_dleq(
     proof: &CrossCurveDLEQProof,
     context: &[u8],
 ) -> bool {
+    // M8 audit F5: an empty context never verifies.
+    if context.is_empty() {
+        return false;
+    }
     if proof.rounds < 32
         || proof.r_secp.len() != proof.rounds as usize
         || proof.r_ed.len() != proof.rounds as usize
@@ -906,11 +931,25 @@ pub fn adaptor_pre_sign_with_nonce(
     })
 }
 
+/// Hedged adaptor nonce derivation (M8 audit F7), byte-for-byte the
+/// Python `_adaptor_hedged_nonce`: hash of the secret key, the message,
+/// the adaptor point and fresh CSPRNG randomness via the shared
+/// length-prefixing `hash_scalar`. The CSPRNG stays in the mix; the
+/// secret/message binding means repeated randomness alone can no
+/// longer force nonce reuse.
+fn hedged_adaptor_nonce(sk: Scalar, t_secp_bytes: &[u8], msg: &[u8]) -> Scalar {
+    let rand = read_urandom_bytes(32);
+    hash_scalar(
+        b"Mastercoin:AdaptorNonce:v1",
+        &[&sk.to_be_bytes(), msg, t_secp_bytes, &rand],
+    )
+}
+
 /// Create a Schnorr adaptor pre-signature locked to T_secp = t*G.
 /// Mirrors Python `adaptor_pre_sign`; the signing nonce and the secret
 /// key only ever flow through constant-time scalar multiplication.
 pub fn adaptor_pre_sign(sk: Scalar, t_secp_bytes: &[u8], msg: &[u8]) -> Option<AdaptorPreSignature> {
-    let k = random_scalar_from_urandom();
+    let k = hedged_adaptor_nonce(sk, t_secp_bytes, msg);
     adaptor_pre_sign_with_nonce(sk, t_secp_bytes, msg, k)
 }
 
@@ -942,12 +981,19 @@ pub fn adaptor_pre_verify(
 
 /// Complete an adaptor pre-signature using secret t, yielding a valid
 /// Schnorr signature. Mirrors Python `adaptor_complete` (None where
-/// Python raises ValueError on undecodable point bytes).
+/// Python raises ValueError on undecodable point bytes). M8 audit F6:
+/// the `AdaptorSecret` type already enforces the [1, 2^192) range at
+/// construction; completion additionally checks that t actually matches
+/// the committed adaptor point, returning None on mismatch instead of
+/// producing a signature that only fails downstream.
 pub fn adaptor_complete(
     pre_sig: &AdaptorPreSignature,
     t: AdaptorSecret,
     t_secp_bytes: &[u8],
 ) -> Option<SchnorrProof> {
+    if mul_g_ct(t.to_secp_scalar()).to_bytes() != t_secp_bytes {
+        return None;
+    }
     let r_pt = AffinePoint::from_bytes(&pre_sig.r_point).ok()?;
     let t_pt = AffinePoint::from_bytes(t_secp_bytes).ok()?;
     let r_final = point_add(r_pt, t_pt);
@@ -1164,9 +1210,12 @@ mod tests {
             assert_eq!(to_hex(&enc), enc_hex, "ed_mul_g({})", scalar_hex);
             // CT basepoint path must agree exactly (it carries secrets).
             assert_eq!(ed_point_to_bytes(ed_mul_g_ct(k)), enc);
-            // Decode/encode roundtrip.
-            let pt = ed_bytes_to_point(&enc).unwrap();
-            assert_eq!(ed_point_to_bytes(pt), enc);
+            // Decode/encode roundtrip — except the zero scalar, whose
+            // encoding is the identity, rejected at decode since F3.
+            if scalar_hex != v::ED_MUL_G_ZERO_SCALAR {
+                let pt = ed_bytes_to_point(&enc).unwrap();
+                assert_eq!(ed_point_to_bytes(pt), enc);
+            }
         }
         // Non-basepoint multiplication vectors.
         let base7 = ed_bytes_to_point(&unhex(v::ED_BASE7_ENC)).unwrap();
@@ -1183,12 +1232,18 @@ mod tests {
             ed_point_to_bytes(ed_scalar_mul_ct(U256::from_u64(11), base7)),
             ed_point_to_bytes(ed_scalar_mul(U256::from_u64(11), base7))
         );
-        // Identity and order-2 encodings decode and roundtrip, as in Python.
+        // Identity and order-2 encodings are REJECTED since the M8
+        // audit F3 fix, identically in Python and Rust (before the fix
+        // both decoded and round-tripped).
         for enc_hex in [v::ED_ENC_IDENTITY, v::ED_ENC_ORDER2] {
             let enc = unhex(enc_hex);
-            let pt = ed_bytes_to_point(&enc).unwrap();
-            assert_eq!(to_hex(&ed_point_to_bytes(pt)), enc_hex);
+            assert!(ed_bytes_to_point(&enc).is_err(), "small-order encoding must be rejected (F3)");
         }
+        // Order-4 encodings (y = 0, either sign bit) are rejected too.
+        assert!(ed_bytes_to_point(&[0u8; 32]).is_err());
+        let mut y0_sign1 = [0u8; 32];
+        y0_sign1[31] = 0x80;
+        assert!(ed_bytes_to_point(&y0_sign1).is_err());
     }
 
     #[test]
@@ -1481,10 +1536,13 @@ mod tests {
         assert_eq!(extracted, t1);
 
         // Case A2: pre-sign over the real XMRSwapSpec claim message.
+        // Since the F7 hedged-nonce fix, the effective nonce depends on
+        // the message, so A2 has its own recorded nonce vector.
         let spec = test_spec();
         let claim = spec.claim_message();
         let t2 = AdaptorSecret::from_u256(u256_hex(v::DLEQ_V2_T)).unwrap();
-        let pre2 = adaptor_pre_sign_with_nonce(sk, &spec.t_secp_bytes, &claim, k).unwrap();
+        let k2 = scalar_hex(v::ADAPTOR2_K);
+        let pre2 = adaptor_pre_sign_with_nonce(sk, &spec.t_secp_bytes, &claim, k2).unwrap();
         assert_eq!(pre2.r_point, unhex33(v::ADAPTOR2_PRE_R));
         assert_eq!(pre2.s_hat, scalar_hex(v::ADAPTOR2_PRE_S_HAT));
         assert!(adaptor_pre_verify(
@@ -1527,9 +1585,10 @@ mod tests {
         bad_pre.s_hat = bad_pre.s_hat.add(Scalar::ONE);
         assert!(!adaptor_pre_verify(&pub_bytes, &t1_secp, &msg, &bad_pre));
 
-        // Completing with the WRONG secret yields an invalid signature.
-        let comp_wrong = adaptor_complete(&pre, t2, &t1_secp).unwrap();
-        assert!(!verify_completed_adaptor_sig(&pub_bytes, &msg, &comp_wrong));
+        // Completing with the WRONG secret is an error at completion
+        // time since the F6 fix (None here, ValueError in Python) —
+        // before the fix it produced a signature that failed verify.
+        assert!(adaptor_complete(&pre, t2, &t1_secp).is_none());
 
         // Tampered completed signature: verification fails AND checked
         // extraction returns None (never a silently wrong t).
@@ -1608,5 +1667,36 @@ mod tests {
         let comp = adaptor_complete(&pre, t, &t_secp).unwrap();
         assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp));
         assert_eq!(adaptor_extract(&pre, &comp, &t_secp, &t_ed).unwrap(), t);
+    }
+
+    #[test]
+    fn test_m8_audit_fixes_0524() {
+        // F5: the DLEQ context is mandatory — proving with an empty
+        // context errors and verification under an empty context fails.
+        let (t, t_secp, t_ed) = generate_adaptor_secret();
+        assert!(prove_cross_curve_dleq(t, b"", DEFAULT_DLEQ_ROUNDS).is_err());
+        let (_ts, _te, proof) =
+            prove_cross_curve_dleq(t, b"fixes-ctx", DEFAULT_DLEQ_ROUNDS).unwrap();
+        assert!(verify_cross_curve_dleq(&t_secp, &t_ed, &proof, b"fixes-ctx"));
+        assert!(!verify_cross_curve_dleq(&t_secp, &t_ed, &proof, b""));
+
+        // F3: a DLEQ statement carrying the identity as T_ed is rejected
+        // at decode time inside verification.
+        let identity = unhex32(v::ED_ENC_IDENTITY);
+        assert!(!verify_cross_curve_dleq(&t_secp, &identity, &proof, b"fixes-ctx"));
+
+        // F7: two hedged pre-signatures over the same key/message/point
+        // use different nonces and both complete to valid signatures.
+        let sk = scalar_hex(v::ADAPTOR_SK);
+        let pub_bytes = unhex(v::ADAPTOR_PUB);
+        let msg = b"hedged nonce test";
+        let pre_a = adaptor_pre_sign(sk, &t_secp, msg).unwrap();
+        let pre_b = adaptor_pre_sign(sk, &t_secp, msg).unwrap();
+        assert_ne!(pre_a.r_point, pre_b.r_point);
+        let comp_a = adaptor_complete(&pre_a, t, &t_secp).unwrap();
+        let comp_b = adaptor_complete(&pre_b, t, &t_secp).unwrap();
+        assert_ne!(comp_a.r_point, comp_b.r_point);
+        assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp_a));
+        assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp_b));
     }
 }
