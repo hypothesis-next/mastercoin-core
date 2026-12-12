@@ -69,11 +69,14 @@ are recorded in PEG-PRIOR-ART.md only and are **not** part of this spec.
 
 ## 2. Parameters Antony decides
 
-These are per-property at flag time unless noted. Values below are
-**RECOMMENDATION**s, not silent decisions; the implementing change must not
-ship different defaults without Antony's sign-off.
+These are per-property at flag time unless noted. The values below stood as
+RECOMMENDATIONs until the maintainer **adopted them as decided defaults on
+12 Dec 2026**. The implementing change must not ship different defaults
+without the maintainer's sign-off. The activation-block row is expressly
+*not* part of the adopted package: the mainnet height remains a separate,
+future maintainer decision.
 
-| Parameter | Meaning | RECOMMENDATION |
+| Parameter | Meaning | DECIDED (12 Dec 2026) |
 |---|---|---|
 | `coverage_buffer_bps` | Phase B issuance threshold | 12000 (120%) for a volatile bond asset; 10000 is the hard floor the code must reject below |
 | `epoch_blocks` | Redemption epoch length | 6 blocks (~1 hour) |
