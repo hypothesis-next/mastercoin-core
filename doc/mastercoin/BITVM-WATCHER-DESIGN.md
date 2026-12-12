@@ -321,45 +321,45 @@ not compromise the others.
    separate key domains is what keeps the peg's §4.2 rule-3 separation
    (issuer independent of interested parties) auditable.
 
-### 6.3 Pending inputs from issue #41 (QSB) — PENDING INPUTS
+### 6.3 Inputs from issue #41 (QSB) — RESOLVED 12 Dec 2026
 
-The three questions put to the QSB side in `BITVM-BRIDGE.md` §8 are
-**open**, and the parts of this design that depend on their answers are
-marked here as PENDING INPUT rather than silently assuming an answer:
+The three questions put to the QSB side in `BITVM-BRIDGE.md` §8 were
+answered on issue #41 (maintainer proposals and QSB-side answers,
+12 Dec 2026). All three resolved in the direction this design prefers:
 
-- **PENDING INPUT A — low-frequency, long-lived keys.** *Question:*
-  does the QSB pool model fit keys that sign rarely but for years
-  (HORS one-time-ness vs operational key reuse)? *Where it lands:*
-  the rotation schedule and lifetime budget of the dispute and
-  attestation keys above. If QSB-style authorization is adopted for
-  them, each key's signing budget becomes a designed quantity (pool
-  depth per key, keys per rotation period), not an operational habit.
-  *Blocked on this answer:* the final key-lifetime and rotation
-  parameters. *Not blocked:* the three-class separation itself.
-- **PENDING INPUT B — service keys as a QSB use case.** *Question:*
-  does the QSB roadmap treat authorization for service keys (watchers,
-  attesters) as first-class, or only value-holding addresses?
-  *Where it lands:* whether the attestation keys (§6, class 2) — which
-  hold no value at all — are even eligible for QSB-style protection.
-  *Blocked on this answer:* the protection mechanism for class-2 keys.
-  *Not blocked:* their separation from value keys.
-- **PENDING INPUT C — provider-blindness for outsourced proving/storage.**
-  *Question:* does the provider-blindness verdict
-  (QSB-PROVIDER-PRIVACY-001; cf. issue #41's corrected analysis —
-  provider-blind possible for Fireblocks PQB, not for Espresso PQSB)
-  constrain a watcher that outsources challenge-data storage or
-  proving? *Where it lands:* §3.2's redundancy design — specifically
-  how much of the data/proving surface may be outsourced and what must
-  stay on watcher-controlled infrastructure. The interim rule in §3.2
-  (at least one store under the watcher's own control) is the
-  conservative placeholder. *Blocked on this answer:* the final
-  outsourcing boundary. *Not blocked:* the pinning, retention and
-  integrity duties themselves.
+- **INPUT A — low-frequency, long-lived keys: RESOLVED (PR-3
+  tooling).** The committed-root pool profile fits these keys: a
+  Merkle root over the pool's per-entry Hash160 commitments gives one
+  stable identity across thousands of one-time HORS keys (~2,048 keys
+  ≈ 5 years at ~400 signatures/year). A watcher signing ~400 times a
+  year consumes ~400 pool entries — the root's value is *identity
+  stability*, not pool mechanics. Rotation is refill: the
+  successor-root attestation is the same one-time signature §7.6's
+  handover needs, and each rotation re-anchors the new root in the
+  watcher's claim ledger (§3.2) so cutovers are publicly observable.
+  Committed-root support is PR-3 tooling scope on the existing pool
+  lifecycle; no protocol change.
+- **INPUT B — service keys as a QSB use case: RESOLVED (two
+  profiles).** Two profiles over Config A unchanged: *vault*
+  (value-holding) and *operational* (service keys — watchers,
+  attesters, bridge operators — holding no value). The attestation
+  keys (§6, class 2) are operational-profile keys. The profile needs
+  PR-3 tooling and adoption-doc language, not a protocol change.
+- **INPUT C — provider-blindness for outsourced proving/storage:
+  RESOLVED (boundary confirmed).** QSB spend proving has the PQSB
+  shape — the solver needs the secret material — so QSB *key
+  operations* (pool generation, spend construction) stay on
+  watcher-controlled infrastructure, in the same class as the signing
+  and float keys. Watcher *data and proving* are outsourcable under
+  §3.2's rules (public-by-design challenge data, hash-committed
+  bundles, erasure-coded replication with one watcher-controlled
+  store, retrieval drills as liveness events) — now the permanent
+  design, not an interim placeholder.
 
-Nothing else in this design waits on #41. If all three answers land
-adversely (QSB fits none of these keys), the design stands as written
-with conventional key management; QSB is an upgrade path for the key
-layer, not a load-bearing assumption.
+Nothing else in this design waits on #41. The conventional-keys
+fallback remains as a fallback: if the PR-3 tooling slips, the design
+stands with conventional key management, and QSB adoption proceeds
+key-class by key-class as the tooling lands.
 
 ## 7. The watcher's own failure modes
 
@@ -560,8 +560,10 @@ announced, penalty-free exit always exists:
   (4 concurrent disputes × 0.20 BTC budgeted per dispute, rounded up),
   replenished from slash proceeds and the peg's operating budget,
   alert at 0.4 BTC.
-- **Decisions blocked on issue #41:** the three PENDING INPUTS of
-  §6.3 — (A) key lifetime/rotation parameters under a QSB pool model;
-  (B) the protection mechanism for value-less attestation keys;
-  (C) the final outsourcing boundary for challenge-data storage and
-  proving. No other design decision is blocked on them.
+- **Issue #41 inputs:** the three §6.3 inputs were RESOLVED
+  12 Dec 2026 — (A) committed-root pools (PR-3 tooling) for
+  long-lived keys; (B) two profiles, vault and operational, so
+  value-less attestation keys are a designed use; (C) the outsourcing
+  boundary confirmed (key operations never outsourced; data and
+  proving outsourcable under §3.2). No design decision remains
+  blocked on #41.

@@ -49,6 +49,21 @@ source; read it first):
   generates and tracks unused commitment sets, and wallet tooling
   (`qsb_wallet`, `qsb_spend_builder`, `qsb_script_assembler`) that manages
   the lifecycle.
+- **Pool consumption and identity.** Each signature consumes one
+  pool entry: a key signing ~400 times a year consumes ~400 entries a
+  year. PR-3 adds a *committed-root* profile — a Merkle root over the
+  pool's per-entry `Hash160` commitments — whose value is **identity
+  stability**: one stable identifier across thousands of one-time keys
+  (~2,048 keys ≈ 5 years at ~400 signatures/year), with
+  refill-as-rotation (the successor-root attestation doubles as a
+  key-handover signature, re-anchored in the operator's public ledger
+  where one exists). Two usage profiles are adopted over Config A
+  unchanged: *vault* (value-holding) and *operational* (service keys
+  holding no value — watchers, attesters, bridge operators). QSB
+  spend proving is not provider-blind (the solver needs the secret
+  material), so key operations stay on operator-controlled
+  infrastructure. All three points resolved on issue #41,
+  12 Dec 2026.
 - **RIPEMD-160 hash-to-signature puzzles.** The bare script's pinning
   section binds the spend to an ECDSA signature whose *hash* satisfies a
   puzzle: the sequence `OP_OVER OP_CHECKSIGVERIFY OP_RIPEMD160 OP_SWAP
