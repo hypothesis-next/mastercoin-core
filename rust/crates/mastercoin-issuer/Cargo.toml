@@ -1,0 +1,18 @@
+[package]
+name = "mastercoin-issuer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency operational layer for Mastercoin managed-property / private stablecoin issuers (Phase 5 #11)"
+
+[[bin]]
+name = "mastercoin-issuer"
+path = "src/main.rs"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }
+
+[dev-dependencies]
+mastercoin-proxy = { path = "../mastercoin-proxy" }

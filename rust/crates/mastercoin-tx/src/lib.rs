@@ -5,7 +5,8 @@ pub mod crypto;
 pub mod sighash;
 
 pub use builder::{
-    build_simple_send, BuildSimpleSendRequest, BuiltTransaction, SpendingKind, UtxoInput,
+    build_checkpoint_tx, build_class_c_tx, build_simple_send, BuildClassCRequest,
+    BuildSimpleSendRequest, BuiltTransaction, SpendingKind, UtxoInput,
 };
 pub use crypto::{verify_ecdsa_der, SecretKey};
 pub use sighash::{
