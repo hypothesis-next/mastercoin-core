@@ -443,10 +443,18 @@ int64_t mastercore::getTotalTokens(uint32_t propertyId, int64_t* n_owners_total)
         for (std::unordered_map<std::string, CMPTally>::const_iterator it = mp_tally_map.begin(); it != mp_tally_map.end(); ++it) {
             const CMPTally& tally = it->second;
 
-            totalTokens += tally.getMoney(propertyId, BALANCE);
-            totalTokens += tally.getMoney(propertyId, SELLOFFER_RESERVE);
-            totalTokens += tally.getMoney(propertyId, ACCEPT_RESERVE);
-            totalTokens += tally.getMoney(propertyId, METADEX_RESERVE);
+            // Sum every tally type except PENDING: each type is a bucket
+            // in which issued tokens are held (spendable balance or one of
+            // the reserves), while PENDING is a negative earmark against
+            // BALANCE for unconfirmed sends (see pending.cpp), not a
+            // holding bucket. Looping TALLY_TYPE_COUNT keeps this total
+            // correct when new reserve types are appended (PEG-DESIGN
+            // S6.2 adds BOND_RESERVE and REDEEM_RESERVE); a hardcoded list
+            // silently omitted them.
+            for (int ttype = BALANCE; ttype < TALLY_TYPE_COUNT; ++ttype) {
+                if (ttype == PENDING) continue;
+                totalTokens += tally.getMoney(propertyId, (TallyType) ttype);
+            }
 
             if (prev != totalTokens) {
                 prev = totalTokens;
