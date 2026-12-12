@@ -317,7 +317,7 @@ BOOST_AUTO_TEST_CASE(tradeoffer_cancels_unaffected_after_activation)
     }
 }
 
-BOOST_AUTO_TEST_CASE(sendtomany_wrapped_total_valid_before_activation)
+BOOST_AUTO_TEST_CASE(sendtomany_wrapped_total_rejected_unconditionally)
 {
     const std::string sender = "1STMOverflowSenderBefore111111111";
     const std::string receiverA = "1STMOverflowReceiverA111111111111";
@@ -326,9 +326,8 @@ BOOST_AUTO_TEST_CASE(sendtomany_wrapped_total_valid_before_activation)
     BOOST_REQUIRE(update_tally_map(receiverA, OMNI_PROPERTY_MSC, std::numeric_limits<int64_t>::max(), BALANCE));
     BOOST_REQUIRE(!IsFeatureActivated(FEATURE_AMOUNTBOUNDS, TEST_BLOCK));
 
-    // The per-output amounts sum to 2^64 + 1, which wraps to a total
-    // of 1, so the total passes every existing range and equality
-    // check, even though one output is far above INT64_MAX:
+    // Per-output amounts summing to 2^64 + 1 must saturate above MAX_INT_8_BYTES
+    // during parsing and be rejected unconditionally (even without FEATURE_AMOUNTBOUNDS):
     std::vector<std::tuple<uint8_t, uint64_t>> outputs;
     outputs.push_back(std::make_tuple(2, std::numeric_limits<uint64_t>::max()));
     outputs.push_back(std::make_tuple(3, 2));
@@ -337,44 +336,56 @@ BOOST_AUTO_TEST_CASE(sendtomany_wrapped_total_valid_before_activation)
     {
         CMPTransaction parseTx = MakeTx(sender, payload, TEST_BLOCK);
         BOOST_REQUIRE(parseTx.interpret_Transaction());
-        BOOST_CHECK_EQUAL(parseTx.getAmount(), 1); // wrapped total
+        BOOST_CHECK(parseTx.getAmount() > static_cast<uint64_t>(MAX_INT_8_BYTES));
     }
 
-    // The transaction is valid today, with the wrapped tally updates
-    // pinned here: the sender is credited +1 for the oversized leg,
-    // and receiver A is debited 1:
     CMPTransaction tx = MakeTx(sender, payload, TEST_BLOCK);
     tx.addValidStmAddress(2, receiverA);
     tx.addValidStmAddress(3, receiverB);
-    BOOST_CHECK_EQUAL(tx.interpretPacket(), 0);
-    BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 99);
-    BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), std::numeric_limits<int64_t>::max() - 1);
-    BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 2);
+    BOOST_CHECK_EQUAL(tx.interpretPacket(), (PKT_ERROR_SEND_MANY - 23));
+    BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 100);
+    BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), std::numeric_limits<int64_t>::max());
+    BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 0);
 }
 
-BOOST_AUTO_TEST_CASE(sendtomany_oversized_amounts_rejected_after_activation)
+BOOST_AUTO_TEST_CASE(sendtomany_zero_and_multi_entry_overflow_rejected)
 {
     const std::string sender = "1STMOverflowSenderAfter1111111111";
     const std::string receiverA = "1STMOverflowReceiverA222222222222";
     const std::string receiverB = "1STMOverflowReceiverB222222222222";
+    const std::string receiverC = "1STMOverflowReceiverC222222222222";
     BOOST_REQUIRE(update_tally_map(sender, OMNI_PROPERTY_MSC, 100, BALANCE));
-    BOOST_REQUIRE(update_tally_map(receiverA, OMNI_PROPERTY_MSC, std::numeric_limits<int64_t>::max(), BALANCE));
-    ActivateAmountBounds();
 
-    // The same wrapped-total transaction as in the pre-activation
-    // case is now rejected, and no balances change:
-    std::vector<std::tuple<uint8_t, uint64_t>> outputs;
-    outputs.push_back(std::make_tuple(2, std::numeric_limits<uint64_t>::max()));
-    outputs.push_back(std::make_tuple(3, 2));
-    std::vector<unsigned char> payload = CreatePayload_SendToMany(OMNI_PROPERTY_MSC, outputs);
+    // A zero-amount entry alongside a non-zero entry must be rejected cleanly
+    // instead of hitting assert(update_tally_map(..., 0, BALANCE)):
+    {
+        std::vector<std::tuple<uint8_t, uint64_t>> outputs{
+            std::make_tuple(uint8_t{2}, uint64_t{1}),
+            std::make_tuple(uint8_t{3}, uint64_t{0}),
+        };
+        CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC, outputs), TEST_BLOCK);
+        tx.addValidStmAddress(2, receiverA);
+        tx.addValidStmAddress(3, receiverB);
+        BOOST_CHECK_EQUAL(tx.interpretPacket(), (PKT_ERROR_SEND_MANY - 23));
+        BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 100);
+        BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), 0);
+    }
 
-    CMPTransaction tx = MakeTx(sender, payload, TEST_BLOCK);
-    tx.addValidStmAddress(2, receiverA);
-    tx.addValidStmAddress(3, receiverB);
-    BOOST_CHECK_EQUAL(tx.interpretPacket(), (PKT_ERROR_SEND_MANY - 30));
-    BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 100);
-    BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), std::numeric_limits<int64_t>::max());
-    BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 0);
+    // Three entries each <= INT64_MAX whose uint64_t sum would wrap to 2 must be rejected:
+    {
+        const uint64_t third = 0x5555555555555556ULL; // 3 * third == 2^64 + 2
+        std::vector<std::tuple<uint8_t, uint64_t>> outputs{
+            std::make_tuple(uint8_t{2}, third),
+            std::make_tuple(uint8_t{3}, third),
+            std::make_tuple(uint8_t{4}, third),
+        };
+        CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC, outputs), TEST_BLOCK);
+        tx.addValidStmAddress(2, receiverA);
+        tx.addValidStmAddress(3, receiverB);
+        tx.addValidStmAddress(4, receiverC);
+        BOOST_CHECK_EQUAL(tx.interpretPacket(), (PKT_ERROR_SEND_MANY - 23));
+        BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 100);
+    }
 
     // Boundary: a single output of exactly INT64_MAX remains valid:
     const std::string senderMax = "1STMOverflowSenderMax111111111111";

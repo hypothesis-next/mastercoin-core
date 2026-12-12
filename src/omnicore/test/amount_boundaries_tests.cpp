@@ -117,14 +117,14 @@ BOOST_AUTO_TEST_CASE(send_to_many_amount_boundaries)
         BOOST_CHECK_EQUAL(tx.getAmount(), OVER_MAX_AMOUNT);
     }
     {
-        // KNOWN HAZARD (see tx.h): the total is a uint64_t sum and wraps
-        // modulo 2^64; UINT64_MAX + 1 wraps to 0.
+        // Overflow saturates to OVER_MAX_AMOUNT (MAX_INT_8_BYTES + 1) instead of
+        // wrapping modulo 2^64 back into a valid range.
         std::vector<std::tuple<uint8_t, uint64_t>> outputs;
         outputs.push_back(std::make_tuple(2, std::numeric_limits<uint64_t>::max()));
         outputs.push_back(std::make_tuple(3, 1));
         CMPTransaction tx = ParsePayload(CreatePayload_SendToMany(1, outputs));
         BOOST_CHECK(tx.getStmOutputValues() == outputs);
-        BOOST_CHECK_EQUAL(tx.getAmount(), 0);
+        BOOST_CHECK_EQUAL(tx.getAmount(), OVER_MAX_AMOUNT);
     }
 }
 
