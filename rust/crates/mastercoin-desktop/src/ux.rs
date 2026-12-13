@@ -403,6 +403,122 @@ fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     }
 }
 
+pub const QSB_COLAB_URL: &str =
+    "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
+
+const FORBIDDEN_QSB_SECRET_KEYS: &[&str] = &[
+    "preimage",
+    "privkey",
+    "private_key",
+    "secret",
+    "mnemonic",
+    "seed",
+    "wif",
+    "xprv",
+    "passphrase",
+    "password",
+    "hors_sk",
+    "spend_sk",
+];
+
+/// Audits a pasted QSB `grind_bundle.json` for zero-secret safety and returns
+/// provider-specific time, cost, and privacy guidance for the 4-Step Quantum Spend Wizard.
+pub fn audit_qsb_wizard_bundle(bundle_json: &str, provider: &str) -> Result<String, String> {
+    let lower_raw = bundle_json.to_ascii_lowercase();
+    if let Some(flag) = extract_json_bool(&lower_raw, "contains_preimages") {
+        if flag {
+            return Err(
+                "SECURITY STOP: bundle marks contains_preimages=true. Never upload HORS preimages to any cloud GPU!"
+                    .to_string(),
+            );
+        }
+    }
+    // Strip known public exportqsbgrind keys ("txin0_preimage_hex" and "contains_preimages")
+    // before checking for forbidden secret substrings so real exportqsbgrind JSON passes cleanly.
+    let sanitized_lower = lower_raw
+        .replace("\"txin0_preimage_hex\"", "\"txin0_sighash_in0_hex\"")
+        .replace("\"contains_preimages\"", "\"public_only_bundle\"");
+    for bad in FORBIDDEN_QSB_SECRET_KEYS {
+        if sanitized_lower.contains(bad) {
+            return Err(format!(
+                "SECURITY STOP: forbidden secret-like token '{}' detected in bundle. Never upload private keys or HORS preimages to any cloud GPU!",
+                bad
+            ));
+        }
+    }
+
+    let funding_txid = extract_json_str(bundle_json, "funding_txid")
+        .ok_or("missing required public field 'funding_txid'")?;
+    if funding_txid.len() != 64 || !funding_txid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("funding_txid must be a 64-character hex string".to_string());
+    }
+    let dest_address = extract_json_str(bundle_json, "dest_address")
+        .ok_or("missing required public field 'dest_address'")?;
+    if dest_address.trim().is_empty() {
+        return Err("dest_address must not be empty".to_string());
+    }
+    for req in ["pin_sig", "sig_r1", "sig_r2"] {
+        if extract_json_str(bundle_json, req).is_none() {
+            return Err(format!("missing required public signature field '{}'", req));
+        }
+    }
+
+    let (provider_label, time_est, cost_est, privacy_note, next_cmd) = match provider {
+        "local_gpu" => (
+            "Local NVIDIA GPU (Offline)",
+            "~1–3 days (RTX 4060) · ~6–12 hours (RTX 4090)",
+            "$0.00 (electricity only)",
+            "Maximum privacy — 100% offline on your own hardware.",
+            "python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py status",
+        ),
+        "morpheus" => (
+            "Morpheus / Lumerin (Decentralized GPU)",
+            "~45 min – 2 hours",
+            "~$0.15 – $2.00 (pay-per-job)",
+            "High privacy — decentralized GPU compute, no Google or cloud KYC.",
+            "python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider morpheus",
+        ),
+        "runpod" => (
+            "RunPod / Vast.ai / SSH Cloud GPU",
+            "~45 min – 2 hours (8x 4090 / 4x H100)",
+            "~$2.00 – $5.00 spot burst",
+            "Medium-high privacy — ephemeral rented GPU pod, no Google login, zero private keys.",
+            "python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider runpod",
+        ),
+        _ => (
+            "Google Colab (1-Click Browser GPU)",
+            "~7–17h (A100) · ~14–34h (L4) · T4 test-only",
+            "Free T4 (test) / Colab Pro–Pro+",
+            "Standard privacy — public nonce search only; zero private keys ever touch Google.",
+            "python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider colab",
+        ),
+    };
+
+    Ok(format!(
+        concat!(
+            "{{\"ok\":true,\"safe_public_only\":true,",
+            "\"funding_txid\":\"{}\",",
+            "\"dest_address\":\"{}\",",
+            "\"provider\":\"{}\",",
+            "\"provider_label\":\"{}\",",
+            "\"time_est\":\"{}\",",
+            "\"cost_est\":\"{}\",",
+            "\"privacy_note\":\"{}\",",
+            "\"colab_url\":\"{}\",",
+            "\"next_cmd\":\"{}\"}}"
+        ),
+        escape_json(&funding_txid),
+        escape_json(&dest_address),
+        escape_json(provider),
+        escape_json(provider_label),
+        escape_json(time_est),
+        escape_json(cost_est),
+        escape_json(privacy_note),
+        escape_json(QSB_COLAB_URL),
+        escape_json(next_cmd),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +587,30 @@ mod tests {
         assert!(qsb.quantum_safe);
         assert!(!qsb.blocked_by_quantum_guard);
         assert_eq!(qsb.qsb_grind_est_usd, "0.15");
+    }
+
+    #[test]
+    fn qsb_wizard_audit_accepts_public_bundle_and_blocks_secrets() {
+        let txid = "a".repeat(64);
+        let good = format!(
+            r#"{{"funding_txid":"{}","dest_address":"qst1dest","pin_sig":"3006","sig_r1":"3006","sig_r2":"3006","txin0_preimage_hex":"0011","contains_preimages":false}}"#,
+            txid
+        );
+        let out = audit_qsb_wizard_bundle(&good, "morpheus").unwrap();
+        assert!(out.contains("\"safe_public_only\":true"));
+        assert!(out.contains("Morpheus / Lumerin"));
+
+        let bad_flag = format!(
+            r#"{{"funding_txid":"{}","dest_address":"qst1dest","pin_sig":"3006","sig_r1":"3006","sig_r2":"3006","contains_preimages":true}}"#,
+            txid
+        );
+        assert!(audit_qsb_wizard_bundle(&bad_flag, "colab").is_err());
+
+        let bad = format!(
+            r#"{{"funding_txid":"{}","dest_address":"qst1dest","pin_sig":"3006","sig_r1":"3006","sig_r2":"3006","hors_preimage":"deadbeef"}}"#,
+            txid
+        );
+        let err = audit_qsb_wizard_bundle(&bad, "colab").unwrap_err();
+        assert!(err.contains("SECURITY STOP"));
     }
 }

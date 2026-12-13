@@ -186,13 +186,8 @@
       });
       $("out-studio-send").textContent = pretty(res.data);
     } else if (currentMode === "qsb_l1") {
-      $("out-studio-send").textContent = pretty({
-        rail: "qsb_l1",
-        destination: dest,
-        asset_id: assetId,
-        amount,
-        next_step: "Use Mastercoin-Qt Quantum (QSB) tab (Alt+0) or `createqsbspend` with your Signet QSB funding UTXO and GPU grind result.",
-      });
+      switchView("quantum-wizard");
+      $("out-studio-send").textContent = "Opened the 4-Step Quantum-Safe Spend Wizard.";
     } else {
       $("out-studio-send").textContent = pretty({
         rail: currentMode,
@@ -202,6 +197,105 @@
         receipt: lastEstimate,
         next_step: "Sign offline with `mastercoin-tx` (or Mastercoin-Qt Send tab) and broadcast via `mastercoin-proxy` or `mastercoin-sponsor`.",
       });
+    }
+  });
+
+  // 4-Step Guided Quantum Spend Wizard
+  let wizProvider = "morpheus";
+  document.querySelectorAll("#qsb-provider-grid .rail-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      wizProvider = card.getAttribute("data-provider") || "morpheus";
+      document.querySelectorAll("#qsb-provider-grid .rail-card").forEach((c) => {
+        c.classList.toggle("active", c === card);
+      });
+    });
+  });
+
+  $("btn-wiz-audit").addEventListener("click", async () => {
+    const bundleText = $("wiz-bundle").value.trim();
+    if (!bundleText) {
+      $("wiz-audit-banner").textContent = "Paste your public-only grind_bundle.json first.";
+      return;
+    }
+    $("wiz-audit-banner").textContent = "Auditing bundle for secret keys…";
+    const res = await api("POST", "/api/v1/qsb/wizard-audit", {
+      provider: wizProvider,
+      bundle_json: bundleText,
+    });
+    if (!res.ok || !res.data || !res.data.ok) {
+      const msg = (res.data && res.data.error) ? res.data.error : "Audit failed.";
+      $("wiz-audit-banner").textContent = msg;
+      $("wiz-audit-banner").className = "warn-item";
+      $("out-wiz-export").textContent = "Refused to export — fix the error above before sending anything to a GPU.";
+      return;
+    }
+    const d = res.data;
+    $("wiz-audit-banner").className = "compliance-box";
+    $("wiz-audit-banner").textContent =
+      "SAFE: ZERO PRIVATE KEYS DETECTED — " + d.provider_label +
+      " | Est. Time: " + d.time_est +
+      " | Est. Cost: " + d.cost_est +
+      " | " + d.privacy_note;
+    $("out-wiz-export").textContent =
+      "# Funding UTXO: " + d.funding_txid + "\n" +
+      "# Destination:  " + d.dest_address + "\n" +
+      "# Run locally to generate your compact QSB1: copy-paste token:\n" +
+      d.next_cmd;
+  });
+
+  function buildWizardAssembleCmd() {
+    const seq = $("wiz-seq").value.trim();
+    const lt = $("wiz-locktime").value.trim();
+    const r1 = $("wiz-r1").value.trim();
+    const r2 = $("wiz-r2").value.trim();
+    if (!/^\d+$/.test(seq) || !/^\d+$/.test(lt) || !r1 || !r2) {
+      return null;
+    }
+    let cleanR1, cleanR2;
+    try {
+      const p1 = JSON.parse(r1);
+      const p2 = JSON.parse(r2);
+      const validIdx = (arr) =>
+        Array.isArray(arr) &&
+        arr.length > 0 &&
+        arr.every((x) => Number.isInteger(x) && x >= 0 && x <= 1024);
+      if (!validIdx(p1) || !validIdx(p2)) {
+        return null;
+      }
+      cleanR1 = JSON.stringify(p1);
+      cleanR2 = JSON.stringify(p2);
+    } catch (_) {
+      return null;
+    }
+    return (
+      "python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \\\n" +
+      "  --bundle grind_bundle.json \\\n" +
+      "  --sequence " + seq + " \\\n" +
+      "  --locktime " + lt + " \\\n" +
+      "  --round1-indices '" + cleanR1 + "' \\\n" +
+      "  --round2-indices '" + cleanR2 + "' \\\n" +
+      "  --test-accept"
+    );
+  }
+
+  $("btn-wiz-build-cmd").addEventListener("click", () => {
+    const cmd = buildWizardAssembleCmd();
+    if (!cmd) {
+      $("out-wiz-assemble").textContent = "Enter valid nSequence, nLockTime, and JSON arrays for Round 1 & Round 2 indices first.";
+      return;
+    }
+    $("out-wiz-assemble").textContent = cmd;
+  });
+
+  $("btn-wiz-copy-cmd").addEventListener("click", async () => {
+    const cmd = buildWizardAssembleCmd();
+    if (!cmd) {
+      $("out-wiz-assemble").textContent = "Generate a valid command first.";
+      return;
+    }
+    $("out-wiz-assemble").textContent = cmd;
+    if (navigator.clipboard) {
+      try { await navigator.clipboard.writeText(cmd); } catch (_) {}
     }
   });
 
