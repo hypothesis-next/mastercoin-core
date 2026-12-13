@@ -11,6 +11,7 @@
 #include <qt/guiutil.h>
 #include <qt/walletmodel.h>
 #ifdef ENABLE_WALLET
+#include <chainparams.h>
 #include <qt/commercedialog.h>
 #include <qt/qsbdialog.h>
 #include <qt/shieldeddialog.h>
@@ -218,13 +219,21 @@ void URITests::uriTests()
     QVERIFY(!QsbDialog::buildShieldedMsc1AnchorHex(QString(16, 'z'), 1U, QString(64, '2'), encodedAnchor, anchorErr));
     QVERIFY(!QsbDialog::buildShieldedMsc1AnchorHex(QString(16, '1'), 1U, "abcd", encodedAnchor, anchorErr));
 
-    // OP_RETURN payload classifier & fail-closed Omni Class C rejection
+    // OP_RETURN payload classifier & QSB_BLOCK-gated Omni Class C rule (Issue #162)
     QString payloadKind, payloadErr;
     QVERIFY(QsbDialog::validateOpReturnPayloadHex("", payloadKind, payloadErr));
-    // Omni Class C ("omni" / 6f6d6e69) MUST be rejected fail-closed!
+    // On mainnet (QSB_BLOCK == NEVER_ACTIVATED_BLOCK), Omni Class C ("omni" / 6f6d6e69) MUST be rejected fail-closed!
+    SelectParams(CBaseChainParams::MAIN);
     QVERIFY(!QsbDialog::validateOpReturnPayloadHex(
         QStringLiteral("6f6d6e6900000000000000010000000005f5e100"), payloadKind, payloadErr));
     QVERIFY(payloadErr.contains("Omni Class C"));
+    // On signet (QSB_BLOCK == 0), valid >= 8-byte Omni Class C payloads are accepted, while truncated (< 8B) are rejected
+    SelectParams(CBaseChainParams::SIGNET);
+    QVERIFY(QsbDialog::validateOpReturnPayloadHex(
+        QStringLiteral("6f6d6e6900000000000000010000000005f5e100"), payloadKind, payloadErr));
+    QVERIFY(payloadKind.contains("Omni Class C"));
+    QVERIFY(!QsbDialog::validateOpReturnPayloadHex(QStringLiteral("6f6d6e690000"), payloadKind, payloadErr));
+    SelectParams(CBaseChainParams::MAIN);
     QVERIFY(QsbDialog::validateOpReturnPayloadHex(encodedAnchor, payloadKind, payloadErr));
     QVERIFY(payloadKind.contains("MSC1"));
     QVERIFY(!QsbDialog::validateOpReturnPayloadHex(QString(162, 'a'), payloadKind, payloadErr));

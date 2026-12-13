@@ -5,11 +5,15 @@
 #include <uint256.h>
 
 #include <stdint.h>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace mastercore
 {
+//! Sentinel block height for features that have not been activated
+constexpr int NEVER_ACTIVATED_BLOCK = std::numeric_limits<int>::max();
+
 //! Block to enable the Exodus fundraiser address in regtest mode
 const int MONEYMAN_REGTEST_BLOCK = 101;
 //! Block to enable the Exodus fundraiser address on testnet

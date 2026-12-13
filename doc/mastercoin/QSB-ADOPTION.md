@@ -200,7 +200,18 @@ Green =
 - [ ] Backup/export paths treat QSB material with the same sensitivity as
       private keys (it is spend-authorizing material).
 
-## 4. Standing constraints
+## 4. `QSB_BLOCK`-gated Class C sender attribution (Issue #162)
+
+Config A QSB spends place classical helper UTXOs in the early inputs (`vin[0..qsb_idx-1]`) so the QSB input sits at `qsb_idx >= tx.vout.size()`, triggering Bitcoin Core's legacy `SIGHASH_SINGLE` `z = uint256::ONE` precondition for dummy-signature verification. Under unmodified Omni Core v0.12.0.1 (`FIRST_VIN_IS_SENDER`), a Class C (`OP_RETURN "omni"`) transaction attributes `strSender` unconditionally to `vin[0]`, which would misattribute QSB Class C spends to classical `helper0`.
+
+Behind `QSB_BLOCK` (`NEVER_ACTIVATED_BLOCK` on mainnet; `0` on signet, testnet, and regtest), `parseTransaction` (`src/omnicore/omnicore.cpp`) applies the single-QSB Class C sender rule:
+1. **Inactive gate (`!IsAllowedInputType(TxoutType::QSB_BARE, nBlock)`):** Byte-for-byte unmodified v0.12.0.1 behavior (`vin[0]` is sender; `QSB_BLOCK == NEVER_ACTIVATED_BLOCK` never activates even at `nBlock == INT_MAX` mempool height). `QSBSpendBuilder`, `QSBWallet`, and `QsbDialog` reject `"omni"`-prefixed `OP_RETURN` payloads fail-closed while `QSB_BLOCK` is inactive.
+2. **Active gate (`IsAllowedInputType(TxoutType::QSB_BARE, nBlock)`):**
+   - **0 `QSB_BARE` inputs:** `vin[0]` remains the Class C sender (unchanged for all non-QSB transactions).
+   - **>= 2 `QSB_BARE` inputs:** Rejected fail-closed (`-111`) so multi-QSB sender attribution is never ambiguous.
+   - **Exactly 1 `QSB_BARE` input at `qsb_idx`:** Requires `qsb_idx >= tx.vout.size()` (`-112` if violated, matching Config A's `SIGHASH_SINGLE` `z = 1` invariant) and attributes `strSender` to `vin[qsb_idx]` (`qs1...` / `qst1...` / `qsrt1...`).
+
+## 5. Standing constraints
 
 - Mainnet `QSB_BLOCK` stays disabled until Antony makes a separate
   activation decision; no PR in this sequence may set a mainnet height.

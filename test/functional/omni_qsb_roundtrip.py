@@ -255,13 +255,24 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             h2_vout,
         )
 
-        # CRYPTO CRITICAL-1: Omni Class C ("omni" / 6f6d6e69) payloads MUST be rejected fail-closed
-        # because Omni v0.12.0.1 attributes Class C sender unconditionally to vin[0] (classical helper0).
-        omni_payload = "6f6d6e6900000000000000010000000005f5e100"
+        # Issue #162: On regtest/signet/testnet (QSB_BLOCK == 0), Omni Class C ("omni" / 6f6d6e69)
+        # payloads >= 8 bytes ARE supported with 2 helpers (truncated < 8B "omni" payloads rejected).
         assert_raises_rpc_error(
             -1,
-            "Omni Class C",
+            "truncated",
             wallet.exportqsbgrind,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            "6f6d6e690000",
+            h1_txid,
+            h1_vout,
+            31000,
+            h2_txid,
+            h2_vout,
+        )
+        omni_payload = "6f6d6e6900000000000000010000000005f5e100"
+        grind_omni = wallet.exportqsbgrind(
             fund_txid,
             fund_vout,
             dest_addr,
@@ -272,6 +283,11 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             h2_txid,
             h2_vout,
         )
+        assert_equal(grind_omni["contains_preimages"], False)
+        assert_equal(grind_omni["input_count"], 3)
+        assert_equal(grind_omni["vout_count"], 2)
+        assert_equal(grind_omni["qsb_input_index"], 2)
+        assert_equal(grind_omni["omni_payload_hex"], omni_payload)
 
         # Export public-only grind bundle for QSB + 48-byte Shielded Pool MSC1 checkpoint anchor
         msc1_payload = "4d534331" + ("11" * 8) + "00000001" + ("22" * 32)
@@ -442,11 +458,10 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(decoded_msc1["vout"][1]["scriptPubKey"]["type"], "qsb_bare")
         assert_equal(decoded_msc1["vout"][1]["scriptPubKey"]["address"], qsb_addr3)
 
-        # createqsbspend must ALSO reject Omni Class C ("omni" / 6f6d6e69) fail-closed
-        assert_raises_rpc_error(
-            -1,
-            "Omni Class C",
-            wallet.createqsbspend,
+        # Issue #162: createqsbspend with an Omni Class C payload on regtest (QSB_BLOCK == 0)
+        # builds a 3-input ([helper0, helper1, qsb]), 2-output ([OP_RETURN "omni...", dest_addr])
+        # transaction whose Omni sendingaddress is attributed to qsb_addr (vin[2]), NOT helper0!
+        spend_omni = wallet.createqsbspend(
             fund_txid,
             fund_vout,
             dest_addr,
@@ -463,6 +478,38 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             h2_txid,
             h2_vout,
         )
+        assert_equal(spend_omni["helper_signed"], True)
+        assert_equal(spend_omni["qsb_input_index"], 2)
+        decoded_omni_rpc = wallet.omni_decodetransaction(spend_omni["rawtx"])
+        assert_equal(decoded_omni_rpc["sendingaddress"], qsb_addr)
+        assert_equal(decoded_omni_rpc["referenceaddress"], dest_addr)
+        assert_equal(decoded_omni_rpc["type_int"], 0)
+        assert_equal(decoded_omni_rpc["propertyid"], 1)
+        assert_equal(decoded_omni_rpc["amount"], "1.00000000")
+
+        # Negative consensus parser checks via omni_decodetransaction:
+        # (a) 2 QSB inputs ([helper0, qsb1, qsb2]) -> rejected as ambiguous (-111 -> not Omni protocol)
+        from test_framework.messages import COutPoint, CTxIn
+        tx_two_qsb = CTransaction()
+        tx_two_qsb.vin = [
+            CTxIn(COutPoint(int(h1_txid, 16), h1_vout), b"", 0xfffffffe),
+            CTxIn(COutPoint(int(fund_txid, 16), fund_vout), b"", 0xfffffffe),
+            CTxIn(COutPoint(int(ext_txid, 16), ext_vout), b"", 0xfffffffe),
+        ]
+        raw_spend_omni = CTransaction()
+        from io import BytesIO
+        raw_spend_omni.deserialize(BytesIO(bytes.fromhex(spend_omni["rawtx"])))
+        tx_two_qsb.vout = list(raw_spend_omni.vout)
+        assert_raises_rpc_error(-5, "No Omni Layer Protocol transaction", wallet.omni_decodetransaction, tx_two_qsb.serialize().hex())
+
+        # (b) QSB at vin[1] with 2 outputs (qsb_vin_idx=1 < vout.size()=2) -> rejected (-112 -> not Omni protocol)
+        tx_bad_layout = CTransaction()
+        tx_bad_layout.vin = [
+            CTxIn(COutPoint(int(h1_txid, 16), h1_vout), b"", 0xfffffffe),
+            CTxIn(COutPoint(int(fund_txid, 16), fund_vout), b"", 0xfffffffe),
+        ]
+        tx_bad_layout.vout = list(raw_spend_omni.vout)
+        assert_raises_rpc_error(-5, "No Omni Layer Protocol transaction", wallet.omni_decodetransaction, tx_bad_layout.serialize().hex())
 
         # CRYPTO HIGH-2: Test Taproot (bech32m) helper signing on a CONFIRMED registerqsbfunding UTXO!
         # Previously BIP 341 Taproot signing failed when qsbOut wasn't in mempool/wallet mapWallet.

@@ -15,7 +15,10 @@
 #include <hash.h>
 #include <interfaces/wallet.h>
 #include <key_io.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/rules.h>
 #include <omnicore/utilsbitcoin.h>
+#include <omnicore/validationinterface.h>
 #include <omnicore/walletutils.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
@@ -39,6 +42,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -130,6 +134,16 @@ WalletEncryptionSnapshot SnapshotWalletEncryption(wallet::CWallet* cwallet)
     }
     return snap;
 }
+
+struct OptionalWalletLock {
+    std::optional<UniqueLock<RecursiveMutex>> lock;
+    explicit OptionalWalletLock(wallet::CWallet* cwallet)
+    {
+        if (cwallet) {
+            lock.emplace(cwallet->cs_wallet, "cwallet->cs_wallet", __FILE__, __LINE__);
+        }
+    }
+};
 
 void StripSecretsFromMaterial(QSBScriptMaterial& mat) noexcept
 {
@@ -827,6 +841,7 @@ bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms
     pm.in_flight = false;
 
 #ifdef ENABLE_WALLET
+    OptionalWalletLock wlock(snap.attached ? cwallet : nullptr);
     if (snap.attached && cwallet) {
         auto rec = std::make_shared<wallet::WalletQSBRecord>();
         if (!BuildWalletQSBRecord(pm.material, pm.config, pm.script, /*amount=*/0, /*spend_built=*/false, snap, *rec)) {
@@ -868,6 +883,7 @@ bool QSBWallet::TakePendingMaterial(const uint160& qsbId,
         std::lock_guard<std::mutex> lock(m_material_mutex);
         cwallet = m_cwallet;
     }
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
 #endif
 
@@ -905,6 +921,7 @@ bool QSBWallet::ReservePendingMaterial(const uint160& qsbId,
         std::lock_guard<std::mutex> lock(m_material_mutex);
         cwallet = m_cwallet;
     }
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
 #endif
 
@@ -946,6 +963,7 @@ bool QSBWallet::PeekPendingMaterial(const uint160& qsbId,
         std::lock_guard<std::mutex> lock(m_material_mutex);
         cwallet = m_cwallet;
     }
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
 #endif
 
@@ -990,6 +1008,24 @@ static bool IsOmniClassCPrefix(const std::vector<unsigned char>& payload)
            payload[2] == 0x6e && payload[3] == 0x69;
 }
 
+static bool IsQSBClassCAllowedOnActiveNetwork()
+{
+    if (!HasChainParams()) {
+        return false;
+    }
+    const int qsb_block = mastercore::ConsensusParams().QSB_BLOCK;
+    if (qsb_block == mastercore::NEVER_ACTIVATED_BLOCK) {
+        return false;
+    }
+    if (qsb_block <= 0) {
+        return true;
+    }
+    if (::omniValidationInterface) {
+        return mastercore::GetHeight() >= qsb_block;
+    }
+    return false;
+}
+
 static bool IsEligibleClassicalHelperScript(const CScript& scriptPubKey)
 {
     CTxDestination dest;
@@ -1009,6 +1045,7 @@ bool QSBWallet::CommitReservedMaterial(const uint160& qsbId,
         std::lock_guard<std::mutex> lock(m_material_mutex);
         cwallet = m_cwallet;
     }
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
 #endif
 
@@ -1068,6 +1105,7 @@ bool QSBWallet::RegisterFunding(const uint160& qsbId, const COutPoint& outpoint,
         std::lock_guard<std::mutex> lock(m_material_mutex);
         cwallet = m_cwallet;
     }
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
 #endif
 
@@ -1135,6 +1173,7 @@ void QSBWallet::StoreMaterial(const COutPoint& outpoint,
         std::lock_guard<std::mutex> lock(m_material_mutex);
         cwallet = m_cwallet;
     }
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
 #endif
 
@@ -1181,7 +1220,7 @@ bool QSBWallet::GetStoredUTXO(const COutPoint& outpoint, CTxOut& outTxOut) const
     return true;
 }
 
-void QSBWallet::CommitSpendBuilt(const COutPoint& outpoint)
+bool QSBWallet::CommitSpendBuilt(const COutPoint& outpoint)
 {
 #ifdef ENABLE_WALLET
     wallet::CWallet* cwallet = nullptr;
@@ -1189,33 +1228,38 @@ void QSBWallet::CommitSpendBuilt(const COutPoint& outpoint)
         std::lock_guard<std::mutex> lock(m_material_mutex);
         cwallet = m_cwallet;
     }
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
 #endif
 
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_material_store.find(OutpointKey(outpoint));
-    if (it != m_material_store.end()) {
-#ifdef ENABLE_WALLET
-        if (cwallet && !it->second.spend_built) {
-            auto updated_rec = std::make_shared<wallet::WalletQSBRecord>();
-            bool rec_ok = false;
-            if (it->second.persisted_record) {
-                rec_ok = UpdateWalletQSBRecordPublicOnly(
-                    *it->second.persisted_record, it->second.material, it->second.config,
-                    it->second.script, it->second.amount, /*spend_built=*/true, *updated_rec);
-            } else {
-                rec_ok = BuildWalletQSBRecord(
-                    it->second.material, it->second.config, it->second.script,
-                    it->second.amount, /*spend_built=*/true, snap, *updated_rec);
-            }
-            if (rec_ok && wallet::WalletBatch(cwallet->GetDatabase()).WriteQSBFunded(outpoint, *updated_rec)) {
-                it->second.persisted_record = std::move(updated_rec);
-            }
-        }
-#endif
-        it->second.spend_built = true;
-        it->second.spend_in_flight = false;
+    if (it == m_material_store.end()) {
+        return false;
     }
+#ifdef ENABLE_WALLET
+    if (cwallet && !it->second.spend_built) {
+        auto updated_rec = std::make_shared<wallet::WalletQSBRecord>();
+        bool rec_ok = false;
+        if (it->second.persisted_record) {
+            rec_ok = UpdateWalletQSBRecordPublicOnly(
+                *it->second.persisted_record, it->second.material, it->second.config,
+                it->second.script, it->second.amount, /*spend_built=*/true, *updated_rec);
+        } else {
+            rec_ok = BuildWalletQSBRecord(
+                it->second.material, it->second.config, it->second.script,
+                it->second.amount, /*spend_built=*/true, snap, *updated_rec);
+        }
+        if (!rec_ok || !wallet::WalletBatch(cwallet->GetDatabase()).WriteQSBFunded(outpoint, *updated_rec)) {
+            it->second.spend_in_flight = false;
+            return false;
+        }
+        it->second.persisted_record = std::move(updated_rec);
+    }
+#endif
+    it->second.spend_built = true;
+    it->second.spend_in_flight = false;
+    return true;
 }
 
 void QSBWallet::ReleaseSpendReservation(const COutPoint& outpoint)
@@ -1262,11 +1306,16 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
         return false;
     }
     if (IsOmniClassCPrefix(omniPayload)) {
-        outError = "QSB: Omni Class C ('omni' / 6f6d6e69) OP_RETURN payloads are rejected on maintained "
-                   "because Omni v0.12.0.1 attributes Class C sender strictly to vin[0] (helper0), "
-                   "not the QSB input at vin[2]. Use a non-Omni OP_RETURN payload (e.g., 48-byte "
-                   "Shielded Pool MSC1 anchor 4d534331...) or plain BTC / QSB-to-QSB spend.";
-        return false;
+        if (omniPayload.size() < 8) {
+            outError = "QSB: Omni Class C ('omni') OP_RETURN payload is truncated (< 8 bytes)";
+            return false;
+        }
+        if (!IsQSBClassCAllowedOnActiveNetwork()) {
+            outError = "QSB: Omni Class C ('omni' / 6f6d6e69) OP_RETURN payloads are rejected while "
+                       "QSB_BLOCK is inactive (NEVER_ACTIVATED_BLOCK on mainnet) because v0.12.0.1 "
+                       "attributes Class C sender to vin[0] (helper0).";
+            return false;
+        }
     }
     if (omniPayload.empty() && helper2Outpoint.has_value()) {
         outError = "QSB: helper2_txid/helper2_vout is only used when omni_payload is non-empty";
@@ -1458,7 +1507,11 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
     // the RPC caller to commit only after wallet helper signing and VerifyScript pass.
     localGuard.release = false;
     if (commitImmediately) {
-        CommitSpendBuilt(qsbOutpoint);
+        if (!CommitSpendBuilt(qsbOutpoint)) {
+            outError = "Failed to persist QSB one-time spend state to wallet.dat";
+            outTx = CMutableTransaction();
+            return false;
+        }
     }
 
     return true;
@@ -1492,11 +1545,16 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
         return false;
     }
     if (IsOmniClassCPrefix(omniPayload)) {
-        outError = "QSB: Omni Class C ('omni' / 6f6d6e69) OP_RETURN payloads are rejected on maintained "
-                   "because Omni v0.12.0.1 attributes Class C sender strictly to vin[0] (helper0), "
-                   "not the QSB input at vin[2]. Use a non-Omni OP_RETURN payload (e.g., 48-byte "
-                   "Shielded Pool MSC1 anchor 4d534331...) or plain BTC / QSB-to-QSB spend.";
-        return false;
+        if (omniPayload.size() < 8) {
+            outError = "QSB: Omni Class C ('omni') OP_RETURN payload is truncated (< 8 bytes)";
+            return false;
+        }
+        if (!IsQSBClassCAllowedOnActiveNetwork()) {
+            outError = "QSB: Omni Class C ('omni' / 6f6d6e69) OP_RETURN payloads are rejected while "
+                       "QSB_BLOCK is inactive (NEVER_ACTIVATED_BLOCK on mainnet) because v0.12.0.1 "
+                       "attributes Class C sender to vin[0] (helper0).";
+            return false;
+        }
     }
     if (omniPayload.empty() && helper2Outpoint.has_value()) {
         outError = "QSB: helper2_txid/helper2_vout is only used when omni_payload is non-empty";
@@ -1891,6 +1949,7 @@ bool QSBWallet::ReloadFromWalletDB()
         return false;
     }
 
+    OptionalWalletLock wlock(cwallet);
     const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
     std::map<uint160, wallet::WalletQSBRecord> db_pending;
     std::map<COutPoint, wallet::WalletQSBRecord> db_funded;

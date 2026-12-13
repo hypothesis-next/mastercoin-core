@@ -344,7 +344,7 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
                 {{"index", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "A HORS index"}}},
             {"round2_indices", RPCArg::Type::ARR, RPCArg::Optional::NO, "Selected HORS indices for round 2",
                 {{"index", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "A HORS index"}}},
-            {"omni_payload", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Optional non-Omni OP_RETURN payload hex (<=80B, e.g. 48-byte Shielded MSC1 anchor)"},
+            {"omni_payload", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Optional OP_RETURN payload hex (<=80B: Omni Class C 6f6d6e69... when QSB_BLOCK is active, or 48-byte Shielded MSC1 anchor)"},
             {"helper_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Explicit helper UTXO txid (Config A input 0). Omit to auto-select smallest wallet UTXO"},
             {"helper_vout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "Helper UTXO vout index (required if helper_txid is set)"},
             {"sequence", RPCArg::Type::NUM, RPCArg::Default{4294967294}, "nSequence for the QSB input (from GPU pinning search, 0..4294967295)"},
@@ -502,12 +502,13 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
         {
             if (active && qsb) qsb->ReleaseSpendReservation(op);
         }
-        void Commit()
+        bool Commit()
         {
             if (active && qsb) {
-                qsb->CommitSpendBuilt(op);
                 active = false;
+                return qsb->CommitSpendBuilt(op);
             }
+            return true;
         }
     } spendGuard{h.qsb.get(), outpoint, false};
 
@@ -598,7 +599,9 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
     }
 
     // All helpers signed and verified — now permanently commit spend_built = true.
-    spendGuard.Commit();
+    if (!spendGuard.Commit()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to persist QSB one-time spend state to wallet.dat");
+    }
 
     CTransaction finalTx(tx);
 

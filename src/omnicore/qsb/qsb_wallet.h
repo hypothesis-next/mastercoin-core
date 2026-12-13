@@ -321,9 +321,10 @@ public:
 
     /**
      * Commit a reserved in-flight spend as permanently built (spend_built = true)
-     * after wallet helper signing and VerifyScript pass.
+     * after wallet helper signing and VerifyScript pass. Returns false (fail-closed)
+     * if durable wallet.dat persistence fails.
      */
-    void CommitSpendBuilt(const COutPoint& outpoint);
+    bool CommitSpendBuilt(const COutPoint& outpoint);
 
     /**
      * Release an in-flight spend reservation after a signing or verification

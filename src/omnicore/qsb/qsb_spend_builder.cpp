@@ -4,7 +4,12 @@
 
 #include <omnicore/qsb/qsb_spend_builder.h>
 #include <omnicore/qsb/qsb_script_assembler.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/rules.h>
+#include <omnicore/utilsbitcoin.h>
+#include <omnicore/validationinterface.h>
 
+#include <chainparams.h>
 #include <crypto/ripemd160.h>
 #include <crypto/sha256.h>
 #include <hash.h>
@@ -390,20 +395,28 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
         return fail("QSB: omni_payload exceeds standard 80-byte OP_RETURN relay limit (" +
                     std::to_string(omni_payload.size()) + " bytes)");
     }
-    // Omni Class C consensus (v0.12.0.1, omnicore.cpp) unconditionally attributes
-    // sender to vin[0]. Because QSB's SIGHASH_SINGLE bug requires QSB_INPUT_INDEX
-    // >= tx.vout.size() (>= 2 for [OP_RETURN, dest]), vin[0] is always a classical
-    // helper input. Fail closed on 'omni' (6f6d6e69) payloads to prevent silent
-    // misattribution or accidental spending of classical helper Omni balances.
-    // Non-Omni OP_RETURN payloads (such as 48-byte Shielded Pool MSC1 state-root
-    // anchors) are unaffected and supported with 2 helper inputs.
+    // Omni Class C ("omni" / 6f6d6e69) OP_RETURN payloads require QSB_BLOCK to
+    // be active on the current network (Issue #162). When QSB_BLOCK is active,
+    // parseTransaction attributes Class C strSender to the single QSB_BARE input
+    // at vin[qsb_idx] (qsb_idx >= vout.size()). When QSB_BLOCK is inactive (e.g.
+    // mainnet where QSB_BLOCK == NEVER_ACTIVATED_BLOCK), fail closed so tokens
+    // are never misattributed to classical helper0 at vin[0].
     if (omni_payload.size() >= 4 &&
         omni_payload[0] == 0x6f && omni_payload[1] == 0x6d &&
         omni_payload[2] == 0x6e && omni_payload[3] == 0x69) {
-        return fail("QSB: Omni Class C ('omni' / 6f6d6e69) OP_RETURN payloads are rejected on maintained "
-                    "because Omni v0.12.0.1 attributes Class C sender strictly to vin[0] (helper0), "
-                    "not the QSB input at vin[2]. Use a non-Omni OP_RETURN payload (e.g., 48-byte "
-                    "Shielded Pool MSC1 anchor 4d534331...) or plain BTC / QSB-to-QSB spend.");
+        if (omni_payload.size() < 8) {
+            return fail("QSB: Omni Class C ('omni') OP_RETURN payload is truncated (< 8 bytes)");
+        }
+        const bool qsb_class_c_active = HasChainParams() &&
+            mastercore::ConsensusParams().QSB_BLOCK != mastercore::NEVER_ACTIVATED_BLOCK &&
+            (mastercore::ConsensusParams().QSB_BLOCK <= 0 ||
+             (::omniValidationInterface &&
+              mastercore::GetHeight() >= mastercore::ConsensusParams().QSB_BLOCK));
+        if (!qsb_class_c_active) {
+            return fail("QSB: Omni Class C ('omni' / 6f6d6e69) OP_RETURN payloads are rejected while "
+                        "QSB_BLOCK is inactive (NEVER_ACTIVATED_BLOCK on mainnet) because v0.12.0.1 "
+                        "attributes Class C sender to vin[0] (helper0).");
+        }
     }
 
     if (params.helper_outpoint.IsNull()) {

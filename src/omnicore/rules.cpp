@@ -218,9 +218,6 @@ std::vector<TransactionCheckpoint> CMainConsensusParams::GetTransactions() const
     return vTransactions;
 }
 
-//! Sentinel block height for features that have not been activated
-static constexpr int NEVER_ACTIVATED_BLOCK = std::numeric_limits<int>::max();
-
 /**
  * Constructor for mainnet consensus parameters.
  */
@@ -530,7 +527,7 @@ bool IsAllowedInputType(TxoutType whichType, int nBlock)
             return (params.WITNESS_V1_BLOCK <= nBlock);
 
         case TxoutType::QSB_BARE:
-            return (params.QSB_BLOCK <= nBlock);
+            return (params.QSB_BLOCK != NEVER_ACTIVATED_BLOCK) && (params.QSB_BLOCK <= nBlock);
 
         default:
             return false;
@@ -595,7 +592,7 @@ bool IsAllowedOutputType(TxoutType whichType, int nBlock)
             return (params.WITNESS_V1_BLOCK <= nBlock);
 
         case TxoutType::QSB_BARE:
-            return (params.QSB_BLOCK <= nBlock);
+            return (params.QSB_BLOCK != NEVER_ACTIVATED_BLOCK) && (params.QSB_BLOCK <= nBlock);
 
         default:
             return false;

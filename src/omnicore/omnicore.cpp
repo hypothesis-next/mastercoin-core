@@ -921,11 +921,40 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
     }
     else
     {
-        // NEW LOGIC - the sender is chosen based on the first vin
+        // NEW LOGIC - the sender is chosen based on the first vin, unless
+        // QSB_BLOCK is active at nBlock and the transaction is a well-formed
+        // single-QSB Config A spend (Issue #162).
+        unsigned int vin_n = 0; // default: the first input
+
+        if (IsAllowedInputType(TxoutType::QSB_BARE, nBlock)) {
+            unsigned int qsb_count = 0;
+            unsigned int qsb_vin_idx = 0;
+            for (unsigned int i = 0; i < wtx.vin.size(); ++i) {
+                const Coin& c = view.AccessCoin(wtx.vin[i].prevout);
+                const CTxOut& out = c.out;
+                assert(!out.IsNull());
+                TxoutType t;
+                if (GetOutputType(out.scriptPubKey, t) && t == TxoutType::QSB_BARE) {
+                    ++qsb_count;
+                    qsb_vin_idx = i;
+                }
+            }
+            if (qsb_count > 1) {
+                // Ambiguous QSB Class C sender: fail closed on >= 2 QSB_BARE inputs.
+                return -111;
+            }
+            if (qsb_count == 1) {
+                // Enforce Config A SIGHASH_SINGLE (z = uint256::ONE) structural layout:
+                // the QSB input index must be >= wtx.vout.size().
+                if (qsb_vin_idx < wtx.vout.size()) {
+                    return -112;
+                }
+                vin_n = qsb_vin_idx;
+            }
+        }
 
         // determine the sender, but invalidate transaction, if the input is not accepted
         {
-            unsigned int vin_n = 0; // the first input
             if (msc_debug_vin) PrintToLog("vin=%d:%s\n", vin_n, ScriptToAsmStr(wtx.vin[vin_n].scriptSig));
 
             const CTxIn& txIn = wtx.vin[vin_n];

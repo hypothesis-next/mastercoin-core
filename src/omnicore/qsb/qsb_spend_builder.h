@@ -29,11 +29,12 @@
  * SIGHASH_SINGLE triggers the z=1 bug for dummy signature verification.
  * Standard layout:
  *   - 1-output spend: helper0 at vin[0], QSB at vin[1] (index 1 >= 1).
- *   - 2-output non-Omni OP_RETURN spend (e.g., 48-byte Shielded Pool MSC1
- *     checkpoint anchor): helper0 at vin[0], helper1 at vin[1], QSB at vin[2]
- *     (index 2 >= 2), with 0-sat OP_RETURN at vout[0] and destination at vout[1].
- *     Omni Class C ("omni" / 6f6d6e69) payloads are rejected fail-closed on
- *     maintained because v0.12.0.1 attributes Class C sender to vin[0].
+ *   - 2-output Omni Class C or Shielded OP_RETURN spend: helper0 at vin[0],
+ *     helper1 at vin[1], QSB at vin[2] (index 2 >= 2), with 0-sat OP_RETURN
+ *     at vout[0] and destination at vout[1]. Omni Class C ("omni" / 6f6d6e69)
+ *     payloads are gated on QSB_BLOCK (Issue #162: active on signet/testnet/
+ *     regtest; rejected fail-closed on mainnet while QSB_BLOCK is
+ *     NEVER_ACTIVATED_BLOCK).
  *
  * Spending flow:
  *   1. Load stored QSBScriptMaterial for the UTXO

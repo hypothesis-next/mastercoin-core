@@ -4,8 +4,13 @@
 
 #include <qt/qsbdialog.h>
 
+#include <chainparams.h>
 #include <core_io.h>
 #include <interfaces/node.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/rules.h>
+#include <omnicore/utilsbitcoin.h>
+#include <omnicore/validationinterface.h>
 #include <qt/bitcoinunits.h>
 #include <qt/guiutil.h>
 #include <qt/walletmodel.h>
@@ -339,11 +344,24 @@ bool QsbDialog::validateOpReturnPayloadHex(const QString& payloadHex,
         return false;
     }
     if (cleaned.startsWith(QStringLiteral("6f6d6e69"))) {
-        errOut = QObject::tr(
-            "Omni Class C ('omni' / 6f6d6e69) payloads are rejected on QSB spends: "
-            "Omni v0.12.0.1 attributes Class C sender to vin[0] (the classical helper), "
-            "not the QSB input. Use plain BTC QSB, QSB-to-QSB rotation, or a 48-byte Shielded MSC1 anchor.");
-        return false;
+        if (nBytes < 8) {
+            errOut = QObject::tr("Omni Class C ('omni') OP_RETURN payload is truncated (%1 bytes; minimum 8 bytes).").arg(nBytes);
+            return false;
+        }
+        const bool qsbClassCActive = HasChainParams() &&
+            mastercore::ConsensusParams().QSB_BLOCK != mastercore::NEVER_ACTIVATED_BLOCK &&
+            (mastercore::ConsensusParams().QSB_BLOCK <= 0 ||
+             (::omniValidationInterface &&
+              mastercore::GetHeight() >= mastercore::ConsensusParams().QSB_BLOCK));
+        if (!qsbClassCActive) {
+            errOut = QObject::tr(
+                "Omni Class C ('omni' / 6f6d6e69) payloads are rejected on QSB spends while "
+                "QSB_BLOCK is inactive (NEVER_ACTIVATED_BLOCK on mainnet): Omni v0.12.0.1 "
+                "attributes Class C sender to vin[0] (the classical helper), not the QSB input.");
+            return false;
+        }
+        kindOut = QObject::tr("Omni Class C Mastercoin payload (%1 bytes, QSB sender rule active)").arg(nBytes);
+        return true;
     }
     if (cleaned.startsWith(QStringLiteral("4d534331")) && nBytes == 48) {
         kindOut = QObject::tr("Shielded Pool MSC1 checkpoint anchor (48 bytes)");

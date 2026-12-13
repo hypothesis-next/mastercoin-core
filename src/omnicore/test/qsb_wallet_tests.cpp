@@ -1882,8 +1882,9 @@ BOOST_AUTO_TEST_CASE(spend_builder_two_helper_omni_and_shielded_op_return)
     params.require_solved_puzzles = false;
 
     CScript dest = CScript() << OP_TRUE;
-    // Omni Class C ("omni" / 6f6d6e69) MUST be rejected fail-closed because
-    // Omni v0.12.0.1 attributes Class C sender to vin[0] (classical helper0).
+    // On mainnet (QSB_BLOCK == NEVER_ACTIVATED_BLOCK), Omni Class C ("omni" / 6f6d6e69)
+    // MUST be rejected fail-closed because v0.12.0.1 attributes Class C sender to vin[0].
+    SelectParams(CBaseChainParams::MAIN);
     std::vector<unsigned char> omni = {
         0x6f, 0x6d, 0x6e, 0x69,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
@@ -1894,7 +1895,28 @@ BOOST_AUTO_TEST_CASE(spend_builder_two_helper_omni_and_shielded_op_return)
         material, config, params, dest, omni, 10000, &error);
     BOOST_CHECK(bad_omni.vin.empty());
     BOOST_CHECK_MESSAGE(error.find("Omni Class C") != std::string::npos,
-        "Expected Omni Class C rejection, got: " + error);
+        "Expected Omni Class C rejection on mainnet, got: " + error);
+
+    // On signet / regtest (QSB_BLOCK == 0, Issue #162), 2-helper Omni Class C
+    // spends ARE allowed (vin[0]=helper0, vin[1]=helper1, vin[2]=QSB; vout[0]=OP_RETURN, vout[1]=dest),
+    // while truncated (< 8-byte) "omni" payloads are still rejected.
+    {
+        struct RestoreMain { ~RestoreMain() { SelectParams(CBaseChainParams::MAIN); } } restore;
+        SelectParams(CBaseChainParams::SIGNET);
+        error.clear();
+        CMutableTransaction tx_omni = QSBSpendBuilder::BuildSpendTx(
+            material, config, params, dest, omni, 10000, &error);
+        BOOST_REQUIRE_MESSAGE(tx_omni.vin.size() == 3u, "Signet Omni Class C BuildSpendTx failed: " + error);
+        BOOST_CHECK_EQUAL(tx_omni.vout.size(), 2u);
+        BOOST_CHECK(tx_omni.vin[2].prevout == params.funding_outpoint);
+
+        std::vector<unsigned char> truncated_omni = {0x6f, 0x6d, 0x6e, 0x69, 0x00, 0x00};
+        error.clear();
+        CMutableTransaction bad_trunc = QSBSpendBuilder::BuildSpendTx(
+            material, config, params, dest, truncated_omni, 10000, &error);
+        BOOST_CHECK(bad_trunc.vin.empty());
+        BOOST_CHECK(error.find("truncated") != std::string::npos);
+    }
 
     // 48-byte Shielded Pool MSC1 state-root anchor ("MSC1" || pool_tag_8 || epoch_4 || root_32)
     std::vector<unsigned char> msc1(48, 0x42);

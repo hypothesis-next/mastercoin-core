@@ -71,9 +71,9 @@ public:
 
     /**
      * Validates an optional OP_RETURN payload hex string (even-length hex,
-     * <= 80 bytes). Fails closed on Omni Class C ("omni" / 6f6d6e69) payloads
-     * because Omni v0.12.0.1 attributes Class C sender to vin[0] (classical
-     * helper), not the QSB input.
+     * <= 80 bytes). Allows Omni Class C ("omni" / 6f6d6e69, >= 8 bytes) when
+     * QSB_BLOCK is active on the current network (Issue #162: signet/testnet/
+     * regtest) and fails closed on mainnet while QSB_BLOCK is NEVER_ACTIVATED_BLOCK.
      */
     static bool validateOpReturnPayloadHex(const QString& payloadHex,
                                            QString& kindOut,
