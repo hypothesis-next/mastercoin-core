@@ -9,7 +9,7 @@
 //! - Bonds are strictly **reputational signals** (no protocol slashing exists in current Omni;
 //!   `COMMERCE-PRIMITIVES.md` §1.5).
 
-use mastercoin_tx::crypto::{verify_ecdsa_der, SecretKey};
+use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::payload::OmniPayload;
@@ -17,6 +17,7 @@ use mastercoin_wire::payload::OmniPayload;
 const AGENT_CARD_DOMAIN: &[u8] = b"mastercoin-agent-card-v1\0";
 const TRADE_RECEIPT_DOMAIN: &[u8] = b"mastercoin-escrow-receipt-v1\0";
 const ANYDATA_AGENT_MAGIC: &[u8; 4] = b"MSA1";
+const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
 
 /// Signed portable identity and terms advertisement for an escrow agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,18 +39,39 @@ impl AgentCard {
     pub const BOND_DISCLAIMER: &'static str =
         "Bond is a public reputational signal only; current Omni consensus does not slash bonds.";
 
+    fn validate_field_lengths(&self) -> Result<(), String> {
+        if let Some(ref bond) = self.bond_address {
+            if bond.len() > u16::MAX as usize {
+                return Err("bond_address exceeds u16::MAX bytes".to_string());
+            }
+        }
+        if self.terms_uri.len() > u16::MAX as usize {
+            return Err("terms_uri exceeds u16::MAX bytes".to_string());
+        }
+        Ok(())
+    }
+
     /// Canonical signing digest for this card's fields (excluding `signature`).
+    /// Uses an explicit presence byte (`0x00` vs `0x01 || u16_len || bytes`) for `bond_address`
+    /// so `None` and `Some("")` never collide.
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(AGENT_CARD_DOMAIN);
         buf.push(self.version);
         buf.extend_from_slice(&self.pubkey);
         buf.extend_from_slice(&self.fee_bps.to_be_bytes());
-        let bond = self.bond_address.as_deref().unwrap_or("");
-        buf.extend_from_slice(&(bond.len() as u16).to_be_bytes());
-        buf.extend_from_slice(bond.as_bytes());
-        buf.extend_from_slice(&(self.terms_uri.len() as u16).to_be_bytes());
-        buf.extend_from_slice(self.terms_uri.as_bytes());
+        match &self.bond_address {
+            None => buf.push(0x00),
+            Some(bond) => {
+                let len = bond.len().min(u16::MAX as usize);
+                buf.push(0x01);
+                buf.extend_from_slice(&(len as u16).to_be_bytes());
+                buf.extend_from_slice(&bond.as_bytes()[..len]);
+            }
+        }
+        let uri_len = self.terms_uri.len().min(u16::MAX as usize);
+        buf.extend_from_slice(&(uri_len as u16).to_be_bytes());
+        buf.extend_from_slice(&self.terms_uri.as_bytes()[..uri_len]);
         sha256(&buf)
     }
 
@@ -71,6 +93,7 @@ impl AgentCard {
             terms_uri,
             signature: Vec::new(),
         };
+        card.validate_field_lengths()?;
         let digest = card.signing_digest();
         card.signature = sk.sign_ecdsa_der(&digest);
         if !card.verify()? {
@@ -87,6 +110,8 @@ impl AgentCard {
         if self.fee_bps > 10_000 {
             return Err(format!("fee_bps {} exceeds 10000", self.fee_bps));
         }
+        validate_compressed_pubkey(&self.pubkey)?;
+        self.validate_field_lengths()?;
         let digest = self.signing_digest();
         verify_ecdsa_der(&self.pubkey, &digest, &self.signature)
     }
@@ -96,6 +121,10 @@ impl AgentCard {
     /// Total <= 72 bytes, fitting comfortably inside the 80-byte standard `OP_RETURN` relay cap
     /// (`"omni"` + 4-byte Type 200 header = 8 bytes overhead).
     pub fn to_anydata_payload(&self) -> Result<OmniPayload, String> {
+        validate_compressed_pubkey(&self.pubkey)?;
+        if self.fee_bps > 10_000 {
+            return Err(format!("fee_bps {} exceeds 10000", self.fee_bps));
+        }
         if self.terms_uri.len() > 32 {
             return Err(format!(
                 "terms_uri length {} exceeds 32-byte compact AnyData limit (use JSON for longer URIs)",
@@ -126,6 +155,7 @@ impl AgentCard {
         }
         let mut pubkey = [0u8; 33];
         pubkey.copy_from_slice(&data[5..38]);
+        validate_compressed_pubkey(&pubkey)?;
         let fee_bps = u16::from_be_bytes([data[38], data[39]]);
         if fee_bps > 10_000 {
             return Err(format!("fee_bps {} exceeds 10000", fee_bps));
@@ -222,6 +252,35 @@ impl TradeReceipt {
         }
     }
 
+    /// Validate structural invariants: on-curve distinct participant pubkeys and valid Omni amount.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!("unsupported TradeReceipt version {}", self.version));
+        }
+        if self.property_id == 0 {
+            return Err("TradeReceipt property_id must be non-zero".to_string());
+        }
+        if self.amount == 0 || self.amount > MAX_INT_8_BYTES {
+            return Err("TradeReceipt amount must be in 1..=MAX_INT_8_BYTES".to_string());
+        }
+        if self.funding_txid == self.settlement_txid {
+            return Err("TradeReceipt funding_txid and settlement_txid must be distinct".to_string());
+        }
+        validate_compressed_pubkey(&self.buyer_pubkey)?;
+        validate_compressed_pubkey(&self.seller_pubkey)?;
+        validate_compressed_pubkey(&self.agent_pubkey)?;
+        if self.buyer_pubkey == self.seller_pubkey
+            || self.buyer_pubkey == self.agent_pubkey
+            || self.seller_pubkey == self.agent_pubkey
+        {
+            return Err(
+                "TradeReceipt buyer, seller, and agent public keys must all be distinct"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Canonical domain-separated digest signed by buyer, seller, and/or agent.
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(210);
@@ -239,6 +298,7 @@ impl TradeReceipt {
     }
 
     pub fn sign_as_buyer(&mut self, buyer_sk: &SecretKey) -> Result<(), String> {
+        self.validate()?;
         if buyer_sk.compressed_pubkey() != self.buyer_pubkey {
             return Err("secret key does not match buyer_pubkey".to_string());
         }
@@ -248,6 +308,7 @@ impl TradeReceipt {
     }
 
     pub fn sign_as_seller(&mut self, seller_sk: &SecretKey) -> Result<(), String> {
+        self.validate()?;
         if seller_sk.compressed_pubkey() != self.seller_pubkey {
             return Err("secret key does not match seller_pubkey".to_string());
         }
@@ -257,6 +318,7 @@ impl TradeReceipt {
     }
 
     pub fn sign_as_agent(&mut self, agent_sk: &SecretKey) -> Result<(), String> {
+        self.validate()?;
         if agent_sk.compressed_pubkey() != self.agent_pubkey {
             return Err("secret key does not match agent_pubkey".to_string());
         }
@@ -265,12 +327,10 @@ impl TradeReceipt {
         Ok(())
     }
 
-    /// Verify all present signatures and return `(buyer_ok, seller_ok, agent_ok)`.
-    /// Returns `Err` if any *present* signature is cryptographically invalid.
+    /// Verify structural invariants and all present signatures, returning `(buyer_ok, seller_ok, agent_ok)`.
+    /// Returns `Err` if participant pubkeys are invalid/duplicated or any *present* signature is invalid.
     pub fn verify_signatures(&self) -> Result<(bool, bool, bool), String> {
-        if self.version != 1 {
-            return Err(format!("unsupported TradeReceipt version {}", self.version));
-        }
+        self.validate()?;
         let digest = self.signing_digest();
 
         let buyer_ok = match &self.buyer_sig {
@@ -304,7 +364,8 @@ impl TradeReceipt {
         Ok((buyer_ok, seller_ok, agent_ok))
     }
 
-    /// True when at least two distinct trade participants have validly signed the receipt.
+    /// True when all three trade participants have distinct valid pubkeys and at least two
+    /// distinct participants have validly signed the receipt.
     pub fn is_quorum_attested(&self) -> Result<bool, String> {
         let (b, s, a) = self.verify_signatures()?;
         let count = (b as u8) + (s as u8) + (a as u8);
@@ -318,9 +379,12 @@ fn escape_json(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }

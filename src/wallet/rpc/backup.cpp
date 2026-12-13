@@ -270,6 +270,9 @@ RPCHelpMan importaddress()
             if (OutputTypeFromDestination(dest) == OutputType::BECH32M) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m addresses cannot be imported into legacy wallets");
             }
+            if (std::holds_alternative<QSBHash>(dest)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "QSB addresses cannot be imported without their full bare script");
+            }
 
             pwallet->MarkDirty();
 
@@ -950,6 +953,9 @@ static UniValue ProcessImportLegacy(ImportData& import_data, std::map<CKeyID, CP
         }
         if (OutputTypeFromDestination(dest) == OutputType::BECH32M) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Bech32m addresses cannot be imported into legacy wallets");
+        }
+        if (std::holds_alternative<QSBHash>(dest)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "QSB addresses cannot be imported without their full bare script");
         }
         script = GetScriptForDestination(dest);
     } else {

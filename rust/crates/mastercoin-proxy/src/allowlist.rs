@@ -43,8 +43,8 @@ pub const READ_ALLOWLIST: &[&str] = &[
     "omni_listpendingtransactions",
 ];
 
-/// Exact-match broadcast allowlist (2 methods, requires `Broadcast` key class).
-pub const BROADCAST_ALLOWLIST: &[&str] = &["sendrawtransaction", "omni_sendrawtx"];
+/// Exact-match broadcast allowlist (1 method, requires `Broadcast` key class and local tx validation).
+pub const BROADCAST_ALLOWLIST: &[&str] = &["sendrawtransaction"];
 
 /// Classify an RPC method into its required key class, or `None` if disallowed.
 pub fn classify_method(method: &str) -> Option<KeyClass> {
@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn test_exact_allowlist_and_wallet_exclusions() {
         assert_eq!(READ_ALLOWLIST.len(), 31);
-        assert_eq!(BROADCAST_ALLOWLIST.len(), 2);
+        assert_eq!(BROADCAST_ALLOWLIST.len(), 1);
 
         // Included reads (including estimatesmartfee + MetaDEx/DEx reads)
         for allowed in &[
@@ -88,15 +88,15 @@ mod tests {
             );
         }
 
-        // Included broadcasts
+        // Included broadcast
         assert_eq!(
             classify_method("sendrawtransaction"),
             Some(KeyClass::Broadcast)
         );
-        assert_eq!(classify_method("omni_sendrawtx"), Some(KeyClass::Broadcast));
 
-        // Explicitly disallowed wallet / dangerous / mutating DEx methods
+        // Explicitly disallowed wallet / dangerous / mutating DEx / unvalidated broadcast methods
         for forbidden in &[
+            "omni_sendrawtx",
             "omni_getwalletbalances",
             "omni_getwalletaddressbalances",
             "gettransaction",

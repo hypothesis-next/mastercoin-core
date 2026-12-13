@@ -1,23 +1,37 @@
 //! `mastercoin-shielded-wallet` — Zero-dependency Rust Localhost Shielded Wallet Daemon
-//! for Mastercoin-Qt and CLI/web wallets (retiring CPython `poc/qt_proxy.py`).
+//! with encrypted on-disk seed persistence (`MCW1`) and optional SOCKS5/Tor pool routing.
 
 use std::env;
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
+use mastercoin_shielded::wallet_store::{
+    load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
+};
 use mastercoin_wire::hex;
 
 fn usage() -> &'static str {
     "mastercoin-shielded-wallet — Rust Localhost Shielded Wallet Daemon\n\n\
 USAGE:\n\
-  mastercoin-shielded-wallet --bind <127.0.0.1:port> --pool <host:port> --token-hex <64hex> [--seed-hex <64hex>]\n\
+  mastercoin-shielded-wallet --bind <127.0.0.1:port> --pool <host:port> --token-hex <64hex>\n\
+                             [--wallet-file <path> --passphrase <str>] [--socks5 <127.0.0.1:9050>] [--seed-hex <64hex>]\n\
   mastercoin-shielded-wallet --help\n"
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn read_urandom_32() -> [u8; 32] {
+    let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
+    let mut b = [0u8; 32];
+    f.read_exact(&mut b).expect("read /dev/urandom");
+    b
 }
 
 fn main() -> ExitCode {
@@ -43,18 +57,45 @@ fn main() -> ExitCode {
     }
     let auth_token: [u8; 32] = tok_v.try_into().unwrap();
 
-    let wallet = match flag_val(&args, "--seed-hex") {
-        Some(sh) => match hex::decode(&sh).ok().and_then(|v| v.try_into().ok()) {
+    let mut wallet = if let Some(wf) = flag_val(&args, "--wallet-file") {
+        let Some(pass) = flag_val(&args, "--passphrase") else {
+            eprintln!("error: --wallet-file requires --passphrase");
+            return ExitCode::FAILURE;
+        };
+        let path = PathBuf::from(&wf);
+        if path.exists() {
+            match load_encrypted_wallet(&path, &pass) {
+                Ok(stored) => ShieldedWallet::from_seed(stored.seed.as_bytes(), stored.pool_addr),
+                Err(e) => {
+                    eprintln!("error loading encrypted wallet: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            let seed = read_urandom_32();
+            if let Err(e) = save_encrypted_wallet(&path, &seed, &pool, &pass, DEFAULT_KDF_ROUNDS) {
+                eprintln!("error saving encrypted wallet: {e}");
+                return ExitCode::FAILURE;
+            }
+            ShieldedWallet::from_seed(&seed, pool)
+        }
+    } else if let Some(sh) = flag_val(&args, "--seed-hex") {
+        match hex::decode(&sh).ok().and_then(|v| v.try_into().ok()) {
             Some(seed) => ShieldedWallet::from_seed(&seed, pool),
             None => {
                 eprintln!("error: invalid --seed-hex (expected 64 hex chars)");
                 return ExitCode::FAILURE;
             }
-        },
-        None => ShieldedWallet::generate(pool),
+        }
+    } else {
+        ShieldedWallet::generate(pool)
     };
-    let addr = wallet.address();
 
+    if let Some(socks5) = flag_val(&args, "--socks5") {
+        wallet = wallet.with_socks5_proxy(socks5);
+    }
+
+    let addr = wallet.address();
     let server = match ShieldedWalletServer::start(&bind, wallet, auth_token) {
         Ok(s) => s,
         Err(e) => {

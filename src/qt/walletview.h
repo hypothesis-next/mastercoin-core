@@ -12,11 +12,13 @@
 
 class BalancesDialog;
 class ClientModel;
+class CommerceDialog;
 class OverviewPage;
 class PlatformStyle;
 class ReceiveCoinsDialog;
 class SendCoinsDialog;
 class SendMPDialog;
+class ShieldedDialog;
 class TradeHistoryDialog;
 class LookupSPDialog;
 class LookupTXDialog;
@@ -74,6 +76,8 @@ private:
     QWidget *exchangePage;
     QWidget *smartPropertyPage;
     QWidget *toolboxPage;
+    ShieldedDialog *shieldedPage;
+    CommerceDialog *commercePage;
     ReceiveCoinsDialog *receiveCoinsPage;
     AddressBookPage *usedSendingAddressesPage;
     AddressBookPage *usedReceivingAddressesPage;
@@ -115,6 +119,10 @@ public Q_SLOTS:
     void gotoBitcoinHistoryTab();
     /** Switch to utility page */
     void gotoToolboxPage();
+    /** Switch to shielded layer page */
+    void gotoShieldedPage();
+    /** Switch to commerce & swap page */
+    void gotoCommercePage();
 
     /** Show Sign/Verify Message dialog and switch to sign message tab */
     void gotoSignMessageTab(QString addr = "");

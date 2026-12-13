@@ -5,7 +5,7 @@
 //! - Standard 2-of-3 (buyer, seller, agent): 105-byte redeemScript
 //! - Panel 3-of-5 (buyer, seller, 3 agents): 173-byte redeemScript
 
-use mastercoin_tx::crypto::{verify_ecdsa_der, SecretKey};
+use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
 use mastercoin_tx::sighash::SIGHASH_ALL;
 use mastercoin_wire::address::{Address, AddressKind, Network};
 use mastercoin_wire::hash::{hash160, sha256d};
@@ -96,12 +96,8 @@ impl EscrowTopology {
         };
 
         for (i, pk) in keys.iter().enumerate() {
-            if pk[0] != 0x02 && pk[0] != 0x03 {
-                return Err(format!(
-                    "pubkey at index {} has invalid compressed prefix 0x{:02x} (expected 0x02 or 0x03)",
-                    i, pk[0]
-                ));
-            }
+            validate_compressed_pubkey(pk)
+                .map_err(|e| format!("invalid pubkey at index {}: {}", i, e))?;
         }
 
         keys.sort();
@@ -161,6 +157,15 @@ pub fn build_multisig_redeem_script(m: u8, sorted_pubkeys: &[[u8; 33]]) -> Resul
     let n = sorted_pubkeys.len();
     if m == 0 || n == 0 || (m as usize) > n || n > 15 {
         return Err(format!("invalid multisig parameters {}-of-{}", m, n));
+    }
+    for (i, pk) in sorted_pubkeys.iter().enumerate() {
+        validate_compressed_pubkey(pk)
+            .map_err(|e| format!("invalid multisig pubkey at index {}: {}", i, e))?;
+        for prev in &sorted_pubkeys[..i] {
+            if prev == pk {
+                return Err("duplicate public key in multisig redeemScript".to_string());
+            }
+        }
     }
     let mut script = Vec::with_capacity(3 + n * 34);
     script.push(OP_1 + (m - 1));
@@ -406,6 +411,7 @@ pub fn verify_p2sh_multisig_script_sig(
         }
         let mut pk = [0u8; 33];
         pk.copy_from_slice(pk_bytes);
+        validate_compressed_pubkey(&pk)?;
         pubkeys.push(pk);
     }
     if pubkeys.len() != n {

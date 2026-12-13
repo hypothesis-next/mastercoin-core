@@ -116,6 +116,24 @@ impl U256 {
         out
     }
 
+    pub fn from_le_bytes(b: &[u8; 32]) -> Self {
+        U256([
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        ])
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&self.0[0].to_le_bytes());
+        out[8..16].copy_from_slice(&self.0[1].to_le_bytes());
+        out[16..24].copy_from_slice(&self.0[2].to_le_bytes());
+        out[24..32].copy_from_slice(&self.0[3].to_le_bytes());
+        out
+    }
+
     pub fn is_zero(self) -> bool {
         self.0 == [0, 0, 0, 0]
     }
@@ -554,7 +572,7 @@ const fn u256_shl(v: [u64; 4], s: u32) -> U256 {
 }
 
 /// Branchless constant-time reduction of any 256-bit scalar mod L.
-fn ed_reduce_mod_l(k: U256) -> U256 {
+pub fn ed_reduce_mod_l(k: U256) -> U256 {
     const ED_L_8: U256 = u256_shl(ED_L.0, 3);
     const ED_L_4: U256 = u256_shl(ED_L.0, 2);
     const ED_L_2: U256 = u256_shl(ED_L.0, 1);
@@ -564,6 +582,16 @@ fn ed_reduce_mod_l(k: U256) -> U256 {
         v = ct_select_u256(borrow ^ 1, r, v);
     }
     v
+}
+
+/// Constant-time modular addition `(a + b) mod ED_L` for Ed25519 / Monero scalars.
+pub fn ed_add_mod_l(a: U256, b: U256) -> U256 {
+    let a_red = ed_reduce_mod_l(a);
+    let b_red = ed_reduce_mod_l(b);
+    let (sum, carry) = a_red.add(b_red);
+    debug_assert!(!carry);
+    let (diff, borrow) = sum.sub_ct(ED_L);
+    ct_select_u256(borrow, sum, diff)
 }
 
 /// Unreduced variable-base scalar multiplication (used for prime-order subgroup check [L]P == O).
