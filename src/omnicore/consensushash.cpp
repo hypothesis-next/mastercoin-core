@@ -10,6 +10,7 @@
 #include <omnicore/mdex.h>
 #include <omnicore/log.h>
 #include <omnicore/parse_string.h>
+#include <omnicore/peg.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/utilsbitcoin.h>
@@ -73,8 +74,14 @@ std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string&
 // Generates a Stage 7 consensus string for a flagged pegged property (PEG-DESIGN.md §6.2)
 std::string GeneratePegPropertyConsensusString(const uint32_t propertyId, const CMPSPInfo::Entry& sp)
 {
-    return strprintf("%d|%d|%u|%d",
-            propertyId, sp.bond_total, sp.last_price, sp.last_attestation_block);
+    return strprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+            propertyId, sp.bond_total, sp.bond_supply_at_deposit,
+            sp.rounding_dust_bound, sp.sunk_windfall_bond,
+            sp.last_price, sp.last_attestation_block,
+            sp.pending_price, sp.pending_block,
+            sp.next_pending_price, sp.next_pending_block,
+            sp.active_backed_supply, sp.is_bridge_bond ? 1 : 0,
+            sp.issuance_breaker_active ? 1 : 0, sp.breaker_trigger_block);
 }
 
 // Generates a consensus string for hashing based on a DEx sell offer object
@@ -297,6 +304,29 @@ uint256 GetConsensusHash()
                 if (msc_debug_consensus_hash) PrintToLog("Adding pegged property state to consensus hash: %s\n", dataStr);
                 hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
             }
+        }
+        for (const auto& kv : g_peg_bond_tranches) {
+            if (kv.second <= 0) continue;
+            std::string dataStr = strprintf("T|%d|%s|%d", kv.first.first, kv.first.second, kv.second);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+        for (const auto& kv : g_peg_redeem_queue) {
+            if (kv.second <= 0) continue;
+            std::string dataStr = strprintf("R|%d|%d|%s|%d", kv.first.property_id, kv.first.epoch, kv.first.address, kv.second);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+        for (const auto& kv : g_peg_withdraw_queue) {
+            if (kv.second.amount <= 0) continue;
+            std::string dataStr = strprintf("W|%d|%s|%d|%d", kv.first.first, kv.first.second, kv.second.amount, kv.second.executable_block);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+        for (const auto& kv : g_peg_oracle_rounds) {
+            if (kv.second.attestations.empty()) continue;
+            std::string dataStr = strprintf("O|%d|%d|%d|%d", kv.first, kv.second.first_block, kv.second.wrote_slot1 ? 1 : 0, kv.second.wrote_slot2 ? 1 : 0);
+            for (const auto& att : kv.second.attestations) {
+                dataStr += strprintf("|%s:%d:%d", att.first, att.second.first, att.second.second);
+            }
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
         }
     }
 

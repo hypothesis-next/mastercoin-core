@@ -978,4 +978,104 @@ BOOST_AUTO_TEST_CASE(peg_parser_fuzz_and_multi_epoch_invariants)
     }
 }
 
+BOOST_AUTO_TEST_CASE(redteam_native_omni_bond_type70_self_bond_same_block_rule6_epoch_bound_and_runtime_hash)
+{
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 10;
+    const std::string bondIssuer = "1BondIssuerRT200000000000000000001";
+    const std::string pegIssuer  = "1PegIssuerRT2000000000000000000002";
+    const std::string oracle1    = "1OracleRT2000000000000000000000003";
+    const std::string oracle2    = "1OracleRT2000000000000000000000004";
+
+    auto runTxOnChain = [](const std::string& from, const std::string& to, int blk, int txIdx, std::vector<unsigned char> pkt) {
+        const CBlockIndex* blkIdx = GetActiveChain()[blk];
+        BOOST_REQUIRE(blkIdx != nullptr);
+        uint256 h;
+        h.SetNull();
+        CMPTransaction tx;
+        tx.Set(from, to, 0, h, blk, txIdx, pkt.data(), static_cast<unsigned int>(pkt.size()), OMNI_CLASS_C, 0);
+        tx.SetBlockIndex(blkIdx);
+        tx.unlockLogic();
+        return tx.interpretPacket();
+    };
+
+    // 1. Native protocol OMNI (#1) MUST be accepted as an eligible bond property (implied_omni has fixed=false, manual=false)
+    const uint256 omniPegTxid = uint256S("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    auto pOmniBond = CreatePayload_IssuancePegged(
+        OMNI_PROPERTY_MSC, MSC_PROPERTY_TYPE_DIVISIBLE, 0, "Finance", "InKind", "BondedOMNI", "", "",
+        PEG_MODE_PHASE_A, OMNI_PROPERTY_MSC, 1, 1, 0, 6, 1 * COIN, 5, 0, {});
+    {
+        CMPTransaction tx54;
+        tx54.Set(pegIssuer, "", 0, omniPegTxid, 10, 1, pOmniBond.data(), static_cast<unsigned int>(pOmniBond.size()), OMNI_CLASS_C, 0);
+        tx54.SetBlockIndex(GetActiveChain()[10]);
+        tx54.unlockLogic();
+        BOOST_CHECK_EQUAL(tx54.interpretPacket(), 0);
+    }
+    const uint32_t omniPegId = pDbSpInfo->findSPByTX(omniPegTxid);
+    BOOST_REQUIRE_GT(omniPegId, 0u);
+    BOOST_REQUIRE(update_tally_map(pegIssuer, OMNI_PROPERTY_MSC, 50 * COIN, BALANCE));
+    BOOST_CHECK_EQUAL(runTxOnChain(pegIssuer, "", 10, 2, CreatePayload_BondDeposit(omniPegId, 20 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTxOnChain(pegIssuer, "", 10, 3, CreatePayload_IssueAgainstBond(omniPegId, 20 * COIN)), 0);
+
+    // 2. Phase B DOA parameter trap: epoch_blocks > PEG_DEFAULT_STALENESS_BLOCKS (144) MUST be rejected at parse time
+    auto pEpoch200 = CreatePayload_IssuancePegged(
+        OMNI_PROPERTY_MSC, MSC_PROPERTY_TYPE_DIVISIBLE, 0, "Cat", "Sub", "DoaStalePeg", "", "",
+        PEG_MODE_PHASE_B, OMNI_PROPERTY_MSC, 0, 0, 12000, /*epochBlocks=*/200, 1 * COIN, 5, 2, {oracle1, oracle2});
+    BOOST_CHECK_NE(runTxOnChain(pegIssuer, "", 11, 1, pEpoch200), 0);
+
+    // 3. Same-block post-attestation dilution (Rule 6) & post-deposit Type 70 ChangeIssuer self-bonding (Rule 3)
+    CMPSPInfo::Entry bondSp;
+    bondSp.issuer = bondIssuer;
+    bondSp.updateIssuer(12, 0, bondIssuer);
+    bondSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    bondSp.name = "ManagedBondRT2";
+    bondSp.manual = true;
+    const uint32_t bondId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, bondSp, 12);
+    BOOST_REQUIRE(update_tally_map(pegIssuer, bondId, 500 * COIN, BALANCE));
+
+    CMPSPInfo::Entry pegSp;
+    pegSp.issuer = pegIssuer;
+    pegSp.updateIssuer(12, 0, pegIssuer);
+    pegSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    pegSp.name = "Rule3And6PegUSD";
+    pegSp.manual = true;
+    pegSp.peg_flag = true;
+    pegSp.peg_creation_block = 12;
+    pegSp.peg_mode = PEG_MODE_PHASE_B;
+    pegSp.bond_property = bondId;
+    pegSp.coverage_buffer_bps = 12000;
+    pegSp.epoch_blocks = 6;
+    pegSp.min_redeem = 1 * COIN;
+    pegSp.withdraw_delay_blocks = 5;
+    pegSp.oracle_threshold = 2;
+    pegSp.oracles = {oracle1, oracle2};
+    const uint32_t pegId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, pegSp, 12);
+
+    BOOST_REQUIRE_EQUAL(runTxOnChain(pegIssuer, "", 12, 1, CreatePayload_BondDeposit(pegId, 200 * COIN)), 0);
+    // Block 18: oracle round completes FIRST (txIdx 1..2), then bondIssuer grants 500,000 COIN dilution in SAME block (txIdx 3)
+    BOOST_REQUIRE_EQUAL(runTxOnChain(oracle1, "", 18, 1, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    BOOST_REQUIRE_EQUAL(runTxOnChain(oracle2, "", 18, 2, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    BOOST_REQUIRE_EQUAL(runTxOnChain(bondIssuer, bondIssuer, 18, 3, CreatePayload_Grant(bondId, 500000 * COIN, "")), 0);
+    ProcessPegEpochSettlement(24);
+    // Deposit at block 24 MUST NOT re-baseline against the same-block pre-grant attestation!
+    BOOST_REQUIRE_EQUAL(runTxOnChain(pegIssuer, "", 24, 1, CreatePayload_BondDeposit(pegId, 1 * COIN)), 0);
+    BOOST_CHECK_NE(runTxOnChain(pegIssuer, "", 24, 2, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
+
+    // Fresh post-grant attestation in block 25 (> 18) promotes at block 36 -> re-baseline succeeds
+    BOOST_REQUIRE_EQUAL(runTxOnChain(oracle1, "", 25, 1, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    BOOST_REQUIRE_EQUAL(runTxOnChain(oracle2, "", 25, 2, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    ProcessPegEpochSettlement(36);
+    BOOST_REQUIRE_EQUAL(runTxOnChain(pegIssuer, "", 36, 1, CreatePayload_BondDeposit(pegId, 1 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTxOnChain(pegIssuer, "", 36, 2, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
+
+    // Now bondIssuer transfers bondId ownership to pegIssuer via Type 70 ChangeIssuer -> Type 58 MUST reject self-bonding!
+    BOOST_REQUIRE_EQUAL(runTxOnChain(bondIssuer, pegIssuer, 37, 1, CreatePayload_ChangeIssuer(bondId)), 0);
+    BOOST_CHECK_NE(runTxOnChain(pegIssuer, "", 37, 2, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
+
+    // 4. GetConsensusHash Stage 7 MUST commit to runtime maps (g_peg_withdraw_queue) when FEATURE_PEGGED is active
+    const uint256 chBefore = GetConsensusHash();
+    g_peg_withdraw_queue[std::make_pair(pegId, pegIssuer)] = PegWithdrawRequest{25 * COIN, 90};
+    const uint256 chAfter = GetConsensusHash();
+    BOOST_CHECK(chBefore != chAfter);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -108,7 +108,6 @@ public:
         uint16_t withdraw_delay_blocks;
         int64_t bond_total;
         int64_t bond_supply_at_deposit;
-        int32_t bond_dilution_block;
         int64_t rounding_dust_bound;
         int64_t sunk_windfall_bond;
         uint64_t last_price;
@@ -193,7 +192,6 @@ public:
                 READWRITE(obj.withdraw_delay_blocks);
                 READWRITE(obj.bond_total);
                 READWRITE(obj.bond_supply_at_deposit);
-                READWRITE(obj.bond_dilution_block);
                 READWRITE(obj.rounding_dust_bound);
                 READWRITE(obj.sunk_windfall_bond);
                 READWRITE(obj.last_price);

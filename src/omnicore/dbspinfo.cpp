@@ -29,7 +29,7 @@ CMPSPInfo::Entry::Entry()
     fixed(false), manual(false), unique(false),
     peg_flag(false), last_grant_block(0), peg_creation_block(0), peg_mode(0), bond_property(0), ratio_num(0), ratio_den(0),
     coverage_buffer_bps(0), epoch_blocks(0), min_redeem(0), withdraw_delay_blocks(0),
-    bond_total(0), bond_supply_at_deposit(0), bond_dilution_block(0), rounding_dust_bound(0),
+    bond_total(0), bond_supply_at_deposit(0), rounding_dust_bound(0),
     sunk_windfall_bond(0), last_price(0), last_attestation_block(0), pending_price(0), pending_block(0),
     next_pending_price(0), next_pending_block(0), active_backed_supply(0), is_bridge_bond(false),
     issuance_breaker_active(false), breaker_candidate_price(0), breaker_trigger_block(0),
@@ -50,7 +50,6 @@ void CMPSPInfo::Entry::resetPegFields()
     withdraw_delay_blocks = 0;
     bond_total = 0;
     bond_supply_at_deposit = 0;
-    bond_dilution_block = 0;
     rounding_dust_bound = 0;
     sunk_windfall_bond = 0;
     last_price = 0;

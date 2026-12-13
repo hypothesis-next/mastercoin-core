@@ -851,7 +851,10 @@ bool CMPTransaction::interpret_CreatePropertyManaged()
                     return false;
                 }
             } else {
-                if (peg_epoch_blocks < 3) { peg_flag = false; return false; }
+                if (peg_epoch_blocks < 3 || peg_epoch_blocks > PEG_DEFAULT_STALENESS_BLOCKS) {
+                    peg_flag = false;
+                    return false;
+                }
                 if (peg_ratio_num != 0 || peg_ratio_den != 0) { peg_flag = false; return false; }
                 if (peg_coverage_buffer_bps < PEG_MIN_COVERAGE_BUFFER_BPS) { peg_flag = false; return false; }
                 if (peg_oracle_threshold == 0 || oracle_count < peg_oracle_threshold || oracle_count > PEG_MAX_ORACLES) {
@@ -2711,8 +2714,9 @@ int CMPTransaction::logicMath_CreatePropertyManaged()
             PrintToLog("%s(): rejected: recursive peg bond property %u\n", __func__, peg_bond_property);
             return (PKT_ERROR_SP -48);
         }
-        // §4.2 rule 3: fixed-supply or managed by a different issuer/delegate
-        if (!bondSP.fixed) {
+        // §4.2 rule 3: fixed-supply (including native OMNI/TOMNI #1/#2) or managed by a different issuer/delegate
+        const bool isNativeOmniBond = (peg_bond_property == OMNI_PROPERTY_MSC || peg_bond_property == OMNI_PROPERTY_TMSC);
+        if (!bondSP.fixed && !isNativeOmniBond) {
             if (!bondSP.manual || bondSP.getIssuer(block) == sender ||
                 (!bondSP.getDelegate(block).empty() && bondSP.getDelegate(block) == sender)) {
                 PrintToLog("%s(): rejected: ineligible or self-bonded property %u (§4.2)\n", __func__, peg_bond_property);
@@ -3655,7 +3659,8 @@ int CMPTransaction::logicMath_BondDeposit()
     CMPSPInfo::Entry bondSP;
     if (!pDbSpInfo->getSP(sp.bond_property, bondSP)) return (PKT_ERROR_TOKENS - 24);
     if (bondSP.peg_flag) return (PKT_ERROR_TOKENS - 48);
-    if (!bondSP.fixed) {
+    const bool isNativeOmniBond = (sp.bond_property == OMNI_PROPERTY_MSC || sp.bond_property == OMNI_PROPERTY_TMSC);
+    if (!bondSP.fixed && !isNativeOmniBond) {
         const std::string pegIssuer = sp.getIssuer(block);
         const std::string pegDelegate = sp.getDelegate(block);
         const std::string bondIssuer = bondSP.getIssuer(block);
@@ -3699,9 +3704,10 @@ int CMPTransaction::logicMath_BondDeposit()
         sp.bond_supply_at_deposit = currentBondSupply;
     } else if (currentBondSupply > sp.bond_supply_at_deposit) {
         // §4.2 rule 6 re-baseline guard: Phase B requires a completed price round
-        // at or after the bond property's last dilution grant block (Item 4).
+        // strictly after the bond property's last dilution grant block so a same-block
+        // post-attestation Type 55 grant cannot be rubber-stamped by that block's pre-grant round.
         if (sp.peg_mode == PEG_MODE_PHASE_A ||
-            (sp.last_attestation_block > 0 && sp.last_attestation_block >= bondSP.last_grant_block)) {
+            (sp.last_attestation_block > 0 && sp.last_attestation_block > bondSP.last_grant_block)) {
             sp.bond_supply_at_deposit = currentBondSupply;
         }
     }
@@ -3735,6 +3741,23 @@ int CMPTransaction::logicMath_IssueAgainstBond()
 
     CMPSPInfo::Entry bondSP;
     if (!pDbSpInfo->getSP(sp.bond_property, bondSP)) return (PKT_ERROR_TOKENS - 24);
+    if (bondSP.peg_flag) return (PKT_ERROR_TOKENS - 48);
+    // §4.2 rule 3: re-verify non-self-bonding at issuance time so post-deposit Type 70/73
+    // transfers of a managed bond property to the peg issuer/delegate cannot bypass Rule 3.
+    const bool isNativeOmniBond = (sp.bond_property == OMNI_PROPERTY_MSC || sp.bond_property == OMNI_PROPERTY_TMSC);
+    if (!bondSP.fixed && !isNativeOmniBond) {
+        const std::string pegIssuer = sp.getIssuer(block);
+        const std::string bondIssuer = bondSP.getIssuer(block);
+        const std::string bondDelegate = bondSP.getDelegate(block);
+        const bool issuerMatch = (bondIssuer == pegIssuer) ||
+                                 (!bondDelegate.empty() && bondDelegate == pegIssuer);
+        const bool delegateMatch = !pegDelegate.empty() &&
+                                   (bondIssuer == pegDelegate ||
+                                    (!bondDelegate.empty() && bondDelegate == pegDelegate));
+        if (!bondSP.manual || issuerMatch || delegateMatch) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+    }
     if (isFreezingEnabledOrPending(sp.bond_property)) return (PKT_ERROR_TOKENS - 48);
 
     const int64_t currentBondSupply = getTotalTokens(sp.bond_property);
