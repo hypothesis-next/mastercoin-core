@@ -13,6 +13,7 @@
 #include <qt/optionsmodel.h>
 #include <qt/overviewpage.h>
 #include <qt/platformstyle.h>
+#include <qt/qsbdialog.h>
 #include <qt/receivecoinsdialog.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/sendmpdialog.h>
@@ -139,6 +140,8 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
 
     shieldedPage = new ShieldedDialog(this);
     commercePage = new CommerceDialog(this);
+    qsbPage = new QsbDialog(this);
+    qsbPage->setWalletModel(walletModel);
 
     addWidget(overviewPage);
     addWidget(balancesPage);
@@ -149,6 +152,7 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     addWidget(toolboxPage);
     addWidget(shieldedPage);
     addWidget(commercePage);
+    addWidget(qsbPage);
 
     connect(overviewPage, &OverviewPage::transactionClicked, this, &WalletView::transactionClicked);
     // Clicking on a transaction on the overview pre-selects the transaction on the transaction history page
@@ -276,6 +280,11 @@ void WalletView::gotoShieldedPage()
 void WalletView::gotoCommercePage()
 {
     setCurrentWidget(commercePage);
+}
+
+void WalletView::gotoQsbPage()
+{
+    setCurrentWidget(qsbPage);
 }
 
 void WalletView::gotoSendCoinsPage(QString addr)

@@ -335,6 +335,13 @@ void BitcoinGUI::createActions()
     commerceAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_9));
     tabGroup->addAction(commerceAction);
 
+    qsbAction = new QAction(platformStyle->SingleColorIcon(":/icons/key"), tr("&Quantum"), this);
+    qsbAction->setStatusTip(tr("Quantum-Safe Bitcoin (QSB) addresses, funding, and quantum-safe spending"));
+    qsbAction->setToolTip(qsbAction->statusTip());
+    qsbAction->setCheckable(true);
+    qsbAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_0));
+    tabGroup->addAction(qsbAction);
+
 #ifdef ENABLE_WALLET
     // These showNormalIfMinimized are needed because Send Coins and Receive Coins
     // can be triggered from the tray menu, and need to show the GUI to be useful.
@@ -356,6 +363,8 @@ void BitcoinGUI::createActions()
     connect(shieldedAction, &QAction::triggered, this, &BitcoinGUI::gotoShieldedPage);
     connect(commerceAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
     connect(commerceAction, &QAction::triggered, this, &BitcoinGUI::gotoCommercePage);
+    connect(qsbAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
+    connect(qsbAction, &QAction::triggered, this, &BitcoinGUI::gotoQsbPage);
 #endif // ENABLE_WALLET
 
     quitAction = new QAction(tr("E&xit"), this);
@@ -646,6 +655,7 @@ void BitcoinGUI::createToolBars()
         toolbar->addAction(toolboxAction);
         toolbar->addAction(shieldedAction);
         toolbar->addAction(commerceAction);
+        toolbar->addAction(qsbAction);
         overviewAction->setChecked(true);
 
 #ifdef ENABLE_WALLET
@@ -847,6 +857,7 @@ void BitcoinGUI::setWalletActionsEnabled(bool enabled)
     toolboxAction->setEnabled(enabled);
     shieldedAction->setEnabled(enabled);
     commerceAction->setEnabled(enabled);
+    qsbAction->setEnabled(enabled);
     encryptWalletAction->setEnabled(enabled);
     backupWalletAction->setEnabled(enabled);
     changePassphraseAction->setEnabled(enabled);
@@ -1039,6 +1050,12 @@ void BitcoinGUI::gotoCommercePage()
 {
     commerceAction->setChecked(true);
     if (walletFrame) walletFrame->gotoCommercePage();
+}
+
+void BitcoinGUI::gotoQsbPage()
+{
+    qsbAction->setChecked(true);
+    if (walletFrame) walletFrame->gotoQsbPage();
 }
 
 void BitcoinGUI::gotoReceiveCoinsPage()

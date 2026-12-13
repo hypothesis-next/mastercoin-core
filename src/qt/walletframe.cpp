@@ -211,6 +211,13 @@ void WalletFrame::gotoCommercePage()
         i.value()->gotoCommercePage();
 }
 
+void WalletFrame::gotoQsbPage()
+{
+    QMap<WalletModel*, WalletView*>::const_iterator i;
+    for (i = mapWalletViews.constBegin(); i != mapWalletViews.constEnd(); ++i)
+        i.value()->gotoQsbPage();
+}
+
 void WalletFrame::gotoReceiveCoinsPage()
 {
     QMap<WalletModel*, WalletView*>::const_iterator i;
