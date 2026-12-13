@@ -6,27 +6,36 @@
 use std::env;
 use std::process::ExitCode;
 
+use std::thread;
+use std::time::Duration;
+
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
+use mastercoin_swap::daemon::{MakerConfig, MakerSwapServer, TakerSwapClient};
 use mastercoin_swap::dleq::{
-    ed_point_to_bytes, generate_adaptor_secret, prove_cross_curve_dleq, verify_cross_curve_dleq,
-    DEFAULT_DLEQ_ROUNDS,
+    ed_mul_g_ct, ed_point_to_bytes, fill_os_random, generate_adaptor_secret,
+    prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
 use mastercoin_swap::monero_leg::{
     encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
 };
-use mastercoin_swap::secp340::mul_g_ct;
+use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::taproot_leg::{TaprootLockDescriptor, TaprootNetwork};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
 fn usage() -> &'static str {
-    "mastercoin-swap — Pair-agnostic Atomic Swap CLI (Issue #30 Stage C.2)\n\n\
+    "mastercoin-swap — Pair-agnostic Atomic Swap CLI (Issue #30 Stage D)\n\n\
 USAGE:\n\
   mastercoin-swap keygen [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet] [--context <str>]\n\
       Generate a fresh 192-bit cross-curve adaptor secret (T_secp, T_ed), run and verify a\n\
-      64-round Mastercoin:CrossCurveDLEQ:v2 proof, and print deterministic P2TR + Monero lock info.\n\n\
+      128-round Mastercoin:CrossCurveDLEQ:v2 proof, and print deterministic P2TR + Monero lock info.\n\n\
   mastercoin-swap derive-taproot --internal-xonly <64hex> --refund-xonly <64hex> --csv-blocks <u32> [--network signet|mainnet|regtest]\n\
       Derive a deterministic BIP-341 P2TR Taproot adaptor-lock address, scriptPubKey, and control block.\n\n\
+  mastercoin-swap maker-serve [--bind 127.0.0.1:18800] [--btc-sats 100000] [--xmr-piconero 500000000000]\n\
+                              [--csv-blocks 144] [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet]\n\
+      Start an interactive Stage D Maker coordination daemon (GET /swap/quote, POST /swap/propose, POST /swap/settle).\n\n\
+  mastercoin-swap taker-swap --maker <host:port> [--socks5 <127.0.0.1:9050>]\n\
+      Execute a full Stage D Taker negotiation (quote -> 128-round DLEQ -> adaptor preverify -> settle) directly or over Tor.\n\n\
   mastercoin-swap btc-status --rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
       Check bitcoind/omnicored block height (optionally via SOCKS5/Tor proxy).\n\n\
   mastercoin-swap xmr-status --rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
@@ -172,6 +181,76 @@ fn run(args: &[String]) -> Result<(), String> {
             let height = client.get_height().map_err(|e| e.to_string())?;
             let addr = client.get_address().map_err(|e| e.to_string())?;
             println!("{{\"xmr_height\": {height}, \"xmr_address\": \"{addr}\"}}");
+            Ok(())
+        }
+        "maker-serve" => {
+            let bind = flag_value(rest, "--bind").unwrap_or_else(|| "127.0.0.1:18800".to_string());
+            let btc_sats: u64 = flag_value(rest, "--btc-sats")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(100_000);
+            let xmr_piconero: u64 = flag_value(rest, "--xmr-piconero")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(500_000_000_000);
+            let csv_blocks: u32 = flag_value(rest, "--csv-blocks")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(144);
+            let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref());
+            let xmr_network = parse_xmr_net(flag_value(rest, "--xmr-network").as_deref());
+            let context = flag_value(rest, "--context")
+                .unwrap_or_else(|| "mastercoin-swap:stage-d:v1".to_string());
+
+            let mut seed1 = [0u8; 32];
+            let mut seed2 = [0u8; 32];
+            let mut seed3 = [0u8; 32];
+            fill_os_random(&mut seed1);
+            fill_os_random(&mut seed2);
+            fill_os_random(&mut seed3);
+            let internal_sk = Scalar::from_be_bytes_mod_n(&seed1);
+            let refund_sk = Scalar::from_be_bytes_mod_n(&seed2);
+            let xmr_view_pk = ed_point_to_bytes(ed_mul_g_ct(U256::from_be_bytes(&seed3)));
+
+            let cfg = MakerConfig {
+                internal_sk,
+                refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+                xmr_view_pk,
+                btc_network,
+                xmr_network,
+                btc_amount_sats: btc_sats,
+                xmr_amount_piconero: xmr_piconero,
+                csv_refund_blocks: csv_blocks,
+                context,
+            };
+            let server = MakerSwapServer::start(&bind, cfg).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"status\":\"listening\",\"bind\":\"{}\",\"protocol_fee_msc\":0}}",
+                server.bind_addr
+            );
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+        "taker-swap" => {
+            let maker = flag_value(rest, "--maker").ok_or("missing --maker <host:port>")?;
+            let mut client = TakerSwapClient::new(maker);
+            if let Some(proxy) = flag_value(rest, "--socks5") {
+                client = client.with_socks5_proxy(proxy);
+            }
+            let mut sh_seed = [0u8; 32];
+            fill_os_random(&mut sh_seed);
+            let sighash = sha256(&sh_seed);
+            let (quote, proposal, settlement) = client
+                .execute_full_negotiation(sighash)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{{\n  \"status\": \"{}\",\n  \"swap_id\": \"{}\",\n  \"btc_p2tr_address\": \"{}\",\n  \"xmr_lock_address\": \"{}\",\n  \"btc_amount_sats\": {},\n  \"xmr_amount_piconero\": {},\n  \"cross_curve_secret_verified\": {}\n}}",
+                settlement.status,
+                hex::encode(&proposal.swap_id),
+                proposal.btc_p2tr_address,
+                proposal.xmr_lock_address,
+                quote.btc_amount_sats,
+                quote.xmr_amount_piconero,
+                settlement.cross_curve_secret_verified
+            );
             Ok(())
         }
         other => Err(format!("unknown subcommand '{other}'. Run with --help.")),
