@@ -21,11 +21,19 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
+#include <QTimer>
 #include <QUrlQuery>
 #include <QVBoxLayout>
 
 namespace {
 constexpr int kSponsorTimeoutMs = 15000;
+
+void attachTimeout(QNetworkReply* reply, int timeoutMs)
+{
+    QTimer::singleShot(timeoutMs, reply, [reply]() {
+        if (reply->isRunning()) reply->abort();
+    });
+}
 } // namespace
 
 bool CommerceDialog::isLocalhostUrl(const QUrl& url)
@@ -186,10 +194,9 @@ void CommerceDialog::onRefreshStatusClicked()
     QUrl url = base;
     url.setPath(QStringLiteral("/api/v1/status"));
     QNetworkRequest req(url);
-    req.setTransferTimeout(kSponsorTimeoutMs);
-
     setStatus(tr("Querying %1...").arg(url.toString()));
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kSponsorTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -232,10 +239,10 @@ void CommerceDialog::onSimulateQuoteClicked()
     url.setQuery(q);
 
     QNetworkRequest req(url);
-    req.setTransferTimeout(kSponsorTimeoutMs);
 
     setStatus(tr("Simulating 128-bit MetaDEx quote..."));
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kSponsorTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -275,10 +282,10 @@ void CommerceDialog::onDraftEscrowClicked()
     url.setPath(QStringLiteral("/api/v1/escrow/draft"));
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setTransferTimeout(kSponsorTimeoutMs);
 
     setStatus(tr("Building unsigned 2-of-3 escrow draft..."));
     QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    attachTimeout(reply, kSponsorTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
