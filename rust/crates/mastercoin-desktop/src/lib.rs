@@ -177,7 +177,7 @@ fn handle_connection(mut stream: TcpStream, cfg: &DesktopConfig) -> Result<(), S
         }
     }
 
-    let (method, target, content_length) = {
+    let (method, target, content_length, host_hdr, origin_hdr, fetch_site_hdr, content_type_hdr) = {
         let header_str = std::str::from_utf8(&buf[..header_end])
             .map_err(|_| "non-UTF8 HTTP headers".to_string())?;
         let mut lines = header_str.lines();
@@ -187,14 +187,36 @@ fn handle_connection(mut stream: TcpStream, cfg: &DesktopConfig) -> Result<(), S
         let target = parts.next().unwrap_or("/").to_string();
 
         let mut content_length = 0usize;
+        let mut host_hdr: Option<String> = None;
+        let mut origin_hdr: Option<String> = None;
+        let mut fetch_site_hdr: Option<String> = None;
+        let mut content_type_hdr: Option<String> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    content_length = v.trim().parse::<usize>().unwrap_or(0);
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<usize>().unwrap_or(0);
+                } else if key.eq_ignore_ascii_case("host") {
+                    host_hdr = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("origin") {
+                    origin_hdr = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                    fetch_site_hdr = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("content-type") {
+                    content_type_hdr = Some(val.to_string());
                 }
             }
         }
-        (method, target, content_length)
+        (
+            method,
+            target,
+            content_length,
+            host_hdr,
+            origin_hdr,
+            fetch_site_hdr,
+            content_type_hdr,
+        )
     };
     if content_length > MAX_HTTP_BODY_BYTES {
         return write_json_error(&mut stream, 413, "Content-Length exceeds 64 KiB cap");
@@ -214,6 +236,47 @@ fn handle_connection(mut stream: TcpStream, cfg: &DesktopConfig) -> Result<(), S
         Some((p, q)) => (p, q),
         None => (target.as_str(), ""),
     };
+
+    // Enforce anti-CSRF and anti-DNS-rebinding guards on all API routes and preflights.
+    if method == "OPTIONS" {
+        return write_json_error(&mut stream, 403, "cross-origin preflight not permitted");
+    }
+    if let Some(ref host) = host_hdr {
+        if !is_loopback_host_header(host) {
+            return write_json_error(&mut stream, 403, "non-loopback Host header rejected");
+        }
+    }
+    if path.starts_with("/api/") {
+        if let Some(ref origin) = origin_hdr {
+            if !is_loopback_origin(origin) {
+                return write_json_error(&mut stream, 403, "cross-origin request rejected");
+            }
+        }
+        if let Some(ref site) = fetch_site_hdr {
+            if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+                return write_json_error(&mut stream, 403, "cross-site request rejected");
+            }
+        }
+        if method == "POST" {
+            let is_json = content_type_hdr
+                .as_deref()
+                .map(|ct| {
+                    ct.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case("application/json")
+                })
+                .unwrap_or(false);
+            if !is_json {
+                return write_json_error(
+                    &mut stream,
+                    403,
+                    "POST API endpoints require Content-Type: application/json",
+                );
+            }
+        }
+    }
 
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -255,6 +318,9 @@ fn handle_connection(mut stream: TcpStream, cfg: &DesktopConfig) -> Result<(), S
             proxy_sponsor(&mut stream, cfg, "GET", "/api/v1/status", None)
         }
         ("GET", "/api/v1/commerce/quote") => {
+            if query.bytes().any(|b| b <= b' ' || b == 0x7f) {
+                return write_json_error(&mut stream, 400, "invalid query string");
+            }
             let full = if query.is_empty() {
                 "/api/v1/dex/quote".to_string()
             } else {
@@ -304,10 +370,10 @@ fn handle_l1_rpc(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Res
         "omni_gettransaction",
         "getblockchaininfo",
     ];
-    let allowed = ALLOWED
-        .iter()
-        .any(|m| body.contains(&format!("\"{}\"", m)));
-    if !allowed {
+    let Some(method) = extract_top_level_json_string(body, "method") else {
+        return write_json_error(stream, 400, "missing or invalid JSON-RPC method field");
+    };
+    if !ALLOWED.contains(&method.as_str()) {
         return write_json_error(
             stream,
             403,
@@ -459,6 +525,170 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+fn is_loopback_host_header(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= b' ' || b == b'/' || b == b'@') {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((v6, after)) if after.is_empty() || after.starts_with(':') => v6,
+            _ => return false,
+        }
+    } else {
+        trimmed.split_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    };
+    if host_only.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host_only.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        is_loopback_host_header(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("HTTP://") {
+        is_loopback_host_header(rest)
+    } else {
+        false
+    }
+}
+
+/// Zero-dependency top-level JSON object string extractor (rejects substring spoofing in params/id).
+fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let parse_str = |idx: &mut usize| -> Option<String> {
+        if *idx >= bytes.len() || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut out = String::new();
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            *idx += 1;
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' {
+                if *idx >= bytes.len() {
+                    return None;
+                }
+                let esc = bytes[*idx];
+                *idx += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => return None,
+                }
+            } else {
+                out.push(b as char);
+            }
+        }
+        None
+    };
+
+    skip_ws(&mut i);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    let mut found: Option<String> = None;
+
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'}' {
+            return found;
+        }
+        let key = parse_str(&mut i)?;
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if key == target_key {
+            // Reject duplicate method keys for safety.
+            if found.is_some() {
+                return None;
+            }
+            found = Some(parse_str(&mut i)?);
+        } else {
+            // Skip arbitrary JSON value (string, nested object/array, or primitive).
+            match bytes[i] {
+                b'"' => {
+                    let _ = parse_str(&mut i)?;
+                }
+                b'{' | b'[' => {
+                    let mut depth = 0usize;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'"' => {
+                                let _ = parse_str(&mut i)?;
+                                continue;
+                            }
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if depth != 0 {
+                        return None;
+                    }
+                }
+                _ => {
+                    while i < bytes.len()
+                        && bytes[i] != b','
+                        && bytes[i] != b'}'
+                        && !bytes[i].is_ascii_whitespace()
+                    {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            return found;
+        }
+        return None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +814,64 @@ mod tests {
         .unwrap();
         assert_eq!(st, 200);
         assert!(ok_rpc.contains("0.12.0.1"));
+
+        // 6. Substring-spoofed L1 allowlist bypass MUST be rejected
+        let (st, spoofed) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/l1/rpc",
+            &[],
+            Some(r#"{"jsonrpc":"1.0","id":"omni_getinfo","method":"omni_send","params":["omni_getinfo"]}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 403);
+        assert!(spoofed.contains("allowlist"));
+
+        // 7. Cross-origin CSRF & non-JSON POST on shielded spend MUST be rejected
+        let (st, csrf_origin) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/send",
+            &[("Origin", "https://evil.example")],
+            Some(r#"{"asset_id":1,"amount":100}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 403);
+        assert!(csrf_origin.contains("cross-origin"));
+
+        let (st, csrf_site) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/send",
+            &[("Sec-Fetch-Site", "cross-site")],
+            Some(r#"{"asset_id":1,"amount":100}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 403);
+        assert!(csrf_site.contains("cross-site"));
+
+        // Raw non-JSON POST (simple CORS request without preflight) MUST be rejected
+        {
+            let mut raw_stream = TcpStream::connect(srv.listen_addr).unwrap();
+            let raw_req = format!(
+                "POST /api/v1/shielded/send HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                srv.listen_addr
+            );
+            raw_stream.write_all(raw_req.as_bytes()).unwrap();
+            let mut raw_resp = String::new();
+            raw_stream.read_to_string(&mut raw_resp).unwrap();
+            assert!(raw_resp.starts_with("HTTP/1.1 403"), "got: {raw_resp}");
+        }
+
+        // DNS-rebinding non-loopback Host header MUST be rejected
+        {
+            let mut raw_stream = TcpStream::connect(srv.listen_addr).unwrap();
+            let raw_req = "GET /api/v1/health HTTP/1.1\r\nHost: attacker.example:8080\r\nConnection: close\r\n\r\n";
+            raw_stream.write_all(raw_req.as_bytes()).unwrap();
+            let mut raw_resp = String::new();
+            raw_stream.read_to_string(&mut raw_resp).unwrap();
+            assert!(raw_resp.starts_with("HTTP/1.1 403"), "got: {raw_resp}");
+        }
 
         srv.stop();
     }
