@@ -79,8 +79,10 @@ jobs:
             CC="ccache gcc" CXX="ccache g++"
           make -j"$(nproc)" -C src omnicored omnicore-cli bitcoin-tx bitcoin-wallet qt/omnicore-qt
 
-      - name: Build mastercoin-shielded (Rust)
-        run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+      - name: Build Mastercoin Rust suite (desktop, shielded, sponsor, proxy, swap, tx, issuer)
+        run: |
+          cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+          cargo build --release --workspace --manifest-path rust/Cargo.toml
 
       - name: Package Linux x86_64 tarball
         env:
@@ -91,6 +93,16 @@ jobs:
           cp src/omnicored src/omnicore-cli src/bitcoin-tx src/bitcoin-wallet \
              src/qt/omnicore-qt \
              contrib/mastercoin/poc-rs/target/release/mastercoin-shielded \
+             rust/target/release/mastercoin-desktop \
+             rust/target/release/mastercoin-issuer \
+             rust/target/release/mastercoin-proxy \
+             rust/target/release/mastercoin-shielded-bridge \
+             rust/target/release/mastercoin-shielded-operator \
+             rust/target/release/mastercoin-shielded-pool \
+             rust/target/release/mastercoin-shielded-wallet \
+             rust/target/release/mastercoin-sponsor \
+             rust/target/release/mastercoin-swap \
+             rust/target/release/mastercoin-tx \
              "dist/${PKG}/bin/"
           strip "dist/${PKG}/bin/"*
           cp README.md COPYING SECURITY.md "dist/${PKG}/"
@@ -170,8 +182,10 @@ jobs:
             CC="ccache clang" CXX="ccache clang++"
           make -j"$(sysctl -n hw.ncpu)" -C src omnicored omnicore-cli bitcoin-tx bitcoin-wallet qt/omnicore-qt
 
-      - name: Build mastercoin-shielded (Rust)
-        run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+      - name: Build Mastercoin Rust suite (desktop, shielded, sponsor, proxy, swap, tx, issuer)
+        run: |
+          cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+          cargo build --release --workspace --manifest-path rust/Cargo.toml
 
       - name: Package macOS arm64 tarball
         env:
@@ -182,6 +196,16 @@ jobs:
           cp src/omnicored src/omnicore-cli src/bitcoin-tx src/bitcoin-wallet \
              src/qt/omnicore-qt \
              contrib/mastercoin/poc-rs/target/release/mastercoin-shielded \
+             rust/target/release/mastercoin-desktop \
+             rust/target/release/mastercoin-issuer \
+             rust/target/release/mastercoin-proxy \
+             rust/target/release/mastercoin-shielded-bridge \
+             rust/target/release/mastercoin-shielded-operator \
+             rust/target/release/mastercoin-shielded-pool \
+             rust/target/release/mastercoin-shielded-wallet \
+             rust/target/release/mastercoin-sponsor \
+             rust/target/release/mastercoin-swap \
+             rust/target/release/mastercoin-tx \
              "dist/${PKG}/bin/"
           strip -x "dist/${PKG}/bin/"* || true
           cp README.md COPYING SECURITY.md "dist/${PKG}/"
@@ -273,12 +297,15 @@ jobs:
           ls -lh omnicore-*-win64-setup.exe
           test -s omnicore-*-win64-setup.exe
 
-      - name: Build mastercoin-shielded.exe (Rust win64)
+      - name: Build Mastercoin Rust suite (Rust win64)
         run: |
           rustup target add x86_64-pc-windows-gnu
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
             cargo build --release --target x86_64-pc-windows-gnu \
               --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+            cargo build --release --workspace --target x86_64-pc-windows-gnu \
+              --manifest-path rust/Cargo.toml
 
       - name: Package Windows x86_64 zip and NSIS installer
         env:
@@ -289,6 +316,16 @@ jobs:
           cp src/omnicored.exe src/omnicore-cli.exe src/bitcoin-tx.exe \
              src/bitcoin-wallet.exe src/bitcoin-util.exe src/qt/omnicore-qt.exe \
              contrib/mastercoin/poc-rs/target/x86_64-pc-windows-gnu/release/mastercoin-shielded.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-desktop.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-issuer.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-proxy.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-shielded-bridge.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-shielded-operator.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-shielded-pool.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-shielded-wallet.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-sponsor.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-swap.exe \
+             rust/target/x86_64-pc-windows-gnu/release/mastercoin-tx.exe \
              "dist/${PKG}/bin/"
           x86_64-w64-mingw32-strip "dist/${PKG}/bin/"*.exe
           cp README.md COPYING SECURITY.md "dist/${PKG}/"
