@@ -7,6 +7,7 @@
 
 #include <policy/policy.h>
 
+#include <chainparams.h>
 #include <coins.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
@@ -87,9 +88,10 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
             return false;
         }
     } else if (whichType == TxoutType::QSB_BARE) {
-        // QSB bare scripts are policy-standard by template match (the size and
-        // structure gates in the solver are the standardness criteria).
-        return true;
+        // Gate bare QSB mempool standardness on active-chain QSB activation (#118 H-1):
+        // non-standard on mainnet (QSB_BLOCK = NEVER_ACTIVATED_BLOCK), standard on
+        // QSB-enabled chains (testnet, signet, regtest).
+        return HasChainParams() && Params().AllowQSBBarePolicy();
     }
 
     return true;
@@ -189,11 +191,10 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 
         std::vector<std::vector<unsigned char> > vSolutions;
         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
-        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN) {
-            // WITNESS_UNKNOWN failures are typically also caught with a policy
-            // flag in the script interpreter, but it can be helpful to catch
-            // this type of NONSTANDARD transaction earlier in transaction
-            // validation.
+        if (whichType == TxoutType::NONSTANDARD || whichType == TxoutType::WITNESS_UNKNOWN ||
+            (whichType == TxoutType::QSB_BARE && !(HasChainParams() && Params().AllowQSBBarePolicy()))) {
+            // WITNESS_UNKNOWN and unactivated QSB_BARE failures are rejected under default
+            // standardness policy while QSB_BLOCK remains NEVER_ACTIVATED_BLOCK on mainnet.
             return false;
         } else if (whichType == TxoutType::SCRIPTHASH) {
             std::vector<std::vector<unsigned char> > stack;

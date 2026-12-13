@@ -248,6 +248,7 @@ CMainConsensusParams::CMainConsensusParams()
     // Quantum-Safe Bitcoin (QSB) bare script support.
     // Mainnet activation height stays unset until a separate activation decision.
     QSB_BLOCK = NEVER_ACTIVATED_BLOCK;
+    QSB_ID_V2_BLOCK = NEVER_ACTIVATED_BLOCK;
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 249498;
@@ -303,6 +304,7 @@ CTestNetConsensusParams::CTestNetConsensusParams()
     WITNESS_V0_BLOCK = 0;
     WITNESS_V1_BLOCK = 0;
     QSB_BLOCK = 0; // QSB enabled immediately on testnet
+    QSB_ID_V2_BLOCK = 0; // Full-script QSBHash active from genesis on testnet (pre-#65 flag day)
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 0;
@@ -358,6 +360,7 @@ CSigNetConsensusParams::CSigNetConsensusParams()
     WITNESS_V0_BLOCK = 0;
     WITNESS_V1_BLOCK = 0;
     QSB_BLOCK = 0; // QSB enabled immediately on signet
+    QSB_ID_V2_BLOCK = 0; // Full-script QSBHash active from genesis on signet (pre-#65 flag day)
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 0;
@@ -412,6 +415,7 @@ CRegTestConsensusParams::CRegTestConsensusParams()
     WITNESS_V0_BLOCK = 0;
     WITNESS_V1_BLOCK = 0;
     QSB_BLOCK = 0; // QSB enabled immediately on regtest
+    QSB_ID_V2_BLOCK = 0; // Full-script QSBHash active from genesis on regtest (pre-#65 flag day)
     // Transaction restrictions:
     MSC_ALERT_BLOCK = 0;
     MSC_SEND_BLOCK = 0;
@@ -550,6 +554,10 @@ bool IsAllowedAddressType(const CTxDestination& dest, int nBlock)
 {
     if (!IsValidDestination(dest)) {
         return false;
+    }
+
+    if (std::holds_alternative<QSBHash>(dest)) {
+        return IsAllowedInputType(TxoutType::QSB_BARE, nBlock) && IsAllowedOutputType(TxoutType::QSB_BARE, nBlock);
     }
 
     std::vector<std::vector<unsigned char>> vSolutions;

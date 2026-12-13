@@ -179,10 +179,9 @@ bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std
         std::vector<std::vector<unsigned char>> qsbCommitments;
         if (SolverQSB(scriptPubKey, qsbCommitments)) {
             typeRet = TxoutType::QSB_BARE;
-            // The "solution" is the Hash160 of the serialized commitments,
+            // The "solution" is the Hash160 of the entire scriptPubKey,
             // matching script/standard Solver's QSB_BARE output.
-            std::vector<unsigned char> serialized = SerializeHORSCommitments(qsbCommitments);
-            uint160 qsbId = Hash160(serialized);
+            uint160 qsbId = Hash160(scriptPubKey);
             vSolutionsRet.push_back(std::vector<unsigned char>(qsbId.begin(), qsbId.end()));
             return true;
         }
@@ -283,6 +282,53 @@ bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std
  *    where <hash-op> is OP_RIPEMD160 (0xa6) or OP_SHA256 (0xa8)
  * 3. HORS commitments: 20-byte hash pushes following the pinning section
  */
+static bool IsDisallowedQSBOpcodeOmni(opcodetype opcode)
+{
+    if (opcode > OP_NOP10) {
+        return true;
+    }
+    switch (opcode) {
+        case OP_IF:
+        case OP_NOTIF:
+        case OP_VERIF:
+        case OP_VERNOTIF:
+        case OP_ELSE:
+        case OP_ENDIF:
+        case OP_RETURN:
+        case OP_RESERVED:
+        case OP_VER:
+        case OP_RESERVED1:
+        case OP_RESERVED2:
+        case OP_CODESEPARATOR:
+        case OP_CAT:
+        case OP_SUBSTR:
+        case OP_LEFT:
+        case OP_RIGHT:
+        case OP_INVERT:
+        case OP_AND:
+        case OP_OR:
+        case OP_XOR:
+        case OP_2MUL:
+        case OP_2DIV:
+        case OP_MUL:
+        case OP_DIV:
+        case OP_MOD:
+        case OP_LSHIFT:
+        case OP_RSHIFT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int DecodeSmallPushIntOmni(opcodetype opcode, const std::vector<unsigned char>& data)
+{
+    if (opcode == OP_0) return 0;
+    if (opcode >= OP_1 && opcode <= OP_16) return static_cast<int>(opcode) - static_cast<int>(OP_1) + 1;
+    if (opcode == 0x01 && data.size() == 1 && data[0] >= 1 && data[0] <= 20) return data[0];
+    return -1;
+}
+
 bool SolverQSB(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& commitmentsRet)
 {
     commitmentsRet.clear();
@@ -292,62 +338,85 @@ bool SolverQSB(const CScript& scriptPubKey, std::vector<std::vector<unsigned cha
         return false;
     }
 
-    // Scan for the pinning section's distinctive opcode sequence:
-    // OP_OVER(0x78) OP_CHECKSIGVERIFY(0xad) <hash-op> OP_SWAP(0x7c) OP_CHECKSIGVERIFY(0xad)
-    static constexpr unsigned char PIN_PATTERN_RIPEMD[] = {
-        0x78, // OP_OVER
-        0xad, // OP_CHECKSIGVERIFY
-        0xa6, // OP_RIPEMD160
-        0x7c, // OP_SWAP
-        0xad  // OP_CHECKSIGVERIFY
-    };
-    static constexpr unsigned char PIN_PATTERN_SHA256[] = {
-        0x78, // OP_OVER
-        0xad, // OP_CHECKSIGVERIFY
-        0xa8, // OP_SHA256
-        0x7c, // OP_SWAP
-        0xad  // OP_CHECKSIGVERIFY
-    };
-    const size_t PIN_PATTERN_LEN = sizeof(PIN_PATTERN_RIPEMD);
+    const size_t MIN_COMMITMENTS = 20;  // minimum to recognize as QSB
+    const size_t MAX_COMMITMENTS = 400; // 2 rounds x 150 max + margin
 
+    opcodetype window_ops[6] = {};
+    size_t window_offsets[6] = {};
+    bool window_is_sig_push[6] = {};
+    size_t window_len = 0;
     bool foundPinning = false;
-    size_t pinEnd = 0;
+    int op_count = 0;
+    int prev_push_int = -1;
 
-    // Search within the first 200 bytes (the pinning section is near the start)
-    size_t searchLimit = std::min<size_t>(scriptPubKey.size(), 200);
-    for (size_t i = 0; i + PIN_PATTERN_LEN <= searchLimit; ++i) {
-        if (memcmp(&scriptPubKey[i], PIN_PATTERN_RIPEMD, PIN_PATTERN_LEN) == 0
-            || memcmp(&scriptPubKey[i], PIN_PATTERN_SHA256, PIN_PATTERN_LEN) == 0) {
-            foundPinning = true;
-            pinEnd = i + PIN_PATTERN_LEN;
-            break;
-        }
-    }
-
-    if (!foundPinning) {
-        return false;
-    }
-
-    // Walk the script from after the pinning section and collect 20-byte pushes.
-    CScript::const_iterator pc = scriptPubKey.begin() + pinEnd;
-    const int MIN_COMMITMENTS = 20;  // minimum to recognize as QSB
-    const int MAX_COMMITMENTS = 400; // 2 rounds x 150 max + margin
-
-    while (pc < scriptPubKey.end() && commitmentsRet.size() < size_t(MAX_COMMITMENTS)) {
+    CScript::const_iterator pc = scriptPubKey.begin();
+    while (pc < scriptPubKey.end()) {
+        const size_t op_offset = static_cast<size_t>(pc - scriptPubKey.begin());
         opcodetype opcode;
         std::vector<unsigned char> data;
         if (!scriptPubKey.GetOp(pc, opcode, data)) {
-            break;
+            commitmentsRet.clear();
+            return false;
+        }
+        if (data.size() > MAX_SCRIPT_ELEMENT_SIZE || IsDisallowedQSBOpcodeOmni(opcode)) {
+            commitmentsRet.clear();
+            return false;
         }
 
-        // HORS commitments are exactly 20 bytes pushed with a direct push opcode
-        if (data.size() == 20 && opcode == 0x14) { // 0x14 = push exactly 20 bytes
+        if (opcode > OP_16) {
+            if (++op_count > MAX_OPS_PER_SCRIPT) {
+                commitmentsRet.clear();
+                return false;
+            }
+            if (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY) {
+                if (prev_push_int >= 0) {
+                    op_count += prev_push_int;
+                    if (op_count > MAX_OPS_PER_SCRIPT) {
+                        commitmentsRet.clear();
+                        return false;
+                    }
+                }
+            }
+        }
+        prev_push_int = DecodeSmallPushIntOmni(opcode, data);
+
+        const bool is_sig_push = (opcode >= 0x01 && opcode <= OP_PUSHDATA4 && !data.empty() && data.size() <= 73);
+        if (!foundPinning) {
+            if (window_len < 6) {
+                window_ops[window_len] = opcode;
+                window_offsets[window_len] = op_offset;
+                window_is_sig_push[window_len] = is_sig_push;
+                ++window_len;
+            } else {
+                for (size_t i = 0; i < 5; ++i) {
+                    window_ops[i] = window_ops[i + 1];
+                    window_offsets[i] = window_offsets[i + 1];
+                    window_is_sig_push[i] = window_is_sig_push[i + 1];
+                }
+                window_ops[5] = opcode;
+                window_offsets[5] = op_offset;
+                window_is_sig_push[5] = is_sig_push;
+            }
+            if (window_len == 6 &&
+                window_is_sig_push[0] &&
+                window_offsets[1] <= 200 &&
+                window_ops[1] == OP_OVER &&
+                window_ops[2] == OP_CHECKSIGVERIFY &&
+                (window_ops[3] == OP_RIPEMD160 || window_ops[3] == OP_SHA256) &&
+                window_ops[4] == OP_SWAP &&
+                window_ops[5] == OP_CHECKSIGVERIFY) {
+                foundPinning = true;
+            }
+        } else if (data.size() == 20 && opcode == 0x14) { // 0x14 = push exactly 20 bytes
+            if (commitmentsRet.size() >= MAX_COMMITMENTS) {
+                commitmentsRet.clear();
+                return false;
+            }
             commitmentsRet.push_back(data);
         }
     }
 
-    // Require a minimum number of commitments to confirm QSB structure
-    if (commitmentsRet.size() < size_t(MIN_COMMITMENTS)) {
+    if (!foundPinning || commitmentsRet.size() < MIN_COMMITMENTS) {
         commitmentsRet.clear();
         return false;
     }
@@ -442,7 +511,9 @@ std::string TryEncodeOmniAddress(const std::string& address)
 {
     if (fOmniSafeAddresses) {
         auto dest = DecodeDestination(address);
-        if (dest.index() > 2) {
+        if (std::holds_alternative<WitnessV0KeyHash>(dest) ||
+            std::holds_alternative<WitnessV0ScriptHash>(dest) ||
+            std::holds_alternative<WitnessV1Taproot>(dest)) {
             return EncodeOmniDestination(dest);
         }
     }
@@ -458,4 +529,20 @@ std::string TryDecodeOmniAddress(const std::string& address)
         }
     }
     return address;
+}
+
+bool ExtractOmniDestination(const CScript& scriptPubKey, int nBlock, CTxDestination& addressRet)
+{
+    if (!ExtractDestination(scriptPubKey, addressRet)) {
+        return false;
+    }
+    if (std::holds_alternative<QSBHash>(addressRet) && nBlock < mastercore::ConsensusParams().QSB_ID_V2_BLOCK) {
+        std::vector<std::vector<unsigned char>> commitments;
+        if (!SolverQSB(scriptPubKey, commitments)) {
+            return false;
+        }
+        std::vector<unsigned char> serialized = SerializeHORSCommitments(commitments);
+        addressRet = QSBHash(Hash160(serialized));
+    }
+    return true;
 }

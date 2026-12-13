@@ -76,15 +76,22 @@ fn convert_bits(data: &[u8], from: u32, to: u32, pad: bool) -> Result<Vec<u8>, W
 
 /// Encode a BIP 173 Bech32 string with witness/payload version 0.
 pub fn bech32_encode_v0(hrp: &str, program: &[u8]) -> Result<String, WireError> {
+    if hrp.is_empty() || hrp.len() > 83 || hrp.bytes().any(|b| !(33..=126).contains(&b)) {
+        return Err(WireError::InvalidAddress("invalid bech32 HRP".into()));
+    }
+    let hrp_lower = hrp.to_ascii_lowercase();
     let mut data = vec![0u8]; // version 0
     data.extend(convert_bits(program, 8, 5, true)?);
-    let mut values = bech32_hrp_expand(hrp);
+    if hrp_lower.len() + 1 + data.len() + 6 > 90 {
+        return Err(WireError::InvalidAddress("bech32 string exceeds 90 chars".into()));
+    }
+    let mut values = bech32_hrp_expand(&hrp_lower);
     values.extend_from_slice(&data);
     values.extend_from_slice(&[0u8; 6]);
     let polymod = bech32_polymod(&values) ^ BECH32_CONST;
 
-    let mut out = String::with_capacity(hrp.len() + 1 + data.len() + 6);
-    out.push_str(hrp);
+    let mut out = String::with_capacity(hrp_lower.len() + 1 + data.len() + 6);
+    out.push_str(&hrp_lower);
     out.push('1');
     for &d in &data {
         out.push(BECH32_CHARSET[d as usize] as char);
@@ -98,6 +105,9 @@ pub fn bech32_encode_v0(hrp: &str, program: &[u8]) -> Result<String, WireError> 
 
 /// Decode a BIP 173 Bech32 string into `(hrp, version, program_bytes)`.
 pub fn bech32_decode_v0(addr: &str) -> Result<(String, u8, Vec<u8>), WireError> {
+    if addr.len() > 90 {
+        return Err(WireError::InvalidAddress("bech32 string exceeds 90 chars".into()));
+    }
     let has_lower = addr.bytes().any(|b| b.is_ascii_lowercase());
     let has_upper = addr.bytes().any(|b| b.is_ascii_uppercase());
     if has_lower && has_upper {
@@ -111,6 +121,9 @@ pub fn bech32_decode_v0(addr: &str) -> Result<(String, u8, Vec<u8>), WireError> 
         return Err(WireError::InvalidAddress("invalid bech32 length".into()));
     }
     let hrp = &lower[..sep];
+    if hrp.bytes().any(|b| !(33..=126).contains(&b)) {
+        return Err(WireError::InvalidAddress("invalid bech32 HRP".into()));
+    }
     let data_part = &lower[sep + 1..];
     let mut vals = Vec::with_capacity(data_part.len());
     for b in data_part.bytes() {
@@ -143,7 +156,7 @@ pub fn qsb_hrp(network: Network) -> &'static str {
     }
 }
 
-/// Encode a 20-byte QSB commitment-set Hash160 as a `qs1...` / `qst1...` / `qsrt1...` address.
+/// Encode a 20-byte full-script QSBHash (`Hash160(scriptPubKey)`) as `qs1...` / `qst1...` / `qsrt1...`.
 pub fn encode_qsb_address(qsb_id: &[u8; 20], network: Network) -> Result<String, WireError> {
     bech32_encode_v0(qsb_hrp(network), qsb_id)
 }
@@ -178,49 +191,86 @@ pub struct QsbRecognition {
     pub qsb_id: [u8; 20],
 }
 
-/// Pure-Rust port of `SolverQSB` + `SerializeHORSCommitments` (`src/omnicore/script.cpp:286-368`).
-/// Returns `Some(QsbRecognition)` if `script` matches `TX_QSB_BARE`.
+const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
+const MAX_OPS_PER_SCRIPT: i32 = 201;
+
+fn is_disallowed_qsb_opcode(op: u8) -> bool {
+    if op > 0xb9 {
+        return true; // > OP_NOP10 (OP_CHECKSIGADD, undefined opcodes)
+    }
+    matches!(
+        op,
+        0x50 // OP_RESERVED
+            | 0x62 // OP_VER
+            | 0x63..=0x68 // OP_IF..OP_ENDIF
+            | 0x6a // OP_RETURN
+            | 0x7e..=0x81 // OP_CAT..OP_RIGHT
+            | 0x83..=0x86 // OP_INVERT..OP_XOR
+            | 0x89..=0x8a // OP_RESERVED1..OP_RESERVED2
+            | 0x8d..=0x8e // OP_2MUL..OP_2DIV
+            | 0x95..=0x99 // OP_MUL..OP_RSHIFT
+            | 0xab // OP_CODESEPARATOR
+    )
+}
+
+fn decode_small_push_int(op: u8, data: &[u8]) -> i32 {
+    if op == 0x00 {
+        return 0;
+    }
+    if (0x51..=0x60).contains(&op) {
+        return (op - 0x51 + 1) as i32;
+    }
+    if op == 0x01 && data.len() == 1 && (1..=20).contains(&data[0]) {
+        return data[0] as i32;
+    }
+    -1
+}
+
+/// Pure-Rust port of `MatchQSBBare` / `SolverQSB` (`src/script/standard.cpp`, `src/omnicore/script.cpp`).
+/// Enforces full-script opcode-boundary parsing (no control-flow/disabled/reserved opcodes,
+/// push elements <= 520 bytes, consensus op count <= 201, pinning immediately after a non-empty
+/// <= 73-byte push within the first 200 bytes, 20..=400 20-byte HORS commitments) and derives
+/// `qsb_id = Hash160(script)` over the full script.
 pub fn recognize_qsb_bare(script: &[u8]) -> Option<QsbRecognition> {
     if script.len() < QSB_MIN_SCRIPT_LEN || script.len() > QSB_MAX_SCRIPT_LEN {
         return None;
     }
 
-    let search_limit = script.len().min(QSB_PIN_SEARCH_LIMIT);
-    let mut pin_end: Option<usize> = None;
-    for i in 0..=search_limit.saturating_sub(5) {
-        let w = &script[i..i + 5];
-        if w == PIN_PATTERN_RIPEMD || w == PIN_PATTERN_SHA256 {
-            pin_end = Some(i + 5);
-            break;
-        }
-    }
-    let mut pc = pin_end?;
-
+    let mut window_ops = [0u8; 6];
+    let mut window_offsets = [0usize; 6];
+    let mut window_is_sig_push = [false; 6];
+    let mut window_len = 0usize;
+    let mut found_pinning = false;
     let mut commitments: Vec<[u8; 20]> = Vec::new();
-    while pc < script.len() && commitments.len() < QSB_MAX_COMMITMENTS {
+    let mut op_count: i32 = 0;
+    let mut prev_push_int: i32 = -1;
+
+    let mut pc = 0usize;
+    while pc < script.len() {
+        let op_offset = pc;
         let op = script[pc];
         pc += 1;
         let data_len: usize = match op {
             0x01..=0x4b => op as usize,
             0x4c => {
-                if pc >= script.len() {
-                    break;
+                if script.len() - pc < 1 {
+                    return None;
                 }
                 let l = script[pc] as usize;
                 pc += 1;
                 l
             }
             0x4d => {
-                if pc + 2 > script.len() {
-                    break;
+                if script.len() - pc < 2 {
+                    return None;
                 }
                 let l = u16::from_le_bytes([script[pc], script[pc + 1]]) as usize;
                 pc += 2;
                 l
             }
             0x4e => {
-                if pc + 4 > script.len() {
-                    break;
+                if script.len() - pc < 4 {
+                    return None;
                 }
                 let l = u32::from_le_bytes([
                     script[pc],
@@ -234,29 +284,70 @@ pub fn recognize_qsb_bare(script: &[u8]) -> Option<QsbRecognition> {
             _ => 0,
         };
 
-        if pc + data_len > script.len() {
-            break;
+        if data_len > script.len() - pc {
+            return None;
         }
         let data = &script[pc..pc + data_len];
         pc += data_len;
 
-        // HORS commitments are exactly 20 bytes pushed with direct opcode 0x14
-        if op == 0x14 && data.len() == 20 {
+        if data.len() > MAX_SCRIPT_ELEMENT_SIZE || is_disallowed_qsb_opcode(op) {
+            return None;
+        }
+
+        if op > 0x60 {
+            op_count += 1;
+            if op_count > MAX_OPS_PER_SCRIPT {
+                return None;
+            }
+            if op == 0xae || op == 0xaf {
+                if prev_push_int >= 0 {
+                    op_count += prev_push_int;
+                    if op_count > MAX_OPS_PER_SCRIPT {
+                        return None;
+                    }
+                }
+            }
+        }
+        prev_push_int = decode_small_push_int(op, data);
+
+        let is_sig_push = (0x01..=0x4e).contains(&op) && !data.is_empty() && data.len() <= 73;
+        if !found_pinning {
+            if window_len < 6 {
+                window_ops[window_len] = op;
+                window_offsets[window_len] = op_offset;
+                window_is_sig_push[window_len] = is_sig_push;
+                window_len += 1;
+            } else {
+                window_ops.copy_within(1..6, 0);
+                window_offsets.copy_within(1..6, 0);
+                window_is_sig_push.copy_within(1..6, 0);
+                window_ops[5] = op;
+                window_offsets[5] = op_offset;
+                window_is_sig_push[5] = is_sig_push;
+            }
+            if window_len == 6
+                && window_is_sig_push[0]
+                && window_offsets[1] <= QSB_PIN_SEARCH_LIMIT
+                && (window_ops[1..6] == PIN_PATTERN_RIPEMD
+                    || window_ops[1..6] == PIN_PATTERN_SHA256)
+            {
+                found_pinning = true;
+            }
+        } else if op == 0x14 && data.len() == 20 {
+            if commitments.len() >= QSB_MAX_COMMITMENTS {
+                return None;
+            }
             let mut c = [0u8; 20];
             c.copy_from_slice(data);
             commitments.push(c);
         }
     }
 
-    if commitments.len() < QSB_MIN_COMMITMENTS {
+    if !found_pinning || commitments.len() < QSB_MIN_COMMITMENTS {
         return None;
     }
 
-    let mut serialized = Vec::with_capacity(commitments.len() * 20);
-    for c in &commitments {
-        serialized.extend_from_slice(c);
-    }
-    let qsb_id = hash160(&serialized);
+    let qsb_id = hash160(script);
 
     Some(QsbRecognition {
         commitments,
@@ -296,10 +387,39 @@ mod tests {
         let script_r = build_synthetic_qsb_script(false, 40);
         let rec = recognize_qsb_bare(&script_r).unwrap();
         assert_eq!(rec.commitments.len(), 40);
+        assert_eq!(rec.qsb_id, hash160(&script_r));
 
         let script_s = build_synthetic_qsb_script(true, 40);
         let rec_s = recognize_qsb_bare(&script_s).unwrap();
-        assert_eq!(rec_s.qsb_id, rec.qsb_id);
+        assert_eq!(rec_s.qsb_id, hash160(&script_s));
+        assert_ne!(rec_s.qsb_id, rec.qsb_id);
+
+        // Issue #93 Finding 1: OP_FALSE OP_IF ... OP_ENDIF attacker wrapper MUST be rejected
+        let mut spoof = vec![0x00, 0x63]; // OP_FALSE OP_IF
+        spoof.extend_from_slice(&script_r);
+        spoof.push(0x68); // OP_ENDIF
+        spoof.push(33);
+        spoof.extend_from_slice(&[0x02u8; 33]);
+        spoof.push(0xac); // OP_CHECKSIG
+        assert!(recognize_qsb_bare(&spoof).is_none());
+
+        // Issue #93 Finding 4: pinning bytes embedded inside sig_nonce push must NOT desync
+        let mut nonce_with_pin = Vec::new();
+        nonce_with_pin.push(71);
+        nonce_with_pin.extend_from_slice(&PIN_PATTERN_RIPEMD);
+        nonce_with_pin.extend_from_slice(&[0x00u8; 66]);
+        // Append real pinning + commitments + padding
+        nonce_with_pin.extend_from_slice(&script_r[72..]);
+        let rec_pin = recognize_qsb_bare(&nonce_with_pin).unwrap();
+        assert_eq!(rec_pin.commitments.len(), 40);
+        assert_eq!(rec_pin.qsb_id, hash160(&nonce_with_pin));
+        assert_ne!(rec_pin.qsb_id, rec.qsb_id);
+
+        // Truncated trailing push -> rejected
+        let mut truncated = script_r.clone();
+        truncated.push(0x40); // claims 64 bytes
+        truncated.extend_from_slice(&[0xaa; 10]); // only 10 bytes
+        assert!(recognize_qsb_bare(&truncated).is_none());
 
         // Too few commitments -> rejected
         let too_few = build_synthetic_qsb_script(false, 19);
@@ -321,5 +441,39 @@ mod tests {
             assert_eq!(dec_net, net);
             assert_eq!(dec_id, rec.qsb_id);
         }
+
+        // OP_PUSHDATA4 0xffffffff must safely return None (no 32-bit overflow panic)
+        let mut pushdata4_overflow = script_r.clone();
+        pushdata4_overflow.extend_from_slice(&[0x4e, 0xff, 0xff, 0xff, 0xff]);
+        assert!(recognize_qsb_bare(&pushdata4_overflow).is_none());
+
+        // Push > 520 bytes (MAX_SCRIPT_ELEMENT_SIZE) -> rejected
+        let mut big_push = script_r.clone();
+        big_push.push(0x4d); // OP_PUSHDATA2
+        big_push.extend_from_slice(&521u16.to_le_bytes());
+        big_push.extend_from_slice(&[0x42u8; 521]);
+        assert!(recognize_qsb_bare(&big_push).is_none());
+
+        // Disabled opcode (OP_CAT = 0x7e) -> rejected
+        let mut with_cat = script_r.clone();
+        with_cat.push(0x7e);
+        assert!(recognize_qsb_bare(&with_cat).is_none());
+
+        // > 201 consensus ops (OP_NOP = 0x61) -> rejected
+        let mut too_many_ops = script_r.clone();
+        too_many_ops.extend_from_slice(&[0x61u8; 200]); // 5 pin ops + 200 = 205 > 201
+        assert!(recognize_qsb_bare(&too_many_ops).is_none());
+
+        // Non-adjacent pinning push (<push> OP_NOP <pinning>) -> rejected
+        let mut non_adj = Vec::new();
+        non_adj.push(71);
+        non_adj.extend_from_slice(&[0x00u8; 71]);
+        non_adj.push(0x61); // OP_NOP breaks adjacency
+        non_adj.extend_from_slice(&script_r[72..]);
+        assert!(recognize_qsb_bare(&non_adj).is_none());
+
+        // BIP 173 max-length (> 90 chars) and non-printable HRP rejected
+        assert!(bech32_encode_v0("qs\x01", &[0u8; 20]).is_err());
+        assert!(bech32_decode_v0(&"a".repeat(91)).is_err());
     }
 }

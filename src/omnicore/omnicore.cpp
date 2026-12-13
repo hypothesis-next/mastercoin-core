@@ -4,6 +4,7 @@
  * This file contains the core of Omni Core.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -902,7 +903,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
             if (!IsAllowedInputType(whichType, nBlock)) {
                 return -105;
             }
-            if (ExtractDestination(txOut.scriptPubKey, source)) { // extract the destination of the previous transaction's vout[n] and check it's allowed type
+            if (ExtractOmniDestination(txOut.scriptPubKey, nBlock, source)) { // extract the destination of the previous transaction's vout[n] and check it's allowed type
                 inputs_sum_of_values[EncodeDestination(source)] += txOut.nValue;
             }
             else return -106;
@@ -941,7 +942,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
                 return -109;
             }
             CTxDestination source;
-            if (ExtractDestination(txOut.scriptPubKey, source)) {
+            if (ExtractOmniDestination(txOut.scriptPubKey, nBlock, source)) {
                 strSender = EncodeDestination(source);
             }
             else return -110;
@@ -977,10 +978,16 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
             continue;
         }
         CTxDestination dest;
-        if (ExtractDestination(wtx.vout[n].scriptPubKey, dest)) {
+        if (ExtractOmniDestination(wtx.vout[n].scriptPubKey, nBlock, dest)) {
             if (!(dest == ExodusAddress())) {
                 // saving for Class A processing or reference
-                GetScriptPushes(wtx.vout[n].scriptPubKey, script_data);
+                // Do not dump multi-push QSB_BARE contents into Class A script_data:
+                // Class A expects a 1:1 index alignment across script_data, address_data, and value_data.
+                if (whichType == TxoutType::QSB_BARE) {
+                    script_data.emplace_back();
+                } else {
+                    GetScriptPushes(wtx.vout[n].scriptPubKey, script_data);
+                }
                 std::string address = EncodeDestination(dest);
                 address_data.push_back(address);
                 mp_tx.addValidStmAddress(n, address);
@@ -999,7 +1006,9 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
         unsigned char dataAddressSeq = 0xFF;
         unsigned char seq = 0xFF;
         int64_t dataAddressValue = 0;
-        for (unsigned k = 0; k < script_data.size(); ++k) { // Step 1, locate the data packet
+        const size_t class_a_count = std::min({script_data.size(), address_data.size(), value_data.size()});
+        for (unsigned k = 0; k < class_a_count; ++k) { // Step 1, locate the data packet
+            if (script_data[k].size() < 18) continue;
             std::string strSub = script_data[k].substr(2,16); // retrieve bytes 1-9 of packet for peek & decode comparison
             seq = (ParseHex(script_data[k].substr(0,2)))[0]; // retrieve sequence number
             if ("0000000000000001" == strSub || "0000000000000002" == strSub) { // peek & decode comparison
@@ -1018,7 +1027,8 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
         }
         if (!strDataAddress.empty()) { // Step 2, try to locate address with seqnum = DataAddressSeq+1 (also verify Step 1, we should now have a valid data packet)
             unsigned char expectedRefAddressSeq = dataAddressSeq + 1;
-            for (unsigned k = 0; k < script_data.size(); ++k) { // loop through outputs
+            for (unsigned k = 0; k < class_a_count; ++k) { // loop through outputs
+                if (script_data[k].size() < 2) continue;
                 seq = (ParseHex(script_data[k].substr(0,2)))[0]; // retrieve sequence number
                 if ((address_data[k] != strDataAddress) && (address_data[k] != exodus_address) && (expectedRefAddressSeq == seq)) { // found reference address with matching sequence number
                     if (strRefAddress.empty()) { // confirm we have not already located a reference address
@@ -1041,7 +1051,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
                 }
             }
             if (strRefAddress.empty()) { // Step 3, if we still don't have a reference address, see if we can locate an address with matching output amounts
-                for (unsigned k = 0; k < script_data.size(); ++k) { // loop through outputs
+                for (unsigned k = 0; k < class_a_count; ++k) { // loop through outputs
                     if ((address_data[k] != strDataAddress) && (address_data[k] != exodus_address) && (dataAddressValue == value_data[k])) { // this output matches data output, check if matches exodus output
                         for (unsigned int exodus_idx = 0; exodus_idx < ExodusValues.size(); exodus_idx++) {
                             if (value_data[k] == ExodusValues[exodus_idx]) { //this output matches data address value and exodus address value, choose as ref
@@ -1300,7 +1310,7 @@ static bool HandleDExPayments(const CTransaction& tx, int nBlock, const std::str
 
     for (unsigned int n = 0; n < tx.vout.size(); ++n) {
         CTxDestination dest;
-        if (ExtractDestination(tx.vout[n].scriptPubKey, dest)) {
+        if (ExtractOmniDestination(tx.vout[n].scriptPubKey, nBlock, dest)) {
             if (dest == ExodusAddress()) {
                 continue;
             }
