@@ -1310,7 +1310,7 @@ static bool HandleDExPayments(const CTransaction& tx, int nBlock, const std::str
 
     for (unsigned int n = 0; n < tx.vout.size(); ++n) {
         CTxDestination dest;
-        if (ExtractDestination(tx.vout[n].scriptPubKey, dest)) {
+        if (ExtractOmniDestination(tx.vout[n].scriptPubKey, nBlock, dest)) {
             if (dest == ExodusAddress()) {
                 continue;
             }
