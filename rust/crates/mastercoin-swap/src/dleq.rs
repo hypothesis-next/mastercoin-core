@@ -65,6 +65,24 @@ impl U256 {
         out
     }
 
+    pub fn from_le_bytes(b: &[u8; 32]) -> Self {
+        U256([
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        ])
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&self.0[0].to_le_bytes());
+        out[8..16].copy_from_slice(&self.0[1].to_le_bytes());
+        out[16..24].copy_from_slice(&self.0[2].to_le_bytes());
+        out[24..32].copy_from_slice(&self.0[3].to_le_bytes());
+        out
+    }
+
     pub fn is_zero(self) -> bool {
         self.0 == [0, 0, 0, 0]
     }
@@ -480,11 +498,24 @@ pub fn ed_equal(p: EdPoint, q: EdPoint) -> bool {
     ed_point_to_bytes(p) == ed_point_to_bytes(q)
 }
 
-fn ed_reduce_mod_l(mut v: U256) -> U256 {
-    while v >= ED_L {
-        v = v.sub(ED_L).0;
+/// Reduce any 256-bit integer modulo the Ed25519 subgroup order `ED_L` in constant time.
+pub fn ed_reduce_mod_l(mut v: U256) -> U256 {
+    // ED_L > 2^252, so every 256-bit integer satisfies v < 16 * ED_L.
+    for _ in 0..16 {
+        let (diff, borrow) = v.sub(ED_L);
+        v = ct_select_u256(borrow as u64, v, diff);
     }
     v
+}
+
+/// Constant-time modular addition `(a + b) mod ED_L` for Ed25519 / Monero scalars.
+pub fn ed_add_mod_l(a: U256, b: U256) -> U256 {
+    let a_red = ed_reduce_mod_l(a);
+    let b_red = ed_reduce_mod_l(b);
+    let (sum, carry) = a_red.add(b_red);
+    debug_assert!(!carry);
+    let (diff, borrow) = sum.sub(ED_L);
+    ct_select_u256(borrow as u64, sum, diff)
 }
 
 fn ed_g_pow2_table() -> &'static [EdPoint; 253] {
