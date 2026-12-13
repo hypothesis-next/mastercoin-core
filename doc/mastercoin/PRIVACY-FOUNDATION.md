@@ -101,6 +101,92 @@ The pool state root itself commits to the incremental Merkle note tree
 (`m2.IncrementalMerkleTree`) plus a Merkle root over the sorted nullifier set, rather
 than a linear hash over all notes.
 
+### 2.4 Pool Design Amendments: Disclosure, Interface, Attestations & Force-Exit (Issue #132)
+
+The four architectural patterns below are adopted into the shielded pool design with
+**zero TEE/enclave dependency** and **zero L1 consensus changes** (all mechanics stay
+on Mastercoin's unmodified Type-0 SimpleSend pegs, `OP_RETURN` anchors, and
+`ShieldedTransferV2`/M2 zero-knowledge proofs):
+
+#### 2.4.1 Programmable Disclosure Rules (Superseding Static View Keys)
+Static auditor view keys `(spend_pk, x25519_sk, mlkem768_dk)` are permanent, unbounded
+read-only grants. For production Pillar #5 compliance, selective disclosure is
+expressed as **rule-gated, revocable, time-boxed capabilities authorized per request**:
+- **Policy as data (`DisclosurePolicy`):**
+  `(grant_id, pool_id, grantor_pk, grantee_pk, asset_scope, scope_predicate, issued_epoch, expiry_epoch, revocation_epoch, grantor_sig)`.
+  `scope_predicate` bounds disclosure to explicit predicates (specific note commitment
+  set, epoch window, threshold trigger, or `unshield`-only audit), rather than blanket
+  lifetime history access.
+- **Expires by default:** `expiry_epoch` is mandatory and finite; expired capabilities
+  are rejected automatically by the pool without requiring an active revocation message.
+- **Per-request enforcement & early revocation:** Every disclosure request is checked
+  against active policy data by the pool state machine. The grantor (or designated
+  compliance authority for managed properties) can revoke a capability before
+  `expiry_epoch` by appending a signed revocation record to the pool transcript.
+- **PoC compatibility:** The existing static incoming view-key export
+  (`GET /wallet/audit-key`) remains in the prototype for backwards compatibility until
+  the capability engine replaces it.
+
+#### 2.4.2 Conceptual `shield` / `unshield` Interface Semantics
+Wallet and application developers target one uniform confidential-asset interface
+(cToken shape) while all underlying settlement remains Mastercoin's federation
+peg-in/peg-out and `ShieldedTransferV2`/M2 proofs:
+- **`shield(asset_id, amount, recipient_pq_addr)`** — public L1 Omni asset →
+  confidential pool note. Maps to a standard L1 Type-0 SimpleSend peg-in to the
+  federation's 2-of-3 P2SH reserve and mints a Pedersen-committed note encrypted under
+  an `env_version = 2` Hybrid PQ envelope.
+- **`unshield(spend_proof, asset_id, amount, l1_dest, disclosure_cap?)`** —
+  confidential pool note → public L1 Omni asset. Maps to a verified exit burn in
+  `ShieldedTransferV2` plus federation L1 peg-out, gated by issuer freeze rules and any
+  active `DisclosurePolicy` capability required for the property or request.
+- **`approve_encrypted(spender_pk, allowance_commitment, expiry_epoch)` /
+  `transfer_from_encrypted(...)`** — encrypted spending allowances. The allowance is a
+  Pedersen commitment `C_allow = a * H_asset + r_a * G` with a 64-bit Bulletproof
+  proving `a >= 0` and spend deductions proving remaining allowance non-negativity,
+  enabling delegated wallets, vaults, DEX relays, and escrow agents to act within
+  bounded confidential limits without revealing plaintext balances.
+
+#### 2.4.3 Operator Attestation Receipts (Guix-Backed, Enclave-Free)
+Federation signers and BitVM watchers publish verifiable **Operator Attestation
+Receipts** as first-class records in the pool accounting trail, giving clients
+cryptographic evidence of the exact software state running on each operator without
+relying on hardware enclaves:
+```
+OperatorAttestationReceipt:
+  (operator_id, pool_id, epoch, git_commit, guix_manifest_hash,
+   binary_sha256, guix_attestation_ref, config_hash, operator_sig)
+```
+- `binary_sha256` and `guix_attestation_ref` bind the running operator binary to
+  independently reproducible Guix builds (`doc/mastercoin/reproducible-build.md`,
+  issue #62).
+- Receipts are appended to the durable pool transcript and anchored alongside epoch
+  `MSC1` state-root checkpoints (mirroring BitVM watcher witness records), so any
+  auditor or wallet can verify which audited commit and reproducible binary produced
+  each signed epoch.
+
+#### 2.4.4 Force-Exit Invariant (Explicit Guarantee & Disclosed Limits)
+The shielded pool adopts an explicit **Force-Exit Invariant** with its boundary
+conditions stated upfront rather than implied:
+1. **Un-admitted / pre-transfer peg-ins (unilateral L1 exit):** Before a depositor's
+   L1 peg-in is admitted and circulated inside the pool, the depositor holds a
+   pre-signed, `nLockTime`-gated L1 Omni Type-0 SimpleSend refund transaction capable
+   of recovering the deposited property unilaterally if a 2-of-3 operator quorum halts.
+2. **Circulated in-pool balances (disclosed limit):** Pre-signed `nLockTime` refunds
+   **degrade after the first in-pool transfer**. Once a deposit's backing UTXO is
+   co-mingled or swept to serve other peg-outs and notes circulate off-chain, no
+   unilateral `nLockTime` transaction covers the post-transfer shielded balance;
+   liveness for circulated funds relies on the 2-of-3 federation quorum, constrained
+   by ZK solvency proofs (value conservation + Bulletproofs) and L1 `OP_RETURN`
+   anti-equivocation anchors.
+3. **Operator-sweep mitigation:** To prevent a depositor from both spending a credited
+   note in-pool and later broadcasting a matured pre-signed refund on L1, the
+   federation enforces a strict admission/sweep schedule: a peg-in UTXO is swept into
+   the rotating federation reserve strictly before its `nLockTime` height (invalidating
+   the stale refund), and operators halt new admissions if sweep confirmation lags
+   behind the safety window. Reducing post-transfer federation custody further is the
+   explicit role of BitVM optimistic bridge exits (`BITVM-BRIDGE.md`,
+   `BITVM-WATCHER-DESIGN.md`), not of `nLockTime` refunds.
+
 ---
 
 ## 3. Layering Original Mastercoin Whitepaper Features
@@ -224,10 +310,22 @@ tweak     = HashScalar("Mastercoin:StealthTweak:v2", ss_hybrid)
   `HybridPQEnvelope` whenever the recipient is a `HybridShieldedAddress`; classical
   `ShieldedAddress` recipients still get `env_version = 1` envelopes.
 - **Security property**: Recorded L2 traffic remains confidential unless *both* X25519
-  and ML-KEM-768 are broken. Read-only auditor view keys `(spend_pk, x25519_sk, mlkem768_dk)`
-  continue to work without exposing `spend_sk`; the Qt wallet proxy's
-  `GET /wallet/audit-key` returns the actual `mlkem768_dk` (hex), so an auditor can run
-  envelope decryption from the exported key alone.
+  and ML-KEM-768 are broken. Legacy read-only auditor view keys
+  `(spend_pk, x25519_sk, mlkem768_dk)` continue to work in the PoC without exposing
+  `spend_sk` (with `GET /wallet/audit-key` returning `mlkem768_dk` hex), while the
+  production disclosure model replaces permanent static grants with rule-gated,
+  revocable, time-boxed capabilities (§2.4.1).
+- **X-Wing (`draft-connolly-cfrg-xwing-kem`) interop verification**: The underlying
+  FIPS 203 ML-KEM-768, RFC 7748 X25519, SHA3-256, and SHAKE256 primitives in
+  `contrib/mastercoin/poc-rs/src/pq_kem.rs` are verified byte-for-byte against the
+  official `draft-connolly-cfrg-xwing-kem` known-answer test vectors in
+  `contrib/mastercoin/poc-rs/src/xwing_vectors.rs` (issue #132). Mastercoin's
+  `env_version = 2` combiner (`Mastercoin:HybridKEM:X25519-MLKEM768:v1`) intentionally
+  differs from standard X-Wing in three documented ways — prefix vs. suffix domain
+  label (`\.//^\`), explicit inclusion of `mlkem768_ct` in the SHA3-256 combiner input,
+  and domain-separated SHA3-256 seed derivation vs. X-Wing's `SHAKE256(sk, 96)` — and
+  both the standard X-Wing KATs and the Mastercoin v1 golden vectors are pinned in the
+  test suite.
 
 ### 4.2 Upgradable Soundness & Spend Auth (`v1/v2 -> v3` In-Pool Migration)
 The shielded wire format and note records are explicitly versioned so v1/v2 ship fast

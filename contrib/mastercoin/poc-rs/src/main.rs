@@ -22,6 +22,8 @@ mod wal;
 mod xmr_swap;
 #[cfg(test)]
 mod xmr_swap_vectors;
+#[cfg(test)]
+mod xwing_vectors;
 
 use std::env;
 use std::fs;
