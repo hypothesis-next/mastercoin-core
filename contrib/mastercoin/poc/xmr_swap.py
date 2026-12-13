@@ -98,8 +98,8 @@ def ed_double(p: EdPoint) -> EdPoint:
     return ed_add(p, p)
 
 
-def ed_scalar_mul(k: int, p: EdPoint = ED_G) -> EdPoint:
-    k %= ED_L
+def _ed_scalar_mul_unreduced(k: int, p: EdPoint = ED_G) -> EdPoint:
+    """Scalar multiplication without reducing k mod ED_L (used for exact subgroup checks)."""
     res = ED_IDENTITY
     cur = p
     while k > 0:
@@ -108,6 +108,11 @@ def ed_scalar_mul(k: int, p: EdPoint = ED_G) -> EdPoint:
         cur = ed_double(cur)
         k >>= 1
     return res
+
+
+def ed_scalar_mul(k: int, p: EdPoint = ED_G) -> EdPoint:
+    k %= ED_L
+    return _ed_scalar_mul_unreduced(k, p)
 
 
 def ed_point_to_bytes(p: EdPoint) -> bytes:
@@ -119,10 +124,13 @@ def ed_point_to_bytes(p: EdPoint) -> bytes:
     return enc.to_bytes(32, "little")
 
 
-def _ed_is_small_order(p: EdPoint) -> bool:
-    """True iff `p` lies in the Ed25519 torsion subgroup (order 1, 2, 4 or 8):
-    exactly the points with [8]P == identity."""
-    return ed_equal(ed_scalar_mul(8, p), ED_IDENTITY)
+def _ed_is_in_prime_subgroup(p: EdPoint) -> bool:
+    """True iff `p` is a non-identity point in the prime-order-L subgroup:
+    P != identity AND [ED_L]P == identity (unreduced).
+    Rejects identity, pure torsion points (order 2/4/8), and all mixed-order points P_L + P_8."""
+    if ed_equal(p, ED_IDENTITY):
+        return False
+    return ed_equal(_ed_scalar_mul_unreduced(ED_L, p), ED_IDENTITY)
 
 
 def ed_bytes_to_point(b: bytes) -> EdPoint:
@@ -135,12 +143,10 @@ def ed_bytes_to_point(b: bytes) -> EdPoint:
     if x is None:
         raise ValueError("Invalid Ed25519 point encoding")
     pt = (x, y, 1, (x * y) % ED_P)
-    # M8 audit F3: reject small-order points (identity and the order 2/4/8
-    # torsion points). Decoded points become key material on the Monero
-    # side (T_ed) and proof commitments (R_ed); neither may carry a
-    # small-order component.
-    if _ed_is_small_order(pt):
-        raise ValueError("Ed25519 point has small order (rejected, M8 audit F3)")
+    # Issue #96 / F3: enforce strict prime-order-L subgroup membership
+    # (rejects identity, pure torsion order 2/4/8, and mixed-order P_L + P_8).
+    if not _ed_is_in_prime_subgroup(pt):
+        raise ValueError("Ed25519 point not in prime-order subgroup (rejected)")
     return pt
 
 
@@ -176,7 +182,9 @@ def ed_mul_g(k: int) -> EdPoint:
 # ---------------------------------------------------------------------------
 ADAPTOR_SECRET_BITS = 192     # t in [1, 2^192) — 192-bit security, 58-bit statistical hiding
 DLEQ_NONCE_LIMIT = 1 << 250   # k in [0, 2^250); k + t < 2^251 < ED_L < secp256k1.N (zero wrap!)
-DEFAULT_DLEQ_ROUNDS = 64
+REQUIRED_DLEQ_ROUNDS = 128    # Fixed 128-bit non-interactive soundness (rejects prover-chosen rounds)
+DEFAULT_DLEQ_ROUNDS = REQUIRED_DLEQ_ROUNDS
+DLEQ_MAX_RESPONSE = DLEQ_NONCE_LIMIT + (1 << ADAPTOR_SECRET_BITS)
 
 
 @dataclass(frozen=True)
@@ -214,6 +222,7 @@ class CrossCurveDLEQProof:
 
 def generate_adaptor_secret() -> Tuple[int, bytes, bytes]:
     """Generate a cross-curve adaptor secret t in [1, 2^192) and its (T_secp, T_ed) pair."""
+    enforce_test_only_environment()
     t = secrets.randbelow((1 << ADAPTOR_SECRET_BITS) - 1) + 1
     t_secp = crypto.point_to_bytes(crypto.mul_G(t))
     t_ed = ed_point_to_bytes(ed_mul_g(t))
@@ -226,9 +235,12 @@ def prove_cross_curve_dleq(
     rounds: int = DEFAULT_DLEQ_ROUNDS,
 ) -> Tuple[bytes, bytes, CrossCurveDLEQProof]:
     """Prove that T_secp = t*G_secp and T_ed = t*G_ed share the exact same secret scalar t."""
+    enforce_test_only_environment()
     # M8 audit F5: context binding is mandatory — no empty default.
     if not context:
         raise ValueError("DLEQ context is mandatory and must be non-empty (M8 audit F5)")
+    if rounds != REQUIRED_DLEQ_ROUNDS:
+        raise ValueError(f"DLEQ rounds is fixed at {REQUIRED_DLEQ_ROUNDS} (prover-chosen rounds rejected)")
     if not (1 <= t < (1 << ADAPTOR_SECRET_BITS)):
         raise ValueError(f"Adaptor secret t must be in [1, 2^{ADAPTOR_SECRET_BITS})")
     t_secp_bytes = crypto.point_to_bytes(crypto.mul_G(t))
@@ -261,11 +273,12 @@ def verify_cross_curve_dleq(
     # M8 audit F5: an empty context never verifies.
     if not context:
         return False
+    # Issue #96: fixed 128 rounds (reject prover-chosen rounds and DoS).
     if (
-        proof.rounds < 32
-        or len(proof.r_secp) != proof.rounds
-        or len(proof.r_ed) != proof.rounds
-        or len(proof.responses) != proof.rounds
+        proof.rounds != REQUIRED_DLEQ_ROUNDS
+        or len(proof.r_secp) != REQUIRED_DLEQ_ROUNDS
+        or len(proof.r_ed) != REQUIRED_DLEQ_ROUNDS
+        or len(proof.responses) != REQUIRED_DLEQ_ROUNDS
     ):
         return False
     try:
@@ -277,8 +290,8 @@ def verify_cross_curve_dleq(
         return False
 
     bits = proof.challenge_bits(t_secp_bytes, t_ed_bytes, context)
-    max_s = DLEQ_NONCE_LIMIT + (1 << ADAPTOR_SECRET_BITS)
-    for i in range(proof.rounds):
+    max_s = DLEQ_MAX_RESPONSE
+    for i in range(REQUIRED_DLEQ_ROUNDS):
         s_i = proof.responses[i]
         if not (0 <= s_i < max_s):
             return False
@@ -286,6 +299,8 @@ def verify_cross_curve_dleq(
             rs = crypto.bytes_to_point(proof.r_secp[i])
             re = ed_bytes_to_point(proof.r_ed[i])
         except ValueError:
+            return False
+        if not crypto.is_on_curve(rs):
             return False
         lhs_secp = crypto.mul_G(s_i)
         lhs_ed = ed_mul_g(s_i)
@@ -332,14 +347,21 @@ def _adaptor_hedged_nonce(sk: int, t_secp_bytes: bytes, msg: bytes) -> int:
 
 def adaptor_pre_sign(sk: int, t_secp_bytes: bytes, msg: bytes) -> AdaptorPreSignature:
     """Create a Schnorr adaptor pre-signature locked to T_secp = t*G."""
+    enforce_test_only_environment()
     # M8 audit F7: the secret key is range-checked at the API boundary.
     if not (1 <= sk < crypto.N):
         raise ValueError("secret key sk must be in [1, N) (M8 audit F7)")
     t_pt = crypto.bytes_to_point(t_secp_bytes)
+    if not crypto.is_on_curve(t_pt):
+        raise ValueError("adaptor point T_secp must be a valid non-infinity secp256k1 point")
     pub_bytes = crypto.point_to_bytes(crypto.mul_G(sk))
     k = _adaptor_hedged_nonce(sk, t_secp_bytes, msg)
+    if not (1 <= k < crypto.N):
+        raise ValueError("signing nonce k must be in [1, N)")
     r_pt = crypto.mul_G(k)
     r_plus_t = crypto.point_add(r_pt, t_pt)
+    if not crypto.is_on_curve(r_pt) or not crypto.is_on_curve(r_plus_t):
+        raise ValueError("adaptor nonce commitment R or R + T is point at infinity")
     e = _adaptor_challenge(crypto.point_to_bytes(r_plus_t), pub_bytes, msg)
     s_hat = (k - e * sk) % crypto.N
     return AdaptorPreSignature(r_point=crypto.point_to_bytes(r_pt), s_hat=s_hat)
@@ -352,13 +374,19 @@ def adaptor_pre_verify(
     pre_sig: AdaptorPreSignature,
 ) -> bool:
     """Verify that `pre_sig` will become a valid Schnorr signature once shifted by secret t."""
+    if not (0 <= pre_sig.s_hat < crypto.N):
+        return False
     try:
         pub = crypto.bytes_to_point(pk_bytes)
         t_pt = crypto.bytes_to_point(t_secp_bytes)
         r_pt = crypto.bytes_to_point(pre_sig.r_point)
     except ValueError:
         return False
+    if not (crypto.is_on_curve(pub) and crypto.is_on_curve(t_pt) and crypto.is_on_curve(r_pt)):
+        return False
     r_plus_t = crypto.point_add(r_pt, t_pt)
+    if not crypto.is_on_curve(r_plus_t):
+        return False
     e = _adaptor_challenge(crypto.point_to_bytes(r_plus_t), pk_bytes, msg)
     lhs = crypto.point_add(crypto.mul_G(pre_sig.s_hat), crypto.scalar_mul(e, pub))
     return lhs == r_pt
@@ -366,27 +394,36 @@ def adaptor_pre_verify(
 
 def adaptor_complete(pre_sig: AdaptorPreSignature, t: int, t_secp_bytes: bytes) -> crypto.SchnorrProof:
     """Complete an adaptor pre-signature using secret t -> valid Schnorr signature."""
-    # M8 audit F6: validate t before use — a proper scalar in [1, N) that
-    # actually matches the committed adaptor point. Out-of-range or
-    # mismatched t is an error here, not a silent mod-N wrap producing a
-    # signature that only fails far downstream.
-    if not (1 <= t < crypto.N):
-        raise ValueError("adaptor secret t must be in [1, N) (M8 audit F6)")
-    if crypto.point_to_bytes(crypto.mul_G(t)) != t_secp_bytes:
-        raise ValueError("adaptor secret t does not match T_secp (M8 audit F6)")
+    enforce_test_only_environment()
+    # M8 audit F6 + Issue #96: validate t in [1, 2^192) matching Rust AdaptorSecret
+    # and reject point at infinity for R, T, and R + T.
+    if not (1 <= t < (1 << ADAPTOR_SECRET_BITS)):
+        raise ValueError(f"adaptor secret t must be in [1, 2^{ADAPTOR_SECRET_BITS}) (M8 audit F6)")
+    if not (0 <= pre_sig.s_hat < crypto.N):
+        raise ValueError("pre-signature s_hat must be in [0, N)")
     r_pt = crypto.bytes_to_point(pre_sig.r_point)
     t_pt = crypto.bytes_to_point(t_secp_bytes)
+    if not (crypto.is_on_curve(r_pt) and crypto.is_on_curve(t_pt)):
+        raise ValueError("adaptor completion points R and T_secp must be on curve (non-infinity)")
+    if crypto.point_to_bytes(crypto.mul_G(t)) != t_secp_bytes:
+        raise ValueError("adaptor secret t does not match T_secp (M8 audit F6)")
     r_final = crypto.point_add(r_pt, t_pt)
+    if not crypto.is_on_curve(r_final):
+        raise ValueError("completed signature R_final is point at infinity")
     s_final = (pre_sig.s_hat + t) % crypto.N
     return crypto.SchnorrProof(r_point=crypto.point_to_bytes(r_final), s=s_final)
 
 
 def verify_completed_adaptor_sig(pk_bytes: bytes, msg: bytes, sig: crypto.SchnorrProof) -> bool:
     """Verify a completed adaptor Schnorr signature."""
+    if not (0 <= sig.s < crypto.N):
+        return False
     try:
         pub = crypto.bytes_to_point(pk_bytes)
         r_pt = crypto.bytes_to_point(sig.r_point)
     except ValueError:
+        return False
+    if not (crypto.is_on_curve(pub) and crypto.is_on_curve(r_pt)):
         return False
     e = _adaptor_challenge(sig.r_point, pk_bytes, msg)
     lhs = crypto.point_add(crypto.mul_G(sig.s), crypto.scalar_mul(e, pub))
@@ -401,30 +438,56 @@ def adaptor_extract(
     t_secp_bytes: bytes,
     t_ed_bytes: bytes,
 ) -> int:
-    """Extract secret adaptor scalar t from `(pre_sig, completed_sig)`.
+    """Extract signed cross-curve adaptor scalar Delta from `(pre_sig, completed_sig)`.
 
-    M8 audit F2: extraction validates internally — the completed
-    signature must verify under `pk_bytes` over `msg`, the recovered
-    scalar must be a plausible adaptor secret in [1, 2^192), and it must
-    re-derive BOTH committed adaptor points (T_secp and T_ed). Any
-    invalid input raises ValueError; a scalar is never returned for an
-    unverified pair.
+    Handles BOTH positive Delta in [1, 2^250 + 2^192) (honest secrets live in [1, 2^192))
+    AND negative Delta = -u with u = N_secp - t_secp in [1, 2^250 + 2^192) (which a
+    malicious prover can prove under 1-bit cross-curve DLEQ), mapping negative Delta
+    to Ed25519 scalar L_ed - u (which Python's `(-u) % ED_L` yields directly) and
+    validating against BOTH committed curve points (T_secp and T_ed).
     """
     if not verify_completed_adaptor_sig(pk_bytes, msg, completed_sig):
         raise ValueError("completed adaptor signature does not verify (M8 audit F2)")
-    t = (completed_sig.s - pre_sig.s_hat) % crypto.N
-    if not (1 <= t < (1 << ADAPTOR_SECRET_BITS)):
-        raise ValueError("extracted adaptor secret out of range [1, 2^192) (M8 audit F2)")
-    if crypto.point_to_bytes(crypto.mul_G(t)) != t_secp_bytes:
+    if not adaptor_pre_verify(pk_bytes, t_secp_bytes, msg, pre_sig):
+        raise ValueError("adaptor pre-signature does not verify (M8 audit F2)")
+    t_pt = crypto.bytes_to_point(t_secp_bytes)
+    r_pt = crypto.bytes_to_point(pre_sig.r_point)
+    if not (crypto.is_on_curve(t_pt) and crypto.is_on_curve(r_pt)):
+        raise ValueError("adaptor points must be on curve")
+    if crypto.point_to_bytes(crypto.point_add(r_pt, t_pt)) != completed_sig.r_point:
+        raise ValueError("completed signature r_point does not match R + T_secp")
+    # Also ensure T_ed is in the prime-order Ed25519 subgroup.
+    ed_bytes_to_point(t_ed_bytes)
+
+    t_secp = (completed_sig.s - pre_sig.s_hat) % crypto.N
+    if 1 <= t_secp < DLEQ_MAX_RESPONSE:
+        delta = t_secp
+    elif 1 <= (crypto.N - t_secp) < DLEQ_MAX_RESPONSE:
+        delta = -(crypto.N - t_secp)
+    else:
+        raise ValueError("extracted adaptor secret out of DLEQ-sound signed range")
+    if crypto.point_to_bytes(crypto.mul_G(delta)) != t_secp_bytes:
         raise ValueError("extracted secret does not match T_secp (M8 audit F2)")
-    if ed_point_to_bytes(ed_mul_g(t)) != t_ed_bytes:
+    if ed_point_to_bytes(ed_mul_g(delta)) != t_ed_bytes:
         raise ValueError("extracted secret does not match T_ed (M8 audit F2)")
-    return t
+    return delta
 
 
 # ---------------------------------------------------------------------------
 # Trustless XMR <-> Mastercoin L2 Atomic Swap Escrow Engine
 # ---------------------------------------------------------------------------
+def _lp_bytes(field: bytes) -> bytes:
+    return struct.pack(">Q", len(field)) + field
+
+
+def _encode_hybrid_address(addr: HybridShieldedAddress) -> bytes:
+    return (
+        _lp_bytes(addr.spend_pk)
+        + _lp_bytes(addr.pq_view_pk.x25519_pk)
+        + _lp_bytes(addr.pq_view_pk.mlkem768_ek)
+    )
+
+
 @dataclass(frozen=True)
 class XMRSwapSpec:
     swap_id: bytes              # 32 bytes
@@ -438,14 +501,50 @@ class XMRSwapSpec:
     maker_refund_address: HybridShieldedAddress
     refund_epoch: int
 
+    def __post_init__(self) -> None:
+        if len(self.swap_id) != 32:
+            raise ValueError("swap_id must be exactly 32 bytes")
+
     def claim_message(self) -> bytes:
+        """Authenticated claim signing context (v2, length-prefixed): binds full
+        taker_address (spend_pk + x25519_pk + mlkem768_ek) and maker_refund_address."""
         return (
-            b"Mastercoin:XMRSwapClaim:v1"
-            + self.swap_id
-            + struct.pack(">IQQQ", self.l2_asset_id, self.l2_amount, self.xmr_piconeros, self.refund_epoch)
-            + self.t_secp_bytes
-            + self.t_ed_bytes
-            + self.taker_address.spend_pk
+            _lp_bytes(b"Mastercoin:XMRSwapClaim:v2")
+            + _lp_bytes(self.swap_id)
+            + _lp_bytes(
+                struct.pack(
+                    ">IQQQ",
+                    self.l2_asset_id,
+                    self.l2_amount,
+                    self.xmr_piconeros,
+                    self.refund_epoch,
+                )
+            )
+            + _lp_bytes(self.t_secp_bytes)
+            + _lp_bytes(self.t_ed_bytes)
+            + _lp_bytes(self.maker_pk)
+            + _encode_hybrid_address(self.taker_address)
+            + _encode_hybrid_address(self.maker_refund_address)
+        )
+
+    def refund_message(self) -> bytes:
+        """Authenticated refund signing context (v2, length-prefixed): binds swap_id,
+        amounts, refund_epoch, maker_pk, maker_refund_address, and taker_address."""
+        return (
+            _lp_bytes(b"Mastercoin:XMRSwapRefund:v2")
+            + _lp_bytes(self.swap_id)
+            + _lp_bytes(
+                struct.pack(
+                    ">IQQQ",
+                    self.l2_asset_id,
+                    self.l2_amount,
+                    self.xmr_piconeros,
+                    self.refund_epoch,
+                )
+            )
+            + _lp_bytes(self.maker_pk)
+            + _encode_hybrid_address(self.maker_refund_address)
+            + _encode_hybrid_address(self.taker_address)
         )
 
 
@@ -483,16 +582,18 @@ class SwapAlreadySettledError(ValueError):
 # invoking the standalone cryptographic functions directly — those remain
 # reference implementations; production secrets belong to the Rust port.
 # ---------------------------------------------------------------------------
-_LIVE_ENV_VALUES = frozenset({"live", "mainnet", "production", "prod"})
+_LIVE_ENV_VALUES = frozenset({"live", "mainnet", "production", "prod", "stagenet", "signet"})
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def enforce_test_only_environment() -> None:
-    """Raise RuntimeError if the environment indicates live/mainnet use."""
+    """Raise RuntimeError if the environment indicates live/mainnet/stagenet/signet use."""
     env = os.environ.get("MASTERCOIN_POC_ENV", "test").strip().lower()
-    if env in _LIVE_ENV_VALUES or os.environ.get("MASTERCOIN_ALLOW_LIVE_SECRETS") == "1":
+    allow_live = os.environ.get("MASTERCOIN_ALLOW_LIVE_SECRETS", "").strip().lower()
+    if env in _LIVE_ENV_VALUES or allow_live in _TRUTHY_ENV_VALUES:
         raise RuntimeError(
             "Python PoC swap engine is reference/test-only and refuses to run "
-            "with live/mainnet secrets (M8 audit F11); use the Rust port "
+            "with live/mainnet/stagenet/signet secrets (M8 audit F11); use the Rust port "
             "(contrib/mastercoin/poc-rs) for production."
         )
 
@@ -609,7 +710,7 @@ class XMRMastercoinSwapEngine:
             raise PermissionError(
                 f"Refund locked until epoch {escrow.spec.refund_epoch} (current={self.current_epoch})"
             )
-        ctx = b"Mastercoin:XMRSwapRefund:v1" + swap_id + struct.pack(">Q", escrow.spec.refund_epoch)
+        ctx = escrow.spec.refund_message()
         if not crypto.verify_schnorr(crypto.bytes_to_point(escrow.spec.maker_pk), maker_refund_sig, ctx):
             raise PermissionError("Invalid maker refund signature")
 

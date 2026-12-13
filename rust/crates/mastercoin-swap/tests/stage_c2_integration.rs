@@ -210,7 +210,7 @@ fn test_cross_curve_dleq_prove_verify_and_adversarial() {
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
     let ctx = b"mastercoin-swap:issue-30:stage-c2";
     let (p_secp, p_ed, proof) =
-        prove_cross_curve_dleq(secret, ctx, DEFAULT_DLEQ_ROUNDS).expect("prove dleq");
+        prove_cross_curve_dleq(&secret, ctx, DEFAULT_DLEQ_ROUNDS).expect("prove dleq");
     assert_eq!(p_secp, t_secp);
     assert_eq!(p_ed, t_ed);
     assert!(verify_cross_curve_dleq(&t_secp, &t_ed, &proof, ctx));
@@ -254,7 +254,7 @@ fn test_omni_property_xmr_atomic_swap_and_refund() {
     // Generate a genuine cross-curve 192-bit adaptor secret + DLEQ proof
     let (secret, t_secp_bytes, t_ed_bytes) = generate_adaptor_secret();
     let ctx = b"omni-msc-to-xmr-swap";
-    let (_, _, dleq) = prove_cross_curve_dleq(secret, ctx, DEFAULT_DLEQ_ROUNDS).unwrap();
+    let (_, _, dleq) = prove_cross_curve_dleq(&secret, ctx, DEFAULT_DLEQ_ROUNDS).unwrap();
     assert!(verify_cross_curve_dleq(&t_secp_bytes, &t_ed_bytes, &dleq, ctx));
 
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"omni-internal-sk"));
