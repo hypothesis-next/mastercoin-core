@@ -14,12 +14,13 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use mastercoin_escrow::{
-    random_trade_nonce, PrivateEscrowSession, ReceiptOutcome,
+    random_trade_nonce, AnonymousReview, AttestationKind, BlindReviewToken, BlindedTradeProof,
+    IdentityCard, PrivateEscrowSession, ReceiptOutcome, WotAttestation, WotGraph, WotRole,
 };
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hex;
@@ -146,6 +147,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
     let shutdown_bg = Arc::clone(&shutdown);
     let shared_cfg = Arc::new(cfg);
     let shared_contacts = Arc::new(ContactBook::new());
+    let shared_wot = Arc::new(Mutex::new(WotGraph::new()));
 
     let handle = thread::spawn(move || {
         while !shutdown_bg.load(Ordering::SeqCst) {
@@ -156,8 +158,9 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                     }
                     let cfg_conn = Arc::clone(&shared_cfg);
                     let contacts_conn = Arc::clone(&shared_contacts);
+                    let wot_conn = Arc::clone(&shared_wot);
                     thread::spawn(move || {
-                        let _ = handle_connection(stream, &cfg_conn, &contacts_conn);
+                        let _ = handle_connection(stream, &cfg_conn, &contacts_conn, &wot_conn);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -181,6 +184,7 @@ fn handle_connection(
     mut stream: TcpStream,
     cfg: &DesktopConfig,
     contacts: &ContactBook,
+    wot: &Mutex<WotGraph>,
 ) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -392,8 +396,18 @@ fn handle_connection(
             proxy_shielded(&mut stream, cfg, "GET", "/wallet/audit-key", None)
         }
 
-        // Private-by-default Commerce & Ephemeral 2-of-3 Escrow
+        // Private-by-default Commerce, Ephemeral 2-of-3 Escrow & Private Web of Trust
         ("POST", "/api/v1/commerce/private-escrow") => handle_private_escrow(&mut stream, body),
+        ("GET", "/api/v1/commerce/wot/summary") => {
+            let j = match lock_wot(wot) {
+                Ok(guard) => guard.summary_json(),
+                Err(e) => return write_json_error(&mut stream, 500, &e),
+            };
+            write_http(&mut stream, 200, "application/json", j.as_bytes())
+        }
+        ("POST", "/api/v1/commerce/wot/seed") => handle_wot_seed(&mut stream, wot, body),
+        ("POST", "/api/v1/commerce/wot/evaluate") => handle_wot_evaluate(&mut stream, wot, body),
+        ("POST", "/api/v1/commerce/wot/ingest") => handle_wot_ingest(&mut stream, wot, body),
 
         // Transparent L1 Sponsor & MetaDEx bridge (opt-in fallback)
         ("GET", "/api/v1/commerce/status") => {
@@ -452,14 +466,14 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
 }
 
 fn parse_pubkey_hex(hex_str: &str, label: &str) -> Result<[u8; 33], String> {
-    let raw = hex::decode(hex_str.trim())
-        .map_err(|_| format!("invalid hex for {}", label))?;
-    if raw.len() != 33 {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 66 {
         return Err(format!(
             "{} must be a 33-byte compressed secp256k1 pubkey (66 hex chars)",
             label
         ));
     }
+    let raw = hex::decode(trimmed).map_err(|_| format!("invalid hex for {}", label))?;
     let mut out = [0u8; 33];
     out.copy_from_slice(&raw);
     Ok(out)
@@ -501,21 +515,10 @@ fn handle_private_escrow(stream: &mut TcpStream, body: &str) -> Result<(), Strin
     };
 
     let trade_nonce = match take_unique_str(&fields, "trade_nonce") {
-        Ok(Some(s)) if !s.trim().is_empty() => {
-            let raw = match hex::decode(s.trim()) {
-                Ok(v) if v.len() == 32 => v,
-                _ => {
-                    return write_json_error(
-                        stream,
-                        400,
-                        "trade_nonce must be 32 bytes (64 hex chars)",
-                    );
-                }
-            };
-            let mut n = [0u8; 32];
-            n.copy_from_slice(&raw);
-            n
-        }
+        Ok(Some(s)) if !s.trim().is_empty() => match parse_hex_32(s, "trade_nonce") {
+            Ok(n) => n,
+            Err(e) => return write_json_error(stream, 400, &e),
+        },
         Ok(_) => match random_trade_nonce() {
             Ok(n) => n,
             Err(e) => return write_json_error(stream, 500, &e),
@@ -674,6 +677,446 @@ pub fn validate_cover_body(body: &str) -> Result<String, String> {
         return Err("asset_id must be in 1..=u32::MAX".to_string());
     }
     Ok(format!("{{\"asset_id\":{}}}", asset_id))
+}
+
+fn lock_wot<'a>(wot: &'a Mutex<WotGraph>) -> Result<std::sync::MutexGuard<'a, WotGraph>, String> {
+    wot.lock()
+        .map_err(|_| "internal WOT store lock poisoned".to_string())
+}
+
+fn truncate_err_token(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars().take(48) {
+        out.push(ch);
+    }
+    if s.chars().count() > 48 {
+        out.push_str("...");
+    }
+    out
+}
+
+fn parse_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err(format!("{} must be 32 bytes (64 hex chars)", label));
+    }
+    let raw = hex::decode(trimmed).map_err(|_| format!("invalid hex for {}", label))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn parse_der_sig_hex(hex_str: &str, label: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() < 16 || trimmed.len() > 144 || trimmed.len() % 2 != 0 {
+        return Err(format!(
+            "{} must be a BIP-66 DER signature (16..=144 hex chars)",
+            label
+        ));
+    }
+    hex::decode(trimmed).map_err(|_| format!("invalid hex for {}", label))
+}
+
+fn parse_receipt_outcome(s: &str) -> Result<ReceiptOutcome, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "happy_path" | "happy" => Ok(ReceiptOutcome::HappyPath),
+        "dispute_buyer" => Ok(ReceiptOutcome::DisputeBuyer),
+        "dispute_seller" => Ok(ReceiptOutcome::DisputeSeller),
+        "dispute_split" => Ok(ReceiptOutcome::DisputeSplit),
+        "timeout_refund" => Ok(ReceiptOutcome::TimeoutRefund),
+        other => Err(format!("unsupported outcome '{}'", truncate_err_token(other))),
+    }
+}
+
+fn handle_wot_seed(
+    stream: &mut TcpStream,
+    wot: &Mutex<WotGraph>,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pk_hex = match take_unique_str(&fields, "pubkey") {
+        Ok(Some(v)) => v,
+        Ok(None) => return write_json_error(stream, 400, "missing pubkey"),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pubkey = match parse_pubkey_hex(pk_hex, "pubkey") {
+        Ok(k) => k,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let remove = match take_unique_bool(&fields, "remove") {
+        Ok(Some(b)) => b,
+        Ok(None) => false,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let weight_opt = if remove {
+        None
+    } else {
+        let w = match take_unique_u64(&fields, "weight") {
+            Ok(Some(w)) => w,
+            Ok(None) => 100,
+            Err(e) => return write_json_error(stream, 400, &e),
+        };
+        if w == 0 || w > 100 {
+            return write_json_error(stream, 400, "weight must be in 1..=100");
+        }
+        Some(w as u8)
+    };
+
+    let result = {
+        let mut guard = match lock_wot(wot) {
+            Ok(g) => g,
+            Err(e) => return write_json_error(stream, 500, &e),
+        };
+        if remove {
+            guard.remove_trusted_seed(&pubkey);
+            Ok(guard.counts_json())
+        } else {
+            guard
+                .add_trusted_seed(pubkey, weight_opt.unwrap_or(100))
+                .map(|()| guard.counts_json())
+        }
+    };
+    match result {
+        Ok(j) => write_http(stream, 200, "application/json", j.as_bytes()),
+        Err(e) => write_json_error(stream, 400, &e),
+    }
+}
+
+fn handle_wot_evaluate(
+    stream: &mut TcpStream,
+    wot: &Mutex<WotGraph>,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pk_hex = match take_unique_str(&fields, "pubkey") {
+        Ok(Some(v)) => v,
+        Ok(None) => return write_json_error(stream, 400, "missing pubkey"),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pubkey = match parse_pubkey_hex(pk_hex, "pubkey") {
+        Ok(k) => k,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let role_str = match take_unique_str(&fields, "role") {
+        Ok(Some(r)) => r,
+        Ok(None) => "seller",
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let role = match WotRole::parse(role_str) {
+        Ok(r) => r,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let eval_res = {
+        let guard = match lock_wot(wot) {
+            Ok(g) => g,
+            Err(e) => return write_json_error(stream, 500, &e),
+        };
+        guard.evaluate(pubkey, role).map(|ev| ev.to_json())
+    };
+    match eval_res {
+        Ok(j) => write_http(stream, 200, "application/json", j.as_bytes()),
+        Err(e) => write_json_error(stream, 400, &e),
+    }
+}
+
+enum VerifiedWotArtifact {
+    Card(IdentityCard),
+    Attestation(WotAttestation),
+    BlindedTrade(BlindedTradeProof),
+    AnonymousReview(AnonymousReview),
+}
+
+fn handle_wot_ingest(
+    stream: &mut TcpStream,
+    wot: &Mutex<WotGraph>,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let kind = match take_unique_str(&fields, "kind") {
+        Ok(Some(k)) => k,
+        Ok(None) => {
+            return write_json_error(
+                stream,
+                400,
+                "missing kind (card, attestation, blinded_trade, or anonymous_review)",
+            )
+        }
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    // Parse and verify all cryptographic signatures BEFORE acquiring the global WOT Mutex.
+    let parsed: Result<VerifiedWotArtifact, String> = match kind {
+        "card" => (|| {
+            let version = take_unique_u64(&fields, "version")?.unwrap_or(1);
+            if version != 1 {
+                return Err(format!("unsupported IdentityCard version {}", version));
+            }
+            let pk = parse_pubkey_hex(
+                take_unique_str(&fields, "identity_pubkey")?.ok_or("missing identity_pubkey")?,
+                "identity_pubkey",
+            )?;
+            let role = WotRole::parse(take_unique_str(&fields, "role")?.ok_or("missing role")?)?;
+            let display_name = take_unique_str(&fields, "display_name")?
+                .ok_or("missing display_name")?
+                .to_string();
+            let onion_endpoint = take_unique_nullable_str(&fields, "onion_endpoint")?
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let shielded_address_hash =
+                match take_unique_nullable_str(&fields, "shielded_address_hash")? {
+                    Some(h) if !h.trim().is_empty() => {
+                        Some(parse_hex_32(h, "shielded_address_hash")?)
+                    }
+                    _ => None,
+                };
+            let fee_bps_u64 = take_unique_u64(&fields, "fee_bps")?.unwrap_or(0);
+            if fee_bps_u64 > 10_000 {
+                return Err("fee_bps exceeds 10000".to_string());
+            }
+            let bond_address = take_unique_nullable_str(&fields, "bond_address")?
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let created_at =
+                take_unique_u64(&fields, "created_at")?.ok_or("missing created_at")?;
+            let signature = parse_der_sig_hex(
+                take_unique_str(&fields, "signature")?.ok_or("missing signature")?,
+                "signature",
+            )?;
+            let card = IdentityCard {
+                version: 1,
+                identity_pubkey: pk,
+                role,
+                display_name,
+                onion_endpoint,
+                shielded_address_hash,
+                fee_bps: fee_bps_u64 as u16,
+                bond_address,
+                created_at,
+                signature,
+            };
+            if !card.verify()? {
+                return Err("IdentityCard signature verification failed".to_string());
+            }
+            Ok(VerifiedWotArtifact::Card(card))
+        })(),
+        "attestation" => (|| {
+            let version = take_unique_u64(&fields, "version")?.unwrap_or(1);
+            if version != 1 {
+                return Err(format!("unsupported WotAttestation version {}", version));
+            }
+            let issuer = parse_pubkey_hex(
+                take_unique_str(&fields, "issuer_pubkey")?.ok_or("missing issuer_pubkey")?,
+                "issuer_pubkey",
+            )?;
+            let subject = parse_pubkey_hex(
+                take_unique_str(&fields, "subject_pubkey")?.ok_or("missing subject_pubkey")?,
+                "subject_pubkey",
+            )?;
+            let role = WotRole::parse(take_unique_str(&fields, "role")?.ok_or("missing role")?)?;
+            let action =
+                take_unique_str(&fields, "action")?.ok_or("missing action (vouch or revoke)")?;
+            let att_kind = match action.trim().to_ascii_lowercase().as_str() {
+                "vouch" => {
+                    let w =
+                        take_unique_u64(&fields, "weight")?.ok_or("missing weight for vouch")?;
+                    if w == 0 || w > 100 {
+                        return Err("vouch weight must be in 1..=100".to_string());
+                    }
+                    AttestationKind::Vouch { weight: w as u8 }
+                }
+                "revoke" => {
+                    let rh = match take_unique_nullable_str(&fields, "reason_hash")? {
+                        Some(s) if !s.trim().is_empty() => parse_hex_32(s, "reason_hash")?,
+                        _ => [0u8; 32],
+                    };
+                    AttestationKind::Revoke { reason_hash: rh }
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported attestation action '{}'",
+                        truncate_err_token(other)
+                    ))
+                }
+            };
+            let issued_at = take_unique_u64(&fields, "issued_at")?.ok_or("missing issued_at")?;
+            let note_hash = match take_unique_nullable_str(&fields, "note_hash")? {
+                Some(s) if !s.trim().is_empty() => parse_hex_32(s, "note_hash")?,
+                _ => [0u8; 32],
+            };
+            let signature = parse_der_sig_hex(
+                take_unique_str(&fields, "signature")?.ok_or("missing signature")?,
+                "signature",
+            )?;
+            let att = WotAttestation {
+                version: 1,
+                issuer_pubkey: issuer,
+                subject_pubkey: subject,
+                role,
+                kind: att_kind,
+                issued_at,
+                note_hash,
+                signature,
+            };
+            if !att.verify()? {
+                return Err("WotAttestation signature verification failed".to_string());
+            }
+            Ok(VerifiedWotArtifact::Attestation(att))
+        })(),
+        "blinded_trade" => (|| {
+            let version = take_unique_u64(&fields, "version")?.unwrap_or(1);
+            if version != 1 {
+                return Err(format!("unsupported BlindedTradeProof version {}", version));
+            }
+            let subject = parse_pubkey_hex(
+                take_unique_str(&fields, "subject_pubkey")?.ok_or("missing subject_pubkey")?,
+                "subject_pubkey",
+            )?;
+            let subject_role = WotRole::parse(
+                take_unique_str(&fields, "subject_role")?.ok_or("missing subject_role")?,
+            )?;
+            let counterparty = parse_pubkey_hex(
+                take_unique_str(&fields, "counterparty_pubkey")?
+                    .ok_or("missing counterparty_pubkey")?,
+                "counterparty_pubkey",
+            )?;
+            let receipt_commitment = parse_hex_32(
+                take_unique_str(&fields, "receipt_commitment")?
+                    .ok_or("missing receipt_commitment")?,
+                "receipt_commitment",
+            )?;
+            let amount_tier_u64 = take_unique_u64(&fields, "amount_tier")?.unwrap_or(0);
+            if amount_tier_u64 > 4 {
+                return Err("amount_tier must be in 0..=4".to_string());
+            }
+            let outcome = parse_receipt_outcome(
+                take_unique_str(&fields, "outcome")?.unwrap_or("happy_path"),
+            )?;
+            let issued_at = take_unique_u64(&fields, "issued_at")?.ok_or("missing issued_at")?;
+            let signature = parse_der_sig_hex(
+                take_unique_str(&fields, "signature")?.ok_or("missing signature")?,
+                "signature",
+            )?;
+            let proof = BlindedTradeProof {
+                version: 1,
+                subject_pubkey: subject,
+                subject_role,
+                counterparty_pubkey: counterparty,
+                receipt_commitment,
+                amount_tier: amount_tier_u64 as u8,
+                outcome,
+                issued_at,
+                signature,
+            };
+            if !proof.verify()? {
+                return Err("BlindedTradeProof signature verification failed".to_string());
+            }
+            Ok(VerifiedWotArtifact::BlindedTrade(proof))
+        })(),
+        "anonymous_review" => (|| {
+            let version = take_unique_u64(&fields, "version")?.unwrap_or(1);
+            if version != 1 {
+                return Err(format!("unsupported AnonymousReview version {}", version));
+            }
+            let issuer = parse_pubkey_hex(
+                take_unique_str(&fields, "issuer_pubkey")?.ok_or("missing issuer_pubkey")?,
+                "issuer_pubkey",
+            )?;
+            let subject = parse_pubkey_hex(
+                take_unique_str(&fields, "subject_pubkey")?.ok_or("missing subject_pubkey")?,
+                "subject_pubkey",
+            )?;
+            let subject_role = WotRole::parse(
+                take_unique_str(&fields, "subject_role")?.ok_or("missing subject_role")?,
+            )?;
+            let token_id = parse_hex_32(
+                take_unique_str(&fields, "token_id")?.ok_or("missing token_id")?,
+                "token_id",
+            )?;
+            let reviewer_eph = parse_pubkey_hex(
+                take_unique_str(&fields, "reviewer_ephemeral_pubkey")?
+                    .ok_or("missing reviewer_ephemeral_pubkey")?,
+                "reviewer_ephemeral_pubkey",
+            )?;
+            let blind_r = parse_pubkey_hex(
+                take_unique_str(&fields, "blind_r")?.ok_or("missing blind_r")?,
+                "blind_r",
+            )?;
+            let blind_s = parse_hex_32(
+                take_unique_str(&fields, "blind_s")?.ok_or("missing blind_s")?,
+                "blind_s",
+            )?;
+            let rating_u64 = take_unique_u64(&fields, "rating")?.ok_or("missing rating")?;
+            if rating_u64 < 1 || rating_u64 > 5 {
+                return Err("rating must be in 1..=5".to_string());
+            }
+            let comment_hash = match take_unique_nullable_str(&fields, "comment_hash")? {
+                Some(s) if !s.trim().is_empty() => parse_hex_32(s, "comment_hash")?,
+                _ => [0u8; 32],
+            };
+            let issued_at = take_unique_u64(&fields, "issued_at")?.ok_or("missing issued_at")?;
+            let review_signature = parse_der_sig_hex(
+                take_unique_str(&fields, "review_signature")?.ok_or("missing review_signature")?,
+                "review_signature",
+            )?;
+            let rev = AnonymousReview {
+                version: 1,
+                token: BlindReviewToken {
+                    issuer_pubkey: issuer,
+                    subject_pubkey: subject,
+                    subject_role,
+                    token_id,
+                    reviewer_ephemeral_pubkey: reviewer_eph,
+                    blind_r,
+                    blind_s,
+                },
+                rating: rating_u64 as u8,
+                comment_hash,
+                issued_at,
+                review_signature,
+            };
+            if !rev.verify()? {
+                return Err("AnonymousReview verification failed".to_string());
+            }
+            Ok(VerifiedWotArtifact::AnonymousReview(rev))
+        })(),
+        other => Err(format!(
+            "unsupported WOT artifact kind '{}' (use card, attestation, blinded_trade, or anonymous_review)",
+            truncate_err_token(other)
+        )),
+    };
+
+    let artifact = match parsed {
+        Ok(a) => a,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let insert_res = {
+        let mut guard = match lock_wot(wot) {
+            Ok(g) => g,
+            Err(e) => return write_json_error(stream, 500, &e),
+        };
+        let r = match artifact {
+            VerifiedWotArtifact::Card(c) => guard.insert_verified_card(c),
+            VerifiedWotArtifact::Attestation(a) => guard.insert_verified_attestation(a),
+            VerifiedWotArtifact::BlindedTrade(p) => guard.insert_verified_blinded_trade(p),
+            VerifiedWotArtifact::AnonymousReview(r) => guard.insert_verified_anonymous_review(r),
+        };
+        r.map(|()| guard.counts_json())
+    };
+    match insert_res {
+        Ok(j) => write_http(stream, 200, "application/json", j.as_bytes()),
+        Err(e) => write_json_error(stream, 400, &e),
+    }
 }
 
 fn handle_l1_rpc(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Result<(), String> {
@@ -1261,6 +1704,44 @@ fn take_unique_u64(fields: &[JsonField<'_>], key: &str) -> Result<Option<u64>, S
     Ok(found)
 }
 
+fn take_unique_nullable_str<'a>(
+    fields: &'a [JsonField<'a>],
+    key: &str,
+) -> Result<Option<&'a str>, String> {
+    let mut seen = false;
+    let mut found: Option<&'a str> = None;
+    for f in fields {
+        if f.key == key {
+            if seen {
+                return Err(format!("duplicate '{}' field", key));
+            }
+            seen = true;
+            match &f.value {
+                JsonValue::Str(s) => found = Some(s.as_str()),
+                JsonValue::Null => found = None,
+                _ => return Err(format!("'{}' must be a JSON string or null", key)),
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn take_unique_bool(fields: &[JsonField<'_>], key: &str) -> Result<Option<bool>, String> {
+    let mut found: Option<bool> = None;
+    for f in fields {
+        if f.key == key {
+            if found.is_some() {
+                return Err(format!("duplicate '{}' field", key));
+            }
+            match f.value {
+                JsonValue::Bool(b) => found = Some(b),
+                _ => return Err(format!("'{}' must be a JSON boolean", key)),
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Zero-dependency top-level JSON object string extractor (rejects substring spoofing in params/id).
 fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String> {
     let fields = parse_top_level_json_object(json).ok()?;
@@ -1716,6 +2197,309 @@ mod tests {
             raw_stream.read_to_string(&mut raw_resp).unwrap();
             assert!(raw_resp.starts_with("HTTP/1.1 403"), "got: {raw_resp}");
         }
+
+        srv.stop();
+    }
+
+    #[test]
+    fn desktop_shell_private_wot_seeds_ingest_and_evaluate() {
+        use mastercoin_escrow::private_receipt_commitment;
+        use mastercoin_tx::crypto::SecretKey;
+        use mastercoin_wire::hash::sha256;
+
+        let make_sk = |seed: u8| {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Regtest).unwrap()
+        };
+
+        let seed_sk = make_sk(51);
+        let arbiter_sk = make_sk(52);
+        let seller_sk = make_sk(53);
+        let reviewer_eph_sk = make_sk(54);
+        let nonce_sk = make_sk(55);
+
+        let seed_hex = hex::encode(&seed_sk.compressed_pubkey());
+        let arbiter_hex = hex::encode(&arbiter_sk.compressed_pubkey());
+        let seller_hex = hex::encode(&seller_sk.compressed_pubkey());
+
+        let mock = spawn_mock_http(None, r#"{"ok":true}"#);
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock,
+            proxy_api_key: None,
+            shielded_addr: mock,
+            shielded_token_hex: None,
+            sponsor_addr: mock,
+            socks5_proxy: None,
+        };
+        let mut srv = spawn_desktop_server(cfg).unwrap();
+
+        // 1. Add trusted root seed
+        let (st, sum) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/seed",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seed_hex}","weight":100}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "seed: {sum}");
+        assert!(sum.contains("\"trusted_seed_count\":1"), "got: {sum}");
+
+        // 2. Ingest signed Seller IdentityCard
+        let card = IdentityCard::create_signed(
+            &seller_sk,
+            WotRole::Seller,
+            "Stealth Hardware".to_string(),
+            Some("stealthhw99.onion:8080".to_string()),
+            None,
+            0,
+            None,
+            1_750_000_000,
+        )
+        .unwrap();
+        let card_body = format!(
+            r#"{{"kind":"card","version":1,"identity_pubkey":"{}","role":"seller","display_name":"Stealth Hardware","onion_endpoint":"stealthhw99.onion:8080","shielded_address_hash":null,"fee_bps":0,"bond_address":null,"created_at":1750000000,"signature":"{}"}}"#,
+            seller_hex,
+            hex::encode(&card.signature)
+        );
+        let (st, resp) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&card_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "card ingest: {resp}");
+        assert!(resp.contains("\"identity_card_count\":1"), "got: {resp}");
+
+        let (st, full_sum) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/commerce/wot/summary", &[], None)
+                .unwrap();
+        assert_eq!(st, 200);
+        assert!(full_sum.contains(&seed_hex));
+        assert!(full_sum.contains("Stealth Hardware"));
+
+        // 3. Seed vouches for Arbiter (hop-1), Arbiter vouches for Seller (hop-2)
+        let v_arb = WotAttestation::create_signed(
+            &seed_sk,
+            arbiter_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            AttestationKind::Vouch { weight: 100 },
+            1_000,
+            [0u8; 32],
+        )
+        .unwrap();
+        let v_arb_body = format!(
+            r#"{{"kind":"attestation","issuer_pubkey":"{seed_hex}","subject_pubkey":"{arbiter_hex}","role":"arbiter","action":"vouch","weight":100,"issued_at":1000,"signature":"{}"}}"#,
+            hex::encode(&v_arb.signature)
+        );
+        let (st, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&v_arb_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let v_sel = WotAttestation::create_signed(
+            &arbiter_sk,
+            seller_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 100 },
+            1_010,
+            [0u8; 32],
+        )
+        .unwrap();
+        let v_sel_body = format!(
+            r#"{{"kind":"attestation","issuer_pubkey":"{arbiter_hex}","subject_pubkey":"{seller_hex}","role":"seller","action":"vouch","weight":100,"issued_at":1010,"signature":"{}"}}"#,
+            hex::encode(&v_sel.signature)
+        );
+        let (st, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&v_sel_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        // 4. Ingest 2 blinded happy-path trade proofs signed by trusted seed
+        for i in 1u8..=2 {
+            let comm = private_receipt_commitment(
+                &[i; 32],
+                1,
+                100_000_000,
+                ReceiptOutcome::HappyPath,
+                &[i + 20; 32],
+            )
+            .unwrap();
+            let proof = BlindedTradeProof::create_signed(
+                &seed_sk,
+                seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                comm,
+                2,
+                ReceiptOutcome::HappyPath,
+                1_020 + i as u64,
+            )
+            .unwrap();
+            let p_body = format!(
+                r#"{{"kind":"blinded_trade","subject_pubkey":"{seller_hex}","subject_role":"seller","counterparty_pubkey":"{seed_hex}","receipt_commitment":"{}","amount_tier":2,"outcome":"happy_path","issued_at":{},"signature":"{}"}}"#,
+                hex::encode(&comm),
+                1_020 + i as u64,
+                hex::encode(&proof.signature)
+            );
+            let (st, r) = http_forward(
+                srv.listen_addr,
+                "POST",
+                "/api/v1/commerce/wot/ingest",
+                &[],
+                Some(&p_body),
+            )
+            .unwrap();
+            assert_eq!(st, 200, "trade ingest: {r}");
+        }
+
+        // 5. Ingest a blind-signed 5-star AnonymousReview issued by Arbiter
+        let token_id = sha256(b"http-e2e-blind-token-1");
+        let mut alpha = [0u8; 32];
+        alpha[31] = 37;
+        let mut beta = [0u8; 32];
+        beta[31] = 71;
+        let issuer_r = nonce_sk.compressed_pubkey();
+        let (r_prime, blinded_c) = BlindReviewToken::prepare_blind_request(
+            &arbiter_sk.compressed_pubkey(),
+            &seller_sk.compressed_pubkey(),
+            WotRole::Seller,
+            &token_id,
+            &reviewer_eph_sk.compressed_pubkey(),
+            &issuer_r,
+            &alpha,
+            &beta,
+        )
+        .unwrap();
+        let blind_s =
+            BlindReviewToken::issue_blind_signature(&arbiter_sk, nonce_sk, &blinded_c).unwrap();
+        let tok = BlindReviewToken::finalize_unblinded(
+            arbiter_sk.compressed_pubkey(),
+            seller_sk.compressed_pubkey(),
+            WotRole::Seller,
+            token_id,
+            reviewer_eph_sk.compressed_pubkey(),
+            r_prime,
+            &blind_s,
+            &alpha,
+        )
+        .unwrap();
+        let rev = AnonymousReview::create_signed(
+            &reviewer_eph_sk,
+            tok.clone(),
+            5,
+            sha256(b"fast and private"),
+            1_030,
+        )
+        .unwrap();
+        let rev_body = format!(
+            r#"{{"kind":"anonymous_review","issuer_pubkey":"{arbiter_hex}","subject_pubkey":"{seller_hex}","subject_role":"seller","token_id":"{}","reviewer_ephemeral_pubkey":"{}","blind_r":"{}","blind_s":"{}","rating":5,"comment_hash":"{}","issued_at":1030,"review_signature":"{}"}}"#,
+            hex::encode(&token_id),
+            hex::encode(&reviewer_eph_sk.compressed_pubkey()),
+            hex::encode(&tok.blind_r),
+            hex::encode(&tok.blind_s),
+            hex::encode(&rev.comment_hash),
+            hex::encode(&rev.review_signature)
+        );
+        let (st, r) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&rev_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "anon review ingest: {r}");
+
+        // Duplicate blind review token MUST be rejected with 400
+        let (st_dup, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&rev_body),
+        )
+        .unwrap();
+        assert_eq!(st_dup, 400);
+
+        // 6. Evaluate Seller: TRUSTED (score 60 = 50 hop2 + 10 receipts), 5.0 avg anon rating
+        let (st, eval_resp) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/evaluate",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seller_hex}","role":"seller"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "eval: {eval_resp}");
+        assert!(eval_resp.contains("\"verdict\":\"TRUSTED\""), "got: {eval_resp}");
+        assert!(eval_resp.contains("\"score\":60"), "got: {eval_resp}");
+        assert!(eval_resp.contains("\"wot_weighted_receipts\":2"), "got: {eval_resp}");
+        assert!(eval_resp.contains("\"anon_rating_avg_tenths\":50"), "got: {eval_resp}");
+
+        // 7. Forged signature card MUST return 400
+        let forged_card = card_body.replace("Stealth Hardware", "Forged Shop");
+        let (st_forged, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&forged_card),
+        )
+        .unwrap();
+        assert_eq!(st_forged, 400);
+
+        // 8. Seed revokes Seller -> verdict flips immediately to REVOKED (score 0)
+        let revoke = WotAttestation::create_signed(
+            &seed_sk,
+            seller_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Revoke {
+                reason_hash: sha256(b"fraud"),
+            },
+            2_000,
+            [0u8; 32],
+        )
+        .unwrap();
+        let revoke_body = format!(
+            r#"{{"kind":"attestation","issuer_pubkey":"{seed_hex}","subject_pubkey":"{seller_hex}","role":"seller","action":"revoke","reason_hash":"{}","issued_at":2000,"signature":"{}"}}"#,
+            hex::encode(&sha256(b"fraud")),
+            hex::encode(&revoke.signature)
+        );
+        let (st, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&revoke_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let (st, rev_eval) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/evaluate",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seller_hex}","role":"seller"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(rev_eval.contains("\"verdict\":\"REVOKED\""), "got: {rev_eval}");
+        assert!(rev_eval.contains("\"score\":0"), "got: {rev_eval}");
 
         srv.stop();
     }

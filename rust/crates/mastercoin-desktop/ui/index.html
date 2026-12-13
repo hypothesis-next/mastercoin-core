@@ -518,6 +518,61 @@
           </article>
         </div>
 
+        <div class="grid-2" style="margin-top:16px;">
+          <article class="card">
+            <div class="card-kicker">Private Web of Trust · Local 2-Hop Scorer</div>
+            <h3>Verify Private Seller or Arbiter</h3>
+            <p class="muted">Scores a pseudonymous Identity Key against <strong>your</strong> trusted seeds, role-scoped vouches/revocations, Sybil-filtered blinded trade receipts, and blind-signed anonymous reviews — zero central reputation server.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Subject Identity Pubkey (66 hex)</span>
+                <input id="wot-eval-pubkey" type="text" placeholder="0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" />
+              </label>
+              <label class="field">
+                <span>Role</span>
+                <select id="wot-eval-role">
+                  <option value="seller" selected>Seller</option>
+                  <option value="arbiter">Arbiter</option>
+                  <option value="pool_operator">Pool Operator</option>
+                  <option value="sponsor_relay">Sponsor Relay</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-wot-eval" type="button">Evaluate Local WOT Score</button>
+              <button class="btn secondary" id="btn-wot-summary" type="button">View WOT Summary</button>
+            </div>
+            <pre class="out" id="out-wot-eval">Enter a seller or arbiter Identity Pubkey to inspect local trust verdict…</pre>
+            <hr class="sep" />
+            <div class="row">
+              <label class="field grow">
+                <span>Add Trusted Root Seed Pubkey (66 hex)</span>
+                <input id="wot-seed-pubkey" type="text" placeholder="Contact / arbiter / community guild pubkey" />
+              </label>
+              <label class="field">
+                <span>Weight (1–100)</span>
+                <input id="wot-seed-weight" type="number" min="1" max="100" value="100" />
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn secondary" id="btn-wot-seed-add" type="button">Add Trusted Seed</button>
+              <button class="btn secondary" id="btn-wot-seed-rm" type="button">Remove Seed</button>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">Portable Reputation · Cryptographically Verified</div>
+            <h3>Import Signed WOT Card / Vouch / Blinded Receipt</h3>
+            <p class="muted">Paste a signed JSON artifact (<code>kind</code>: <code>card</code>, <code>attestation</code>, <code>blinded_trade</code>, or <code>anonymous_review</code>). Forged signatures, self-vouches, and duplicate tokens are rejected automatically.</p>
+            <label class="field">
+              <span>Signed WOT Artifact JSON</span>
+              <textarea id="wot-ingest-json" rows="8" placeholder='{"kind":"card","identity_pubkey":"...","role":"seller","display_name":"...","created_at":1750000000,"signature":"..."}'></textarea>
+            </label>
+            <button class="btn" id="btn-wot-ingest" type="button">Verify &amp; Import to Local WOT</button>
+            <pre class="out" id="out-wot-ingest">Verification result appears here…</pre>
+          </article>
+        </div>
+
         <details class="crypto-details" style="margin-top:16px;">
           <summary><strong>Transparent Public L1 Fallback (Opt-In)</strong> — Sponsor Relay &amp; MetaDEx Quote (reveals addresses &amp; amounts on Bitcoin L1)</summary>
           <div class="warn-item" style="margin:12px 0;">

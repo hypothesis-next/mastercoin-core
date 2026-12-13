@@ -625,6 +625,73 @@
     $("out-cm-priv-escrow").textContent = pretty(res.data);
   });
 
+  // Private Web of Trust (Sellers, Arbiters & Operators)
+  $("btn-wot-eval").addEventListener("click", async () => {
+    const pubkey = $("wot-eval-pubkey").value.trim();
+    const role = $("wot-eval-role").value || "seller";
+    if (!pubkey) {
+      $("out-wot-eval").textContent = "Enter a 66-hex compressed Identity Pubkey first.";
+      return;
+    }
+    $("out-wot-eval").textContent = "Evaluating local 2-hop Web of Trust score…";
+    const res = await api("POST", "/api/v1/commerce/wot/evaluate", { pubkey, role });
+    $("out-wot-eval").textContent = pretty(res.data);
+  });
+
+  $("btn-wot-summary").addEventListener("click", async () => {
+    $("out-wot-eval").textContent = "Loading local WOT summary…";
+    const res = await api("GET", "/api/v1/commerce/wot/summary");
+    $("out-wot-eval").textContent = pretty(res.data);
+  });
+
+  $("btn-wot-seed-add").addEventListener("click", async () => {
+    const pubkey = $("wot-seed-pubkey").value.trim();
+    const wRaw = $("wot-seed-weight").value.trim();
+    const weight = wRaw === "" ? NaN : Number(wRaw);
+    if (!pubkey) {
+      $("out-wot-eval").textContent = "Enter a 66-hex trusted seed pubkey first.";
+      return;
+    }
+    if (!Number.isInteger(weight) || weight < 1 || weight > 100) {
+      $("out-wot-eval").textContent = "Seed weight must be an integer in 1..=100.";
+      return;
+    }
+    const res = await api("POST", "/api/v1/commerce/wot/seed", { pubkey, weight });
+    $("out-wot-eval").textContent = pretty(res.data);
+  });
+
+  $("btn-wot-seed-rm").addEventListener("click", async () => {
+    const pubkey = $("wot-seed-pubkey").value.trim();
+    if (!pubkey) {
+      $("out-wot-eval").textContent = "Enter a 66-hex seed pubkey to remove.";
+      return;
+    }
+    const res = await api("POST", "/api/v1/commerce/wot/seed", { pubkey, remove: true });
+    $("out-wot-eval").textContent = pretty(res.data);
+  });
+
+  $("btn-wot-ingest").addEventListener("click", async () => {
+    const raw = $("wot-ingest-json").value.trim();
+    if (!raw) {
+      $("out-wot-ingest").textContent = "Paste a signed WOT JSON artifact first.";
+      return;
+    }
+    let obj;
+    try {
+      obj = JSON.parse(raw);
+    } catch (_) {
+      $("out-wot-ingest").textContent = "Invalid JSON syntax.";
+      return;
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      $("out-wot-ingest").textContent = "WOT artifact must be a JSON object.";
+      return;
+    }
+    $("out-wot-ingest").textContent = "Verifying cryptographic signature & importing…";
+    const res = await api("POST", "/api/v1/commerce/wot/ingest", obj);
+    $("out-wot-ingest").textContent = pretty(res.data);
+  });
+
   // Transparent Public L1 Fallback (Opt-In)
   $("btn-cm-status").addEventListener("click", async () => {
     $("out-cm-status").textContent = "Querying local sponsor relay…";

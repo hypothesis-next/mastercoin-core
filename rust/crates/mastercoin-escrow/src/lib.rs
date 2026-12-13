@@ -12,6 +12,7 @@ pub mod flow;
 pub mod multisig;
 pub mod privacy;
 pub mod reputation;
+pub mod wot;
 
 pub use flow::{
     build_funding_tx, build_refund_tx, build_release_agent_fee_tx, build_release_tx,
@@ -31,6 +32,11 @@ pub use privacy::{
     MAX_COMMERCE_MEMO_BYTES,
 };
 pub use reputation::{AgentCard, ReceiptOutcome, TradeReceipt};
+pub use wot::{
+    blind_review_token_digest, AnonymousReview, AttestationKind, BlindReviewToken,
+    BlindedTradeProof, IdentityCard, TrustEvaluation, TrustVerdict, WotAttestation, WotGraph,
+    WotRole,
+};
 
 #[cfg(test)]
 mod tests {

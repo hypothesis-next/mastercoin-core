@@ -7,6 +7,7 @@ name = "mastercoin-desktop"
 version = "0.1.0"
 dependencies = [
  "mastercoin-escrow",
+ "mastercoin-tx",
  "mastercoin-wire",
 ]
 

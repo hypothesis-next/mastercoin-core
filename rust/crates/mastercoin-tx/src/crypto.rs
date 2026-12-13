@@ -695,6 +695,153 @@ impl SecretKey {
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         Ok(secret)
     }
+
+    /// Blind Schnorr issuer signing step: `s = (k + blinded_c * d) mod n`.
+    ///
+    /// Consumes `nonce_sk` (`k`) by value to enforce single-use via Rust move semantics and
+    /// immediate `Drop` zeroization. Issuers must still process blind signing sessions
+    /// sequentially (no concurrent open nonces) to prevent ROS / Wagner concurrency attacks.
+    pub fn blind_schnorr_sign(
+        &self,
+        nonce_sk: SecretKey,
+        blinded_c: &[u8; 32],
+    ) -> Result<[u8; 32], String> {
+        let c = U256::from_be_bytes(blinded_c);
+        if c.is_zero() || c.cmp_u256(&N) != std::cmp::Ordering::Less {
+            return Err("blinded challenge out of range [1, n-1]".to_string());
+        }
+        let mut k = U256::from_be_bytes(&nonce_sk.bytes);
+        let mut d = U256::from_be_bytes(&self.bytes);
+        // Pass public `c` as the multiplier so the double-and-add bit loop depends on `c`, not `d`.
+        let mut cd = U256::mul_mod(d, c, N);
+        let s = U256::add_mod(k, cd, N);
+        // Zeroize sensitive stack scalars before returning (and `nonce_sk` drops/zeroizes here).
+        unsafe {
+            std::ptr::write_volatile(&mut k, U256::ZERO);
+            std::ptr::write_volatile(&mut d, U256::ZERO);
+            std::ptr::write_volatile(&mut cd, U256::ZERO);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        if s.is_zero() {
+            return Err("blind Schnorr signature scalar reduced to zero".to_string());
+        }
+        Ok(s.to_be_bytes())
+    }
+}
+
+/// Blind Schnorr requester blinding step:
+/// computes `R' = R + alpha*G + beta*P`, `c' = H("Mastercoin/BlindSchnorr/v1", R' || P || msg_hash) mod n`,
+/// and returns `(R', blinded_c = (c' + beta) mod n)`.
+pub fn blind_schnorr_blind_challenge(
+    issuer_pubkey: &[u8; 33],
+    issuer_r: &[u8; 33],
+    msg_hash: &[u8; 32],
+    alpha: &[u8; 32],
+    beta: &[u8; 32],
+) -> Result<([u8; 33], [u8; 32]), String> {
+    let mut a = U256::from_be_bytes(alpha);
+    let mut b = U256::from_be_bytes(beta);
+    if a.is_zero() || a.cmp_u256(&N) != std::cmp::Ordering::Less {
+        unsafe {
+            std::ptr::write_volatile(&mut a, U256::ZERO);
+            std::ptr::write_volatile(&mut b, U256::ZERO);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err("blinding factor alpha out of range [1, n-1]".to_string());
+    }
+    if b.is_zero() || b.cmp_u256(&N) != std::cmp::Ordering::Less {
+        unsafe {
+            std::ptr::write_volatile(&mut a, U256::ZERO);
+            std::ptr::write_volatile(&mut b, U256::ZERO);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err("blinding factor beta out of range [1, n-1]".to_string());
+    }
+    let p_pt = Point::from_compressed(issuer_pubkey)?;
+    let r_pt = Point::from_compressed(issuer_r)?;
+    let r_prime_pt = r_pt
+        .add(&Point::generator().mul_scalar(a))
+        .add(&p_pt.mul_scalar(b));
+    let r_prime = r_prime_pt
+        .to_compressed()
+        .ok_or_else(|| "blinded nonce R' is point at infinity".to_string())?;
+
+    let mut pre = [0u8; 33 + 33 + 32];
+    pre[0..33].copy_from_slice(&r_prime);
+    pre[33..66].copy_from_slice(issuer_pubkey);
+    pre[66..98].copy_from_slice(msg_hash);
+    let c_prime = U256::reduce_mod(
+        U256::from_be_bytes(&tagged_hash("Mastercoin/BlindSchnorr/v1", &pre)),
+        N,
+    );
+    let blinded_c = U256::add_mod(c_prime, b, N);
+    unsafe {
+        std::ptr::write_volatile(&mut a, U256::ZERO);
+        std::ptr::write_volatile(&mut b, U256::ZERO);
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    if c_prime.is_zero() {
+        return Err("unblinded challenge c' reduced to zero".to_string());
+    }
+    if blinded_c.is_zero() {
+        return Err("blinded challenge c reduced to zero".to_string());
+    }
+    Ok((r_prime, blinded_c.to_be_bytes()))
+}
+
+/// Blind Schnorr requester unblinding step: `s' = (s + alpha) mod n`.
+pub fn blind_schnorr_unblind(blind_s: &[u8; 32], alpha: &[u8; 32]) -> Result<[u8; 32], String> {
+    let s = U256::from_be_bytes(blind_s);
+    let mut a = U256::from_be_bytes(alpha);
+    if s.is_zero() || s.cmp_u256(&N) != std::cmp::Ordering::Less {
+        unsafe { std::ptr::write_volatile(&mut a, U256::ZERO) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err("blind signature scalar s out of range [1, n-1]".to_string());
+    }
+    if a.is_zero() || a.cmp_u256(&N) != std::cmp::Ordering::Less {
+        unsafe { std::ptr::write_volatile(&mut a, U256::ZERO) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err("blinding factor alpha out of range [1, n-1]".to_string());
+    }
+    let s_prime = U256::add_mod(s, a, N);
+    unsafe { std::ptr::write_volatile(&mut a, U256::ZERO) };
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    if s_prime.is_zero() {
+        return Err("unblinded signature scalar s' reduced to zero".to_string());
+    }
+    Ok(s_prime.to_be_bytes())
+}
+
+/// Verifies an unblinded Blind Schnorr signature `(r_prime, s_prime)` against `issuer_pubkey` and `msg_hash`:
+/// checks `s' * G == R' + c' * P` where `c' = H("Mastercoin/BlindSchnorr/v1", R' || P || msg_hash) mod n`.
+pub fn verify_blind_schnorr(
+    issuer_pubkey: &[u8; 33],
+    msg_hash: &[u8; 32],
+    r_prime: &[u8; 33],
+    s_prime: &[u8; 32],
+) -> Result<bool, String> {
+    let p_pt = Point::from_compressed(issuer_pubkey)?;
+    let r_pt = Point::from_compressed(r_prime)?;
+    let s = U256::from_be_bytes(s_prime);
+    if s.is_zero() || s.cmp_u256(&N) != std::cmp::Ordering::Less {
+        return Ok(false);
+    }
+
+    let mut pre = [0u8; 33 + 33 + 32];
+    pre[0..33].copy_from_slice(r_prime);
+    pre[33..66].copy_from_slice(issuer_pubkey);
+    pre[66..98].copy_from_slice(msg_hash);
+    let c_prime = U256::reduce_mod(
+        U256::from_be_bytes(&tagged_hash("Mastercoin/BlindSchnorr/v1", &pre)),
+        N,
+    );
+    if c_prime.is_zero() {
+        return Ok(false);
+    }
+
+    let lhs = Point::generator().mul_scalar(s).to_compressed();
+    let rhs = r_pt.add(&p_pt.mul_scalar(c_prime)).to_compressed();
+    Ok(lhs.is_some() && lhs == rhs)
 }
 
 /// Derive a tweaked compressed public key `P' = P + tweak * G` non-interactively.
@@ -969,5 +1116,57 @@ mod tests {
         let ss21 = sk2.ecdh_shared_secret(&pk1).unwrap();
         assert_eq!(ss12, ss21);
         assert_ne!(ss12, [0u8; 32]);
+    }
+
+    #[test]
+    fn test_blind_schnorr_roundtrip_and_tamper_rejection() {
+        let mut issuer_b = [0u8; 32];
+        issuer_b[31] = 17;
+        let issuer_sk = SecretKey::from_bytes(issuer_b, Network::Mainnet).unwrap();
+        let issuer_pk = issuer_sk.compressed_pubkey();
+
+        let mut nonce_b = [0u8; 32];
+        nonce_b[31] = 29;
+        let nonce_sk = SecretKey::from_bytes(nonce_b, Network::Mainnet).unwrap();
+        let issuer_r = nonce_sk.compressed_pubkey();
+
+        let mut alpha = [0u8; 32];
+        alpha[31] = 53;
+        let mut beta = [0u8; 32];
+        beta[31] = 89;
+
+        let msg_hash = sha256(b"anonymous-wot-review-token-001");
+        let (r_prime, blinded_c) =
+            blind_schnorr_blind_challenge(&issuer_pk, &issuer_r, &msg_hash, &alpha, &beta)
+                .unwrap();
+
+        // Blinded R' is unlinkable to issuer's R
+        assert_ne!(r_prime, issuer_r);
+
+        let blind_s = issuer_sk.blind_schnorr_sign(nonce_sk, &blinded_c).unwrap();
+        let s_prime = blind_schnorr_unblind(&blind_s, &alpha).unwrap();
+        assert_ne!(s_prime, blind_s);
+
+        assert!(verify_blind_schnorr(&issuer_pk, &msg_hash, &r_prime, &s_prime).unwrap());
+
+        // Tampered message, tampered s', wrong issuer key rejected
+        let bad_msg = sha256(b"anonymous-wot-review-token-002");
+        assert!(!verify_blind_schnorr(&issuer_pk, &bad_msg, &r_prime, &s_prime).unwrap());
+
+        let mut bad_s = s_prime;
+        bad_s[31] ^= 0x01;
+        assert!(!verify_blind_schnorr(&issuer_pk, &msg_hash, &r_prime, &bad_s).unwrap());
+
+        assert!(!verify_blind_schnorr(&issuer_r, &msg_hash, &r_prime, &s_prime).unwrap());
+
+        // Zero blinding factors rejected
+        assert!(
+            blind_schnorr_blind_challenge(&issuer_pk, &issuer_r, &msg_hash, &[0u8; 32], &beta)
+                .is_err()
+        );
+        assert!(
+            blind_schnorr_blind_challenge(&issuer_pk, &issuer_r, &msg_hash, &alpha, &[0u8; 32])
+                .is_err()
+        );
     }
 }
