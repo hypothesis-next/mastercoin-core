@@ -28,7 +28,7 @@
 | 7 | Bets / CFDs & prediction markets | **MISSING** (stub) | **L2 Only** (L1 retired) | **SPECIFIED on L2** | L1 Type `40` permanently retired ([FEATURE-GATES.md](FEATURE-GATES.md)); L2 DLCs & shielded settlement ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)) |
 | 8 | Data feeds / oracles | **PARTIAL** (`AnyData` only) | Dual (L1 + L2) | **LIVE (`AnyData`) + SPECIFIED (Quorums)** | L1 Type `200` + Peg Types `61/62` ([PEG-DESIGN.md](PEG-DESIGN.md) §8) + L2 Schnorr DLC oracles ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) §3.1, §5) |
 | 9 | Distributed e-commerce | **MISSING** | **L2 Only** | **BUILT & E2E-VERIFIED** | Non-custodial 2-of-3 escrow, `nLockTime` refunds, Private WoT & `MSC` bonds (`mastercoin-escrow`, [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md)) |
-| 10 | DAC / voting shares | **PARTIAL** (STO only) | Dual (L1 + L2) | **LIVE (STO) + SPECIFIED (Voting)** | Tier 1 `AnyData` (`MCVT`) + gasless/L2 ZK ballots; optional Tier 2 `FEATURE_VOTING = 25`, Types `80–82` ([DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
+| 10 | DAC / voting shares | **PARTIAL** (STO only) | Dual (L1 + L2) | **LIVE (STO) + BUILT (Tier 1 Voting)** | Tier 1 `AnyData` (`MCVT` v1) built in `mastercoin-wire` + `mastercoin-indexer` (`omni_listproposals`/`omni_getproposal`) + `mastercoin-proxy` (PR #231), plus `mastercoin-tx` offline builders & `mastercoin-mcp` read tools (PR #233); optional Tier 2 `FEATURE_VOTING = 25`, Types `80–82` ([DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
 
 - **11 Dec 2026 `v0.12.0.1` L1 Baseline Counts:** `EXISTS 3, PARTIAL 2, MISSING 5` — the trading, currency creation, and crowdsale core ran on mainnet for years, while the wallet-safety, pegged-asset, contract, oracle, e-commerce, and voting half remained unbuilt beyond registry placeholders.
 - **13 Dec 2026 `main` Status (`10/10` Accounted For):** All ten whitepaper capabilities are now **live on mainnet**, **built & regtest-E2E-verified in `rust/`**, or **specified to wire-format precision** across L1 and L2 (see [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) for the complete architecture, including post-whitepaper Hybrid-PQ Shielded Privacy, Quantum-Safe Bitcoin `QSB`, pair-agnostic multi-chain atomic swaps, gasless sponsorship, and 0-Download Light Mode).
@@ -146,17 +146,20 @@ bundles, and live `MSC` `#1` arbitrator bond verification), `mastercoin-sponsor`
 payments & live operator bond attestation), `mastercoin-desktop`, and the **Mastercoin-Qt Commerce**
 tab (`Alt+9`). Specified in [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md).)*
 
-### 10. DAC / voting shares — Baseline PARTIAL -> LIVE (STO) + SPECIFIED (Tier 1 & Tier 2 Voting)
+### 10. DAC / voting shares — Baseline PARTIAL -> LIVE (STO) + BUILT (Tier 1 Voting)
 On mainnet today, the dividend half of the DAC vision works via `Send To Owners` (type 3,
 `interpret_SendToOwners`, `MSC_STO_BLOCK = 342650`), paying a property's holders pro-rata (with
 cross-property STO v1 gated by `MSC_STOV1_BLOCK = NEVER_ACTIVATED_BLOCK` on mainnet). Native voting
 was absent in `v0.12.0.1`.
 
-*(Current status on `main`: [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md) specifies both **Tier 1**
-zero-consensus snapshot voting — mainnet-usable immediately via `AnyData` Type 200 (`MCVT` v1)
-proposals/ballots tallied by `mastercoin-indexer`, gasless length-prefixed off-chain signed ballots,
-and an L2 shielded ZK-nullifier ballot path — and optional **Tier 2** binding L1 property-governance
-execution behind `FEATURE_VOTING = 25` (`NEVER_ACTIVATED_BLOCK`) using Types `80–82`.)*
+*(Current status on `main`: **Tier 1** zero-consensus snapshot voting from
+[DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md) §3 is **built & unit/RPC-tested on `main`**:
+`MCVT` v1 `AnyData` Type 200 wire codec & `Mastercoin:DACVote:v1` off-chain ballot digest in
+`mastercoin-wire`, deterministic reorg-safe 128-bit snapshot tallying and `omni_listproposals` /
+`omni_getproposal` RPCs in `mastercoin-indexer`, and read allowlist entries in `mastercoin-proxy`
+(PR #231), paired with offline Class C transaction builders in `mastercoin-tx` and read-only MCP
+tools in `mastercoin-mcp` (PR #233). Optional **Tier 2** binding L1 property-governance execution
+remains specified behind `FEATURE_VOTING = 25` (`NEVER_ACTIVATED_BLOCK`) using Types `80–82`.)*
 
 ## Bonus: implemented in `src/omnicore/` and parked at `NEVER_ACTIVATED_BLOCK` on mainnet
 
@@ -185,11 +188,14 @@ never assigned enum entries: address lists (types 32/33), child currencies (type
      `FEATURE_AMOUNTBOUNDS`.
    - **Non-fungible tokens (Types 5, 201)** and **Delegated issuance (Types 73, 74)** — complete
      interpreters and functional tests on `main`; mainnet activation height is the remaining gate.
-2. **Shipped on L2 without L1 consensus bloat:**
+2. **Shipped without L1 consensus changes:**
    - **Distributed e-commerce (§9)** is built and E2E-tested in `mastercoin-escrow` +
      `mastercoin-sponsor` + `mastercoin-desktop` + `Mastercoin-Qt`.
+   - **Tier 1 DAC snapshot voting (§10)** is built and tested in `mastercoin-wire` +
+     `mastercoin-indexer` + `mastercoin-proxy` (PR #231) and `mastercoin-tx` + `mastercoin-mcp`
+     (PR #233), using mainnet-live `AnyData` Type 200 (`MCVT` v1).
 3. **Specified and ready for staged implementation:**
    - **Pegged currencies (§5, Draft PR #79)**, **Savings / reversible sends (§2)**, **Rate-limited
      addresses (§3)**, **L2 conditional contracts / DLCs (§7)**, **L1/L2 oracle quorums (§8)**, and
-     **DAC voting (§10)** all have complete specifications in `doc/mastercoin/` and are indexed in
-     [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md).
+     **Tier 2 binding DAC voting (§10)** all have complete specifications in `doc/mastercoin/` and
+     are indexed in [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md).

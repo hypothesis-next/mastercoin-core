@@ -504,6 +504,28 @@ fn tool_definitions() -> Vec<Json> {
             ),
         ),
         tool_def(
+            "omni_list_proposals",
+            "List indexed Tier 1 DAC snapshot voting proposals (MCVT v1) and their live/final tallies via omni_listproposals (read-only).",
+            schema_obj(
+                vec![(
+                    "property_id",
+                    prop_num("Optional Omni property ID filter (1..=4294967295)"),
+                )],
+                vec![],
+            ),
+        ),
+        tool_def(
+            "omni_get_proposal",
+            "Query a single Tier 1 DAC voting proposal's metadata, snapshot eligible supply, quorum/threshold verdict, and per-option tallies via omni_getproposal (read-only).",
+            schema_obj(
+                vec![(
+                    "proposal_id",
+                    prop_str("64-character hex txid of the MCVT PROPOSAL_CREATE transaction"),
+                )],
+                vec!["proposal_id"],
+            ),
+        ),
+        tool_def(
             "commerce_wot_summary",
             "Read-only summary of the local Private Web-of-Trust (WOT) store configured via --wot-store (trusted seeds, verified cards, attestations, blinded trade proofs, and anonymous reviews).",
             schema_obj(vec![], vec![]),
@@ -553,6 +575,8 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "commerce_get_balance" => tool_commerce_get_balance(args, cfg),
         "omni_get_peg_status" => tool_omni_get_peg_status(args, cfg),
         "omni_get_nfts" => tool_omni_get_nfts(args, cfg),
+        "omni_list_proposals" => tool_omni_list_proposals(args, cfg),
+        "omni_get_proposal" => tool_omni_get_proposal(args, cfg),
         "commerce_wot_summary" => tool_commerce_wot_summary(cfg),
         "commerce_wot_verify_passport" => tool_commerce_wot_verify_passport(args),
         "commerce_wot_evaluate" => tool_commerce_wot_evaluate(args, cfg),
@@ -1262,6 +1286,43 @@ fn tool_omni_get_nfts(args: &Json, cfg: &McpConfig) -> (bool, String) {
     match rpc_call(cfg, "omni_getnonfungibletokens", &params) {
         Ok(raw) => (false, raw),
         Err(e) => (true, format!("omni_getnonfungibletokens failed: {}", e)),
+    }
+}
+
+fn tool_omni_list_proposals(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let mut param_items = Vec::new();
+    if let Some(v) = args.get("property_id") {
+        if !matches!(v, Json::Null) {
+            let property_id = match parse_strict_u32(v, 1, u32::MAX, "property_id") {
+                Ok(n) => n,
+                Err(e) => return (true, e),
+            };
+            param_items.push(Json::Number(property_id as f64));
+        }
+    }
+    let params = Json::Array(param_items).to_json_string();
+    match rpc_call(cfg, "omni_listproposals", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_listproposals failed: {}", e)),
+    }
+}
+
+fn tool_omni_get_proposal(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(raw_id) = args.get("proposal_id").and_then(Json::as_str) else {
+        return (true, "missing required parameter 'proposal_id'".to_string());
+    };
+    let trimmed = raw_id.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (
+            true,
+            "proposal_id must be a 64-character hex txid (no 0x prefix)".to_string(),
+        );
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let params = Json::Array(vec![Json::Str(normalized)]).to_json_string();
+    match rpc_call(cfg, "omni_getproposal", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_getproposal failed: {}", e)),
     }
 }
 
@@ -2122,5 +2183,108 @@ mod tests {
         m1.shutdown();
         m2.shutdown();
         let _ = std::fs::remove_file(&store_path);
+    }
+
+    #[test]
+    fn test_mcp_tier1_dac_voting_tools_and_validation() {
+        let prop_id = "ab".repeat(32);
+        let prop_id_upper = prop_id.to_uppercase();
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+        let prop_id_srv = prop_id.clone();
+        let rpc_thread = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = rpc_listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains(r#""method":"omni_listproposals""#)
+                        && req.contains(r#""params":[]"#)
+                    {
+                        format!(
+                            r#"{{"result":[{{"proposalid":"{prop_id_srv}","status":"ACTIVE"}}],"error":null,"id":1}}"#
+                        )
+                    } else if req.contains(r#""method":"omni_listproposals""#)
+                        && req.contains(r#""params":[3]"#)
+                    {
+                        format!(
+                            r#"{{"result":[{{"proposalid":"{prop_id_srv}","propertyid":3,"status":"ACTIVE"}}],"error":null,"id":1}}"#
+                        )
+                    } else if req.contains(r#""method":"omni_getproposal""#)
+                        && req.contains(&format!(r#""params":["{prop_id_srv}"]"#))
+                    {
+                        format!(
+                            r#"{{"result":{{"proposalid":"{prop_id_srv}","status":"PASSED","winningchoice":1}},"error":null,"id":1}}"#
+                        )
+                    } else {
+                        r#"{"result":null,"error":{"code":-32602,"message":"unexpected params"},"id":1}"#
+                            .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = McpConfig::default();
+        cfg.rpc_addr = rpc_addr;
+
+        // tools/list advertises omni_list_proposals & omni_get_proposal
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":60,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(list_resp.contains("omni_list_proposals"));
+        assert!(list_resp.contains("omni_get_proposal"));
+
+        // 1. omni_list_proposals unfiltered
+        let r1 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"omni_list_proposals","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r1.contains("\"isError\":false") && r1.contains(&prop_id), "r1: {r1}");
+
+        // 2. omni_list_proposals filtered by property_id=3
+        let r2 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"omni_list_proposals","arguments":{"property_id":3}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r2.contains("\"isError\":false") && r2.contains("ACTIVE"), "r2: {r2}");
+
+        // 3. omni_get_proposal normalizes uppercase hex to lowercase before RPC dispatch
+        let r3 = handle_mcp_line(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":63,"method":"tools/call","params":{{"name":"omni_get_proposal","arguments":{{"proposal_id":"{prop_id_upper}"}}}}}}"#
+            ),
+            &cfg,
+        )
+        .unwrap();
+        assert!(r3.contains("\"isError\":false") && r3.contains("PASSED"), "r3: {r3}");
+
+        // 4. Rejects malformed / 0x-prefixed proposal_id without touching RPC
+        let r_bad = handle_mcp_line(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":64,"method":"tools/call","params":{{"name":"omni_get_proposal","arguments":{{"proposal_id":"0x{}"}}}}}}"#,
+                "ab".repeat(31)
+            ),
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_bad.contains("\"isError\":true"), "r_bad: {r_bad}");
+
+        let r_bad_pid = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":65,"method":"tools/call","params":{"name":"omni_list_proposals","arguments":{"property_id":0}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_bad_pid.contains("\"isError\":true"), "r_bad_pid: {r_bad_pid}");
+
+        rpc_thread.join().unwrap();
     }
 }
