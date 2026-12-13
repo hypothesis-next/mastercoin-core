@@ -148,6 +148,43 @@ diff -u doc/mastercoin/guix-3403aa290631-SHA256SUMS.part \
   mismatch/404; `depends/` automatically fell back to
   `https://bitcoincore.org/depends-sources` and verified SHA-256 checksums.
 
+### Multi-target Guix build record (`8daa6a7c695d` — Linux x86_64, Linux ARM64, Windows x64)
+
+Following the initial `x86_64-linux-gnu` verification on `3403aa290631`,
+Guix reproducibility was verified across all three major non-macOS release
+targets on unified commit `8daa6a7c695d7d46992c999bf618dbb10992457c` (which
+includes `9a71c44fc5`, the Win64 Qt5 `depends/` portability fix, and PR #97
+QSB security fixes):
+
+- **Commit built:** `8daa6a7c695d7d46992c999bf618dbb10992457c` (`main` line,
+  `SOURCE_DATE_EPOCH=1797141816`)
+- **Targets (`HOSTS`):** `aarch64-linux-gnu`, `x86_64-linux-gnu`,
+  `x86_64-w64-mingw32`
+- **Guix channel & time-machine:** `guix (GNU Guix) 3117a4449d978d95e3250035bb8ce7126639f207`
+  (`https://codeberg.org/guix/guix.git`), pinned `guix time-machine` commit
+  `998eda3067c7d21e0d9bb3310d2f5a14b8f1c681`
+- **Self-reproducibility verdict:** **MATCH (9/9 artifacts)** — two
+  independent clean checkouts (`multi-run1` and `multi-run2`), rebuilding
+  `depends/` from scratch for every target while sharing only `/gnu/store`
+  and `SOURCES_PATH`, produced byte-for-byte identical outputs verified by
+  both `diff -u` and `cmp` across all 9 archives (including the unsigned
+  Windows NSIS installer and debug packages).
+
+Published hashes (also saved in
+`doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS`):
+
+| Artifact | Size (bytes) | SHA-256 |
+|---|---:|---|
+| `dist-archive/omnicore-8daa6a7c695d.tar.gz` | 12,850,187 | `23955baaef5766ea5d49796e78adf88d163dc3592c99f0121f7bb95edae8cca0` |
+| `aarch64-linux-gnu/omnicore-8daa6a7c695d-aarch64-linux-gnu.tar.gz` | 50,149,271 | `965bb0f68fc8a299daeee3a8f9956cf0be6e1bb52d322d2d0f38c6a219447141` |
+| `aarch64-linux-gnu/omnicore-8daa6a7c695d-aarch64-linux-gnu-debug.tar.gz` | 496,085,590 | `798d8bee6c6682eeb096b601b4d09c613d44ac986b6b343aa014c07c22c231db` |
+| `x86_64-linux-gnu/omnicore-8daa6a7c695d-x86_64-linux-gnu.tar.gz` | 52,479,323 | `8c977f0b40c045ea92455e2344beadef385722308f4ee5caf2ddc4edc3a38336` |
+| `x86_64-linux-gnu/omnicore-8daa6a7c695d-x86_64-linux-gnu-debug.tar.gz` | 512,551,669 | `91158e86258ca72cb4a74cc5270dbb52384f6120617e533e22b0ad55d2d65227` |
+| `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64.zip` | 50,221,584 | `8d5c830ce0fe5bdc27e86c9dbf4cd2f9c2dbe5410ff373e60444f1715749cf78` |
+| `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-setup-unsigned.exe` | 34,750,969 | `8780e570e3a9531deed0423906fb021147431ce774425ab30e3694e6c763e7a9` |
+| `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-unsigned.tar.gz` | 34,706,907 | `e916a3e05d9a91e44a7fd5ec32c5188d55dc5ac9c6ca11f330e80482d8989b94` |
+| `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-debug.zip` | 566,733,152 | `04b89226733ebbba30149e10aa9eaa0d516404d95dc3249bda26d22d28bafb64` |
+
 ## What the published tarballs are — and are not
 
 The tarballs attached to releases are produced by the
