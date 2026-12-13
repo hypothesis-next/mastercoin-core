@@ -1,0 +1,9 @@
+[package]
+name = "mastercoin-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency Model Context Protocol (MCP) stdio server for AI-assisted Mastercoin Signet, Quantum-Safe Bitcoin (QSB), and Shielded Privacy workflows"
+
+[dependencies]

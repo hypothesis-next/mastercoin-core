@@ -1,0 +1,1001 @@
+//! Zero-dependency Model Context Protocol (MCP) stdio server for Mastercoin Core.
+//!
+//! Enables any MCP-compatible AI assistant (Claude Desktop, Cursor, Antigravity,
+//! Codex, etc.) to safely guide and execute Signet sBTC, Quantum-Safe Bitcoin (QSB),
+//! and Phase 4 Shielded Hybrid-PQ Privacy workflows against local loopback daemons.
+//!
+//! Security invariants:
+//! - Loopback-only (`127.0.0.1` / `[::1]`): refuses non-loopback daemon addresses.
+//! - Zero secrets in AI context: RPC credentials and shielded Bearer tokens stay inside
+//!   `McpConfig` in memory; `qsb_audit_bundle` and `qsb_export_grind_bundle` refuse any
+//!   secret-like keys (while allowing `exportqsbgrind`'s public `txin0_preimage_hex` and
+//!   `contains_preimages: false`).
+//! - Safe-by-default spending: mutating tools (`qsb_fund_address`, `shielded_send_private`)
+//!   return a DRY-RUN preview unless `"confirm": true` is explicitly passed, and
+//!   `qsb_fund_address` refuses mainnet unless `--allow-mainnet` is explicitly set.
+
+pub mod http;
+pub mod json;
+
+use std::net::SocketAddr;
+
+use crate::http::{base64_encode, call_omnicore_rpc, http_request, is_loopback, tcp_reachable};
+use crate::json::{obj, parse_json, Json};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const COLAB_NOTEBOOK_URL: &str =
+    "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
+
+const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
+    "preimage",
+    "privkey",
+    "private_key",
+    "secret",
+    "mnemonic",
+    "seed",
+    "wif",
+    "xprv",
+    "passphrase",
+    "password",
+    "hors_sk",
+    "spend_sk",
+];
+
+const ALLOWED_PUBLIC_PREIMAGE_KEYS: &[&str] = &["txin0_preimage_hex", "contains_preimages"];
+
+const REQUIRED_QSB_FIELDS: &[&str] = &[
+    "funding_txid",
+    "funding_vout",
+    "dest_address",
+    "pin_sig",
+    "sig_r1",
+    "sig_r2",
+];
+
+/// Configuration for the local `mastercoin-mcp` stdio server.
+#[derive(Debug, Clone)]
+pub struct McpConfig {
+    pub network: String,
+    pub allow_mainnet: bool,
+    pub rpc_addr: SocketAddr,
+    pub rpc_wallet: Option<String>,
+    pub rpc_user: Option<String>,
+    pub rpc_pass: Option<String>,
+    pub proxy_api_key: Option<String>,
+    pub shielded_addr: SocketAddr,
+    pub shielded_token_hex: Option<String>,
+    pub sponsor_addr: SocketAddr,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            network: "signet".to_string(),
+            allow_mainnet: false,
+            rpc_addr: "127.0.0.1:38332".parse().unwrap(),
+            rpc_wallet: None,
+            rpc_user: None,
+            rpc_pass: None,
+            proxy_api_key: None,
+            shielded_addr: "127.0.0.1:18710".parse().unwrap(),
+            shielded_token_hex: None,
+            sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
+        }
+    }
+}
+
+impl McpConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_loopback(&self.rpc_addr) {
+            return Err(format!("refusing non-loopback --rpc-addr {}", self.rpc_addr));
+        }
+        if !is_loopback(&self.shielded_addr) {
+            return Err(format!(
+                "refusing non-loopback --shielded-addr {}",
+                self.shielded_addr
+            ));
+        }
+        if !is_loopback(&self.sponsor_addr) {
+            return Err(format!(
+                "refusing non-loopback --sponsor-addr {}",
+                self.sponsor_addr
+            ));
+        }
+        Ok(())
+    }
+
+    fn rpc_basic_auth(&self) -> Option<String> {
+        match (&self.rpc_user, &self.rpc_pass) {
+            (Some(u), Some(p)) => Some(base64_encode(format!("{}:{}", u, p).as_bytes())),
+            _ => None,
+        }
+    }
+}
+
+/// Audits a parsed QSB grind bundle JSON object to guarantee zero secret preimages/keys
+/// leave the local machine (matching `contrib/mastercoin/qsb/qsb_cloud_gpu.py`).
+pub fn audit_qsb_public_bundle(bundle: &Json) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    let Some(map) = bundle.as_object() else {
+        return Err(vec!["bundle must be a JSON object".to_string()]);
+    };
+
+    if let Some(cp) = map.get("contains_preimages") {
+        if cp.as_bool() != Some(false) {
+            errors.push("REFUSED: bundle marks contains_preimages != false".to_string());
+        }
+    }
+
+    fn walk(val: &Json, prefix: &str, errors: &mut Vec<String>) {
+        match val {
+            Json::Object(m) => {
+                for (k, v) in m {
+                    let full = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{}.{}", prefix, k)
+                    };
+                    let leaf_lower = k.to_ascii_lowercase();
+                    if !ALLOWED_PUBLIC_PREIMAGE_KEYS.contains(&leaf_lower.as_str()) {
+                        let lower = full.to_ascii_lowercase();
+                        for bad in FORBIDDEN_SECRET_SUBSTRINGS {
+                            if lower.contains(bad) {
+                                errors.push(format!(
+                                    "REFUSED: forbidden secret-like field '{}' detected",
+                                    full
+                                ));
+                            }
+                        }
+                    }
+                    walk(v, &full, errors);
+                }
+            }
+            Json::Array(arr) => {
+                for (i, v) in arr.iter().enumerate() {
+                    walk(v, &format!("{}[{}]", prefix, i), errors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk(bundle, "", &mut errors);
+
+    for req in REQUIRED_QSB_FIELDS {
+        match map.get(*req) {
+            None | Some(Json::Null) => {
+                errors.push(format!("missing required public field '{}'", req));
+            }
+            Some(Json::Str(s)) if s.is_empty() => {
+                errors.push(format!("missing required public field '{}'", req));
+            }
+            _ => {}
+        }
+    }
+
+    match map.get("funding_txid").and_then(Json::as_str) {
+        Some(txid) if txid.len() == 64 && txid.chars().all(|c| c.is_ascii_hexdigit()) => {}
+        _ => errors.push("funding_txid must be a 64-character hex string".to_string()),
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Processes a single JSON-RPC 2.0 MCP message line.
+/// Returns `Ok(None)` for JSON-RPC notifications (no response should be emitted).
+pub fn handle_mcp_line(line: &str, cfg: &McpConfig) -> Option<String> {
+    let req = match parse_json(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(rpc_error(Json::Null, -32700, &format!("Parse error: {}", e)));
+        }
+    };
+
+    let id = req.get("id").cloned();
+    let method = match req.get("method").and_then(Json::as_str) {
+        Some(m) => m,
+        None => {
+            return id.map(|i| rpc_error(i, -32600, "Invalid Request: missing method"));
+        }
+    };
+
+    // Notifications have no `id` and expect no reply.
+    let Some(req_id) = id else {
+        return None;
+    };
+
+    let params = req.get("params").cloned().unwrap_or(Json::Null);
+
+    let resp = match method {
+        "initialize" => rpc_result(
+            req_id,
+            obj(vec![
+                ("protocolVersion", Json::Str(MCP_PROTOCOL_VERSION.to_string())),
+                ("capabilities", obj(vec![("tools", obj(vec![]))])),
+                (
+                    "serverInfo",
+                    obj(vec![
+                        ("name", Json::Str("mastercoin-mcp".to_string())),
+                        ("version", Json::Str("0.1.0".to_string())),
+                    ]),
+                ),
+            ]),
+        ),
+        "ping" => rpc_result(req_id, obj(vec![])),
+        "tools/list" => rpc_result(req_id, obj(vec![("tools", Json::Array(tool_definitions()))])),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Json::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| obj(vec![]));
+            let (is_error, text) = dispatch_tool(tool_name, &args, cfg);
+            rpc_result(
+                req_id,
+                obj(vec![
+                    (
+                        "content",
+                        Json::Array(vec![obj(vec![
+                            ("type", Json::Str("text".to_string())),
+                            ("text", Json::Str(text)),
+                        ])]),
+                    ),
+                    ("isError", Json::Bool(is_error)),
+                ]),
+            )
+        }
+        other => rpc_error(req_id, -32601, &format!("Method not found: {}", other)),
+    };
+
+    Some(resp)
+}
+
+fn rpc_result(id: Json, result: Json) -> String {
+    obj(vec![
+        ("jsonrpc", Json::Str("2.0".to_string())),
+        ("id", id),
+        ("result", result),
+    ])
+    .to_json_string()
+}
+
+fn rpc_error(id: Json, code: i64, message: &str) -> String {
+    obj(vec![
+        ("jsonrpc", Json::Str("2.0".to_string())),
+        ("id", id),
+        (
+            "error",
+            obj(vec![
+                ("code", Json::Number(code as f64)),
+                ("message", Json::Str(message.to_string())),
+            ]),
+        ),
+    ])
+    .to_json_string()
+}
+
+fn schema_obj(props: Vec<(&str, Json)>, required: Vec<&str>) -> Json {
+    let mut entries = vec![
+        ("type", Json::Str("object".to_string())),
+        ("properties", obj(props)),
+    ];
+    if !required.is_empty() {
+        entries.push((
+            "required",
+            Json::Array(required.into_iter().map(|s| Json::Str(s.to_string())).collect()),
+        ));
+    }
+    obj(entries)
+}
+
+fn prop_str(desc: &str) -> Json {
+    obj(vec![
+        ("type", Json::Str("string".to_string())),
+        ("description", Json::Str(desc.to_string())),
+    ])
+}
+
+fn prop_num(desc: &str) -> Json {
+    obj(vec![
+        ("type", Json::Str("number".to_string())),
+        ("description", Json::Str(desc.to_string())),
+    ])
+}
+
+fn prop_bool(desc: &str) -> Json {
+    obj(vec![
+        ("type", Json::Str("boolean".to_string())),
+        ("description", Json::Str(desc.to_string())),
+    ])
+}
+
+fn tool_def(name: &str, description: &str, input_schema: Json) -> Json {
+    obj(vec![
+        ("name", Json::Str(name.to_string())),
+        ("description", Json::Str(description.to_string())),
+        ("inputSchema", input_schema),
+    ])
+}
+
+fn tool_definitions() -> Vec<Json> {
+    vec![
+        tool_def(
+            "mastercoin_status",
+            "Check reachability of local loopback omnicored/proxy, mastercoin-shielded-wallet, and mastercoin-sponsor daemons, plus active network and Signet faucet URLs.",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "signet_get_faucet_address",
+            "Generate a standard Signet BTC receiving address (tb1q...) from the local wallet for requesting free Signet sBTC from a public faucet.",
+            schema_obj(vec![("label", prop_str("Optional wallet address label"))], vec![]),
+        ),
+        tool_def(
+            "signet_get_balance",
+            "Query local wallet BTC balance, UTXO count (checks if >= 2 UTXOs are ready for QSB funding + helper input), and omni_getinfo.",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "qsb_pool_status",
+            "Inspect the Quantum-Safe Bitcoin (QSB) pre-generation pool (ready outputs, target size, worker status).",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "qsb_create_address",
+            "Generate a new Quantum-Safe Bitcoin (QSB) address (qst1... on signet, qs1... on mainnet) from the pre-generation pool.",
+            schema_obj(vec![("config", prop_str("QSB config name (default: Config_A)"))], vec![]),
+        ),
+        tool_def(
+            "qsb_fund_address",
+            "Fund a QSB address (qst1...) from the local wallet. Returns a safe DRY-RUN preview unless confirm=true. Refuses mainnet unless --allow-mainnet is set.",
+            schema_obj(
+                vec![
+                    ("qsb_id", prop_str("Target QSB address (qst1... / qsrt1...)")),
+                    ("amount_btc", prop_num("Amount in BTC (e.g. 0.001; must be >= 0.00035 and <= 0.1 safety cap)")),
+                    ("confirm", prop_bool("Set true to actually broadcast the funding transaction; false/omitted returns a dry-run preview")),
+                ],
+                vec!["qsb_id", "amount_btc"],
+            ),
+        ),
+        tool_def(
+            "qsb_export_grind_bundle",
+            "Export a public-only QSB Config A GPU grind bundle via exportqsbgrind, audit it for zero secret keys/preimages, and return Cloud/Local GPU instructions.",
+            schema_obj(
+                vec![
+                    ("txid", prop_str("64-hex txid of the funded QSB UTXO")),
+                    ("vout", prop_num("Output index (vout) of the funded QSB UTXO")),
+                    ("destination", prop_str("Destination address (classical or pending qst1... QSB address)")),
+                    ("fee_sat", prop_num("Fee in satoshis (default: 31000)")),
+                    ("provider", prop_str("Preferred GPU provider: morpheus | runpod | colab | local_gpu")),
+                ],
+                vec!["txid", "vout", "destination"],
+            ),
+        ),
+        tool_def(
+            "qsb_audit_bundle",
+            "Audit any pasted QSB grind_bundle.json to confirm zero secret keys or HORS preimages are present before uploading to a cloud GPU.",
+            schema_obj(
+                vec![("bundle_json", prop_str("Raw JSON text of grind_bundle.json"))],
+                vec!["bundle_json"],
+            ),
+        ),
+        tool_def(
+            "shielded_get_wallet",
+            "Fetch your local Hybrid Post-Quantum (ML-KEM-768 + X25519) shielded receiving address and shielded asset balances (Bearer token stays server-side).",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "shielded_sync_pool",
+            "Sync incoming encrypted notes from the shielded pool into your local mastercoin-shielded-wallet daemon.",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "shielded_send_private",
+            "Send a private, post-quantum encrypted Mastercoin transfer (0 vB on L1, ML-KEM-768 + 64-bit Bulletproofs). Returns DRY-RUN preview unless confirm=true.",
+            schema_obj(
+                vec![
+                    ("spend_pk", prop_str("Recipient 33-byte compressed spend_pk hex")),
+                    ("x25519_pk", prop_str("Recipient 32-byte x25519_pk hex")),
+                    ("mlkem768_ek", prop_str("Recipient ML-KEM-768 encapsulation key hex")),
+                    ("asset_id", prop_num("Omni/Mastercoin property ID (e.g. 1 = OMNI)")),
+                    ("amount", prop_num("Amount in base units (u64, e.g. 100000000 = 1.0 divisible)")),
+                    ("memo", prop_str("Optional encrypted private memo")),
+                    ("confirm", prop_bool("Set true to actually prove & submit; false/omitted returns a dry-run preview")),
+                ],
+                vec!["spend_pk", "x25519_pk", "mlkem768_ek", "asset_id", "amount"],
+            ),
+        ),
+        tool_def(
+            "estimate_security_and_cost",
+            "Compute a plain-English Security & Cost Receipt comparing privacy, quantum safety, L1 vBytes/fees, and GPU grind cost for any send rail.",
+            schema_obj(
+                vec![
+                    ("mode", prop_str("Send rail: shielded_pq | qsb_l1 | gasless_l1 | public_l1")),
+                    ("fee_rate_sat_vb", prop_num("L1 fee rate in sat/vB (default: 5)")),
+                    ("require_quantum_safe", prop_bool("Block classical ECDSA rails if true")),
+                ],
+                vec!["mode"],
+            ),
+        ),
+    ]
+}
+
+fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
+    match name {
+        "mastercoin_status" => tool_status(cfg),
+        "signet_get_faucet_address" => tool_signet_get_faucet_address(args, cfg),
+        "signet_get_balance" => tool_signet_get_balance(cfg),
+        "qsb_pool_status" => tool_qsb_pool_status(cfg),
+        "qsb_create_address" => tool_qsb_create_address(args, cfg),
+        "qsb_fund_address" => tool_qsb_fund_address(args, cfg),
+        "qsb_export_grind_bundle" => tool_qsb_export_grind_bundle(args, cfg),
+        "qsb_audit_bundle" => tool_qsb_audit_bundle(args),
+        "shielded_get_wallet" => tool_shielded_get_wallet(cfg),
+        "shielded_sync_pool" => tool_shielded_sync_pool(cfg),
+        "shielded_send_private" => tool_shielded_send_private(args, cfg),
+        "estimate_security_and_cost" => tool_estimate(args),
+        other => (true, format!("Unknown MCP tool '{}'", other)),
+    }
+}
+
+fn tool_status(cfg: &McpConfig) -> (bool, String) {
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("network", Json::Str(cfg.network.clone())),
+        ("allow_mainnet", Json::Bool(cfg.allow_mainnet)),
+        (
+            "services",
+            obj(vec![
+                (
+                    "omnicored_rpc",
+                    obj(vec![
+                        ("addr", Json::Str(cfg.rpc_addr.to_string())),
+                        ("reachable", Json::Bool(tcp_reachable(cfg.rpc_addr))),
+                        ("wallet", Json::Str(cfg.rpc_wallet.clone().unwrap_or_default())),
+                    ]),
+                ),
+                (
+                    "shielded_wallet",
+                    obj(vec![
+                        ("addr", Json::Str(cfg.shielded_addr.to_string())),
+                        ("reachable", Json::Bool(tcp_reachable(cfg.shielded_addr))),
+                        ("token_configured", Json::Bool(cfg.shielded_token_hex.is_some())),
+                    ]),
+                ),
+                (
+                    "sponsor_relay",
+                    obj(vec![
+                        ("addr", Json::Str(cfg.sponsor_addr.to_string())),
+                        ("reachable", Json::Bool(tcp_reachable(cfg.sponsor_addr))),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "signet_faucets",
+            Json::Array(vec![
+                Json::Str("https://signetfaucet.com/".to_string()),
+                Json::Str("https://alt.signetfaucet.com/".to_string()),
+                Json::Str("https://signet.bc-2.jp/".to_string()),
+            ]),
+        ),
+        ("qsb_colab_url", Json::Str(COLAB_NOTEBOOK_URL.to_string())),
+    ]);
+    (false, out.to_json_string())
+}
+
+fn rpc_call(cfg: &McpConfig, method: &str, params_json: &str) -> Result<String, String> {
+    let basic = cfg.rpc_basic_auth();
+    call_omnicore_rpc(
+        cfg.rpc_addr,
+        cfg.rpc_wallet.as_deref(),
+        basic.as_deref(),
+        cfg.proxy_api_key.as_deref(),
+        method,
+        params_json,
+    )
+}
+
+fn tool_signet_get_faucet_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let label = args.get("label").and_then(Json::as_str).unwrap_or("signet-faucet");
+    let params = Json::Array(vec![Json::Str(label.to_string())]).to_json_string();
+    match rpc_call(cfg, "getnewaddress", &params) {
+        Ok(raw) => (
+            false,
+            obj(vec![
+                ("rpc_response", Json::Str(raw)),
+                (
+                    "next_step",
+                    Json::Str(
+                        "Paste this tb1q... address into https://signetfaucet.com/ or https://alt.signetfaucet.com/ (request >= 0.002 sBTC across 2 UTXOs so you have a QSB funding UTXO + helper UTXO)."
+                            .to_string(),
+                    ),
+                ),
+            ])
+            .to_json_string(),
+        ),
+        Err(e) => (true, format!("getnewaddress failed: {}", e)),
+    }
+}
+
+fn tool_signet_get_balance(cfg: &McpConfig) -> (bool, String) {
+    let bal = rpc_call(cfg, "getbalance", "[]");
+    let unspent = rpc_call(cfg, "listunspent", "[]");
+    let info = rpc_call(cfg, "omni_getinfo", "[]");
+    match (bal, unspent, info) {
+        (Ok(b), Ok(u), Ok(i)) => (
+            false,
+            obj(vec![
+                ("getbalance", Json::Str(b)),
+                ("listunspent", Json::Str(u)),
+                ("omni_getinfo", Json::Str(i)),
+            ])
+            .to_json_string(),
+        ),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+            (true, format!("balance query failed: {}", e))
+        }
+    }
+}
+
+fn tool_qsb_pool_status(cfg: &McpConfig) -> (bool, String) {
+    match rpc_call(cfg, "qsbpoolstatus", "[]") {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("qsbpoolstatus failed: {}", e)),
+    }
+}
+
+fn tool_qsb_create_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let config = args.get("config").and_then(Json::as_str).unwrap_or("Config_A");
+    let params = Json::Array(vec![Json::Str(config.to_string())]).to_json_string();
+    match rpc_call(cfg, "createqsbaddress", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("createqsbaddress failed: {}", e)),
+    }
+}
+
+fn tool_qsb_fund_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    if cfg.network.eq_ignore_ascii_case("mainnet") && !cfg.allow_mainnet {
+        return (
+            true,
+            "REFUSED: qsb_fund_address is disabled on mainnet unless mastercoin-mcp is started with --allow-mainnet."
+                .to_string(),
+        );
+    }
+    let Some(qsb_id) = args.get("qsb_id").and_then(Json::as_str) else {
+        return (true, "missing required argument 'qsb_id'".to_string());
+    };
+    let Some(amount) = args.get("amount_btc").and_then(Json::as_f64) else {
+        return (true, "missing required argument 'amount_btc'".to_string());
+    };
+    if !amount.is_finite() || amount < 0.00035 || amount > 0.1 {
+        return (
+            true,
+            "REFUSED: amount_btc must be between 0.00035 BTC (above ~29,826 sat QSB dust) and 0.1 BTC safety cap."
+                .to_string(),
+        );
+    }
+    let confirm = args.get("confirm").and_then(Json::as_bool).unwrap_or(false);
+    if !confirm {
+        return (
+            false,
+            obj(vec![
+                ("dry_run", Json::Bool(true)),
+                ("network", Json::Str(cfg.network.clone())),
+                ("qsb_id", Json::Str(qsb_id.to_string())),
+                ("amount_btc", Json::Number(amount)),
+                (
+                    "message",
+                    Json::Str(
+                        "DRY-RUN ONLY. Ask the user to confirm this QSB funding transaction, then re-call with confirm=true. Note: omnicored must be started with -acceptnonstdtxn=1 on Signet."
+                            .to_string(),
+                    ),
+                ),
+            ])
+            .to_json_string(),
+        );
+    }
+
+    let params = Json::Array(vec![Json::Str(qsb_id.to_string()), Json::Number(amount)]).to_json_string();
+    match rpc_call(cfg, "fundqsbaddress", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("fundqsbaddress failed: {}", e)),
+    }
+}
+
+fn tool_qsb_export_grind_bundle(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(txid) = args.get("txid").and_then(Json::as_str) else {
+        return (true, "missing required argument 'txid'".to_string());
+    };
+    if txid.len() != 64 || !txid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return (true, "txid must be a 64-character hex string".to_string());
+    }
+    let Some(vout) = args.get("vout").and_then(Json::as_u64) else {
+        return (true, "missing required argument 'vout'".to_string());
+    };
+    let Some(dest) = args.get("destination").and_then(Json::as_str) else {
+        return (true, "missing required argument 'destination'".to_string());
+    };
+    let fee_sat = args.get("fee_sat").and_then(Json::as_u64).unwrap_or(31_000);
+    let provider = args.get("provider").and_then(Json::as_str).unwrap_or("runpod");
+
+    let params = obj(vec![
+        ("txid", Json::Str(txid.to_string())),
+        ("vout", Json::Number(vout as f64)),
+        ("destination", Json::Str(dest.to_string())),
+        ("fee_sat", Json::Number(fee_sat as f64)),
+    ])
+    .to_json_string();
+
+    let raw = match rpc_call(cfg, "exportqsbgrind", &params) {
+        Ok(r) => r,
+        Err(e) => return (true, format!("exportqsbgrind failed: {}", e)),
+    };
+    let parsed = match parse_json(&raw) {
+        Ok(v) => v,
+        Err(e) => return (true, format!("invalid JSON from exportqsbgrind: {}", e)),
+    };
+    let bundle = parsed.get("result").unwrap_or(&parsed);
+    if let Err(errs) = audit_qsb_public_bundle(bundle) {
+        return (
+            true,
+            format!("SECURITY STOP — bundle failed zero-secret audit: {}", errs.join("; ")),
+        );
+    }
+
+    (
+        false,
+        obj(vec![
+            ("safe_public_only", Json::Bool(true)),
+            ("provider", Json::Str(provider.to_string())),
+            ("colab_url", Json::Str(COLAB_NOTEBOOK_URL.to_string())),
+            ("bundle", bundle.clone()),
+            (
+                "next_step",
+                Json::Str(
+                    "Save bundle to grind_bundle.json and run `python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider <colab|runpod|morpheus>`. Zero secret HORS preimages are in this bundle."
+                        .to_string(),
+                ),
+            ),
+        ])
+        .to_json_string(),
+    )
+}
+
+fn tool_qsb_audit_bundle(args: &Json) -> (bool, String) {
+    let Some(raw) = args.get("bundle_json").and_then(Json::as_str) else {
+        return (true, "missing required argument 'bundle_json'".to_string());
+    };
+    let parsed = match parse_json(raw) {
+        Ok(v) => v,
+        Err(e) => return (true, format!("invalid JSON: {}", e)),
+    };
+    match audit_qsb_public_bundle(&parsed) {
+        Ok(()) => (
+            false,
+            obj(vec![
+                ("ok", Json::Bool(true)),
+                ("safe_public_only", Json::Bool(true)),
+                (
+                    "summary",
+                    Json::Str(
+                        "AUDIT PASS: zero private keys or HORS preimages detected; safe to send to a local or cloud GPU."
+                            .to_string(),
+                    ),
+                ),
+            ])
+            .to_json_string(),
+        ),
+        Err(errs) => (true, format!("AUDIT FAIL: {}", errs.join("; "))),
+    }
+}
+
+fn shielded_call(
+    cfg: &McpConfig,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let Some(ref tok) = cfg.shielded_token_hex else {
+        return Err(
+            "shielded wallet token not configured (start mastercoin-mcp with --shielded-token <64hex>)"
+                .to_string(),
+        );
+    };
+    let auth = format!("Bearer {}", tok);
+    http_request(cfg.shielded_addr, method, path, &[("Authorization", auth.as_str())], body)
+}
+
+fn tool_shielded_get_wallet(cfg: &McpConfig) -> (bool, String) {
+    let addr = shielded_call(cfg, "GET", "/wallet/address", None);
+    let bal = shielded_call(cfg, "GET", "/wallet/balance", None);
+    match (addr, bal) {
+        (Ok((_, a)), Ok((_, b))) => (
+            false,
+            obj(vec![
+                ("address_json", Json::Str(a)),
+                ("balance_json", Json::Str(b)),
+            ])
+            .to_json_string(),
+        ),
+        (Err(e), _) | (_, Err(e)) => (true, format!("shielded wallet error: {}", e)),
+    }
+}
+
+fn tool_shielded_sync_pool(cfg: &McpConfig) -> (bool, String) {
+    match shielded_call(cfg, "POST", "/wallet/sync", Some("{}")) {
+        Ok((st, body)) if st < 400 => (false, body),
+        Ok((st, body)) => (true, format!("HTTP {}: {}", st, body)),
+        Err(e) => (true, format!("shielded sync error: {}", e)),
+    }
+}
+
+fn tool_shielded_send_private(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(spend_pk) = args.get("spend_pk").and_then(Json::as_str) else {
+        return (true, "missing required argument 'spend_pk'".to_string());
+    };
+    let Some(x25519_pk) = args.get("x25519_pk").and_then(Json::as_str) else {
+        return (true, "missing required argument 'x25519_pk'".to_string());
+    };
+    let Some(mlkem768_ek) = args.get("mlkem768_ek").and_then(Json::as_str) else {
+        return (true, "missing required argument 'mlkem768_ek'".to_string());
+    };
+    let Some(asset_id) = args.get("asset_id").and_then(Json::as_u64) else {
+        return (true, "missing required argument 'asset_id'".to_string());
+    };
+    let Some(amount) = args.get("amount").and_then(Json::as_u64) else {
+        return (true, "missing required argument 'amount'".to_string());
+    };
+    if amount == 0 {
+        return (true, "amount must be > 0".to_string());
+    }
+    let memo = args.get("memo").and_then(Json::as_str).unwrap_or("");
+    let confirm = args.get("confirm").and_then(Json::as_bool).unwrap_or(false);
+
+    if !confirm {
+        return (
+            false,
+            obj(vec![
+                ("dry_run", Json::Bool(true)),
+                ("rail", Json::Str("shielded_pq (ML-KEM-768 + 64-bit Bulletproofs, 0 vB L1)".to_string())),
+                ("asset_id", Json::Number(asset_id as f64)),
+                ("amount_base_units", Json::Number(amount as f64)),
+                ("recipient_spend_pk", Json::Str(spend_pk.to_string())),
+                ("memo", Json::Str(memo.to_string())),
+                (
+                    "message",
+                    Json::Str(
+                        "DRY-RUN ONLY. Ask the user to confirm recipient, asset, and amount, then re-call with confirm=true."
+                            .to_string(),
+                    ),
+                ),
+            ])
+            .to_json_string(),
+        );
+    }
+
+    let payload = obj(vec![
+        ("spend_pk", Json::Str(spend_pk.to_string())),
+        ("x25519_pk", Json::Str(x25519_pk.to_string())),
+        ("mlkem768_ek", Json::Str(mlkem768_ek.to_string())),
+        ("asset_id", Json::Number(asset_id as f64)),
+        ("amount", Json::Number(amount as f64)),
+        ("memo", Json::Str(memo.to_string())),
+    ])
+    .to_json_string();
+
+    match shielded_call(cfg, "POST", "/wallet/send", Some(&payload)) {
+        Ok((st, body)) if st < 400 => (false, body),
+        Ok((st, body)) => (true, format!("HTTP {}: {}", st, body)),
+        Err(e) => (true, format!("shielded send error: {}", e)),
+    }
+}
+
+fn tool_estimate(args: &Json) -> (bool, String) {
+    let mode = args.get("mode").and_then(Json::as_str).unwrap_or("shielded_pq");
+    let fee_rate = args
+        .get("fee_rate_sat_vb")
+        .and_then(Json::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 5000);
+    let require_pq = args
+        .get("require_quantum_safe")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+
+    let (privacy, quantum_safe, quantum_label, vbytes, user_fee, dust, gpu_est) = match mode {
+        "shielded_pq" => (
+            "PRIVATE (sender, receiver, amount, asset, memo hidden)",
+            true,
+            "POST-QUANTUM ENCRYPTED (ML-KEM-768 + X25519, 0 GPU needed)",
+            0u64,
+            0u64,
+            0u64,
+            "$0.00 (CPU < 1s)",
+        ),
+        "qsb_l1" => (
+            "PUBLIC ON BITCOIN L1 (Signet/Testnet; NEVER_ACTIVATED on mainnet)",
+            true,
+            "QUANTUM-SAFE L1 SPEND (QSB Config A HORS)",
+            2650u64,
+            2650u64.saturating_mul(fee_rate),
+            29_826u64,
+            "~3x2^44.2 hashes: ~$50-$100 8x4090 burst (~2-4h) or $0 local RTX 4060 (~1-3d)",
+        ),
+        "gasless_l1" => (
+            "PUBLIC ON BITCOIN L1 (sponsored by mastercoin-sponsor)",
+            false,
+            "CLASSICAL ECDSA (not quantum-safe)",
+            245u64,
+            0u64,
+            0u64,
+            "$0.00",
+        ),
+        "public_l1" => (
+            "PUBLIC ON BITCOIN L1 (transparent)",
+            false,
+            "CLASSICAL ECDSA (not quantum-safe)",
+            197u64,
+            197u64.saturating_mul(fee_rate),
+            1_638u64,
+            "$0.00",
+        ),
+        other => return (true, format!("unsupported mode '{}'", other)),
+    };
+
+    let blocked = require_pq && !quantum_safe;
+    (
+        false,
+        obj(vec![
+            ("mode", Json::Str(mode.to_string())),
+            ("privacy", Json::Str(privacy.to_string())),
+            ("quantum_safe", Json::Bool(quantum_safe)),
+            ("quantum_label", Json::Str(quantum_label.to_string())),
+            ("blocked_by_quantum_guard", Json::Bool(blocked)),
+            ("vbytes_est", Json::Number(vbytes as f64)),
+            ("user_miner_fee_sats", Json::Number(user_fee as f64)),
+            ("dust_sats", Json::Number(dust as f64)),
+            ("gpu_grind_estimate", Json::Str(gpu_est.to_string())),
+        ])
+        .to_json_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn mcp_initialize_and_tools_list() {
+        let cfg = McpConfig::default();
+        let init_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(init_resp.contains("mastercoin-mcp"));
+        assert!(init_resp.contains(MCP_PROTOCOL_VERSION));
+
+        // Notification produces no output
+        assert!(handle_mcp_line(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            &cfg
+        )
+        .is_none());
+
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(list_resp.contains("qsb_export_grind_bundle"));
+        assert!(list_resp.contains("shielded_send_private"));
+        assert!(list_resp.contains("signet_get_faucet_address"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_config() {
+        let mut cfg = McpConfig::default();
+        assert!(cfg.validate().is_ok());
+        cfg.rpc_addr = "0.0.0.0:38332".parse().unwrap();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn qsb_audit_allows_exportqsbgrind_public_fields_and_blocks_secrets() {
+        let txid = "a".repeat(64);
+        let ok_bundle = parse_json(&format!(
+            r#"{{"funding_txid":"{}","funding_vout":0,"dest_address":"qst1dest","pin_sig":"3006","sig_r1":"3006","sig_r2":"3006","txin0_preimage_hex":"0102","contains_preimages":false}}"#,
+            txid
+        ))
+        .unwrap();
+        assert!(audit_qsb_public_bundle(&ok_bundle).is_ok());
+
+        let bad_flag = parse_json(&format!(
+            r#"{{"funding_txid":"{}","funding_vout":0,"dest_address":"qst1dest","pin_sig":"3006","sig_r1":"3006","sig_r2":"3006","contains_preimages":true}}"#,
+            txid
+        ))
+        .unwrap();
+        assert!(audit_qsb_public_bundle(&bad_flag).is_err());
+
+        let bad_secret = parse_json(&format!(
+            r#"{{"funding_txid":"{}","funding_vout":0,"dest_address":"qst1dest","pin_sig":"3006","sig_r1":"3006","sig_r2":"3006","hors_preimage":"deadbeef"}}"#,
+            txid
+        ))
+        .unwrap();
+        assert!(audit_qsb_public_bundle(&bad_secret).is_err());
+    }
+
+    #[test]
+    fn spending_tools_enforce_dry_run_and_mainnet_guard() {
+        let mut cfg = McpConfig::default();
+        // Dry-run by default when confirm is omitted
+        let dry = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qst1abc","amount_btc":0.001}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(dry.contains("dry_run"));
+        assert!(dry.contains("\"isError\":false"));
+
+        // Mainnet refused without --allow-mainnet
+        cfg.network = "mainnet".to_string();
+        let main_err = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qs1abc","amount_btc":0.001,"confirm":true}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(main_err.contains("REFUSED"));
+        assert!(main_err.contains("\"isError\":true"));
+
+        // Shielded send dry-run by default
+        let sh_dry = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":100000000}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(sh_dry.contains("dry_run"));
+    }
+
+    #[test]
+    fn mcp_calls_mock_loopback_daemons_with_server_side_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let ok = req.contains("Authorization: Bearer tok123");
+                    let body = if ok {
+                        r#"{"ok":true,"new_notes":1}"#
+                    } else {
+                        r#"{"error":"unauthorized"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = McpConfig::default();
+        cfg.shielded_addr = addr;
+        cfg.shielded_token_hex = Some("tok123".to_string());
+
+        let resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"shielded_sync_pool","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(resp.contains("new_notes"));
+        assert!(!resp.contains("tok123"));
+    }
+}
