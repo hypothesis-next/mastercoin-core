@@ -6,6 +6,12 @@ gate. The base line is `maintained` (Bitcoin Core 24.1, v0.12.0.1
 consensus rules); the stable v0.12.0.1 reference is
 `muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ `4c2d24bb`.
 
+Stewardship: as of December 2026 the `mastercoin-MSC` organization is
+under active stewardship again — org ownership sits with the
+maintainers doing the work, the upstream Omni Core maintainer is
+reviewing the new work and in discussion about consolidating the two
+trees, and the org's historical owners are engaged in that discussion.
+
 ## Why: the value proposition
 
 There is no MSC economy today: OMNI sits with its original holders, the
@@ -184,10 +190,16 @@ maintainer height decision. Activation sequence:
 9. **Quantum-Safe Bitcoin (QSB) spend authorization (issues #41, #65).**
    Core QSB recognition, Bech32 addressing (`qs1`/`qst1`/`qsrt1`), and
    wallet/pregen/RPC tooling are landed on `maintained` (PRs #108,
-   #110), with full-script `QSBHash` security hardening open for
-   maintainer review in PR #97.
-   Gate: complete pre-mainnet security & consensus audit (issue #118)
-   and execute the first on-chain QSB milestone (#65).
+   #110), and the full-script `QSBHash` security hardening has since
+   landed (PR #97). Mastercoin-Qt QSB extensions — 2-helper spends
+   with fail-closed Class C sender handling — merged 13 Dec 2026
+   (PR #143), as did durable encrypted `wallet.dat` persistence for
+   QSB key material (PR #150); `QSB_BLOCK` remains
+   `NEVER_ACTIVATED_BLOCK` on mainnet.
+   Gate: complete the pre-mainnet security & consensus audit
+   remediation (issue #118) and execute the first on-chain QSB
+   milestone (#65). A gated Class C sender rule is a separate open
+   proposal (issue #162), deliberately not part of this gate.
 10. **L1 fee friction & approved feature activations.**
     - Native SegWit (`WITNESS_V0_BLOCK`), Taproot (`WITNESS_V1_BLOCK`),
       and 3× dust multiplier review to cut L1 lockup and vsize costs.
