@@ -178,10 +178,13 @@ impl<A: SwapLeg, B: SwapLeg> SwapSession<A, B> {
         Ok(r)
     }
 
-    /// Execute atomic settlement:
-    /// 1. Leg B is claimed with `secret` (revealing `secret` on Leg B),
-    /// 2. `secret` is extracted from Leg B's claim artifact,
-    /// 3. Leg A is claimed atomically using the extracted secret!
+    /// Execute atomic settlement in live adaptor-swap order:
+    /// 1. Leg A (the adaptor-signature leg, e.g. Bitcoin or Omni Taproot) is claimed **first**
+    ///    with `secret`, completing the BIP-340 Schnorr signature and revealing `secret` on-chain,
+    /// 2. `secret` is cryptographically extracted from Leg A's claim artifact via
+    ///    [`SwapLeg::extract_secret_from_claim`],
+    /// 3. Leg B (e.g. Monero) derives/combines its spend key from the extracted secret and
+    ///    claims atomically.
     pub fn settle_atomic(
         &mut self,
         secret: &[u8; 32],
@@ -192,9 +195,9 @@ impl<A: SwapLeg, B: SwapLeg> SwapSession<A, B> {
                 self.state
             )));
         }
-        let claim_b = self.leg_b.claim_with_secret(secret)?;
-        let extracted = self.leg_b.extract_secret_from_claim(&claim_b)?;
-        let claim_a = self.leg_a.claim_with_secret(&extracted)?;
+        let claim_a = self.leg_a.claim_with_secret(secret)?;
+        let extracted = self.leg_a.extract_secret_from_claim(&claim_a)?;
+        let claim_b = self.leg_b.claim_with_secret(&extracted)?;
         self.state = SwapState::Claimed;
         Ok((claim_a, claim_b))
     }
@@ -210,5 +213,157 @@ impl<A: SwapLeg, B: SwapLeg> SwapSession<A, B> {
         let ref_a = self.leg_a.build_refund()?;
         self.state = SwapState::Refunded;
         Ok(ref_a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingLeg {
+        name: &'static str,
+        can_extract: bool,
+        log: Arc<Mutex<Vec<String>>>,
+        expected_secret: [u8; 32],
+    }
+
+    impl SwapLeg for RecordingLeg {
+        fn leg_id(&self) -> &'static str {
+            self.name
+        }
+
+        fn asset_symbol(&self) -> &'static str {
+            self.name
+        }
+
+        fn min_confirmations(&self) -> u64 {
+            1
+        }
+
+        fn lock_address(&self) -> Result<String, SwapError> {
+            Ok(format!("addr-{}", self.name))
+        }
+
+        fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+            Ok(LockReceipt {
+                txid: format!("tx-{}", self.name),
+                amount_atomic: expected_amount,
+                confirmations: 2,
+                lock_address: format!("addr-{}", self.name),
+            })
+        }
+
+        fn claim_with_secret(&self, secret: &[u8; 32]) -> Result<ClaimArtifact, SwapError> {
+            self.log.lock().unwrap().push(format!("{}:claim", self.name));
+            if secret != &self.expected_secret {
+                return Err(SwapError::InvalidProof("secret mismatch".to_string()));
+            }
+            Ok(ClaimArtifact {
+                txid_or_hex: format!("claim-{}", self.name),
+                revealed_secret: None,
+            })
+        }
+
+        fn extract_secret_from_claim(&self, _claim: &ClaimArtifact) -> Result<[u8; 32], SwapError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:extract", self.name));
+            if self.can_extract {
+                Ok(self.expected_secret)
+            } else {
+                Err(SwapError::InvalidState(
+                    "leg does not reveal adaptor secret on-chain".to_string(),
+                ))
+            }
+        }
+
+        fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
+            Ok(RefundArtifact {
+                txid_or_hex: format!("refund-{}", self.name),
+            })
+        }
+    }
+
+    #[test]
+    fn test_settle_atomic_claims_leg_a_before_leg_b_and_extracts_from_leg_a() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let secret = [0x42u8; 32];
+        let leg_a = RecordingLeg {
+            name: "btc-taproot",
+            can_extract: true,
+            log: log.clone(),
+            expected_secret: secret,
+        };
+        let leg_b = RecordingLeg {
+            name: "xmr-monero",
+            can_extract: false,
+            log: log.clone(),
+            expected_secret: secret,
+        };
+        let quote = SwapQuote {
+            swap_id: [0x11u8; 32],
+            leg_a_asset: "BTC".to_string(),
+            leg_a_amount: 100_000,
+            leg_b_asset: "XMR".to_string(),
+            leg_b_amount: 500_000_000_000,
+            leg_a_refund_blocks: 144,
+            leg_b_refund_blocks: 72,
+        };
+
+        let mut session = SwapSession::new(quote, leg_a, leg_b);
+        session.confirm_leg_a_lock().unwrap();
+        session.confirm_leg_b_lock().unwrap();
+
+        let (claim_a, claim_b) = session
+            .settle_atomic(&secret)
+            .expect("Leg A claim -> Leg A extract -> Leg B claim");
+        assert_eq!(session.state, SwapState::Claimed);
+        assert_eq!(claim_a.txid_or_hex, "claim-btc-taproot");
+        assert_eq!(claim_b.txid_or_hex, "claim-xmr-monero");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "btc-taproot:claim".to_string(),
+                "btc-taproot:extract".to_string(),
+                "xmr-monero:claim".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_settle_atomic_does_not_claim_leg_b_if_leg_a_fails() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let leg_a = RecordingLeg {
+            name: "btc-taproot",
+            can_extract: true,
+            log: log.clone(),
+            expected_secret: [0x42u8; 32],
+        };
+        let leg_b = RecordingLeg {
+            name: "xmr-monero",
+            can_extract: false,
+            log: log.clone(),
+            expected_secret: [0x42u8; 32],
+        };
+        let quote = SwapQuote {
+            swap_id: [0x22u8; 32],
+            leg_a_asset: "BTC".to_string(),
+            leg_a_amount: 100_000,
+            leg_b_asset: "XMR".to_string(),
+            leg_b_amount: 500_000_000_000,
+            leg_a_refund_blocks: 144,
+            leg_b_refund_blocks: 72,
+        };
+
+        let mut session = SwapSession::new(quote, leg_a, leg_b);
+        session.confirm_leg_a_lock().unwrap();
+        session.confirm_leg_b_lock().unwrap();
+
+        let err = session.settle_atomic(&[0x99u8; 32]).unwrap_err();
+        assert!(matches!(err, SwapError::InvalidProof(_)));
+        assert_eq!(session.state, SwapState::BothLocked);
+        assert_eq!(*log.lock().unwrap(), vec!["btc-taproot:claim".to_string()]);
     }
 }
