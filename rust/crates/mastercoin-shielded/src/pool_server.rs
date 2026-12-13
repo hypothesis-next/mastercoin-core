@@ -549,7 +549,13 @@ fn handle_pool_http(
     if req_line.starts_with("GET /v2/notes ") || req_line.starts_with("GET /v2/notes?") {
         let target = req_line.split_whitespace().nth(1).unwrap_or("");
         let since: usize = if let Some(query) = target.strip_prefix("/v2/notes?") {
-            match query.strip_prefix("since=").and_then(|v| v.parse::<usize>().ok()) {
+            match query.strip_prefix("since=").and_then(|v| {
+                if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                    v.parse::<usize>().ok()
+                } else {
+                    None
+                }
+            }) {
                 Some(n) => n,
                 None => {
                     write_json(

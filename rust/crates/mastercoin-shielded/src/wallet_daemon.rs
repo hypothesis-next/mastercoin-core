@@ -352,7 +352,9 @@ impl ShieldedWallet {
         let mut newly_found = 0usize;
 
         for (offset, rec) in pool_notes.iter().enumerate() {
-            let idx = start_index + offset;
+            let Some(idx) = start_index.checked_add(offset) else {
+                break;
+            };
             if known_indices.contains(&idx) {
                 continue;
             }
@@ -365,7 +367,7 @@ impl ShieldedWallet {
                 if let Some(bl) = Scalar::from_be_bytes_exact(&dec.total_blinding) {
                     // Verify commitment matches decrypted (asset_id, amount, total_blinding)
                     let expected_c = pedersen_commit_asset(dec.amount, bl, dec.asset_id).to_bytes();
-                    if expected_c == rec.commitment {
+                    if expected_c == rec.commitment && dec.amount > 0 {
                         let note_sk = self.spend_sk.expose().add(tweak);
                         let nf = compute_triptych_nullifier(note_sk).to_bytes();
                         self.owned_notes.push(OwnedNote {
@@ -411,7 +413,12 @@ impl ShieldedWallet {
             None,
             None,
         )?;
-        let total_notes = extract_json_u64(&body, "total_notes").map(|v| v as usize);
+        let total_notes = match extract_json_u64(&body, "total_notes") {
+            Some(v) => Some(
+                usize::try_from(v).map_err(|_| "total_notes exceeds usize::MAX".to_string())?,
+            ),
+            None => None,
+        };
         if let Some(total) = total_notes {
             if total < self.synced_note_count {
                 // Pool state reset or rewound -> reset cursor and perform full resync
@@ -421,17 +428,37 @@ impl ShieldedWallet {
                 return self.sync_from_pool();
             }
         }
-        let (notes, nfs) = parse_pool_notes_json(&body)?;
+        let (indexed_notes, nfs) = parse_pool_notes_json_indexed(&body)?;
         let start_index = self.synced_note_count;
-        let mut new_pts = Vec::with_capacity(notes.len());
-        for n in &notes {
+        if let Some(total) = total_notes {
+            if start_index.checked_add(indexed_notes.len()) != Some(total) {
+                return Err(format!(
+                    "pool incremental sync length mismatch: start={start_index}, received={}, total_notes={total}",
+                    indexed_notes.len()
+                ));
+            }
+        }
+        let mut notes = Vec::with_capacity(indexed_notes.len());
+        let mut new_pts = Vec::with_capacity(indexed_notes.len());
+        for (offset, (reported_idx, n)) in indexed_notes.into_iter().enumerate() {
+            let expected_idx = start_index
+                .checked_add(offset)
+                .ok_or_else(|| "note index overflow during sync".to_string())?;
+            if reported_idx != expected_idx {
+                return Err(format!(
+                    "pool returned non-contiguous note index {reported_idx}, expected {expected_idx}"
+                ));
+            }
             let c = AffinePoint::from_bytes(&n.commitment).map_err(|e| e.to_string())?;
             let p = AffinePoint::from_bytes(&n.note_pk).map_err(|e| e.to_string())?;
             new_pts.push((c, p));
+            notes.push(n);
         }
         let newly_found = self.scan_notes_from(start_index, &notes, &nfs);
         self.cached_ring_points.extend(new_pts);
-        self.synced_note_count = start_index + notes.len();
+        self.synced_note_count = start_index
+            .checked_add(notes.len())
+            .ok_or_else(|| "synced_note_count overflow".to_string())?;
         Ok(newly_found)
     }
 
@@ -459,12 +486,20 @@ impl ShieldedWallet {
         self.send_private_to_path(recipient, asset_id, amount, memo, "/v2/epoch/submit")
     }
 
-    /// Generate and queue a valid 1-willet dummy self-send into `/v2/epoch/submit` as cover traffic.
-    /// Indistinguishable on the pool from any real transfer (full M2 Triptych + 64-bit Bulletproofs
-    /// + Hybrid PQ envelope) and preserves the sender's net balance once the epoch flushes.
+    /// Generate and queue a valid full-note dummy self-send + 0-willet blinded change output into
+    /// `/v2/epoch/submit` as cover traffic. Always emits a uniform 2-output M2 transfer (zero
+    /// output-count distinguishability, zero 1-willet dust fragmentation) and preserves 100% of
+    /// the sender's net balance once the epoch flushes.
     pub fn send_cover_traffic(&mut self, asset_id: u32) -> Result<String, String> {
+        self.sync_from_pool()?;
+        let note_amount = self
+            .owned_notes
+            .iter()
+            .find(|n| !n.spent && n.asset_id == asset_id && n.amount > 0)
+            .map(|n| n.amount)
+            .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
         let self_addr = self.address();
-        self.send_private_batched(&self_addr, asset_id, 1, b"cover")
+        self.send_private_batched(&self_addr, asset_id, note_amount, b"cover")
     }
 
     fn send_private_to_path(
@@ -527,8 +562,9 @@ impl ShieldedWallet {
             select_decoy_ring_recency_weighted(pool_len, real_idx, decoy_ring_size)?;
         let ring_pts = self.cached_ring_points.clone();
 
-        // Prepare recipient output (and optional change output) with pre-chosen (r_a, r_v)
-        let mut out_specs = Vec::new();
+        // Always emit uniform 2 outputs (recipient + change/0-willet blinded dummy self-output)
+        // so exact spends and cover traffic cannot be distinguished by output count.
+        let mut out_specs = Vec::with_capacity(2);
         let build_out = |addr: &HybridShieldedAddress,
                          val: u64,
                          m: &[u8]|
@@ -549,10 +585,8 @@ impl ShieldedWallet {
 
         out_specs.push(build_out(recipient, amount, memo)?);
         let change = in_amount - amount;
-        if change > 0 {
-            let self_addr = self.address();
-            out_specs.push(build_out(&self_addr, change, b"change")?);
-        }
+        let self_addr = self.address();
+        out_specs.push(build_out(&self_addr, change, b"change")?);
 
         let witness = DecoyInputWitnessM2 {
             ring_indices,
@@ -846,7 +880,7 @@ fn handle_wallet_http(
                 "200 OK",
                 &format!(r#"{{"ok":true,"tx_digest":"{digest}","batched":{batched}}}"#),
             ),
-            Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
         }
         return;
     }
@@ -867,7 +901,7 @@ fn handle_wallet_http(
                 "200 OK",
                 &format!(r#"{{"ok":true,"tx_digest":"{digest}","cover":true,"batched":true}}"#),
             ),
-            Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
         }
         return;
     }
@@ -889,7 +923,7 @@ fn handle_wallet_http(
             return;
         }
         let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
-        let w = wallet.lock().unwrap();
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
         let addr = w.address();
         let bl = random_scalar_from_urandom();
         match encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes()) {
@@ -903,12 +937,32 @@ fn handle_wallet_http(
                 );
                 write_wallet_json(stream, "200 OK", &resp);
             }
-            Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
         }
         return;
     }
 
     write_wallet_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_wallet_error(stream: &mut TcpStream, status: &str, msg: &str) {
+    write_wallet_json(stream, status, &format!(r#"{{"error":"{}"}}"#, json_escape_str(msg)));
 }
 
 fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
@@ -1130,38 +1184,56 @@ fn extract_json_u32_array(json: &str, key: &str) -> Vec<u32> {
         .collect()
 }
 
-fn parse_pool_notes_json(json: &str) -> Result<(Vec<PoolNoteRecord>, BTreeSet<[u8; 33]>), String> {
+fn parse_pool_notes_json_indexed(
+    json: &str,
+) -> Result<(Vec<(usize, PoolNoteRecord)>, BTreeSet<[u8; 33]>), String> {
     let mut notes = Vec::new();
-    let mut search = json;
-    while let Some(pos) = search.find(r#""commitment""#) {
-        let prefix = &search[..pos];
-        let start = prefix.rfind('{').unwrap_or(0);
-        let slice = &search[start..];
-        let Some(end_rel) = slice.find('}') else {
-            break;
-        };
-        let obj = &slice[..end_rel + 1];
-        if let (Some(c_hex), Some(p_hex), Some(e_hex)) = (
-            extract_json_str(obj, "commitment"),
-            extract_json_str(obj, "note_pk"),
-            extract_json_str(obj, "envelope_hex"),
-        ) {
-            let c: [u8; 33] = hex::decode(&c_hex)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "bad commitment len")?;
-            let p: [u8; 33] = hex::decode(&p_hex)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "bad note_pk len")?;
-            let env = hex::decode(&e_hex).map_err(|e| e.to_string())?;
-            notes.push(PoolNoteRecord {
+    let notes_pos = json
+        .find(r#""notes""#)
+        .ok_or_else(|| "missing notes array in /v2/notes response".to_string())?;
+    let rest_notes = &json[notes_pos..];
+    let lb = rest_notes
+        .find('[')
+        .ok_or_else(|| "malformed notes array in /v2/notes response".to_string())?;
+    let after_lb = &rest_notes[lb + 1..];
+    let rb = after_lb
+        .find(']')
+        .ok_or_else(|| "unterminated notes array in /v2/notes response".to_string())?;
+    let mut search = &after_lb[..rb];
+    while let Some(open) = search.find('{') {
+        let slice = &search[open..];
+        let close = slice
+            .find('}')
+            .ok_or_else(|| "unterminated note object in /v2/notes response".to_string())?;
+        let obj = &slice[..close + 1];
+        let idx_u64 = extract_json_u64(obj, "index")
+            .ok_or_else(|| "missing or invalid note index in /v2/notes response".to_string())?;
+        let idx = usize::try_from(idx_u64)
+            .map_err(|_| "note index exceeds usize::MAX".to_string())?;
+        let c_hex = extract_json_str(obj, "commitment")
+            .ok_or_else(|| "missing commitment in note object".to_string())?;
+        let p_hex = extract_json_str(obj, "note_pk")
+            .ok_or_else(|| "missing note_pk in note object".to_string())?;
+        let e_hex = extract_json_str(obj, "envelope_hex")
+            .ok_or_else(|| "missing envelope_hex in note object".to_string())?;
+        let c: [u8; 33] = hex::decode(&c_hex)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "bad commitment len")?;
+        let p: [u8; 33] = hex::decode(&p_hex)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "bad note_pk len")?;
+        let env = hex::decode(&e_hex).map_err(|e| e.to_string())?;
+        notes.push((
+            idx,
+            PoolNoteRecord {
                 commitment: c,
                 note_pk: p,
                 envelope_bytes: env,
-            });
-        }
-        search = &slice[end_rel + 1..];
+            },
+        ));
+        search = &slice[close + 1..];
     }
 
     let mut nfs = BTreeSet::new();
