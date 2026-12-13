@@ -29,6 +29,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <random>
 #include <stdint.h>
 #include <string>
 #include <thread>
@@ -794,6 +795,187 @@ BOOST_AUTO_TEST_CASE(redteam_conservative_osm_price_and_stale_exit_windfall_sink
     BOOST_CHECK_EQUAL(GetPegBondTranche(pegId, confederate), 35 * COIN);
     BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
     BOOST_CHECK_EQUAL(sp.sunk_windfall_bond, 10 * COIN);
+}
+
+BOOST_AUTO_TEST_CASE(peg_parser_fuzz_and_multi_epoch_invariants)
+{
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 1;
+    std::mt19937_64 rng(0x50454746555A5A31ULL); // deterministic seed
+
+    // 1. Parser fuzzing (§11.8): 2,100 random/truncated/oversized payloads across Types 54 and 57-62
+    const std::string fuzzSender = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+    const uint16_t pegTypes[] = {
+        MSC_TYPE_CREATE_PROPERTY_MANUAL,
+        MSC_TYPE_BOND_DEPOSIT,
+        MSC_TYPE_ISSUE_AGAINST_BOND,
+        MSC_TYPE_REDEEM_REQUEST,
+        MSC_TYPE_BOND_WITHDRAW,
+        MSC_TYPE_PRICE_ATTESTATION,
+        MSC_TYPE_ORACLE_SET_UPDATE,
+    };
+    int fuzzExecutions = 0;
+    for (uint16_t txType : pegTypes) {
+        for (int i = 0; i < 300; ++i) {
+            const size_t bodyLen = static_cast<size_t>(rng() % 160);
+            std::vector<unsigned char> payload(4 + bodyLen);
+            const uint16_t ver = (txType == MSC_TYPE_CREATE_PROPERTY_MANUAL) ? static_cast<uint16_t>(rng() % 3) : static_cast<uint16_t>(rng() % 2);
+            payload[0] = static_cast<unsigned char>((ver >> 8) & 0xFF);
+            payload[1] = static_cast<unsigned char>(ver & 0xFF);
+            payload[2] = static_cast<unsigned char>((txType >> 8) & 0xFF);
+            payload[3] = static_cast<unsigned char>(txType & 0xFF);
+            for (size_t j = 0; j < bodyLen; ++j) {
+                payload[4 + j] = static_cast<unsigned char>(rng() & 0xFF);
+            }
+            (void)ExecTx(fuzzSender, payload, 10, static_cast<uint32_t>(i));
+            ++fuzzExecutions;
+        }
+    }
+    BOOST_CHECK_EQUAL(fuzzExecutions, 2100);
+
+    // 2. Randomized 30-epoch Phase B state-machine invariant simulation
+    mp_tally_map.clear();
+    ClearPegRuntimeState();
+
+    const std::string bondIssuer = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+    const std::string pegIssuer = "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh";
+    const std::string dep2 = "1BitcoinEaterAddressDontSendf59kuE";
+    const std::string holder1 = "17dQktcAmU4urXz7tGk2sbuiCPlWh3rPWd";
+    const std::string holder2 = "12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX";
+    const std::string oracle1 = "1HLoD9E4SDFFPDiYfNYnkBLQ85Y51J3Zb1";
+    const std::string oracle2 = "1FvzCLoTPGANNjWoUo6jUGuAG3wg1w4YjR";
+    const std::string oracle3 = "15ubicBBWFnvoZLT7GiU2qxjRaKJPdkDMG";
+    const std::vector<std::string> allActors{bondIssuer, pegIssuer, dep2, holder1, holder2};
+    const std::vector<std::string> oracles{oracle1, oracle2, oracle3};
+
+    auto runTx = [&](const std::string& sender, const std::string& receiver, int block, std::vector<unsigned char> payload) -> int {
+        uint256 txid = Hash(payload);
+        CMPTransaction mptx;
+        mptx.Set(sender, receiver, 0, txid, block, 0,
+            payload.data(), static_cast<unsigned int>(payload.size()), OMNI_CLASS_C, 0);
+        mptx.unlockLogic();
+        return mptx.interpretPacket();
+    };
+
+    // Create fixed-supply bond property (10,000 BOND) and Phase B peg (epoch=3, buffer=12000, min_redeem=1 COIN, delay=3)
+    BOOST_REQUIRE_EQUAL(runTx(bondIssuer, "", 5, CreatePayload_IssuanceFixed(1, 2, 0, "F", "B", "FUZZBOND", "", "", 10000 * COIN)), 0);
+    const uint32_t bondId = pDbSpInfo->peekNextSPID(1) - 1;
+    BOOST_REQUIRE_EQUAL(runTx(bondIssuer, pegIssuer, 6, CreatePayload_SimpleSend(bondId, 4000 * COIN)), 0);
+    BOOST_REQUIRE_EQUAL(runTx(bondIssuer, dep2, 6, CreatePayload_SimpleSend(bondId, 4000 * COIN)), 0);
+
+    BOOST_REQUIRE_EQUAL(runTx(pegIssuer, "", 8, CreatePayload_IssuancePegged(
+        1, 2, 0, "F", "USD", "FUZZUSD", "", "",
+        PEG_MODE_PHASE_B, bondId, 0, 0, 12000, 3, 1 * COIN, 3, 2, oracles)), 0);
+    const uint32_t pegId = pDbSpInfo->peekNextSPID(1) - 1;
+
+    // Seed initial bond & oracle price
+    BOOST_REQUIRE_EQUAL(runTx(pegIssuer, "", 9, CreatePayload_BondDeposit(pegId, 500 * COIN)), 0);
+    BOOST_REQUIRE_EQUAL(runTx(dep2, "", 9, CreatePayload_BondDeposit(pegId, 500 * COIN)), 0);
+    BOOST_REQUIRE_EQUAL(runTx(oracle1, "", 9, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    BOOST_REQUIRE_EQUAL(runTx(oracle2, "", 9, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+
+    auto checkInvariants = [&](int b) {
+        CMPSPInfo::Entry sp;
+        BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+        BOOST_CHECK_GE(sp.bond_total, 0);
+        BOOST_CHECK_GE(sp.sunk_windfall_bond, 0);
+        BOOST_CHECK_LE(sp.sunk_windfall_bond, sp.bond_total);
+        BOOST_CHECK_GE(sp.rounding_dust_bound, 0);
+
+        int64_t trancheSum = 0;
+        for (const auto& kv : g_peg_bond_tranches) {
+            if (kv.first.first == pegId) {
+                BOOST_CHECK_GT(kv.second, 0);
+                trancheSum += kv.second;
+            }
+        }
+        BOOST_CHECK_EQUAL(trancheSum, sp.bond_total);
+
+        int64_t bondReserveSum = 0;
+        int64_t redeemReserveSum = 0;
+        for (const auto& actor : allActors) {
+            const int64_t bBal = GetTokenBalance(actor, bondId, BALANCE);
+            const int64_t bRes = GetTokenBalance(actor, bondId, BOND_RESERVE);
+            const int64_t pBal = GetTokenBalance(actor, pegId, BALANCE);
+            const int64_t pRes = GetTokenBalance(actor, pegId, REDEEM_RESERVE);
+            BOOST_CHECK_GE(bBal, 0);
+            BOOST_CHECK_GE(bRes, 0);
+            BOOST_CHECK_GE(pBal, 0);
+            BOOST_CHECK_GE(pRes, 0);
+            bondReserveSum += bRes;
+            redeemReserveSum += pRes;
+        }
+        BOOST_CHECK_EQUAL(bondReserveSum, sp.bond_total);
+
+        int64_t queueSum = 0;
+        for (const auto& kv : g_peg_redeem_queue) {
+            if (kv.first.property_id == pegId) {
+                BOOST_CHECK_GT(kv.second, 0);
+                queueSum += kv.second;
+            }
+        }
+        BOOST_CHECK_EQUAL(queueSum, redeemReserveSum);
+        (void)b;
+    };
+
+    const uint256 dummyHash = uint256S("000000000000000000000000000000000000000000000000000000000000f00d");
+    uint64_t curPrice = 1 * COIN;
+
+    for (int b = 10; b <= 99; ++b) {
+        ProcessPegEpochSettlement(b, dummyHash);
+        checkInvariants(b);
+
+        // Execute 3 randomized actions per block
+        for (int step = 0; step < 3; ++step) {
+            const uint64_t op = rng() % 6;
+            if (op == 0) {
+                // Bond deposit
+                const std::string& who = (rng() % 2 == 0) ? pegIssuer : dep2;
+                const int64_t amt = static_cast<int64_t>((1 + (rng() % 50)) * COIN);
+                (void)runTx(who, "", b, CreatePayload_BondDeposit(pegId, amt));
+            } else if (op == 1) {
+                // Issue against bond and distribute half to holders
+                const int64_t amt = static_cast<int64_t>((1 + (rng() % 80)) * COIN);
+                if (runTx(pegIssuer, "", b, CreatePayload_IssueAgainstBond(pegId, amt)) == 0) {
+                    const std::string& dst = (rng() % 2 == 0) ? holder1 : holder2;
+                    (void)runTx(pegIssuer, dst, b, CreatePayload_SimpleSend(pegId, amt / 2));
+                }
+            } else if (op == 2) {
+                // Redeem request or cancel
+                const std::string& who = (rng() % 2 == 0) ? holder1 : holder2;
+                if (rng() % 4 == 0) {
+                    (void)runTx(who, "", b, CreatePayload_RedeemRequest(pegId, 0));
+                } else {
+                    const int64_t bal = GetTokenBalance(who, pegId, BALANCE);
+                    if (bal >= COIN) {
+                        const int64_t req = std::min(bal, static_cast<int64_t>((1 + (rng() % 30)) * COIN));
+                        (void)runTx(who, "", b, CreatePayload_RedeemRequest(pegId, req));
+                    }
+                }
+            } else if (op == 3) {
+                // Bond withdraw request / execute / cancel
+                const std::string& who = (rng() % 2 == 0) ? pegIssuer : dep2;
+                const uint8_t action = static_cast<uint8_t>(rng() % 3);
+                const int64_t amt = (action == 0) ? static_cast<int64_t>((1 + (rng() % 40)) * COIN) : 0;
+                (void)runTx(who, "", b, CreatePayload_BondWithdraw(pegId, amt, action));
+            } else if (op == 4) {
+                // Oracle attestation (volatile +/- 35% price walk)
+                const int64_t pct = static_cast<int64_t>(65 + (rng() % 71)); // 65%..135%
+                curPrice = std::max<uint64_t>(COIN / 10, (curPrice * static_cast<uint64_t>(pct)) / 100);
+                curPrice = std::min<uint64_t>(10 * COIN, curPrice);
+                (void)runTx(oracle1, "", b, CreatePayload_PriceAttestation(pegId, curPrice, 0));
+                if (rng() % 3 != 0) {
+                    (void)runTx(oracle2, "", b, CreatePayload_PriceAttestation(pegId, curPrice, 0));
+                }
+            } else {
+                // Secondary holder transfer
+                const int64_t bal = GetTokenBalance(holder1, pegId, BALANCE);
+                if (bal >= COIN) {
+                    (void)runTx(holder1, holder2, b, CreatePayload_SimpleSend(pegId, bal / 2));
+                }
+            }
+            checkInvariants(b);
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
