@@ -1,9 +1,10 @@
 # Mastercoin Revival Roadmap
 
-Sequenced plan adopted 11 Dec 2026 (Antony Vo). Each item names its owner
-workstream and its gate. The base line is `maintained` (Bitcoin Core 24.1,
-v0.12.0.1 consensus rules); the stable v0.12.0.1 line is
-`muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ 4c2d24bb.
+Sequenced plan adopted 11 Dec 2026 (Antony Vo), reassessed 13 Dec 2026
+against the live `maintained` tree. Each item names its status and its
+gate. The base line is `maintained` (Bitcoin Core 24.1, v0.12.0.1
+consensus rules); the stable v0.12.0.1 reference is
+`muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ `4c2d24bb`.
 
 ## Why: the value proposition
 
@@ -17,25 +18,26 @@ moving a token here cost dollars while the same transfer elsewhere cost
 cents; issuers did the arithmetic and left. The design answer is to
 touch the expensive layer only where one fee is amortized over many
 actions: issuance and settlement stay on L1 (rare, large events), and
-circulation moves to L2 rails that net back to Bitcoin occasionally
-(Phase 5; designed, not yet built). An earlier draft of this section
-also claimed batched distribution into single transactions carrying
-many recipients; that claim is withdrawn — Send-to-Many is
-never-activated, and Class C encoding caps it at ~7 recipients per
-transaction regardless. The L2 leg is stated plainly, because the
-earlier draft's "Lightning-class" framing misstated it: the Phase 4
-pool is 2-of-3 federated custody. Pre-signed nLockTime exits protect
-un-admitted peg-ins only; once value circulates in-pool, balances rely
-on the federation, checked by zero-knowledge solvency proofs on every
-transfer and L1 anti-equivocation anchors. The fee environment also
-helps: the mempool has sat near minimum relay fees for much of the past
-year, so the miner fee on a plain L1 token send is cents again — but
-the miner fee is not the whole cost. Every Omni reference output locks
-~1,620–1,638 sat of 3× dust, SegWit and Taproot addresses are
-consensus-rejected on mainnet today, and P2SH spends measure ~400 vB.
-The 3× dust multiplier is a 2014 safety margin, not a necessity; it is
-on the fee agenda for review under the principle that this protocol
-carries no artificial friction.
+everyday circulation moves to L2 rails that net back to Bitcoin
+occasionally (Phase 4/5; core shielded federation built on `maintained`,
+pending external audit and testnet pilot). On L1, Send-to-Many (type 7)
+is planned for Phase 3 (gated on `FEATURE_AMOUNTBOUNDS` and authority
+rotation after completed public disclosure) for modest batch payouts,
+though Class C encoding still caps it at ~7 recipients per transaction
+so high-volume circulation belongs on L2. The L2 leg is stated plainly,
+because an earlier draft's "Lightning-class" framing misstated it: the
+Phase 4 pool is 2-of-3 federated custody. Pre-signed `nLockTime` exits
+protect un-admitted peg-ins only; once value circulates in-pool,
+balances rely on the federation, checked by zero-knowledge solvency
+proofs on every transfer and L1 anti-equivocation anchors. The fee
+environment also helps: the mempool has sat near minimum relay fees for
+much of the past year, so the miner fee on a plain L1 token send is
+cents again — but the miner fee is not the whole cost. Every Omni
+reference output locks ~1,620–1,638 sat of 3× dust, SegWit and Taproot
+addresses are consensus-rejected on mainnet today, and P2SH spends
+measure ~400 vB. The 3× dust multiplier is a 2014 safety margin, not a
+necessity; it is on the Phase 3 fee agenda under the principle that this
+protocol carries no artificial friction.
 
 The offer, to a person or a community: issue your own asset on Bitcoin
 with one transaction — no new chain, no custodian, no listing committee;
@@ -45,22 +47,23 @@ ledger and settlement court, while retail onboarding and everyday
 trading happen inside L2 (a 10-minute-block order book was empty in
 2015–16 at sub-cent fees too; features were part of the problem, and
 this design says so); trade safely with strangers (the
-convention-variant 2-of-3 escrow works on mainnet today, with dispute
-rulings that can split a settlement — partial refunds included;
-reversible sends and rate-limited addresses are designed, not built,
-Phase 3); transact privately by default in the Phase 4 shielded layer —
-sender, receiver, amount, and asset graph hidden, protected against
-harvest-now-decrypt-later by hybrid post-quantum ML-KEM-768 + X25519
-envelopes — while issuers and treasurers can export read-only view
-keys to an auditor and anchor solvency and bonded-redemption reserves
-on Bitcoin L1; and hold OMNI, whose demand in this design comes from
-supply-side sinks, not from a tax on anyone's trades: it is the
-eligible bond collateral for consensus pegs (PEG-DESIGN §4.2), it is
-burned by the live mainnet Send-To-Owners v0 distribution mechanism,
-and it is the bond federation operators and escrow agents post. An
-earlier draft of this section promised that protocol fees distribute
-to OMNI holders pro rata; that was wrong twice over — FEATURE_FEES was
-never activated on mainnet, and it stays off by principle: the
+convention-variant 2-of-3 escrow works on mainnet today via
+`mastercoin-escrow`, with dispute rulings that can split a settlement —
+partial refunds included; reversible sends and rate-limited addresses
+are specified in PR #95 for Phase 3); transact privately by default in
+the Phase 4 shielded layer — sender, receiver, amount, and asset graph
+hidden, protected against harvest-now-decrypt-later by hybrid
+post-quantum ML-KEM-768 + X25519 envelopes — while issuers and
+treasurers can export read-only view keys to an auditor and anchor
+solvency and bonded-redemption reserves on Bitcoin L1; and hold OMNI,
+whose demand in this design comes from supply-side sinks, not from a tax
+on anyone's trades: it is the eligible bond collateral for consensus
+pegs (`doc/mastercoin/PEG-DESIGN.md` §4.2), it is burned by the live
+mainnet Send-To-Owners v0 distribution mechanism, and it is the bond
+federation operators and escrow agents post. An earlier draft of this
+section promised that protocol fees distribute to OMNI holders pro rata;
+that was wrong twice over — `FEATURE_FEES` was never activated on
+mainnet, and it is permanently retired on mainnet by principle: the
 maintainer has decided this protocol will not tax trades to pay
 holders. No unnecessary tax, no artificial friction. Private
 stablecoins are the expected leading edge (Phase 5): a community's own
@@ -72,41 +75,38 @@ then the second. No airdrops, no listing chase, no price talk. The full
 argument, and the standing invitation to push back on it, lives in
 issue #70.
 
-## Phase 0 — Credible base (in progress)
+## Phase 0 — Credible 24.1 base & consensus oracle (in progress)
 
-1. **Ship the 24.1 line properly.** Guix reproducible builds (5 targets),
-   unsigned binaries + GPG-signed SHA256SUMS (key in SECURITY.md).
-   Gate: CI green on pushes to `maintained`. Owner: Muse workstream 4/6.
-2. **Stage 0 replay proof.** MacBook mainnet replay of `maintained`
-   capturing `omni_getconsensushash` values as the consensus oracle.
-   Gate: replay completes; hashes published with the release notes.
-   Owner: Muse (Mac lane). In progress — reached block 577,372 on
-   11 Dec 2026; the node then died on the GetCoin/txindex reparse bug
-   (see Known issues) and is completing a full `-reindex` before
-   resuming to tip.
-3. **Core 32.1 port.** Branch `port/core-v32.1` (Stage 1 CMake landed,
-   de927bbe). Stages gated on the port plan: green builds, full suites,
-   scripted regtest scenario matching the Stage 0 baseline, zero diff in
-   rules.cpp activations. Owner: Muse workstream 3.
+1. **Ship the 24.1 line properly.** Guix reproducible builds (issue #62)
+   plus cross-platform release bundles (Linux, macOS, Windows — PR #119)
+   publishing unsigned binaries and GPG-signed `SHA256SUMS` (key in
+   `SECURITY.md`). Gate: green CI on `maintained` + verifiable release
+   artifacts.
+2. **Stage 0 mainnet replay proof.** Mainnet replay of `maintained`
+   capturing `omni_getconsensushash` checkpoints as the authoritative
+   consensus oracle against v0.12.0.1. Gate: replay reaches tip;
+   consensus hashes published with the release notes.
 
-**Known issues.** GetCoin txindex fallback: an Omni reparse after
-`-startclean` cannot fetch long-spent inputs (the fallback in
-`src/omnicore/omnicore.cpp` consults Omni_TXDB only, never Bitcoin
-Core's `g_txindex`) and aborts at the block-250,000 checkpoint; fix in
-progress (Fast Lane job 20261211-1859); workaround is a full Bitcoin
-`-reindex`.
+*(Note: `port/core-v32.1`, whose Stage 1 CMake baseline landed at
+`de927bbe`, is tracked as a secondary C++ maintenance line rather than a
+Phase 0 release gate. Once the Stage 0 consensus-hash oracle lands, the
+standalone Rust L1 indexer in Phase 5 is the primary exit from the
+perpetual Bitcoin Core fork tax.)*
 
-## Phase 1 — Retire the dead-feature overhang (complete)
+## Phase 1 — Retire the dead-feature overhang (dispositions merged; C++ enforcement in PR #125)
 
-4. **Sentinel cleanup & formal disposition registry, finished.** PR #13
+3. **Sentinel cleanup & formal disposition registry — DONE.** PR #13
    replaced the block-999999 placeholders with `NEVER_ACTIVATED_BLOCK`
-   (`INT_MAX`) on `maintained`. All 15 mainnet `NEVER_ACTIVATED_BLOCK`
-   gates now carry an explicit disposition enforced by
+   (`INT_MAX`) on `maintained`. PR #124 established the enforced
+   disposition registry in
    `contrib/mastercoin/tools/feature_gate_inventory.py --check
-   doc/mastercoin/FEATURE-GATES.md`:
+   doc/mastercoin/FEATURE-GATES.md` covering all 32 gates (17 active,
+   13 planned, 2 retired, 0 undecided/unparsed):
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
      abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
      ID 9 — permanently off on mainnet by principle: no trade tax).
+     Mainnet `ActivateFeature()` refusal is open for maintainer review
+     in PR #125 (`#123`).
    - **Planned (13):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
      `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
      `FEATURE_DELEGATEDISSUANCE` (17), `FEATURE_NONFUNGIBLE_ISSUER`
@@ -116,117 +116,140 @@ progress (Fast Lane job 20261211-1859); workaround is a full Bitcoin
      (10), `FEATURE_FREEZENOTICE` (14), and `FEATURE_FREEDEX` (15).
    Gate passed: zero unowned activation placeholders remain.
 
-## Phase 2 — Transaction friction (no consensus changes)
+## Phase 2 — Non-custodial Rust & commerce rails (complete)
 
-5. **Track 2a — hardened RPC/ZMQ proxy.** Build the hardened
-   read+broadcast proxy specified in OMNILAB-EVAL.md §2(a) (closes the
-   stock whitelist_proxy gaps: no client auth, no TLS, no rate limits,
-   prefix allowlist). Implemented in zero-dependency Rust as
-   `rust/crates/mastercoin-proxy`. Gate: spec conformance +
-   rate-limit/auth/zero-retry-broadcast tests.
-6. **Track 2b — offline Class C tx builder.** Implement the offline
-   builder workflow in OMNILAB-EVAL.md §2(b): payload construction,
-   P2SH-SegWit (`3...`) assembly, offline signing, proxy broadcast.
-   Implemented in zero-dependency Rust as `rust/crates/mastercoin-wire` +
-   `rust/crates/mastercoin-tx`. Gate: golden-vector parity with
-   `create_payload_tests.cpp` / `script_dust_tests.cpp` and regtest
-   end-to-end against `maintained` (Track 3 matrix in OMNILAB-EVAL.md §3
-   is the test surface).
-7. **Wallet fee ergonomics.** Fee estimation that understands Class C
-   sizing (model in `contrib/mastercoin/size.py`, ported to
-   `mastercoin-wire::vsize`), and funded-send as a first-class wallet
-   flow. Owner: Muse. Gate: functional tests on regtest.
+Zero consensus changes; all components are `std`-only Rust crates under
+`rust/crates/` hardened by independent adversarial QA (PR #113) and
+verified end-to-end against live `omnicored -regtest` via
+`contrib/mastercoin/tools/regtest_rust_e2e.py` (9/9 stages):
 
-## Phase 3 — The whitepaper, completed
+4. **Hardened RPC/ZMQ proxy — DONE (`mastercoin-proxy`).** Implements
+   `doc/mastercoin/OMNILAB-EVAL.md` §2(a): constant-time client auth,
+   exact JSON-RPC allowlist, canonical JSON-RPC re-encoding, rate
+   limits, connection caps, and zero-retry broadcast validation.
+5. **Offline Class C tx builder & fee sizing — DONE (`mastercoin-wire`,
+   `mastercoin-tx`).** Implements `OMNILAB-EVAL.md` §2(b): payload
+   codec with golden-vector parity against `create_payload_tests.cpp`
+   and `script_dust_tests.cpp`, P2PKH + P2SH-SegWit (`3...`) offline
+   signing, Class C vsize modeling, and `--fee-utxo` sponsored sends.
+6. **Commerce, issuer & desktop UX rails — DONE (`mastercoin-escrow`,
+   `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-desktop`,
+   `Mastercoin-Qt` Shielded/Commerce tabs).** Non-custodial 2-of-3
+   escrow with dispute splits, 2-phase gasless fee sponsorship + live
+   128-bit MetaDEx quote/swap relay, managed-property issuer CLI &
+   compliance reporting, standalone desktop shell, and Qt UI tabs.
+7. **Fuzzing & continuous adversarial QA — DONE (ongoing).** Omni
+   libFuzzer targets (`src/test/fuzz/omni_{payload,script,parse_tx}.cpp`),
+   seed corpus generator (`contrib/mastercoin/tools/gen_omni_fuzz_corpus.py`),
+   and C++ parser/fuzz hardening (PR #117).
 
-Real mainnet activation broadcasts wait on the re-issued
-feature-activation authority (see `doc/mastercoin/authority-rotation.md`).
+## Phase 3 — L1 protocol upgrades & whitepaper completion (next)
 
-8. **Whitepaper feature audit.** Inventory what the original Mastercoin
-   whitepaper promised against what already exists in the tree (much may
-   already be implemented): savings/reversible sends, rate-limited
-   addresses, data feeds, pegged currencies, bets/CFDs. Audit complete
-   11 Dec 2026 (3 exists / 2 partial / 5 missing); publication pending
-   merge of `doc/mastercoin/WHITEPAPER-AUDIT.md` from branch
-   `muse/20261211-1310-whitepaper-audit`. Owner: Muse (tree audit).
-   Gate: audit table published; each feature marked
-   exists / partial / missing with file references.
-9. **Ship NFTs (transaction types 5/201), delegated issuance (types
-   73/74), and Send-to-Many (type 7, gated on `FEATURE_AMOUNTBOUNDS`).**
-   Behind clean, dated activations on their own feature branches — never
-   directly on `maintained`. Public disclosure for Send-to-Many is
-   complete; mainnet activation follows `AUTHORITY_ROTATION_BLOCK` and
-   `FEATURE_AMOUNTBOUNDS`. Gate: per-feature design + activation review
-   by Antony.
+Every mainnet L1 consensus change ships behind a `NEVER_ACTIVATED_BLOCK`
+gate on its own feature branch, verified against the Stage 0 consensus
+oracle, and never activates on mainnet without a separate, explicit
+maintainer height decision. Activation sequence:
 
-## Phase 4 — Privacy layer
+8. **Steward authority rotation & `FEATURE_AMOUNTBOUNDS` (prerequisite).**
+   Replace the placeholder steward multisigs and schedule
+   `AUTHORITY_ROTATION_BLOCK` (`doc/mastercoin/authority-rotation.md`),
+   then activate `FEATURE_AMOUNTBOUNDS` (ID 21) to close signed 64-bit
+   range hazards in DEx sell offers and Send-to-Many prior to new L1
+   feature activations.
+9. **Quantum-Safe Bitcoin (QSB) spend authorization (issues #41, #65).**
+   Core QSB recognition, Bech32 addressing (`qs1`/`qst1`/`qsrt1`), and
+   wallet/pregen/RPC tooling are landed on `maintained` (PRs #108,
+   #110), with full-script `QSBHash` security hardening open for
+   maintainer review in PR #97.
+   Gate: complete pre-mainnet security & consensus audit (issue #118)
+   and execute the first on-chain QSB milestone (#65).
+10. **L1 fee friction & approved feature activations.**
+    - Native SegWit (`WITNESS_V0_BLOCK`), Taproot (`WITNESS_V1_BLOCK`),
+      and 3× dust multiplier review to cut L1 lockup and vsize costs.
+    - Approved feature activations behind dated heights: NFTs
+      (`FEATURE_NONFUNGIBLE` [16], `FEATURE_NONFUNGIBLE_ISSUER` [18],
+      `FEATURE_NFTS` [20]), delegated issuance
+      (`FEATURE_DELEGATEDISSUANCE` [17]), and Send-to-Many
+      (`FEATURE_SEND_TO_MANY` [19], gated on `FEATURE_AMOUNTBOUNDS`).
+11. **Whitepaper completions.** Whitepaper gap audit published in
+    `doc/mastercoin/WHITEPAPER-AUDIT.md` (3 exists / 2 partial / 5
+    missing). Active design & implementation tracks:
+    - **Protocol-level pegged currencies (`FEATURE_PEGGED`, issue #38,
+      draft PR #79):** reserve accounting, 128-bit math, Types 57–62,
+      epoch settlement, and RPCs.
+    - **Reversible sends & rate-limited addresses (draft PR #95):**
+      L1 guardian-reversible savings and rate-limited wallet safety.
+    - **Cross-property STO v1 (`FEATURE_STOV1` [10]), freeze notice
+      (`FEATURE_FREEZENOTICE` [14]), and FreeDEx (`FEATURE_FREEDEX`
+      [15]).**
 
-10. **Private, cheap layer (PR #12 direction).** Peg in by an ordinary
-    Omni send, move the claim off-chain, peg out for settlement.
-    OMNILAB-EVAL.md §1 verdict: the OmniBOLT codebase is rejected (its
-    settlement is type 7, never activated on mainnet; its LND fork is
-    frozen at v0.14.2 since Aug 2023). Implemented as the Privacy
-    Foundation PoC on `maintained` (PRIVACY-FOUNDATION.md Milestones
-    1–8; M4.1 wiring merged via PR #23, 48-byte pool-bound L1 anchors);
-    the shielded federation pool is the shipped design. Gate:
-    production-hardening review before any real-funds use.
+## Phase 4 — Shielded federation & privacy assurance (core built — audit & pilot remaining)
 
-## Phase 5 — Issuers and exchange
+12. **Private, cheap L2 circulation (`mastercoin-shielded`).** Peg in
+    via an ordinary Omni send, circulate off-chain with hidden sender,
+    receiver, amount, and asset graph (Triptych ring proofs + 64-bit
+    Bulletproofs + ML-KEM-768/X25519 hybrid PQ envelopes + auditor
+    view-key export), and anchor 48-byte pool-bound state roots on
+    Bitcoin L1. `OMNILAB-EVAL.md` §1 rejected OmniBOLT (frozen LND
+    v0.14.2); the shielded federation pool is the shipped architecture.
+    - **Built on `maintained`:** `ShieldedPoolServer`,
+      `ShieldedWalletServer`, 2-of-3 operator quorum, encrypted wallet
+      store, SOCKS5/Tor transport, shuffled epoch batching, recency-
+      weighted decoy sampling, peg-out decorrelation, L1 bridge watcher,
+      and adversarial fuzz harness (PRs #101, #104, #112, #115).
+    - **Remaining gate:** external/adversarial cryptography & operator
+      security audit (`doc/mastercoin/PRIVACY-HARDENING-AUDIT.md`) +
+      live testnet/signet multi-operator pilot before any real-funds use.
 
-11. **Issuer tooling — pilot target: a private stablecoin on Mastercoin,
-    settled on the Bitcoin network (named target, Antony, 11 Dec 2026).**
-    The Track 2a proxy is the backend; add the operational layer for
-    managed-property issuers (fee handling, freezing workflows,
-    reporting). The pilot thesis: issuers are moving toward privacy as a
-    feature (Circle's USDCx on Aleo is the proof of appetite), and
-    Mastercoin is the only stack that pairs a decade-live managed-property
-    issuance layer (grant/revoke, freezing) with a shielded transfer
-    layer that is private by default yet auditable by the issuer
-    (auditor view-key export, Phase 4) — private for users, auditable
-    for the issuer's compliance desk, settled on Bitcoin. Gate: one
-    issuer pilot, structured as a private stablecoin issuance.
-12. **DEX, in evidence order.** (a) Metadex UX on existing consensus;
-    (b) atomic swaps (no activation needed) — **BTC ↔ XMR cross-chain
-    adaptor swaps** (cryptographic core in PR #26, `poc/xmr_swap.py`).
-    Delivered: cryptographic core (PR #26, `poc/xmr_swap.py`); Rust
-    port with byte-for-byte Python parity (PR #31,
-    `poc-rs/src/xmr_swap.rs`); direct Bitcoin L1 P2WSH lock script
-    binding the same adaptor secret, 144-block CSV refund (PR #32,
-    `poc-rs/src/btc_lock.rs`) — the L1 route was chosen over the 2-of-3
-    peg bridge. Remaining (**Owner: Muse**):
-    - **Monero `monero-wallet-rpc` integration** (2-party Ed25519 lock
-      output `S_lock = S_maker + T_ed`, confirmation verification, and
-      secret `t` extraction from confirmed Monero spend) against a
-      stagenet node on the Lenovo (Stage C, in progress);
-    - **Live orchestration** and the end-to-end Signet ↔ Stagenet
-      acceptance run with abort/refund proof (Stage D), gated on the
-      M8 security audit (Fast Lane job 20261211-1757).
-    Gate: end-to-end Signet ↔ Stagenet atomic swap + abort/refund proof.
-    (c) external venue routes (e.g. Hyperliquid) — DEFERRED by Antony
-    (Q5-A, 11 Dec 2026) until Phase 2 and Steps 12a/12b have shipped;
-    do not let a bridged listing lock the architecture by sunk cost.
+## Phase 5 — Real economy & L1 independence (in progress)
+
+13. **First private stablecoin issuer pilot.** `mastercoin-issuer`
+    (managed issuance, mint/revoke, freeze/unfreeze, compliance
+    reporting) and `mastercoin-proxy` are built and regtest-verified.
+    The pilot thesis: pair Mastercoin's decade-live managed-property L1
+    with the Phase 4 shielded layer so retail users get default privacy
+    while the issuer's compliance desk keeps read-only view-key
+    auditability, settled on Bitcoin. Gate: one live issuer pilot.
+14. **DEX & trustless atomic swaps (issue #30).**
+    - **(a) MetaDEx UX:** live 128-bit quote simulator and gasless Type
+      25 swap flow shipped in `mastercoin-sponsor` + `mastercoin-desktop`.
+    - **(b) BTC/OMNI ↔ XMR adaptor swaps (`mastercoin-swap`):**
+      cross-curve DLEQ, Taproot/P2WSH adaptor scripts, hardened 128-
+      round CT proofs, and Monero RPC integration merged on `maintained`
+      (PRs #74, #76, #98, #103; audit in
+      `doc/mastercoin/M8-SECURITY-AUDIT.md`).
+      **Remaining gate:** live Signet ↔ Stagenet end-to-end atomic swap
+      + abort/refund acceptance run (issue #30).
+    - **(c) External venue routes (e.g. Hyperliquid):** deferred until
+      Steps 13 and 14(b) ship; do not let a bridged listing lock the
+      architecture by sunk cost.
+15. **Standalone Rust L1 indexer (retiring the C++ Bitcoin Core fork
+    tax).** Once the Stage 0 `omni_getconsensushash` mainnet oracle is
+    published, build a standalone `std`-only Rust Omni indexer talking
+    to unmodified upstream `bitcoind` via RPC/ZMQ (reusing
+    `mastercoin-wire`), differentially verified block-for-block against
+    the Stage 0 consensus-hash oracle.
 
 ## Rust-first architecture policy (adopted 11 Dec 2026)
 
-- **L1 consensus anchor stays C++ through Phase 0:** `src/omnicore/`
-  remains the reference L1 engine while 24.1 ships, Stage 0 mainnet
-  replay completes, and `port/core-v32.1` lands.
-- **All new Mastercoin layers are Rust-first:** Zero-dependency Cargo
-  workspace under `rust/` (`mastercoin-wire`, `mastercoin-tx`,
-  `mastercoin-proxy`) plus `contrib/mastercoin/poc-rs`
-  (`mastercoin-shielded`).
-- **Post-Stage-0 trigger for standalone Rust L1 indexer:** Once the
-  Stage 0 `omni_getconsensushash` checkpoint oracle is published, use it
-  as an automated differential-test harness to build a standalone Rust
-  Omni indexer (talking to unmodified `bitcoind` via RPC/ZMQ, reusing
-  `mastercoin-wire`), retiring the perpetual Bitcoin Core fork tax.
+- **L1 consensus anchor stays C++ through Stage 0 & Phase 3:**
+  `src/omnicore/` remains the reference L1 engine while 24.1 ships and
+  Stage 0 mainnet replay completes.
+- **All new Mastercoin layers are `std`-only Rust:** Zero external
+  `crates.io` dependencies across the 9 workspace crates under
+  `rust/crates/` (`mastercoin-wire`, `mastercoin-tx`,
+  `mastercoin-proxy`, `mastercoin-issuer`, `mastercoin-escrow`,
+  `mastercoin-sponsor`, `mastercoin-shielded`, `mastercoin-swap`,
+  `mastercoin-desktop`) plus `contrib/mastercoin/poc-rs/`.
 
 ## Standing gates
 
-- Nothing merges to `maintained` without verification on its current
-  head. Merges touching `src/`, consensus, or CI/release configuration
-  require Antony's tap; PRs confined to `contrib/mastercoin/` with zero
-  `src/` changes may merge on green suites without a per-merge tap
-  (rule adopted 11 Dec 2026). Consensus-touching work only on feature
-  branches. No public disclosure material outside the coordinated
-  process.
+- Aligned with `AGENTS.md` and `CONTRIBUTING.md`: nothing merges to
+  `maintained` without verification on its current head.
+- `rust/`, `contrib/`, docs, and test PRs merge on green CI +
+  independent fresh-context adversarial QA (rebasing onto
+  `origin/maintained` if concurrent PRs touched the same crate).
+- Any PR touching `src/`, consensus, or CI/release configuration waits
+  for explicit maintainer review and approval (`@voantony`).
+- Consensus-touching work lives on feature branches behind
+  `NEVER_ACTIVATED_BLOCK` until a separate, explicit activation decision.
