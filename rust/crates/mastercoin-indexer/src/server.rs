@@ -868,6 +868,167 @@ fn dispatch_omni_method(
             }
             (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
         }
+        "omni_getnonfungibletokens" => {
+            if params.is_empty() || params.len() > 2 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getnonfungibletokens requires [address] or [address, propertyid]",
+                    ),
+                );
+            }
+            let Some(addr) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "address must be a string"));
+            };
+            let filter_pid = if params.len() == 2 {
+                match params[1].as_u32() {
+                    Some(p) => {
+                        let Some(prop) = state.properties.get(&p) else {
+                            return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
+                        };
+                        if prop.property_type != crate::state::PROPERTY_TYPE_NONFUNGIBLE {
+                            return (500, rpc_err(id_json, -8, "Property is not non-fungible"));
+                        }
+                        Some(p)
+                    }
+                    None => return (500, rpc_err(id_json, -32602, "propertyid must be a u32")),
+                }
+            } else {
+                None
+            };
+            let mut items = Vec::new();
+            for (&pid, ranges) in &state.nft_ranges {
+                if let Some(fp) = filter_pid {
+                    if pid != fp {
+                        continue;
+                    }
+                }
+                for r in ranges {
+                    if r.owner == addr {
+                        items.push(format!(
+                            "{{\"propertyid\":{},\"tokenstart\":{},\"tokenend\":{},\"issuerdata\":\"{}\",\"holderdata\":\"{}\"}}",
+                            pid,
+                            r.start,
+                            r.end,
+                            json_escape(&r.issuer_data),
+                            json_escape(&r.holder_data),
+                        ));
+                    }
+                }
+            }
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_getnonfungibletokendata" => {
+            if params.len() < 2 || params.len() > 3 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getnonfungibletokendata requires [propertyid, tokenstart] or [propertyid, tokenstart, tokenend]",
+                    ),
+                );
+            }
+            let Some(pid) = params[0].as_u32() else {
+                return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
+            };
+            let Some(t_start) = params[1].as_u64() else {
+                return (500, rpc_err(id_json, -32602, "tokenstart must be a u64"));
+            };
+            let t_end = if params.len() == 3 {
+                match params[2].as_u64() {
+                    Some(v) => v,
+                    None => return (500, rpc_err(id_json, -32602, "tokenend must be a u64")),
+                }
+            } else {
+                t_start
+            };
+            if t_start == 0 || t_start > t_end {
+                return (500, rpc_err(id_json, -32602, "invalid token range"));
+            }
+            let Some(prop) = state.properties.get(&pid) else {
+                return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
+            };
+            if prop.property_type != crate::state::PROPERTY_TYPE_NONFUNGIBLE {
+                return (500, rpc_err(id_json, -8, "Property is not non-fungible"));
+            }
+            let mut items = Vec::new();
+            if let Some(ranges) = state.nft_ranges.get(&pid) {
+                for r in ranges {
+                    if r.end < t_start || r.start > t_end {
+                        continue;
+                    }
+                    items.push(format!(
+                        "{{\"tokenstart\":{},\"tokenend\":{},\"owner\":\"{}\",\"issuerdata\":\"{}\",\"holderdata\":\"{}\"}}",
+                        r.start.max(t_start),
+                        r.end.min(t_end),
+                        json_escape(&r.owner),
+                        json_escape(&r.issuer_data),
+                        json_escape(&r.holder_data),
+                    ));
+                }
+            }
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_getpegstatus" => {
+            if params.len() != 1 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_getpegstatus requires [propertyid]"),
+                );
+            }
+            let Some(pid) = params[0].as_u32() else {
+                return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
+            };
+            let Some(peg) = state.pegs.get(&pid) else {
+                return (500, rpc_err(id_json, -8, "Pegged property does not exist"));
+            };
+            let total_tokens = state
+                .properties
+                .get(&pid)
+                .map(|p| p.total_tokens)
+                .unwrap_or(0);
+            let mode_str = match peg.config.mode {
+                mastercoin_wire::PegMode::PhaseA => "phase_a",
+                mastercoin_wire::PegMode::PhaseB => "phase_b",
+            };
+            let pw_json = match &peg.pending_withdraw {
+                Some(pw) => format!(
+                    "{{\"amount\":\"{}\",\"request_height\":{},\"execute_after_height\":{}}}",
+                    state.format_balance(peg.config.bond_property, pw.amount),
+                    pw.request_height,
+                    pw.execute_after_height
+                ),
+                None => "null".to_string(),
+            };
+            let total_pending_red: u64 = peg
+                .pending_redemptions
+                .values()
+                .copied()
+                .fold(0u64, |acc, v| acc.saturating_add(v));
+            let res = format!(
+                "{{\"propertyid\":{},\"mode\":\"{}\",\"bond_property\":{},\"bond_reserve\":\"{}\",\"total_tokens\":\"{}\",\"ratio_num\":{},\"ratio_den\":{},\"coverage_buffer_bps\":{},\"epoch_blocks\":{},\"min_redeem\":\"{}\",\"withdraw_delay_blocks\":{},\"oracle_threshold\":{},\"oracle_count\":{},\"attestation_count\":{},\"pending_redemptions_total\":\"{}\",\"pending_withdraw\":{}}}",
+                pid,
+                mode_str,
+                peg.config.bond_property,
+                state.format_balance(peg.config.bond_property, peg.bond_reserve),
+                state.format_balance(pid, total_tokens),
+                peg.config.ratio_num,
+                peg.config.ratio_den,
+                peg.config.coverage_buffer_bps,
+                peg.config.epoch_blocks,
+                state.format_balance(pid, peg.config.min_redeem),
+                peg.config.withdraw_delay_blocks,
+                peg.config.oracle_threshold,
+                peg.config.oracles.len(),
+                peg.oracle_attestations.len(),
+                state.format_balance(pid, total_pending_red),
+                pw_json,
+            );
+            (200, rpc_ok(id_json, &res))
+        }
         other => (
             404,
             rpc_err(id_json, -32601, &format!("Method not found: {}", other)),
@@ -978,6 +1139,13 @@ impl JsonParam {
     fn as_u32(&self) -> Option<u32> {
         match self {
             JsonParam::Num(n) => n.parse::<u32>().ok(),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonParam::Num(n) => n.parse::<u64>().ok(),
             _ => None,
         }
     }

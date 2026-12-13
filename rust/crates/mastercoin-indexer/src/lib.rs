@@ -14,7 +14,8 @@ pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_ad
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
-    CrowdsaleInfo, IndexedTxResult, MetaDexOrder, OmniState, PropertyInfo, ReorgSafeIndexer,
+    CrowdsaleInfo, IndexedTxResult, MetaDexOrder, NonFungibleRange, OmniState, OracleAttestation,
+    PegState, PendingBondWithdraw, PropertyInfo, ReorgSafeIndexer, PROPERTY_TYPE_NONFUNGIBLE,
 };
 
 #[cfg(test)]
@@ -854,5 +855,565 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_nft_pegged_lifecycle_rpc_and_mscsnap2() {
+        use mastercoin_wire::{BondWithdrawAction, PegConfig, PegMode};
+        use std::sync::{Arc, RwLock};
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest).encode();
+        let alice = Address::p2tr_from_xonly(&[0x44; 32], Network::Regtest).encode();
+        let oracle1 = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
+        let oracle2 = Address::p2tr_from_xonly(&[0x55; 32], Network::Regtest).encode();
+
+        let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            ParsedOmniTx {
+                txid: txid.to_string(),
+                sender: sender.to_string(),
+                reference: reference.map(|s| s.to_string()),
+                stm_outputs: BTreeMap::new(),
+                payload,
+            }
+        };
+
+        // Block 1: Issue collateral asset #3 (e.g., bridged BTC, 100.00000000) and NFT #4 (property_type=5)
+        let r1 = idx.connect_block(
+            1,
+            "b1".into(),
+            &[
+                ptx(
+                    "t1",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceFixed {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Bridge".into(),
+                        subcategory: "BTC".into(),
+                        name: "BridgedBTC".into(),
+                        url: String::new(),
+                        data: String::new(),
+                        amount: 10_000_000_000, // 100 BTC
+                    },
+                ),
+                ptx(
+                    "t2",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceManaged {
+                        ecosystem: 1,
+                        property_type: PROPERTY_TYPE_NONFUNGIBLE,
+                        previous_property_id: 0,
+                        category: "Art".into(),
+                        subcategory: "Pass".into(),
+                        name: "MemberPass".into(),
+                        url: String::new(),
+                        data: String::new(),
+                    },
+                ),
+                ptx(
+                    "t3",
+                    &issuer,
+                    None,
+                    OmniPayload::Grant {
+                        property_id: 4,
+                        amount: 10,
+                        info: "gen1".into(),
+                    },
+                ),
+            ],
+        );
+        assert!(r1.iter().all(|r| r.valid));
+        assert_eq!(idx.state.balance_of(&issuer, 4), 10);
+
+        // Block 2: Send NFTs [3..=5] to Alice, Alice sets holder_data on [4..=4],
+        // unauthorized Alice cannot set issuer_data, issuer sets issuer_data on [3..=4]
+        let r2 = idx.connect_block(
+            2,
+            "b2".into(),
+            &[
+                ptx(
+                    "t4",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::SendNonFungible {
+                        property_id: 4,
+                        token_start: 3,
+                        token_end: 5,
+                    },
+                ),
+                ptx(
+                    "t5",
+                    &alice,
+                    None,
+                    OmniPayload::SetNonFungibleData {
+                        property_id: 4,
+                        token_start: 4,
+                        token_end: 4,
+                        issuer: 0,
+                        data: "alice-note".into(),
+                    },
+                ),
+                // Unauthorized issuer_data edit by Alice must fail
+                ptx(
+                    "t6",
+                    &alice,
+                    None,
+                    OmniPayload::SetNonFungibleData {
+                        property_id: 4,
+                        token_start: 4,
+                        token_end: 4,
+                        issuer: 1,
+                        data: "forged".into(),
+                    },
+                ),
+                // Issuer cannot send Alice's token 4
+                ptx(
+                    "t7",
+                    &issuer,
+                    Some(&oracle1),
+                    OmniPayload::SendNonFungible {
+                        property_id: 4,
+                        token_start: 4,
+                        token_end: 4,
+                    },
+                ),
+            ],
+        );
+        assert!(r2[0].valid && r2[1].valid && !r2[2].valid && !r2[3].valid);
+        assert_eq!(idx.state.balance_of(&issuer, 4), 7);
+        assert_eq!(idx.state.balance_of(&alice, 4), 3);
+
+        // Block 3: Phase A pegged currency #5 bonded by BridgedBTC (#3), 1:1 ratio, delay 2 blocks
+        let peg_a = PegConfig {
+            mode: PegMode::PhaseA,
+            bond_property: 3,
+            ratio_num: 1,
+            ratio_den: 1,
+            coverage_buffer_bps: 0,
+            epoch_blocks: 144,
+            min_redeem: 10_000_000,
+            withdraw_delay_blocks: 2,
+            oracle_threshold: 0,
+            oracles: vec![],
+        };
+        let r3 = idx.connect_block(
+            3,
+            "b3".into(),
+            &[
+                ptx(
+                    "t8",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceManagedPegged {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Peg".into(),
+                        subcategory: "PhaseA".into(),
+                        name: "PegBTC".into(),
+                        url: String::new(),
+                        data: String::new(),
+                        peg: peg_a,
+                    },
+                ),
+                ptx(
+                    "t9",
+                    &issuer,
+                    None,
+                    OmniPayload::BondDeposit {
+                        property_id: 5,
+                        amount: 500_000_000,
+                    },
+                ),
+                // Plain Grant must be rejected on pegged property
+                ptx(
+                    "t10",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::Grant {
+                        property_id: 5,
+                        amount: 100_000_000,
+                        info: String::new(),
+                    },
+                ),
+                // IssueAgainstBond within 500M coverage succeeds
+                ptx(
+                    "t11",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::IssueAgainstBond {
+                        property_id: 5,
+                        amount: 300_000_000,
+                    },
+                ),
+                // Over-issuance above 500M coverage fails
+                ptx(
+                    "t12",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::IssueAgainstBond {
+                        property_id: 5,
+                        amount: 200_000_001,
+                    },
+                ),
+                // Alice submits RedeemRequest (100M) and issuer requests BondWithdraw (100M)
+                ptx(
+                    "t13",
+                    &alice,
+                    None,
+                    OmniPayload::RedeemRequest {
+                        property_id: 5,
+                        amount: 100_000_000,
+                    },
+                ),
+                ptx(
+                    "t14",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 100_000_000,
+                        action: BondWithdrawAction::Request,
+                    },
+                ),
+            ],
+        );
+        assert!(
+            r3[0].valid
+                && r3[1].valid
+                && !r3[2].valid
+                && r3[3].valid
+                && !r3[4].valid
+                && r3[5].valid
+                && r3[6].valid
+        );
+        assert_eq!(idx.state.balance_of(&alice, 5), 200_000_000);
+        assert_eq!(idx.state.reserved_of(&alice, 5), 100_000_000);
+
+        // Block 4: Early BondWithdraw Execute (height 4 < 3+2) must fail; Phase B peg #6 created
+        let peg_b = PegConfig {
+            mode: PegMode::PhaseB,
+            bond_property: 3,
+            ratio_num: 0,
+            ratio_den: 0,
+            coverage_buffer_bps: 15_000, // 150%
+            epoch_blocks: 144,
+            min_redeem: 10_000_000,
+            withdraw_delay_blocks: 10,
+            oracle_threshold: 2,
+            oracles: vec![oracle1.clone(), oracle2.clone()],
+        };
+        let r4 = idx.connect_block(
+            4,
+            "b4".into(),
+            &[
+                ptx(
+                    "t15",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Execute,
+                    },
+                ),
+                ptx(
+                    "t16",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceManagedPegged {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Peg".into(),
+                        subcategory: "USD".into(),
+                        name: "PegUSD".into(),
+                        url: String::new(),
+                        data: String::new(),
+                        peg: peg_b,
+                    },
+                ),
+                ptx(
+                    "t17",
+                    &issuer,
+                    None,
+                    OmniPayload::BondDeposit {
+                        property_id: 6,
+                        amount: 100_000_000, // 1 BTC
+                    },
+                ),
+                // Unauthorized oracle attestation fails
+                ptx(
+                    "t18",
+                    &alice,
+                    None,
+                    OmniPayload::PriceAttestation {
+                        property_id: 6,
+                        price: 90_000_0000_0000, // $90,000
+                        backed_supply: 0,
+                    },
+                ),
+                // 2-of-2 oracle quorum attests $90,000/BTC -> max buffered supply = $60,000
+                ptx(
+                    "t19",
+                    &oracle1,
+                    None,
+                    OmniPayload::PriceAttestation {
+                        property_id: 6,
+                        price: 90_000_0000_0000,
+                        backed_supply: 0,
+                    },
+                ),
+                ptx(
+                    "t20",
+                    &oracle2,
+                    None,
+                    OmniPayload::PriceAttestation {
+                        property_id: 6,
+                        price: 90_000_0000_0000,
+                        backed_supply: 0,
+                    },
+                ),
+                ptx(
+                    "t21",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::IssueAgainstBond {
+                        property_id: 6,
+                        amount: 60_000_0000_0000, // $60,000 exact 150% coverage
+                    },
+                ),
+            ],
+        );
+        assert!(
+            !r4[0].valid
+                && r4[1].valid
+                && r4[2].valid
+                && !r4[3].valid
+                && r4[4].valid
+                && r4[5].valid
+                && r4[6].valid
+        );
+
+        // Block 5: BondWithdraw Execute MUST fail while Alice's redemption is pending;
+        // once Alice cancels her RedeemRequest, Execute succeeds (leaving 400M >= 300M coverage)!
+        // Also test: over-withdrawal below coverage fails, BondWithdraw Cancel works,
+        // fungible txs (SimpleSend/Revoke/MetaDexTrade) fail on NFT #4, valid SetNonFungibleData(issuer=1),
+        // and OracleSetUpdate (Type 62) on Phase B peg #6.
+        let r5 = idx.connect_block(
+            5,
+            "b5".into(),
+            &[
+                // Blocked by Alice's pending redemption!
+                ptx(
+                    "t22_blocked",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Execute,
+                    },
+                ),
+                // Alice cancels RedeemRequest
+                ptx(
+                    "t23",
+                    &alice,
+                    None,
+                    OmniPayload::RedeemRequest {
+                        property_id: 5,
+                        amount: 0,
+                    },
+                ),
+                // Now BondWithdraw Execute succeeds (400M reserve >= 300M supply)
+                ptx(
+                    "t22",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Execute,
+                    },
+                ),
+                // Request withdrawing 200M (would leave 200M < 300M supply), then Cancel
+                ptx(
+                    "t24",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 200_000_000,
+                        action: BondWithdrawAction::Request,
+                    },
+                ),
+                // Fungible txs must be rejected on NFT #4
+                ptx(
+                    "t25",
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::SimpleSend {
+                        property_id: 4,
+                        amount: 1,
+                    },
+                ),
+                ptx(
+                    "t26",
+                    &issuer,
+                    None,
+                    OmniPayload::Revoke {
+                        property_id: 4,
+                        amount: 1,
+                        memo: String::new(),
+                    },
+                ),
+                // Valid issuer_data update on NFT #4 [3..=4]
+                ptx(
+                    "t27",
+                    &issuer,
+                    None,
+                    OmniPayload::SetNonFungibleData {
+                        property_id: 4,
+                        token_start: 3,
+                        token_end: 4,
+                        issuer: 1,
+                        data: "verified-gen1".into(),
+                    },
+                ),
+                // OracleSetUpdate (Type 62) on Phase B peg #6
+                ptx(
+                    "t28",
+                    &issuer,
+                    None,
+                    OmniPayload::OracleSetUpdate {
+                        property_id: 6,
+                        oracle_threshold: 1,
+                        oracles: vec![oracle1.clone()],
+                    },
+                ),
+            ],
+        );
+        assert!(
+            !r5[0].valid
+                && r5[1].valid
+                && r5[2].valid
+                && r5[3].valid
+                && !r5[4].valid
+                && !r5[5].valid
+                && r5[6].valid
+                && r5[7].valid
+        );
+        assert_eq!(idx.state.pegs[&5].bond_reserve, 400_000_000);
+        assert_eq!(idx.state.balance_of(&alice, 5), 300_000_000);
+        assert_eq!(idx.state.reserved_of(&alice, 5), 0);
+        assert_eq!(idx.state.pegs[&6].oracle_attestations.len(), 1); // oracle2 pruned!
+
+        // Block 7: Timelock passed for 200M withdrawal on #5, but Execute MUST fail (200M < 300M supply),
+        // then Cancel succeeds!
+        let r7 = idx.connect_block(
+            7,
+            "b7".into(),
+            &[
+                ptx(
+                    "t29",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Execute,
+                    },
+                ),
+                ptx(
+                    "t30",
+                    &issuer,
+                    None,
+                    OmniPayload::BondWithdraw {
+                        property_id: 5,
+                        amount: 0,
+                        action: BondWithdrawAction::Cancel,
+                    },
+                ),
+            ],
+        );
+        assert!(!r7[0].valid && r7[1].valid);
+        assert!(idx.state.pegs[&5].pending_withdraw.is_none());
+
+        // Verify MSCSNAP2 binary snapshot roundtrip preserves NFT ranges, Pegs, and state_hash
+        let snap2 = idx.state.to_snapshot_bytes();
+        assert_eq!(&snap2[..8], b"MSCSNAP2");
+        let restored = OmniState::from_snapshot_bytes(&snap2).expect("restore MSCSNAP2");
+        assert_eq!(restored, idx.state);
+        assert_eq!(restored.state_hash(), idx.state.state_hash());
+
+        // Verify MSCSNAP1 backwards compatibility (empty state with v1 magic + valid SHA-256)
+        let empty_v2 = OmniState::new(Network::Regtest).to_snapshot_bytes();
+        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0) and 32B checksum
+        let mut v1_body = empty_v2[..empty_v2.len() - 40].to_vec();
+        v1_body[7] = b'1';
+        let v1_digest = mastercoin_wire::hash::sha256(&v1_body);
+        v1_body.extend_from_slice(&v1_digest);
+        let restored_v1 = OmniState::from_snapshot_bytes(&v1_body).expect("restore MSCSNAP1");
+        assert_eq!(restored_v1, OmniState::new(Network::Regtest));
+
+        // Corrupted overlapping NFT range in a validly-checksummed MSCSNAP2 snapshot must be rejected
+        let mut bad_nft_state = idx.state.clone();
+        bad_nft_state.nft_ranges.get_mut(&4).unwrap().push(NonFungibleRange {
+            start: 5,
+            end: 6,
+            owner: alice.clone(),
+            issuer_data: String::new(),
+            holder_data: String::new(),
+        });
+        assert!(OmniState::from_snapshot_bytes(&bad_nft_state.to_snapshot_bytes()).is_err());
+
+        // Verify new JSON-RPC endpoints: omni_getnonfungibletokens, omni_getnonfungibletokendata, omni_getpegstatus
+        let shared = Arc::new(RwLock::new(idx));
+        let (st1, resp1) = dispatch_jsonrpc(
+            &format!("{{\"id\":1,\"method\":\"omni_getnonfungibletokens\",\"params\":[\"{}\",4]}}", alice),
+            &shared,
+            None,
+        );
+        assert_eq!(st1, 200, "{}", resp1);
+        assert!(
+            resp1.contains("\"holderdata\":\"alice-note\"")
+                && resp1.contains("\"issuerdata\":\"verified-gen1\""),
+            "{}",
+            resp1
+        );
+
+        let (st_bad_nft, resp_bad_nft) = dispatch_jsonrpc(
+            &format!("{{\"id\":4,\"method\":\"omni_getnonfungibletokens\",\"params\":[\"{}\",3]}}", alice),
+            &shared,
+            None,
+        );
+        assert_eq!(st_bad_nft, 500);
+        assert!(resp_bad_nft.contains("-8"), "{}", resp_bad_nft);
+
+        let (st2, resp2) = dispatch_jsonrpc(
+            "{\"id\":2,\"method\":\"omni_getnonfungibletokendata\",\"params\":[4,4,4]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st2, 200, "{}", resp2);
+        assert!(resp2.contains("\"tokenstart\":4") && resp2.contains("\"holderdata\":\"alice-note\""), "{}", resp2);
+
+        let (st3, resp3) = dispatch_jsonrpc(
+            "{\"id\":3,\"method\":\"omni_getpegstatus\",\"params\":[6]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st3, 200, "{}", resp3);
+        assert!(
+            resp3.contains("\"mode\":\"phase_b\"")
+                && resp3.contains("\"bond_property\":3")
+                && resp3.contains("\"attestation_count\":1"),
+            "{}",
+            resp3
+        );
     }
 }
