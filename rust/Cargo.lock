@@ -24,6 +24,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-mcp"
+version = "0.1.0"
+
+[[package]]
 name = "mastercoin-proxy"
 version = "0.1.0"
 dependencies = [
