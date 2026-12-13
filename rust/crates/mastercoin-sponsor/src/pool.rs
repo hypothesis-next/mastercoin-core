@@ -62,7 +62,9 @@ impl SponsorPool {
     }
 
     pub fn available_sats(&self) -> u64 {
-        self.available.iter().map(|u| u.value_sats).sum()
+        self.available
+            .iter()
+            .fold(0u64, |acc, u| acc.saturating_add(u.value_sats))
     }
 
     /// Return expired leases back to the available UTXO queue.
@@ -101,7 +103,9 @@ impl SponsorPool {
                     self.leases.len()
                 )
             })?;
-        Ok(self.available.remove(pos).unwrap())
+        self.available
+            .remove(pos)
+            .ok_or_else(|| "sponsor UTXO pool index out of bounds".to_string())
     }
 
     /// Return an unused UTXO back to the pool (e.g. if draft building or policy check fails).
@@ -125,7 +129,7 @@ impl SponsorPool {
         sponsor_cost_sats: u64,
         expires_at_unix: u64,
     ) -> SponsorLease {
-        self.nonce_counter += 1;
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
         let mut seed = Vec::with_capacity(64);
         seed.extend_from_slice(&draft_tx.txid_bytes());
         seed.extend_from_slice(&self.nonce_counter.to_le_bytes());
@@ -167,8 +171,8 @@ impl SponsorPool {
         sponsor_change_spk: &[u8],
         change_kind: SpendingKind,
     ) -> Option<SponsorUtxo> {
-        self.total_sponsored_txs += 1;
-        self.total_sponsored_sats += lease.sponsor_cost_sats;
+        self.total_sponsored_txs = self.total_sponsored_txs.saturating_add(1);
+        self.total_sponsored_sats = self.total_sponsored_sats.saturating_add(lease.sponsor_cost_sats);
 
         if lease.change_sats > 0 {
             let change_vout = final_tx

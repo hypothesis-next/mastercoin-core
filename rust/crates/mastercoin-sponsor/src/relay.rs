@@ -35,6 +35,9 @@ use crate::pool::{SponsorPool, SponsorUtxo};
 /// Prevents accidental sweep of large user BTC UTXOs into `sponsor_change_address`.
 pub const MAX_USER_ANCHOR_EXCESS_SATS: u64 = 1_000;
 
+/// Maximum hex-encoded length accepted for `user_signed_tx_hex` (100 KiB raw transaction cap).
+pub const MAX_USER_SIGNED_TX_HEX_LEN: usize = 200_000;
+
 #[derive(Debug, Clone)]
 pub struct PrepareRequest {
     pub sender_address: String,
@@ -133,13 +136,8 @@ impl GaslessRelay {
         proxy_client: Option<ProxyRpcClient>,
     ) -> Result<Self, String> {
         policy.validate()?;
-        let pubkey = sponsor_key.compressed_pubkey();
-        let sponsor_change_address = match sponsor_kind {
-            SpendingKind::P2pkh => Address::p2pkh_from_pubkey(&pubkey, network),
-            SpendingKind::P2shP2wpkh => Address::p2sh_p2wpkh_from_pubkey(&pubkey, network),
-            SpendingKind::P2wpkh => Address::p2wpkh_from_pubkey(&pubkey, network),
-            SpendingKind::P2tr => Address::p2tr_from_xonly(&sponsor_key.taproot_output_xonly(), network),
-        };
+        let sponsor_change_address =
+            sponsor_address_for_kind(&sponsor_key, sponsor_kind, network);
         Ok(Self {
             network,
             sponsor_key,
@@ -161,8 +159,30 @@ impl GaslessRelay {
             .unwrap_or(0)
     }
 
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, RelayInner>, String> {
+        self.inner
+            .lock()
+            .map_err(|_| "sponsor relay internal state lock poisoned".to_string())
+    }
+
+    fn return_utxo_best_effort(&self, utxo: SponsorUtxo) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pool.return_utxo(utxo);
+        }
+    }
+
+    fn addr_matches_network(&self, addr: &Address) -> bool {
+        if addr.is_witness() {
+            addr.network == self.network
+        } else {
+            (addr.network == Network::Mainnet) == (self.network == Network::Mainnet)
+        }
+    }
+
     pub fn pool_snapshot(&self) -> (usize, usize, u64, u64, u64) {
-        let mut guard = self.inner.lock().unwrap();
+        let Ok(mut guard) = self.inner.lock() else {
+            return (0, 0, 0, 0, 0);
+        };
         let now = Self::now_unix();
         guard.pool.evict_expired(now);
         (
@@ -175,8 +195,9 @@ impl GaslessRelay {
     }
 
     pub fn add_sponsor_utxo(&self, utxo: SponsorUtxo) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.pool.add_utxo(utxo);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pool.add_utxo(utxo);
+        }
     }
 
     /// Phase 1: Validate policy, lease a sponsor UTXO, and return an unsigned Class C draft.
@@ -195,14 +216,7 @@ impl GaslessRelay {
             .map_err(|e| format!("invalid sender_address: {}", e))?;
         let recipient_addr = Address::parse(&req.recipient_address)
             .map_err(|e| format!("invalid recipient_address: {}", e))?;
-        let addr_matches_net = |a: &Address| {
-            if a.is_witness() {
-                a.network == self.network
-            } else {
-                (a.network == Network::Mainnet) == (self.network == Network::Mainnet)
-            }
-        };
-        if !addr_matches_net(&sender_addr) || !addr_matches_net(&recipient_addr) {
+        if !self.addr_matches_network(&sender_addr) || !self.addr_matches_network(&recipient_addr) {
             return Err("sender and recipient addresses must match relay network".to_string());
         }
 
@@ -223,7 +237,9 @@ impl GaslessRelay {
                 req.sender_value_sats, sender_min_dust
             ));
         }
-        let max_anchor = sender_min_dust.max(recip_min_dust) + MAX_USER_ANCHOR_EXCESS_SATS;
+        let max_anchor = sender_min_dust
+            .max(recip_min_dust)
+            .saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
             return Err(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
@@ -231,8 +247,7 @@ impl GaslessRelay {
             ));
         }
 
-        let sender_outpoint = OutPoint::from_display_hex(&req.sender_txid, req.sender_vout)
-            .map_err(|e| format!("invalid sender outpoint: {}", e))?;
+        let sender_outpoint = parse_strict_txid_outpoint(&req.sender_txid, req.sender_vout)?;
 
         // When upstream proxy is configured, verify vin[0] exists on-chain with exact value & scriptPubKey
         if let Some(client) = &self.proxy_client {
@@ -245,9 +260,10 @@ impl GaslessRelay {
             )?;
         }
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner()?;
+        let canonical_sender = sender_addr.encode();
         guard.quotas.check_and_record(
-            &req.sender_address,
+            &canonical_sender,
             now_unix,
             self.policy.max_txs_per_sender,
             self.policy.window_secs,
@@ -300,7 +316,7 @@ impl GaslessRelay {
             ));
         }
 
-        let expires_at_unix = now_unix + self.policy.lease_ttl_secs;
+        let expires_at_unix = now_unix.saturating_add(self.policy.lease_ttl_secs);
         let unsigned_tx_hex = hex::encode(&built.tx.serialize());
         let payload_hex = built.payload_hex.clone();
         let fee_sats = built.fee_sats;
@@ -353,14 +369,7 @@ impl GaslessRelay {
 
         let sender_addr = Address::parse(&req.sender_address)
             .map_err(|e| format!("invalid sender_address: {}", e))?;
-        let addr_matches_net = |a: &Address| {
-            if a.is_witness() {
-                a.network == self.network
-            } else {
-                (a.network == Network::Mainnet) == (self.network == Network::Mainnet)
-            }
-        };
-        if !addr_matches_net(&sender_addr) {
+        if !self.addr_matches_network(&sender_addr) {
             return Err("sender_address must match relay network".to_string());
         }
 
@@ -370,7 +379,7 @@ impl GaslessRelay {
         for (idx, r) in req.recipients.iter().enumerate() {
             let addr = Address::parse(&r.address)
                 .map_err(|e| format!("invalid recipients[{}].address: {}", idx, e))?;
-            if !addr_matches_net(&addr) {
+            if !self.addr_matches_network(&addr) {
                 return Err(format!("recipients[{}].address must match relay network", idx));
             }
             if r.amount == 0 || r.amount > MAX_OMNI_AMOUNT {
@@ -405,7 +414,9 @@ impl GaslessRelay {
                 req.sender_value_sats, sender_min_dust
             ));
         }
-        let max_anchor = sender_min_dust.max(max_recip_dust) + MAX_USER_ANCHOR_EXCESS_SATS;
+        let max_anchor = sender_min_dust
+            .max(max_recip_dust)
+            .saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
             return Err(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
@@ -413,8 +424,7 @@ impl GaslessRelay {
             ));
         }
 
-        let sender_outpoint = OutPoint::from_display_hex(&req.sender_txid, req.sender_vout)
-            .map_err(|e| format!("invalid sender outpoint: {}", e))?;
+        let sender_outpoint = parse_strict_txid_outpoint(&req.sender_txid, req.sender_vout)?;
 
         if let Some(client) = &self.proxy_client {
             verify_sender_utxo_onchain(
@@ -426,9 +436,10 @@ impl GaslessRelay {
             )?;
         }
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner()?;
+        let canonical_sender = sender_addr.encode();
         guard.quotas.check_and_record(
-            &req.sender_address,
+            &canonical_sender,
             now_unix,
             self.policy.max_txs_per_sender,
             self.policy.window_secs,
@@ -476,7 +487,7 @@ impl GaslessRelay {
             ));
         }
 
-        let expires_at_unix = now_unix + self.policy.lease_ttl_secs;
+        let expires_at_unix = now_unix.saturating_add(self.policy.lease_ttl_secs);
         let unsigned_tx_hex = hex::encode(&built.tx.serialize());
         let payload_hex = built.payload_hex.clone();
         let fee_sats = built.fee_sats;
@@ -569,8 +580,7 @@ impl GaslessRelay {
 
         let sender_addr = Address::parse(&req.sender_address)
             .map_err(|e| format!("invalid sender_address: {}", e))?;
-        let relay_is_main = self.network == Network::Mainnet;
-        if (sender_addr.network == Network::Mainnet) != relay_is_main {
+        if !self.addr_matches_network(&sender_addr) {
             return Err("sender_address must match relay network".to_string());
         }
 
@@ -584,7 +594,7 @@ impl GaslessRelay {
                 req.sender_value_sats, sender_min_dust
             ));
         }
-        let max_anchor = sender_min_dust + MAX_USER_ANCHOR_EXCESS_SATS;
+        let max_anchor = sender_min_dust.saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
             return Err(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
@@ -592,8 +602,7 @@ impl GaslessRelay {
             ));
         }
 
-        let sender_outpoint = OutPoint::from_display_hex(&req.sender_txid, req.sender_vout)
-            .map_err(|e| format!("invalid sender outpoint: {}", e))?;
+        let sender_outpoint = parse_strict_txid_outpoint(&req.sender_txid, req.sender_vout)?;
 
         if let Some(client) = &self.proxy_client {
             verify_sender_utxo_onchain(
@@ -605,9 +614,10 @@ impl GaslessRelay {
             )?;
         }
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner()?;
+        let canonical_sender = sender_addr.encode();
         guard.quotas.check_and_record(
-            &req.sender_address,
+            &canonical_sender,
             now_unix,
             self.policy.max_txs_per_sender,
             self.policy.window_secs,
@@ -656,7 +666,7 @@ impl GaslessRelay {
             ));
         }
 
-        let expires_at_unix = now_unix + self.policy.lease_ttl_secs;
+        let expires_at_unix = now_unix.saturating_add(self.policy.lease_ttl_secs);
         let unsigned_tx_hex = hex::encode(&built.tx.serialize());
         let payload_hex = built.payload_hex.clone();
         let fee_sats = built.fee_sats;
@@ -692,21 +702,31 @@ impl GaslessRelay {
         req: &FinalizeRequest,
         now_unix: u64,
     ) -> Result<FinalizeResponse, String> {
-        let raw_bytes = hex::decode(&req.user_signed_tx_hex)
+        let tx_hex = req.user_signed_tx_hex.trim();
+        if tx_hex.is_empty()
+            || tx_hex.len() > MAX_USER_SIGNED_TX_HEX_LEN
+            || tx_hex.len() % 2 != 0
+            || !tx_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "invalid user_signed_tx_hex (must be even ASCII hex, 2..={} chars)",
+                MAX_USER_SIGNED_TX_HEX_LEN
+            ));
+        }
+        let raw_bytes = hex::decode(tx_hex)
             .map_err(|e| format!("invalid user_signed_tx_hex: {}", e))?;
         let mut tx = Transaction::deserialize(&raw_bytes)
             .map_err(|e| format!("failed to deserialize user_signed_tx: {}", e))?;
 
         let lease = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner()?;
             guard.pool.take_lease(&req.lease_id, now_unix)?
         };
 
         // Prevent unauthenticated SponsorPool poisoning DoS: when an upstream proxy is configured,
         // callers cannot skip broadcast and commit an unbroadcast phantom change outpoint.
         if self.proxy_client.is_some() && !req.broadcast {
-            let mut guard = self.inner.lock().unwrap();
-            guard.pool.return_utxo(lease.sponsor_utxo);
+            self.return_utxo_best_effort(lease.sponsor_utxo);
             return Err(
                 "broadcast must be true when upstream proxy_client is configured".to_string(),
             );
@@ -714,12 +734,16 @@ impl GaslessRelay {
 
         // 1. Strict skeleton & output equality check (anti-tamper)
         if let Err(e) = verify_unchanged_skeleton(&lease.draft_tx, &tx) {
-            let mut guard = self.inner.lock().unwrap();
-            guard.pool.return_utxo(lease.sponsor_utxo);
+            self.return_utxo_best_effort(lease.sponsor_utxo);
             return Err(e);
         }
 
         // 2. Cryptographic verification of user's signature on vin[0]
+        // Derive vin[1]'s scriptPubKey from `lease.sponsor_utxo.kind` (not `self.sponsor_kind`),
+        // since mixed-kind sponsor UTXOs are supported via `--utxo txid:vout:sats:kind`.
+        let sponsor_input_spk =
+            sponsor_address_for_kind(&self.sponsor_key, lease.sponsor_utxo.kind, self.network)
+                .script_pubkey();
         let prevouts = [
             PrevOut {
                 value_sats: lease.sender_value_sats,
@@ -727,7 +751,7 @@ impl GaslessRelay {
             },
             PrevOut {
                 value_sats: lease.sponsor_utxo.value_sats,
-                script_pubkey: self.sponsor_change_address.script_pubkey(),
+                script_pubkey: sponsor_input_spk,
             },
         ];
         if let Err(e) = verify_user_vin0_signature_with_prevouts(
@@ -737,8 +761,7 @@ impl GaslessRelay {
             lease.sender_value_sats,
             Some(&prevouts),
         ) {
-            let mut guard = self.inner.lock().unwrap();
-            guard.pool.return_utxo(lease.sponsor_utxo);
+            self.return_utxo_best_effort(lease.sponsor_utxo);
             return Err(e);
         }
 
@@ -756,8 +779,7 @@ impl GaslessRelay {
             }
         };
         if let Err(e) = sign_res {
-            let mut guard = self.inner.lock().unwrap();
-            guard.pool.return_utxo(lease.sponsor_utxo);
+            self.return_utxo_best_effort(lease.sponsor_utxo);
             return Err(e);
         }
 
@@ -767,17 +789,21 @@ impl GaslessRelay {
         // 4. Broadcast via mastercoin-proxy when requested (rolls back sponsor UTXO on rejection)
         let mut broadcasted = false;
         if req.broadcast {
-            let client = self
-                .proxy_client
-                .as_ref()
-                .ok_or_else(|| "broadcast requested but no upstream proxy_client configured".to_string())?;
+            let client = match self.proxy_client.as_ref() {
+                Some(c) => c,
+                None => {
+                    self.return_utxo_best_effort(lease.sponsor_utxo);
+                    return Err(
+                        "broadcast requested but no upstream proxy_client configured".to_string(),
+                    );
+                }
+            };
             match client.send_raw_transaction(&raw_tx_hex) {
                 Ok(resp) if resp.status_code == 200 && !resp.body.contains("\"error\":{") => {
                     broadcasted = true;
                 }
                 Ok(resp) => {
-                    let mut guard = self.inner.lock().unwrap();
-                    guard.pool.return_utxo(lease.sponsor_utxo);
+                    self.return_utxo_best_effort(lease.sponsor_utxo);
                     return Err(format!(
                         "proxy rejected sponsored broadcast (HTTP {}): {}",
                         resp.status_code,
@@ -785,8 +811,7 @@ impl GaslessRelay {
                     ));
                 }
                 Err(e) => {
-                    let mut guard = self.inner.lock().unwrap();
-                    guard.pool.return_utxo(lease.sponsor_utxo);
+                    self.return_utxo_best_effort(lease.sponsor_utxo);
                     return Err(format!("proxy broadcast transport error: {}", e));
                 }
             }
@@ -796,7 +821,7 @@ impl GaslessRelay {
         //    (or in explicit offline unit-test mode when self.proxy_client.is_none()).
         let change_spk = self.sponsor_change_address.script_pubkey();
         let chained = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner()?;
             guard
                 .pool
                 .commit_finalized(&lease, &tx, &change_spk, self.sponsor_kind)
@@ -811,6 +836,27 @@ impl GaslessRelay {
             broadcasted,
         })
     }
+}
+
+fn sponsor_address_for_kind(
+    sponsor_key: &SecretKey,
+    kind: SpendingKind,
+    network: Network,
+) -> Address {
+    let pubkey = sponsor_key.compressed_pubkey();
+    match kind {
+        SpendingKind::P2pkh => Address::p2pkh_from_pubkey(&pubkey, network),
+        SpendingKind::P2shP2wpkh => Address::p2sh_p2wpkh_from_pubkey(&pubkey, network),
+        SpendingKind::P2wpkh => Address::p2wpkh_from_pubkey(&pubkey, network),
+        SpendingKind::P2tr => Address::p2tr_from_xonly(&sponsor_key.taproot_output_xonly(), network),
+    }
+}
+
+fn parse_strict_txid_outpoint(txid: &str, vout: u32) -> Result<OutPoint, String> {
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid sender outpoint: sender_txid must be 64 ASCII hex chars".to_string());
+    }
+    OutPoint::from_display_hex(txid, vout).map_err(|e| format!("invalid sender outpoint: {}", e))
 }
 
 fn verify_sender_utxo_onchain(
@@ -978,7 +1024,10 @@ pub fn verify_user_vin0_signature_with_prevouts(
     sender_value_sats: u64,
     prevouts: Option<&[PrevOut]>,
 ) -> Result<(), String> {
-    let inp = &tx.inputs[0];
+    let inp = tx
+        .inputs
+        .first()
+        .ok_or_else(|| "transaction has no inputs".to_string())?;
     match sender_kind {
         SpendingKind::P2pkh => {
             if !inp.witness.is_empty() {
@@ -1004,7 +1053,7 @@ pub fn verify_user_vin0_signature_with_prevouts(
             if &derived != sender_addr {
                 return Err("vin[0] pubkey does not match sender_address".to_string());
             }
-            if *sig_with_ht.last().unwrap() != SIGHASH_ALL as u8 {
+            if sig_with_ht.last().copied() != Some(SIGHASH_ALL as u8) {
                 return Err("vin[0] signature must use SIGHASH_ALL".to_string());
             }
             let der = &sig_with_ht[..sig_with_ht.len() - 1];
@@ -1020,7 +1069,7 @@ pub fn verify_user_vin0_signature_with_prevouts(
                 return Err("P2SH-P2WPKH vin[0] must have 2-item witness [sig, 33B pubkey]".to_string());
             }
             let sig_with_ht = &inp.witness[0];
-            if sig_with_ht.is_empty() || *sig_with_ht.last().unwrap() != SIGHASH_ALL as u8 {
+            if sig_with_ht.last().copied() != Some(SIGHASH_ALL as u8) {
                 return Err("vin[0] witness signature must use SIGHASH_ALL".to_string());
             }
             let mut pubkey = [0u8; 33];
@@ -1049,7 +1098,7 @@ pub fn verify_user_vin0_signature_with_prevouts(
                 return Err("P2WPKH vin[0] must have 2-item witness [sig, 33B pubkey]".to_string());
             }
             let sig_with_ht = &inp.witness[0];
-            if sig_with_ht.is_empty() || *sig_with_ht.last().unwrap() != SIGHASH_ALL as u8 {
+            if sig_with_ht.last().copied() != Some(SIGHASH_ALL as u8) {
                 return Err("vin[0] witness signature must use SIGHASH_ALL".to_string());
             }
             let mut pubkey = [0u8; 33];

@@ -16,12 +16,12 @@ pub mod relay;
 pub mod server;
 
 pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
-pub use policy::{SenderQuotaTracker, SponsorPolicy};
+pub use policy::{SenderQuotaTracker, SponsorPolicy, MAX_TRACKED_SENDERS};
 pub use pool::{SponsorLease, SponsorPool, SponsorUtxo};
 pub use relay::{
     verify_unchanged_skeleton, verify_user_vin0_signature, BatchRecipientSpec, FinalizeRequest,
     FinalizeResponse, GaslessRelay, PrepareBatchRequest, PrepareRequest, PrepareResponse,
-    PrepareSwapRequest,
+    PrepareSwapRequest, MAX_USER_SIGNED_TX_HEX_LEN,
 };
 pub use server::{spawn_sponsor_server, RunningSponsorServer};
 
@@ -973,5 +973,432 @@ mod tests {
         assert_eq!(final_tx.inputs[1].witness.len(), 1);
         assert_eq!(final_tx.inputs[1].witness[0].len(), 64);
         assert_eq!(fin.chained_change_vout, Some(1));
+    }
+
+    #[test]
+    fn adversarial_hardening_quota_cap_utxo_leak_and_network_parity() {
+        // 1. SenderQuotaTracker memory cap under random-address rotation flood
+        let mut tracker = SenderQuotaTracker::default();
+        let cap = MAX_TRACKED_SENDERS;
+        let t0 = 1_700_000_000u64;
+        for i in 0..(cap + 256) {
+            let addr = format!("addr_{}", i);
+            tracker
+                .check_and_record(&addr, t0, 5, 3_600)
+                .expect("fresh sender within quota");
+        }
+        assert_eq!(
+            tracker.tracked_senders(),
+            cap,
+            "tracked_senders must stay capped at MAX_TRACKED_SENDERS under active flood"
+        );
+        // Once the window expires, the next sender at capacity triggers full expiry pruning
+        tracker
+            .check_and_record("post_expiry_sender", t0 + 10_000, 5, 3_600)
+            .expect("post expiry sender");
+        assert_eq!(tracker.tracked_senders(), 1);
+
+        // 2. finalize(broadcast: true) with proxy_client: None MUST NOT leak sponsor_utxo
+        let (relay, _sk) = make_relay(vec![1, 3], 10);
+        let user_sk = test_key(51);
+        let user_addr = Address::p2pkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+        let recip_addr =
+            Address::p2pkh_from_pubkey(&test_key(52).compressed_pubkey(), Network::Regtest);
+        let prep = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "ab".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 100_000,
+                    recipient_address: recip_addr.to_base58(),
+                },
+                1_700_000_000,
+            )
+            .expect("prepare");
+        let mut signed =
+            Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut signed, 0, &user_sk).unwrap();
+        let fin_err = relay.finalize(
+            &FinalizeRequest {
+                lease_id: prep.lease_id,
+                user_signed_tx_hex: hex::encode(&signed.serialize()),
+                broadcast: true,
+            },
+            1_700_000_005,
+        );
+        assert!(fin_err.is_err());
+        let (avail, active, sats, txs, _) = relay.pool_snapshot();
+        assert_eq!(
+            (avail, active, sats, txs),
+            (1, 0, 100_000, 0),
+            "sponsor UTXO leaked when finalize(broadcast=true) ran without proxy_client"
+        );
+
+        // 3. prepare_swap rejects Testnet tb1q... witness address on Regtest relay
+        let tb1q = Address::p2wpkh_from_pubkey(&test_key(53).compressed_pubkey(), Network::Testnet);
+        let bad_net = relay.prepare_swap(
+            &PrepareSwapRequest {
+                sender_address: tb1q.encode(),
+                sender_txid: "cd".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 882,
+                sender_kind: SpendingKind::P2wpkh,
+                property_for_sale: 3,
+                amount_for_sale: 100_000,
+                property_desired: 1,
+                amount_desired: 50_000,
+                cancel_pair: false,
+            },
+            1_700_000_010,
+        );
+        assert!(bad_net.is_err(), "prepare_swap must reject tb1q on Regtest");
+
+        // 4. finalize rejects 0x-prefixed or oversized user_signed_tx_hex
+        assert!(relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: "nonexistent".to_string(),
+                    user_signed_tx_hex: format!("0x{}", "00".repeat(10)),
+                    broadcast: false,
+                },
+                1_700_000_015,
+            )
+            .is_err());
+        assert!(relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: "nonexistent".to_string(),
+                    user_signed_tx_hex: "aa".repeat((MAX_USER_SIGNED_TX_HEX_LEN / 2) + 1),
+                    broadcast: false,
+                },
+                1_700_000_016,
+            )
+            .is_err());
+
+        // 5. parse_omni_amount_str rejects leading '+' signs
+        assert_eq!(parse_omni_amount_str("+10.00000000", true), None);
+        assert_eq!(parse_omni_amount_str("+10", false), None);
+
+        // 6. verify_user_vin0_signature on empty-input tx returns Err (no panic)
+        let empty_tx = Transaction {
+            version: 2,
+            inputs: vec![],
+            outputs: vec![],
+            lock_time: 0,
+        };
+        assert!(verify_user_vin0_signature(&empty_tx, &user_addr, SpendingKind::P2pkh, 1_638).is_err());
+    }
+
+    #[test]
+    fn adversarial_http_smuggling_json_truncation_and_query_hardening() {
+        let (relay, _sk) = make_relay(vec![1, 3], 10);
+        let mut srv =
+            spawn_sponsor_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&relay)).unwrap();
+
+        fn http_raw(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        }
+
+        // 1. Transfer-Encoding rejected with 400
+        let te = http_raw(
+            srv.listen_addr,
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        );
+        assert!(te.starts_with("HTTP/1.1 400"), "{}", te);
+
+        // 2. Duplicate Content-Length rejected with 400
+        let dup_cl = http_raw(
+            srv.listen_addr,
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(dup_cl.starts_with("HTTP/1.1 400"), "{}", dup_cl);
+
+        // 3. Signed Content-Length (+2) rejected with 400
+        let plus_cl = http_raw(
+            srv.listen_addr,
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: +2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(plus_cl.starts_with("HTTP/1.1 400"), "{}", plus_cl);
+
+        // 4. Content-Length > 64 KiB rejected with 413
+        let big_cl = http_raw(
+            srv.listen_addr,
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n",
+        );
+        assert!(big_cl.starts_with("HTTP/1.1 413"), "{}", big_cl);
+
+        // 5. Headers > 8 KiB rejected with 431
+        let huge_hdr = format!(
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+            "a".repeat(9000)
+        );
+        let r431 = http_raw(srv.listen_addr, &huge_hdr);
+        assert!(r431.starts_with("HTTP/1.1 431"), "{}", r431);
+
+        // 6. Headers just under 8 KiB + valid JSON body MUST NOT lose body bytes!
+        let valid_escrow = r#"{"topology":"2of3","property_id":3,"amount":25000000000,"buyer_pubkey":"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","seller_pubkey":"02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5","agent_pubkey":"02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","fee_bps":50,"refund_locktime":890000,"mode":"release"}"#;
+        let near_cap_hdr = format!(
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "p".repeat(8000),
+            valid_escrow.len(),
+            valid_escrow
+        );
+        let near_resp = http_raw(srv.listen_addr, &near_cap_hdr);
+        assert!(near_resp.starts_with("HTTP/1.1 200 OK"), "{}", near_resp);
+
+        // 7. Wrong HTTP method on known route returns 405 Method Not Allowed
+        let r405 = http_raw(
+            srv.listen_addr,
+            "DELETE /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(r405.starts_with("HTTP/1.1 405"), "{}", r405);
+
+        // 8. Integer truncation policy bypasses blocked:
+        //    - fee_bps: 65537 (would truncate to 1 as u16) -> 400
+        let fee_trunc = valid_escrow.replace("\"fee_bps\":50", "\"fee_bps\":65537");
+        let r_fee = http_raw(
+            srv.listen_addr,
+            &format!(
+                "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                fee_trunc.len(),
+                fee_trunc
+            ),
+        );
+        assert!(r_fee.starts_with("HTTP/1.1 400"), "{}", r_fee);
+
+        //    - property_id: 4294967299 (would truncate to 3 as u32) -> 400
+        let prop_trunc = valid_escrow.replace("\"property_id\":3", "\"property_id\":4294967299");
+        let r_prop = http_raw(
+            srv.listen_addr,
+            &format!(
+                "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                prop_trunc.len(),
+                prop_trunc
+            ),
+        );
+        assert!(r_prop.starts_with("HTTP/1.1 400"), "{}", r_prop);
+
+        //    - sender_vout: 4294967296 (would truncate to 0 as u32) -> 400
+        let user_addr =
+            Address::p2pkh_from_pubkey(&test_key(61).compressed_pubkey(), Network::Regtest);
+        let recip_addr =
+            Address::p2pkh_from_pubkey(&test_key(62).compressed_pubkey(), Network::Regtest);
+        let vout_trunc = format!(
+            "{{\"sender_address\":\"{}\",\"sender_txid\":\"{}\",\"sender_vout\":4294967296,\"sender_value_sats\":1638,\"property_id\":3,\"amount\":1000,\"recipient_address\":\"{}\"}}",
+            user_addr.to_base58(),
+            "aa".repeat(32),
+            recip_addr.to_base58()
+        );
+        let r_vout = http_raw(
+            srv.listen_addr,
+            &format!(
+                "POST /api/v1/sponsor/prepare HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                vout_trunc.len(),
+                vout_trunc
+            ),
+        );
+        assert!(r_vout.starts_with("HTTP/1.1 400"), "{}", r_vout);
+
+        // 9. Duplicate JSON keys rejected with 400
+        let dup_key = valid_escrow.replace("\"fee_bps\":50", "\"fee_bps\":50,\"fee_bps\":10");
+        let r_dup = http_raw(
+            srv.listen_addr,
+            &format!(
+                "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                dup_key.len(),
+                dup_key
+            ),
+        );
+        assert!(r_dup.starts_with("HTTP/1.1 400"), "{}", r_dup);
+
+        // 10. 0x-prefixed pubkey rejected with 400
+        let ox_pk = valid_escrow.replace(
+            "\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\"",
+            "\"0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\"",
+        );
+        let r_ox = http_raw(
+            srv.listen_addr,
+            &format!(
+                "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ox_pk.len(),
+                ox_pk
+            ),
+        );
+        assert!(r_ox.starts_with("HTTP/1.1 400"), "{}", r_ox);
+
+        // 11. Malformed / signed / duplicate / unknown query parameters rejected with 400
+        for bad_q in [
+            "/api/v1/treasury/report?property=abc",
+            "/api/v1/treasury/report?property=+3",
+            "/api/v1/treasury/report?property=3&property=4",
+            "/api/v1/treasury/report?unknown=1",
+            "/api/v1/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property=+3",
+            "/api/v1/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&extra=1",
+            "/api/v1/operator/bond?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&capacity_bps=+500",
+            "/api/v1/operator/bond?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&capacity_bps=500&capacity_bps=600",
+            "/api/v1/dex/quote?sell_property=+3&buy_property=1",
+            "/api/v1/dex/quote?sell_property=3&buy_property=1&foo=bar",
+        ] {
+            let r = http_raw(
+                srv.listen_addr,
+                &format!("GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", bad_q),
+            );
+            assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for {}, got {}", bad_q, r);
+        }
+
+        // 12. Non-OWS whitespace (\x0b vertical tab) in Content-Length rejected with 400
+        let vt_cl = http_raw(
+            srv.listen_addr,
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Length: \x0b2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(vt_cl.starts_with("HTTP/1.1 400"), "{}", vt_cl);
+
+        srv.stop();
+    }
+
+    #[test]
+    fn qa_followup_bech32_quota_case_mixed_kind_p2tr_and_quota_edge_cases() {
+        use mastercoin_tx::{sign_p2tr_keypath_input, PrevOut};
+
+        // 1. SponsorPolicy::validate rejects window_secs == 0
+        let mut bad_policy = SponsorPolicy::default();
+        bad_policy.window_secs = 0;
+        assert!(bad_policy.validate().is_err());
+
+        // 2. SenderQuotaTracker edge cases: max_txs == 0 does not insert/evict; window_secs == 0 rejected; now_unix == 0 works
+        let mut tracker = SenderQuotaTracker::default();
+        assert!(tracker.check_and_record("alice", 100, 0, 3600).is_err());
+        assert_eq!(tracker.tracked_senders(), 0);
+        assert!(tracker.check_and_record("alice", 100, 1, 0).is_err());
+        assert_eq!(tracker.tracked_senders(), 0);
+        tracker.check_and_record("alice", 0, 1, 60).expect("now_unix == 0 first tx");
+        assert!(
+            tracker.check_and_record("alice", 0, 1, 60).is_err(),
+            "now_unix == 0 must still enforce quota"
+        );
+
+        // 3. Bech32 uppercase vs lowercase shares a single canonical quota bucket
+        let (relay_q, _sk) = make_relay(vec![3], 1);
+        let segwit_sk = test_key(71);
+        let segwit_addr =
+            Address::p2wpkh_from_pubkey(&segwit_sk.compressed_pubkey(), Network::Regtest);
+        let recip_addr =
+            Address::p2pkh_from_pubkey(&test_key(72).compressed_pubkey(), Network::Regtest);
+        let lower = segwit_addr.encode();
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+        let prep_lower = relay_q.prepare(
+            &PrepareRequest {
+                sender_address: lower,
+                sender_txid: "a1".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 1_638,
+                sender_kind: SpendingKind::P2wpkh,
+                property_id: 3,
+                amount: 100_000,
+                recipient_address: recip_addr.to_base58(),
+            },
+            1_700_000_000,
+        );
+        assert!(prep_lower.is_ok());
+        let prep_upper = relay_q.prepare(
+            &PrepareRequest {
+                sender_address: upper,
+                sender_txid: "a2".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 1_638,
+                sender_kind: SpendingKind::P2wpkh,
+                property_id: 3,
+                amount: 100_000,
+                recipient_address: recip_addr.to_base58(),
+            },
+            1_700_000_005,
+        );
+        assert!(
+            prep_upper.is_err(),
+            "uppercase Bech32 must not bypass sender quota"
+        );
+
+        // 4. Mixed-kind sponsor UTXO (sponsor_kind=P2pkh, UTXO kind=P2wpkh) + P2TR user succeeds
+        let sponsor_sk = test_key(98);
+        let sponsor_p2wpkh_addr =
+            Address::p2wpkh_from_pubkey(&sponsor_sk.compressed_pubkey(), Network::Regtest);
+        let mixed_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk,
+            SpendingKind::P2pkh,
+            vec![SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0x88; 32],
+                    vout: 0,
+                },
+                value_sats: 150_000,
+                kind: SpendingKind::P2wpkh,
+            }],
+            SponsorPolicy {
+                allowed_properties: vec![3],
+                fee_rate_sat_vb: 5,
+                max_sponsor_cost_sats: 10_000,
+                max_txs_per_sender: 5,
+                window_secs: 3600,
+                lease_ttl_secs: 120,
+            },
+            None,
+        )
+        .unwrap();
+
+        let p2tr_user_sk = test_key(73);
+        let p2tr_user_addr =
+            Address::p2tr_from_xonly(&p2tr_user_sk.taproot_output_xonly(), Network::Regtest);
+        let p2tr_recip_addr =
+            Address::p2tr_from_xonly(&test_key(74).taproot_output_xonly(), Network::Regtest);
+
+        let prep = mixed_relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: p2tr_user_addr.encode(),
+                    sender_txid: "b1".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 990,
+                    sender_kind: SpendingKind::P2tr,
+                    property_id: 3,
+                    amount: 50_000_000,
+                    recipient_address: p2tr_recip_addr.encode(),
+                },
+                1_700_000_200,
+            )
+            .expect("prepare mixed-kind sponsor + P2TR user");
+        let mut tx =
+            Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
+        let prevouts = [
+            PrevOut {
+                value_sats: 990,
+                script_pubkey: p2tr_user_addr.script_pubkey(),
+            },
+            PrevOut {
+                value_sats: 150_000,
+                script_pubkey: sponsor_p2wpkh_addr.script_pubkey(),
+            },
+        ];
+        sign_p2tr_keypath_input(&mut tx, 0, &prevouts, &p2tr_user_sk).unwrap();
+        let fin = mixed_relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep.lease_id,
+                    user_signed_tx_hex: hex::encode(&tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_205,
+            )
+            .expect("finalize mixed-kind sponsor + P2TR user");
+        assert!(!fin.raw_tx_hex.is_empty());
     }
 }

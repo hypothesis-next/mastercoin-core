@@ -208,14 +208,21 @@ pub fn parse_omni_amount_str(s: &str, divisible: bool) -> Option<u64> {
         return None;
     }
     if let Some((whole, frac)) = trimmed.split_once('.') {
-        let w = whole.parse::<u64>().ok()?;
-        if frac.len() > 8 || !frac.chars().all(|c| c.is_ascii_digit()) {
+        if whole.is_empty()
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || frac.len() > 8
+            || !frac.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
+        let w = whole.parse::<u64>().ok()?;
         let padded = format!("{:0<8}", frac);
         let f = padded.parse::<u64>().ok()?;
         w.checked_mul(100_000_000)?.checked_add(f)
     } else {
+        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let v = trimmed.parse::<u64>().ok()?;
         if divisible {
             v.checked_mul(100_000_000)
@@ -321,7 +328,8 @@ fn parse_single_order_obj(
         if orig_sale == 0 {
             return None;
         }
-        (((orig_des as u128) * (amount_remaining as u128)).div_ceil(orig_sale as u128)) as u64
+        u64::try_from(((orig_des as u128) * (amount_remaining as u128)).div_ceil(orig_sale as u128))
+            .ok()?
     };
 
     Some(OrderbookEntry {
