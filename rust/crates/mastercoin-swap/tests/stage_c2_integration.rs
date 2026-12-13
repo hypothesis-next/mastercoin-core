@@ -319,6 +319,8 @@ fn test_omni_property_xmr_atomic_swap_and_refund() {
         network: MoneroNetwork::Stagenet,
         lock_spend_pk: t_ed_bytes,
         lock_view_pk: view_pk,
+        local_spend_share: None,
+        claim_wallet_provision: None,
         claim_dest_address: xmr_lock_addr.clone(),
         refund_dest_address: xmr_lock_addr,
         min_confs: 10,
@@ -338,14 +340,17 @@ fn test_omni_property_xmr_atomic_swap_and_refund() {
     let mut session = SwapSession::new(quote, omni_leg.clone(), xmr_leg);
     session.confirm_leg_a_lock().expect("confirm Omni lock");
     session.confirm_leg_b_lock().expect("confirm XMR lock");
-    let (claim_omni, _claim_xmr) = session
+    let (claim_omni, claim_xmr) = session
         .settle_atomic(&secret.to_be_bytes())
         .expect("atomic OMNI<->XMR settlement");
     assert_eq!(session.state, SwapState::Claimed);
+    assert_eq!(claim_omni.revealed_secret, None);
+    assert_eq!(claim_xmr.revealed_secret, None);
 
-    // Deserialize Omni claim tx and verify Class C OP_RETURN SimpleSend + BIP-340 witness
+    // Deserialize Omni claim tx and verify Class C OP_RETURN SimpleSend + highest-vout Taker + BIP-340 witness
     let raw = hex::decode(&claim_omni.txid_or_hex).unwrap();
     let tx = Transaction::deserialize(&raw).unwrap();
+    assert_eq!(tx.outputs.len(), 3);
     assert_eq!(tx.outputs[0].value, 0);
     let payload_bytes =
         parse_omni_class_c_script(&tx.outputs[0].script_pubkey).expect("valid Omni Class C");
@@ -357,7 +362,12 @@ fn test_omni_property_xmr_atomic_swap_and_refund() {
             amount: msc_amount
         }
     );
-    assert_eq!(tx.outputs[1].value, OMNI_REFERENCE_DUST_SATS);
+    // Output 1: Maker BTC change precedes Taker so Taker is the highest non-OP_RETURN vout
+    assert_eq!(tx.outputs[1].value, 10_000 - 500 - OMNI_REFERENCE_DUST_SATS);
+    assert_eq!(tx.outputs[1].script_pubkey, omni_leg.refund_dest_script_pubkey);
+    // Output 2 (highest vout): Taker Omni reference output
+    assert_eq!(tx.outputs[2].value, OMNI_REFERENCE_DUST_SATS);
+    assert_eq!(tx.outputs[2].script_pubkey, omni_leg.claim_dest_script_pubkey);
 
     let mut sig64 = [0u8; 64];
     sig64.copy_from_slice(&tx.inputs[0].witness[0]);

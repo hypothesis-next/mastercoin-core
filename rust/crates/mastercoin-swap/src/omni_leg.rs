@@ -12,8 +12,11 @@
 //! 2. The key-path claim transaction spends the P2TR lock UTXO (making `Q` the Omni sender)
 //!    with:
 //!    - Output 0: Class C `OP_RETURN` Omni SimpleSend (`mastercoin_wire::omni_class_c_script`)
-//!    - Output 1: Taker's destination `scriptPubKey` at `OMNI_REFERENCE_DUST_SATS` (`546` sats)
-//!    - Output 2 (optional): BTC change back to maker if above dust.
+//!    - Output 1 (optional): BTC change back to maker if `>= 546` sats, placed **before** the
+//!      taker output so `omnicored`'s highest-vout `strReference` rule always selects the taker
+//!      (consistent with `mastercoin-tx/src/builder.rs`).
+//!    - Final output (highest non-`OP_RETURN` vout): Taker's destination `scriptPubKey` at
+//!      `OMNI_REFERENCE_DUST_SATS` (`546` sats).
 //! 3. Completing the BIP-340 adaptor pre-signature with secret `t` produces a standard
 //!    64-byte Taproot key-path signature that atomically transfers the Omni property to
 //!    the taker AND reveals `t` on-chain so the counterparty claims the other leg.
@@ -68,8 +71,16 @@ impl OmniPropertyLeg {
     }
 
     /// Unsigned Taproot key-path Omni SimpleSend claim transaction template.
+    ///
+    /// Output order matches `mastercoin-tx/src/builder.rs` and `omnicored`'s
+    /// highest-vout `strReference` rule (`src/omnicore/omnicore.cpp`):
+    /// - Output 0: Class C `OP_RETURN` Omni SimpleSend payload (`0` sats)
+    /// - Output 1 (optional): Maker BTC change (`>= 546` sats)
+    /// - Final output (highest non-`OP_RETURN` vout): Taker recipient (`546` sats)
     pub fn claim_tx_template(&self) -> Result<Transaction, SwapError> {
-        let min_needed = OMNI_REFERENCE_DUST_SATS + self.fee_sats;
+        let min_needed = OMNI_REFERENCE_DUST_SATS
+            .checked_add(self.fee_sats)
+            .ok_or_else(|| SwapError::InvalidProof("Omni fee_sats overflow".to_string()))?;
         if self.funding_btc_sats < min_needed {
             return Err(SwapError::InvalidProof(format!(
                 "Omni lock funding {} sats < dust+fee {} sats",
@@ -82,19 +93,23 @@ impl OmniPropertyLeg {
                 value: 0,
                 script_pubkey: self.omni_send_script(),
             },
-            // Output 1: Taker reference output (receives the Omni property)
-            TxOut {
-                value: OMNI_REFERENCE_DUST_SATS,
-                script_pubkey: self.claim_dest_script_pubkey.clone(),
-            },
         ];
         let change = self.funding_btc_sats - min_needed;
         if change >= OMNI_REFERENCE_DUST_SATS {
+            // Place Maker BTC change BEFORE the Taker output so that Taker is always
+            // the highest non-OP_RETURN vout (`omnicored` selects the last non-sender
+            // output as `strReference`; because Maker_change != P2TR lock `Q`, placing
+            // change last would misroute Omni tokens back to Maker).
             outputs.push(TxOut {
                 value: change,
                 script_pubkey: self.refund_dest_script_pubkey.clone(),
             });
         }
+        // Final output (highest non-OP_RETURN vout): Taker reference output
+        outputs.push(TxOut {
+            value: OMNI_REFERENCE_DUST_SATS,
+            script_pubkey: self.claim_dest_script_pubkey.clone(),
+        });
         Ok(Transaction {
             version: 2,
             inputs: vec![TxIn {
@@ -121,7 +136,9 @@ impl OmniPropertyLeg {
     /// Unsigned BIP-68 CSV script-path refund transaction template sending the Omni property
     /// back to `refund_dest_script_pubkey`.
     pub fn refund_tx_template(&self) -> Result<Transaction, SwapError> {
-        let min_needed = OMNI_REFERENCE_DUST_SATS + self.fee_sats;
+        let min_needed = OMNI_REFERENCE_DUST_SATS
+            .checked_add(self.fee_sats)
+            .ok_or_else(|| SwapError::InvalidProof("Omni fee_sats overflow".to_string()))?;
         if self.funding_btc_sats < min_needed {
             return Err(SwapError::InvalidProof(format!(
                 "Omni lock funding {} sats < dust+fee {} sats",
@@ -277,5 +294,161 @@ impl SwapLeg for OmniPropertyLeg {
         Ok(RefundArtifact {
             txid_or_hex: hex::encode(&tx.serialize()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secp340::{bip340_adaptor_presign, taproot_tweak_seckey};
+    use crate::taproot_leg::TaprootNetwork;
+    use mastercoin_wire::script::parse_omni_class_c_script;
+
+    /// Mirror of `omnicored`'s Class C `strReference` selection (`src/omnicore/omnicore.cpp`):
+    /// skips `OP_RETURN`, ignores the first output equal to `sender_spk` when multiple candidates
+    /// exist, and selects the highest remaining vout.
+    fn resolve_omni_class_c_reference<'a>(
+        outputs: &'a [TxOut],
+        sender_spk: &[u8],
+    ) -> Option<&'a [u8]> {
+        let candidates: Vec<&[u8]> = outputs
+            .iter()
+            .filter(|o| o.script_pubkey.first().copied() != Some(0x6a))
+            .map(|o| o.script_pubkey.as_slice())
+            .collect();
+        if candidates.len() == 1 {
+            return Some(candidates[0]);
+        }
+        let mut change_removed = false;
+        let mut reference = None;
+        for spk in candidates {
+            if spk == sender_spk && !change_removed {
+                change_removed = true;
+            } else {
+                reference = Some(spk);
+            }
+        }
+        reference
+    }
+
+    fn build_omni_leg(funding_btc_sats: u64, fee_sats: u64) -> (OmniPropertyLeg, Scalar) {
+        let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"omni-vout-test-internal"));
+        let internal_x = mul_g_ct(internal_sk).x_only_bytes();
+        let maker_sk = Scalar::from_be_bytes_mod_n(&sha256(b"omni-vout-test-maker"));
+        let maker_x = mul_g_ct(maker_sk).x_only_bytes();
+        let descriptor =
+            TaprootLockDescriptor::derive(TaprootNetwork::Signet, internal_x, maker_x, 144)
+                .unwrap();
+        let (tweaked_sk, _) =
+            taproot_tweak_seckey(internal_sk, Some(&descriptor.merkle_root)).unwrap();
+        let secret = Scalar::from_be_bytes_mod_n(&sha256(b"omni-vout-test-secret"));
+        let adaptor_point = mul_g_ct(secret);
+        let dummy_presig = bip340_adaptor_presign(
+            tweaked_sk,
+            adaptor_point,
+            &[0u8; 32],
+            &sha256(b"omni-vout-dummy"),
+        )
+        .unwrap();
+
+        let mut leg = OmniPropertyLeg {
+            property_id: 1,
+            property_amount: 100_000_000,
+            descriptor,
+            funding_outpoint: OutPoint::from_display_hex(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                0,
+            )
+            .unwrap(),
+            funding_btc_sats,
+            funding_confirmations: 2,
+            min_confs: 1,
+            claim_dest_script_pubkey: [vec![0x51, 0x20], sha256(b"taker-recipient").to_vec()]
+                .concat(),
+            refund_dest_script_pubkey: [vec![0x51, 0x20], sha256(b"maker-btc-change").to_vec()]
+                .concat(),
+            fee_sats,
+            adaptor_point,
+            adaptor_presig: dummy_presig,
+            maker_refund_sk: Some(maker_sk),
+        };
+        let sighash = leg.claim_sighash().unwrap();
+        leg.adaptor_presig = bip340_adaptor_presign(
+            tweaked_sk,
+            adaptor_point,
+            &sighash,
+            &sha256(b"omni-vout-real-nonce"),
+        )
+        .unwrap();
+        (leg, secret)
+    }
+
+    #[test]
+    fn test_omni_claim_tx_taker_is_highest_non_op_return_vout_with_change() {
+        let (leg, secret) = build_omni_leg(10_000, 500);
+        let expected_change = 10_000 - 500 - OMNI_REFERENCE_DUST_SATS;
+        assert!(expected_change >= OMNI_REFERENCE_DUST_SATS);
+
+        let tx = leg.claim_tx_template().expect("claim_tx_template");
+        assert_eq!(tx.outputs.len(), 3);
+
+        // vout 0: Class C OP_RETURN SimpleSend
+        assert_eq!(tx.outputs[0].value, 0);
+        let payload = parse_omni_class_c_script(&tx.outputs[0].script_pubkey)
+            .expect("valid Class C OP_RETURN");
+        assert_eq!(
+            OmniPayload::decode(&payload).unwrap(),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000
+            }
+        );
+
+        // vout 1: Maker BTC change (must precede Taker so Taker is highest vout)
+        assert_eq!(tx.outputs[1].value, expected_change);
+        assert_eq!(tx.outputs[1].script_pubkey, leg.refund_dest_script_pubkey);
+
+        // vout 2 (highest non-OP_RETURN vout): Taker recipient
+        let highest_non_op_return = tx
+            .outputs
+            .iter()
+            .rev()
+            .find(|o| o.script_pubkey.first().copied() != Some(0x6a))
+            .expect("non-OP_RETURN output");
+        assert_eq!(highest_non_op_return.value, OMNI_REFERENCE_DUST_SATS);
+        assert_eq!(
+            highest_non_op_return.script_pubkey,
+            leg.claim_dest_script_pubkey
+        );
+        assert_eq!(tx.outputs[2].script_pubkey, leg.claim_dest_script_pubkey);
+
+        // Under omnicored's Class C strReference rule (where Maker_change != P2TR lock Q),
+        // strReference must resolve to Taker, never Maker's change output.
+        let resolved = resolve_omni_class_c_reference(&tx.outputs, &leg.descriptor.script_pubkey);
+        assert_eq!(resolved, Some(leg.claim_dest_script_pubkey.as_slice()));
+
+        // Verify completed signed claim tx preserves the exact output ordering and signature.
+        let claim = leg.claim_with_secret(&secret.to_be_bytes()).unwrap();
+        let signed_tx = Transaction::deserialize(&hex::decode(&claim.txid_or_hex).unwrap()).unwrap();
+        assert_eq!(signed_tx.outputs, tx.outputs);
+        assert_eq!(
+            leg.extract_secret_from_claim(&claim).unwrap(),
+            secret.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn test_omni_claim_tx_without_change_omits_dust_and_targets_taker() {
+        // change = 1591 - 500 - 546 = 545 < OMNI_REFERENCE_DUST_SATS -> omitted
+        let (leg, _) = build_omni_leg(1_591, 500);
+        let tx = leg.claim_tx_template().expect("claim_tx_template");
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(tx.outputs[0].value, 0);
+        assert_eq!(tx.outputs[1].value, OMNI_REFERENCE_DUST_SATS);
+        assert_eq!(tx.outputs[1].script_pubkey, leg.claim_dest_script_pubkey);
+        assert_eq!(
+            resolve_omni_class_c_reference(&tx.outputs, &leg.descriptor.script_pubkey),
+            Some(leg.claim_dest_script_pubkey.as_slice())
+        );
     }
 }

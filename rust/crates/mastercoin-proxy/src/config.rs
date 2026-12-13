@@ -130,7 +130,21 @@ impl ProxyConfig {
         if self.keys.is_empty() {
             return Err("refusing to start without configured client API keys".to_string());
         }
-        if self.backend_rpc_auth.trim().is_empty() || !self.backend_rpc_auth.contains(':') {
+        for (i, k) in self.keys.iter().enumerate() {
+            if k.id.trim().is_empty()
+                || k.id.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!("invalid empty or control-character key id at index {}", i));
+            }
+            if self.keys[..i].iter().any(|prev| prev.id == k.id) {
+                return Err(format!("duplicate API key id '{}' in ProxyConfig", k.id));
+            }
+        }
+        if self.backend_rpc_auth.trim().is_empty()
+            || !self.backend_rpc_auth.contains(':')
+            || self.backend_rpc_auth.contains('\r')
+            || self.backend_rpc_auth.contains('\n')
+        {
             return Err(
                 "refusing to start without valid backend RPC credentials (user:pass via file or env)"
                     .to_string(),

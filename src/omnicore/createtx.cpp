@@ -81,6 +81,9 @@ TxBuilder& TxBuilder::addChange(const CTxDestination& destination, const CCoinsV
     }
 
     CScript scriptPubKey = GetScriptForDestination(destination);
+    if (scriptPubKey.empty()) {
+        return *this;
+    }
 
     int64_t txChange = view.GetValueIn(tx) - tx.GetValueOut() - txFee;
     int64_t minValue = OmniGetDustThreshold(scriptPubKey);
@@ -134,6 +137,9 @@ OmniTxBuilder& OmniTxBuilder::addReference(const std::string& destination, int64
 {
     CTxDestination dest = DecodeDestination(destination);
     CScript scriptPubKey = GetScriptForDestination(dest);
+    if (scriptPubKey.empty()) {
+        return *this;
+    }
 
     int64_t minValue = OmniGetDustThreshold(scriptPubKey);
     value = std::max(minValue, value);

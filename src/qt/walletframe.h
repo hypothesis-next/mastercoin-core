@@ -81,6 +81,10 @@ public Q_SLOTS:
     void gotoBitcoinHistoryTab();
     /** Switch to utility page */
     void gotoToolboxPage();
+    /** Switch to shielded layer page */
+    void gotoShieldedPage();
+    /** Switch to commerce & swap page */
+    void gotoCommercePage();
     /** Switch to receive coins page */
     void gotoReceiveCoinsPage();
     /** Switch to send coins page */

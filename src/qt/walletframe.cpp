@@ -197,6 +197,20 @@ void WalletFrame::gotoToolboxPage()
         i.value()->gotoToolboxPage();
 }
 
+void WalletFrame::gotoShieldedPage()
+{
+    QMap<WalletModel*, WalletView*>::const_iterator i;
+    for (i = mapWalletViews.constBegin(); i != mapWalletViews.constEnd(); ++i)
+        i.value()->gotoShieldedPage();
+}
+
+void WalletFrame::gotoCommercePage()
+{
+    QMap<WalletModel*, WalletView*>::const_iterator i;
+    for (i = mapWalletViews.constBegin(); i != mapWalletViews.constEnd(); ++i)
+        i.value()->gotoCommercePage();
+}
+
 void WalletFrame::gotoReceiveCoinsPage()
 {
     QMap<WalletModel*, WalletView*>::const_iterator i;

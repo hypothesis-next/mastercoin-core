@@ -30,7 +30,20 @@ pub fn encode(input: &[u8]) -> String {
     out
 }
 
+/// Maximum general Base58 string length accepted by `decode` to bound `O(N^2)` radix conversion.
+pub const MAX_BASE58_LEN: usize = 4_096;
+
+/// Maximum Base58Check string length accepted by `decode_check` (covers addresses, WIF, and BIP32 xpubs).
+pub const MAX_BASE58CHECK_LEN: usize = 128;
+
 pub fn decode(s: &str) -> Result<Vec<u8>, WireError> {
+    if s.len() > MAX_BASE58_LEN {
+        return Err(WireError::InvalidBase58(format!(
+            "base58 input length {} exceeds maximum {}",
+            s.len(),
+            MAX_BASE58_LEN
+        )));
+    }
     let bytes = s.as_bytes();
     let zeros = bytes.iter().take_while(|&&b| b == b'1').count();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 733 / 1000 + 1);
@@ -65,6 +78,13 @@ pub fn encode_check(payload: &[u8]) -> String {
 }
 
 pub fn decode_check(s: &str) -> Result<Vec<u8>, WireError> {
+    if s.len() > MAX_BASE58CHECK_LEN {
+        return Err(WireError::InvalidBase58(format!(
+            "base58check input length {} exceeds maximum {}",
+            s.len(),
+            MAX_BASE58CHECK_LEN
+        )));
+    }
     let raw = decode(s)?;
     if raw.len() < 4 {
         return Err(WireError::InvalidChecksum);
@@ -91,5 +111,13 @@ mod tests {
             "00946cb2e08075bcbaf157e47bcb67eb2b2339d242"
         );
         assert_eq!(encode_check(&decoded), "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P");
+    }
+
+    #[test]
+    fn test_rejects_oversized_base58_inputs() {
+        let too_long_check = "1".repeat(MAX_BASE58CHECK_LEN + 1);
+        assert!(decode_check(&too_long_check).is_err());
+        let too_long_raw = "1".repeat(MAX_BASE58_LEN + 1);
+        assert!(decode(&too_long_raw).is_err());
     }
 }

@@ -57,7 +57,12 @@ static bool AreAddressTypesAllowed(const std::vector<std::string>& addresses)
 
     for (const std::string& address : addresses) {
         if (address.empty()) continue;
-        if (!IsAllowedAddressType(DecodeDestination(address), nNextBlock)) {
+        const CTxDestination dest = DecodeDestination(address);
+        if (std::holds_alternative<QSBHash>(dest)) {
+            PrintToLog("%s: ERROR: QSB address %s cannot be paid via standard wallet tx builder without its full bare script\n", __func__, address);
+            return false;
+        }
+        if (!IsAllowedAddressType(dest, nNextBlock)) {
             PrintToLog("%s: ERROR: address type of %s is not allowed at block %d\n", __func__, address, nNextBlock);
             return false;
         }
@@ -297,7 +302,7 @@ int CreateFundedTransaction(
     }
 
     // Refuse senders and receivers the Omni Layer would not recognize yet
-    if (!AreAddressTypesAllowed({senderAddress, receiverAddress})) {
+    if (!AreAddressTypesAllowed({senderAddress, receiverAddress, feeAddress})) {
         return MP_ERR_ADDRESS_TYPE;
     }
 

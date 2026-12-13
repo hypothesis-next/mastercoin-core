@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::sha256::sha256;
@@ -76,7 +76,7 @@ pub fn decode_checkpoint_opreturn(
 /// Maximum single WAL record payload size (16 MiB) to prevent u32 truncation / OOM.
 pub const MAX_WAL_RECORD_LEN: usize = 16 * 1024 * 1024;
 
-/// Append a single checksummed record to `path` and fsync.
+/// Append a single checksummed record to `path` via one contiguous write and `sync_all`.
 pub fn append_wal_record(path: &Path, payload: &[u8]) -> Result<(), String> {
     if payload.len() > MAX_WAL_RECORD_LEN {
         return Err(format!(
@@ -92,68 +92,133 @@ pub fn append_wal_record(path: &Path, payload: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("wal open failed: {}", e))?;
     let digest = sha256(payload);
     let len_be = (payload.len() as u32).to_be_bytes();
-    file.write_all(&WAL_MAGIC)
-        .and_then(|_| file.write_all(&len_be))
-        .and_then(|_| file.write_all(payload))
-        .and_then(|_| file.write_all(&digest))
-        .and_then(|_| file.sync_data())
+    let mut frame = Vec::with_capacity(8 + payload.len() + 32);
+    frame.extend_from_slice(&WAL_MAGIC);
+    frame.extend_from_slice(&len_be);
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(&digest);
+    file.write_all(&frame)
+        .and_then(|_| file.sync_all())
         .map_err(|e| format!("wal write/sync failed: {}", e))
 }
 
-/// Replay all valid checksummed records from `path`, tolerating an incomplete trailing frame.
-/// Returns `(records, truncated_tail_bytes)`.
-pub fn replay_wal(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String> {
-    let mut file = File::open(path).map_err(|e| format!("wal open failed: {}", e))?;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .map_err(|e| format!("wal read failed: {}", e))?;
-
-    let mut records = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        if pos + 8 > data.len() {
-            return Ok((records, data.len() - pos));
+/// Check whether `tail` contains a complete valid checksummed WAL frame (`MCWL || len || payload || sha256`).
+fn tail_contains_valid_frame(tail: &[u8]) -> bool {
+    let mut idx = 0usize;
+    while idx + 40 <= tail.len() {
+        let Some(rel) = tail[idx..].windows(4).position(|w| w == WAL_MAGIC) else {
+            return false;
+        };
+        let cand = idx + rel;
+        if cand + 40 <= tail.len() {
+            let len = u32::from_be_bytes([
+                tail[cand + 4],
+                tail[cand + 5],
+                tail[cand + 6],
+                tail[cand + 7],
+            ]) as usize;
+            if len <= MAX_WAL_RECORD_LEN {
+                if let Some(end) = cand.checked_add(8).and_then(|x| x.checked_add(len)).and_then(|x| x.checked_add(32)) {
+                    if end <= tail.len() {
+                        let payload = &tail[cand + 8..cand + 8 + len];
+                        let stored = &tail[cand + 8 + len..end];
+                        if sha256(payload) == stored {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-        if data[pos..pos + 4] != WAL_MAGIC {
+        idx = cand + 1;
+    }
+    false
+}
+
+fn replay_wal_handle(file: &mut File) -> Result<(Vec<Vec<u8>>, u64, usize), String> {
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("wal metadata failed: {}", e))?
+        .len();
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("wal seek failed: {}", e))?;
+
+    let mut reader = BufReader::new(file);
+    let mut records = Vec::new();
+    let mut pos: u64 = 0;
+
+    while pos < file_len {
+        let rem = file_len - pos;
+        if rem < 8 {
+            return Ok((records, pos, rem as usize));
+        }
+        let mut hdr = [0u8; 8];
+        reader
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("wal header read failed at {}: {}", pos, e))?;
+        if hdr[0..4] != WAL_MAGIC {
             return Err(format!("corrupt WAL magic at offset {}", pos));
         }
-        let len = u32::from_be_bytes([
-            data[pos + 4],
-            data[pos + 5],
-            data[pos + 6],
-            data[pos + 7],
-        ]) as usize;
+        let len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         if len > MAX_WAL_RECORD_LEN {
-            return Err(format!("WAL record length {} exceeds limit at offset {}", len, pos));
+            return Err(format!(
+                "WAL record length {} exceeds limit at offset {}",
+                len, pos
+            ));
         }
-        let frame_end = pos.saturating_add(8).saturating_add(len).saturating_add(32);
-        if frame_end > data.len() {
-            return Ok((records, data.len() - pos));
+        let frame_len = (8 + len + 32) as u64;
+        if pos.saturating_add(frame_len) > file_len {
+            // Distinguish a genuine torn trailing crash write from mid-file corruption of `record_len`:
+            // `rem - 8 < len + 32 <= MAX_WAL_RECORD_LEN + 32`, so reading `tail` is strictly bounded.
+            let mut tail = Vec::with_capacity((rem - 8) as usize);
+            reader
+                .read_to_end(&mut tail)
+                .map_err(|e| format!("wal tail read failed at {}: {}", pos, e))?;
+            if tail_contains_valid_frame(&tail) {
+                return Err(format!(
+                    "mid-file WAL record_len corruption ({} bytes) at offset {} precedes valid committed frame",
+                    len, pos
+                ));
+            }
+            return Ok((records, pos, rem as usize));
         }
-        let payload = &data[pos + 8..pos + 8 + len];
-        let stored_hash = &data[pos + 8 + len..frame_end];
-        let computed = sha256(payload);
+        let mut payload = vec![0u8; len];
+        reader
+            .read_exact(&mut payload)
+            .map_err(|e| format!("wal payload read failed at {}: {}", pos, e))?;
+        let mut stored_hash = [0u8; 32];
+        reader
+            .read_exact(&mut stored_hash)
+            .map_err(|e| format!("wal hash read failed at {}: {}", pos, e))?;
+        let computed = sha256(&payload);
         if stored_hash != computed {
             return Err(format!("WAL checksum mismatch at offset {}", pos));
         }
-        records.push(payload.to_vec());
-        pos = frame_end;
+        records.push(payload);
+        pos += frame_len;
     }
-    Ok((records, 0))
+
+    Ok((records, pos, 0))
 }
 
-/// Replay valid WAL records and physically truncate any incomplete trailing crash frame
-/// (plus `sync_all`) so subsequent `append_wal_record` calls never corrupt the file (P4-F4).
+/// Stream and replay all valid checksummed records from `path`, tolerating an incomplete trailing frame
+/// while rejecting mid-file `record_len` corruption. Returns `(records, truncated_tail_bytes)`.
+pub fn replay_wal(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String> {
+    let mut file = File::open(path).map_err(|e| format!("wal open failed: {}", e))?;
+    let (records, _valid_offset, torn_bytes) = replay_wal_handle(&mut file)?;
+    Ok((records, torn_bytes))
+}
+
+/// Replay valid WAL records and physically truncate any incomplete trailing crash frame on the
+/// same open file descriptor (plus `sync_all`) so subsequent `append_wal_record` calls never corrupt the file.
 pub fn recover_wal_truncate(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String> {
-    let (records, torn_bytes) = replay_wal(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("wal open for recovery failed: {}", e))?;
+    let (records, valid_offset, torn_bytes) = replay_wal_handle(&mut file)?;
     if torn_bytes > 0 {
-        let meta = std::fs::metadata(path).map_err(|e| format!("wal metadata failed: {}", e))?;
-        let valid_len = meta.len().saturating_sub(torn_bytes as u64);
-        let file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("wal open for truncate failed: {}", e))?;
-        file.set_len(valid_len)
+        file.set_len(valid_offset)
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("wal truncate/sync failed: {}", e))?;
     }
@@ -164,9 +229,21 @@ pub fn recover_wal_truncate(path: &Path) -> Result<(Vec<Vec<u8>>, usize), String
 mod tests {
     use super::*;
 
+    fn unique_wal_tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "mastercoin_wal_{}_{}_{}.bin",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
     #[test]
-    fn test_wal_append_replay_and_torn_tail_recovery() {
-        let tmp = std::env::temp_dir().join("mastercoin_poc_rs_wal_test.bin");
+    fn test_wal_append_replay_torn_tail_and_midfile_corruption_detection() {
+        let tmp = unique_wal_tmp("recovery");
         let _ = std::fs::remove_file(&tmp);
 
         append_wal_record(&tmp, b"record-1").unwrap();
@@ -176,16 +253,28 @@ mod tests {
         assert_eq!(tail, 0);
         assert_eq!(recs, vec![b"record-1".to_vec(), b"record-2-longer".to_vec()]);
 
-        // Simulate torn crash write at tail
+        // 1. Simulate torn crash write at tail -> truncated safely
         let mut f = OpenOptions::new().append(true).open(&tmp).unwrap();
         f.write_all(&WAL_MAGIC).unwrap();
         f.write_all(&100u32.to_be_bytes()).unwrap();
         f.write_all(b"partial").unwrap();
         drop(f);
 
-        let (recs2, tail2) = replay_wal(&tmp).unwrap();
+        let (recs2, tail2) = recover_wal_truncate(&tmp).unwrap();
         assert_eq!(recs2.len(), 2);
         assert_eq!(tail2, 4 + 4 + 7);
+        let (_, tail_after) = replay_wal(&tmp).unwrap();
+        assert_eq!(tail_after, 0);
+
+        // 2. Mid-file corrupted `record_len` followed by a valid committed frame MUST return Err
+        //    and MUST NOT truncate committed record-2!
+        let mut raw = std::fs::read(&tmp).unwrap();
+        // Inflate record-1's length (bytes 4..8) to 5000 (> total file size, <= MAX_WAL_RECORD_LEN)
+        raw[4..8].copy_from_slice(&5000u32.to_be_bytes());
+        std::fs::write(&tmp, &raw).unwrap();
+        assert!(replay_wal(&tmp).is_err());
+        assert!(recover_wal_truncate(&tmp).is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap().len(), raw.len());
 
         let _ = std::fs::remove_file(&tmp);
     }

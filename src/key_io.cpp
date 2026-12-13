@@ -175,18 +175,28 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
             } else {
                 expectedQsbHrp = "qsrt";
             }
-            if (dec.hrp == expectedQsbHrp && dec.encoding == bech32::Encoding::BECH32 && dec.data[0] == 0) {
+            if (dec.hrp == expectedQsbHrp) {
+                if (dec.encoding != bech32::Encoding::BECH32) {
+                    error_str = "QSB address must use Bech32 checksum";
+                    return CNoDestination();
+                }
+                if (dec.data[0] != 0) {
+                    error_str = "Invalid QSB address version";
+                    return CNoDestination();
+                }
                 std::vector<unsigned char> qsbData;
                 qsbData.reserve(((dec.data.size() - 1) * 5) / 8);
-                if (ConvertBits<5, 8, false>([&](unsigned char c) { qsbData.push_back(c); }, dec.data.begin() + 1, dec.data.end())) {
-                    if (qsbData.size() == 20) {
-                        uint160 qsbHash;
-                        std::copy(qsbData.begin(), qsbData.end(), qsbHash.begin());
-                        return QSBHash(qsbHash);
-                    }
+                if (!ConvertBits<5, 8, false>([&](unsigned char c) { qsbData.push_back(c); }, dec.data.begin() + 1, dec.data.end())) {
+                    error_str = "Invalid padding in QSB Bech32 data section";
+                    return CNoDestination();
                 }
-                error_str = "Invalid QSB address program size";
-                return CNoDestination();
+                if (qsbData.size() != 20) {
+                    error_str = strprintf("Invalid QSB address program size (%u byte), expected 20", qsbData.size());
+                    return CNoDestination();
+                }
+                uint160 qsbHash;
+                std::copy(qsbData.begin(), qsbData.end(), qsbHash.begin());
+                return QSBHash(qsbHash);
             }
             error_str = "Invalid prefix for Bech32 address";
             return CNoDestination();
