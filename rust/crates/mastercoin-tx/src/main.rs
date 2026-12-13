@@ -5,8 +5,8 @@ use std::env;
 use std::process::ExitCode;
 
 use mastercoin_tx::{
-    build_simple_send, sign_p2pkh_input, sign_p2sh_p2wpkh_input, BuildSimpleSendRequest, SecretKey,
-    SpendingKind, UtxoInput,
+    build_class_c_tx, build_simple_send, sign_p2pkh_input, sign_p2sh_p2wpkh_input,
+    BuildClassCRequest, BuildSimpleSendRequest, SecretKey, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::script::{omni_class_c_script, parse_omni_class_c_script};
@@ -395,6 +395,226 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_build_swap(args: &[String]) -> Result<(), String> {
+    let mut sell_prop: Option<u32> = None;
+    let mut sell_amount: u64 = 0;
+    let mut buy_prop: Option<u32> = None;
+    let mut buy_amount: u64 = 0;
+    let mut cancel_pair = false;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sell-property" => {
+                i += 1;
+                sell_prop = Some(
+                    args.get(i)
+                        .ok_or("missing --sell-property")?
+                        .parse()
+                        .map_err(|_| "invalid --sell-property")?,
+                );
+            }
+            "--sell-amount" => {
+                i += 1;
+                sell_amount = args
+                    .get(i)
+                    .ok_or("missing --sell-amount")?
+                    .parse()
+                    .map_err(|_| "invalid --sell-amount")?;
+            }
+            "--buy-property" => {
+                i += 1;
+                buy_prop = Some(
+                    args.get(i)
+                        .ok_or("missing --buy-property")?
+                        .parse()
+                        .map_err(|_| "invalid --buy-property")?,
+                );
+            }
+            "--buy-amount" => {
+                i += 1;
+                buy_amount = args
+                    .get(i)
+                    .ok_or("missing --buy-amount")?
+                    .parse()
+                    .map_err(|_| "invalid --buy-amount")?;
+            }
+            "--cancel-pair" => {
+                cancel_pair = true;
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sp = sell_prop.ok_or("--sell-property is required")?;
+    let bp = buy_prop.ok_or("--buy-property is required")?;
+    let payload = if cancel_pair {
+        OmniPayload::MetaDexCancelPair {
+            property_for_sale: sp,
+            property_desired: bp,
+        }
+    } else {
+        if sell_amount == 0 || buy_amount == 0 {
+            return Err("--sell-amount and --buy-amount must be > 0".to_string());
+        }
+        OmniPayload::MetaDexTrade {
+            property_for_sale: sp,
+            amount_for_sale: sell_amount,
+            property_desired: bp,
+            amount_desired: buy_amount,
+        }
+    };
+
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload,
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })?;
+
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+fn cmd_build_activate_feature(args: &[String]) -> Result<(), String> {
+    let mut feature_id: Option<u16> = None;
+    let mut activation_block: Option<u32> = None;
+    let mut min_client_version: u32 = 999;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--feature" => {
+                i += 1;
+                feature_id = Some(
+                    args.get(i)
+                        .ok_or("missing --feature")?
+                        .parse()
+                        .map_err(|_| "invalid --feature")?,
+                );
+            }
+            "--activation-block" => {
+                i += 1;
+                activation_block = Some(
+                    args.get(i)
+                        .ok_or("missing --activation-block")?
+                        .parse()
+                        .map_err(|_| "invalid --activation-block")?,
+                );
+            }
+            "--min-version" => {
+                i += 1;
+                min_client_version = args
+                    .get(i)
+                    .ok_or("missing --min-version")?
+                    .parse()
+                    .map_err(|_| "invalid --min-version")?;
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload: OmniPayload::ActivateFeature {
+            feature_id: feature_id.ok_or("--feature is required")?,
+            activation_block: activation_block.ok_or("--activation-block is required")?,
+            min_client_version,
+        },
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })?;
+
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -405,6 +625,8 @@ fn main() -> ExitCode {
         "payload" => cmd_payload(&args[2..]),
         "estimate-fee" => cmd_estimate_fee(&args[2..]),
         "build-send" => cmd_build_send(&args[2..]),
+        "build-swap" => cmd_build_swap(&args[2..]),
+        "build-activate-feature" => cmd_build_activate_feature(&args[2..]),
         "sign-input" => cmd_sign_input(&args[2..]),
         "decode-tx" => cmd_decode_tx(&args[2..]),
         "-h" | "--help" | "help" => {

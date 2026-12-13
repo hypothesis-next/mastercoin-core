@@ -197,11 +197,16 @@ def main() -> int:
                 "-server=1",
                 "-listen=0",
                 "-printtoconsole=0",
+                "-omniactivationallowsender=any",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
         wait_for_rpc(backend_url, backend_headers)
+        # Support both --disable-wallet (returns -32601) and default wallet-enabled omnicored builds
+        cw_st, cw_res = rpc_call(backend_url, "createwallet", ["regtest"], headers=backend_headers)
+        if cw_res.get("error") and cw_res["error"].get("code") != -32601:
+            raise RuntimeError(f"unexpected createwallet error: {cw_st} {cw_res}")
 
         # 2. Hash API keys & start mastercoin-proxy
         rw_hash = subprocess.check_output(
@@ -556,9 +561,336 @@ def main() -> int:
         assert st == 200 and u_final["result"]["balance"] == "4.00000000", u_final
         assert st2 == 200 and i_final["result"]["balance"] == "2.00000000", i_final
 
+        # 9. Live Gasless MetaDEx Orderbook Quote + Swap Match + Dust-Anchor Preservation!
         print(
-            f"PASS: All 8 live regtest e2e stages passed "
-            f"(property #{prop_id}, user=4.00, issuer=2.00, 2-phase gasless relay & UI verified)."
+            "[9/9] Verifying live MetaDEx orderbook quote (/api/v1/dex/quote) "
+            "& zero-BTC gasless Type 25 MetaDEx swap"
+        )
+        sponsor_proc.terminate()
+        try:
+            sponsor_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            sponsor_proc.kill()
+        sponsor_proc = None
+
+        # Use mature block 2 coinbase (50 BTC) to issue RegtestEUR (#4), mint liquidity,
+        # and give USER_ADDR a fresh 1,638-sat dust anchor for gasless swapping.
+        st, blk2_hash = rpc_call(proxy_url, "getblockhash", [2], headers=ro_headers)
+        assert st == 200, blk2_hash
+        st, blk2 = rpc_call(proxy_url, "getblock", [blk2_hash["result"], 2], headers=ro_headers)
+        assert st == 200, blk2
+        cb2_tx = blk2["result"]["tx"][0]
+        cb2_txid = cb2_tx["txid"]
+        cb2_vout, cb2_sats = find_output_by_value_or_index(cb2_tx, ISSUER_ADDR)
+
+        issue_eur = run_cli(
+            [
+                str(issuer_bin),
+                "issue-managed",
+                "--name",
+                "RegtestEUR",
+                "--category",
+                "Fin",
+                "--subcategory",
+                "EUR",
+                "--url",
+                "https://msc.dev",
+                "--data",
+                "e2e",
+                "--ecosystem",
+                "1",
+                "--divisible",
+                "--utxo",
+                f"{cb2_txid}:{cb2_vout}:{cb2_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+                "--broadcast",
+            ]
+        )
+        assert issue_eur["broadcast"]["http_status"] == 200, issue_eur
+        eur_issue_txid = issue_eur["txid"]
+        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+
+        st, props2 = rpc_call(proxy_url, "omni_listproperties", [], headers=ro_headers)
+        assert st == 200, props2
+        meur = next((p for p in props2["result"] if p.get("name") == "RegtestEUR"), None)
+        assert meur is not None, f"RegtestEUR not found: {props2}"
+        eur_prop_id = meur["propertyid"]
+
+        st, eur_issue_raw = rpc_call(
+            proxy_url, "getrawtransaction", [eur_issue_txid, True], headers=ro_headers
+        )
+        assert st == 200, eur_issue_raw
+        ie_vout, ie_sats = find_output_by_value_or_index(eur_issue_raw["result"], ISSUER_ADDR)
+
+        # Mint 10.00000000 RegtestEUR to ISSUER_ADDR for orderbook maker liquidity
+        mint_eur = run_cli(
+            [
+                str(issuer_bin),
+                "mint",
+                "--property",
+                str(eur_prop_id),
+                "--amount",
+                "1000000000",
+                "--to",
+                ISSUER_ADDR,
+                "--utxo",
+                f"{eur_issue_txid}:{ie_vout}:{ie_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+                "--broadcast",
+            ]
+        )
+        assert mint_eur["broadcast"]["http_status"] == 200, mint_eur
+        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+
+        st, mint_eur_raw = rpc_call(
+            proxy_url, "getrawtransaction", [mint_eur["txid"], True], headers=ro_headers
+        )
+        assert st == 200, mint_eur_raw
+        me_outputs = [
+            (v["n"], int(round(v["value"] * 100_000_000)))
+            for v in mint_eur_raw["result"]["vout"]
+            if v.get("scriptPubKey", {}).get("address") == ISSUER_ADDR
+        ]
+        me_vout, me_sats = max(me_outputs, key=lambda pair: pair[1])
+
+        # Mint 1.00000000 RegtestUSD to USER_ADDR (user now holds 5.00 RegtestUSD + 1,638-sat dust anchor)
+        mint3 = run_cli(
+            [
+                str(issuer_bin),
+                "mint",
+                "--property",
+                str(prop_id),
+                "--amount",
+                "100000000",
+                "--to",
+                USER_ADDR,
+                "--utxo",
+                f"{mint_eur['txid']}:{me_vout}:{me_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+                "--broadcast",
+            ]
+        )
+        assert mint3["broadcast"]["http_status"] == 200, mint3
+        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+
+        st, mint3_raw = rpc_call(
+            proxy_url, "getrawtransaction", [mint3["txid"], True], headers=ro_headers
+        )
+        assert st == 200, mint3_raw
+        u3_vout, u3_sats = find_output_by_value_or_index(mint3_raw["result"], USER_ADDR)
+        m3_vout, m3_sats = find_output_by_value_or_index(mint3_raw["result"], ISSUER_ADDR)
+
+        # Activate FEATURE_TRADEALLPAIRS (feature 8, active on mainnet since block 438,500)
+        # via offline Class C Type 65534 so non-OMNI pairs (#3 <-> #4) trade on regtest.
+        st, tip_info = rpc_call(proxy_url, "omni_getinfo", [], headers=ro_headers)
+        assert st == 200, tip_info
+        act_height = int(tip_info["result"]["block"]) + 8
+        act_tx = run_cli(
+            [
+                str(tx_bin),
+                "build-activate-feature",
+                "--feature",
+                "8",
+                "--activation-block",
+                str(act_height),
+                "--min-version",
+                "999",
+                "--utxo",
+                f"{mint3['txid']}:{m3_vout}:{m3_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+            ]
+        )
+        st, act_bcast = rpc_call(
+            proxy_url, "sendrawtransaction", [act_tx["raw_tx_hex"]], headers=rw_headers
+        )
+        assert st == 200 and act_bcast.get("result") == act_tx["txid"], act_bcast
+        rpc_call(backend_url, "generatetoaddress", [10, ISSUER_ADDR], headers=backend_headers)
+
+        st, act_raw = rpc_call(
+            proxy_url, "getrawtransaction", [act_tx["txid"], True], headers=ro_headers
+        )
+        assert st == 200, act_raw
+        ac_vout, ac_sats = find_output_by_value_or_index(act_raw["result"], ISSUER_ADDR)
+
+        # Maker (ISSUER_ADDR) posts resting Type 25 MetaDEx order: sell 2.00 RegtestEUR for 2.00 RegtestUSD
+        maker_order = run_cli(
+            [
+                str(tx_bin),
+                "build-swap",
+                "--sell-property",
+                str(eur_prop_id),
+                "--sell-amount",
+                "200000000",
+                "--buy-property",
+                str(prop_id),
+                "--buy-amount",
+                "200000000",
+                "--utxo",
+                f"{act_tx['txid']}:{ac_vout}:{ac_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+            ]
+        )
+        assert maker_order["signed"] is True, maker_order
+        st, maker_bcast = rpc_call(
+            proxy_url, "sendrawtransaction", [maker_order["raw_tx_hex"]], headers=rw_headers
+        )
+        assert st == 200 and maker_bcast.get("result") == maker_order["txid"], maker_bcast
+        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+
+        st, maker_raw = rpc_call(
+            proxy_url, "getrawtransaction", [maker_order["txid"], True], headers=ro_headers
+        )
+        assert st == 200, maker_raw
+        sp2_vout, sp2_sats = find_output_by_value_or_index(maker_raw["result"], ISSUER_ADDR)
+
+        # Start mastercoin-sponsor allowing both #3 (RegtestUSD) and #4 (RegtestEUR)
+        sponsor_port2 = pick_free_port()
+        sponsor_proc = subprocess.Popen(
+            [
+                str(sponsor_bin),
+                "serve",
+                "--listen",
+                f"127.0.0.1:{sponsor_port2}",
+                "--network",
+                "regtest",
+                "--sponsor-wif",
+                ISSUER_WIF,
+                "--utxo",
+                f"{maker_order['txid']}:{sp2_vout}:{sp2_sats}:p2pkh",
+                "--allow-property",
+                str(prop_id),
+                "--allow-property",
+                str(eur_prop_id),
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        wait_for_http_200(f"http://127.0.0.1:{sponsor_port2}/healthz")
+
+        # Query live 128-bit MetaDEx quote simulator against live omnicored orderbook
+        q_st, q_text = http_request(
+            f"http://127.0.0.1:{sponsor_port2}/api/v1/dex/quote"
+            f"?sell_property={prop_id}&buy_property={eur_prop_id}"
+            f"&sell_amount=200000000&min_buy_amount=200000000"
+        )
+        assert q_st == 200, f"dex quote failed: {q_st} {q_text}"
+        q_json = json.loads(q_text)
+        assert q_json["live_orderbook"] is True, q_json
+        assert q_json["matched_orders"] == 1, q_json
+        assert q_json["estimated_fill_desired"] == 200000000, q_json
+        assert q_json["resting_remainder_for_sale"] == 0, q_json
+
+        # Phase 1: Prepare zero-BTC gasless Type 25 MetaDEx swap for USER_ADDR
+        sw_prep_st, sw_prep_text = http_request(
+            f"http://127.0.0.1:{sponsor_port2}/api/v1/sponsor/prepare-swap",
+            method="POST",
+            body=json.dumps(
+                {
+                    "sender_address": USER_ADDR,
+                    "sender_txid": mint3["txid"],
+                    "sender_vout": u3_vout,
+                    "sender_value_sats": u3_sats,
+                    "sender_kind": "p2pkh",
+                    "property_for_sale": prop_id,
+                    "amount_for_sale": 200000000,
+                    "property_desired": eur_prop_id,
+                    "amount_desired": 200000000,
+                    "cancel_pair": False,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert sw_prep_st == 200, f"prepare-swap failed: {sw_prep_st} {sw_prep_text}"
+        sw_prep = json.loads(sw_prep_text)
+
+        # Offline local user vin[0] signature
+        sw_user_sig = run_cli(
+            [
+                str(tx_bin),
+                "sign-input",
+                "--tx",
+                sw_prep["unsigned_tx_hex"],
+                "--index",
+                "0",
+                "--kind",
+                "p2pkh",
+                "--wif",
+                USER_WIF,
+            ]
+        )
+
+        # Phase 2: Finalize & broadcast gasless MetaDEx swap
+        sw_fin_st, sw_fin_text = http_request(
+            f"http://127.0.0.1:{sponsor_port2}/api/v1/sponsor/finalize",
+            method="POST",
+            body=json.dumps(
+                {
+                    "lease_id": sw_prep["lease_id"],
+                    "user_signed_tx_hex": sw_user_sig["raw_tx_hex"],
+                    "broadcast": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert sw_fin_st == 200, f"swap finalize failed: {sw_fin_st} {sw_fin_text}"
+        sw_fin = json.loads(sw_fin_text)
+        assert sw_fin["broadcasted"] is True and sw_fin["chained_change_vout"] == 1, sw_fin
+
+        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+
+        # Verify L1 MetaDEx atomic cross-fill & USER_ADDR dust anchor preservation at vout[2]
+        st, u_usd = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers)
+        st2, u_eur = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, eur_prop_id], headers=ro_headers)
+        st3, i_usd = rpc_call(proxy_url, "omni_getbalance", [ISSUER_ADDR, prop_id], headers=ro_headers)
+        assert st == 200 and u_usd["result"]["balance"] == "3.00000000", u_usd
+        assert st2 == 200 and u_eur["result"]["balance"] == "2.00000000", u_eur
+        assert st3 == 200 and i_usd["result"]["balance"] == "4.00000000", i_usd
+
+        st, sw_raw = rpc_call(
+            proxy_url, "getrawtransaction", [sw_fin["txid"], True], headers=ro_headers
+        )
+        assert st == 200, sw_raw
+        u_anchor_vout, u_anchor_sats = find_output_by_value_or_index(sw_raw["result"], USER_ADDR)
+        assert u_anchor_vout == 2 and u_anchor_sats >= 1638, (
+            f"expected preserved user dust anchor at vout[2], got vout={u_anchor_vout} sats={u_anchor_sats}"
+        )
+
+        print(
+            f"PASS: All 9 live regtest e2e stages passed "
+            f"(#{prop_id} <-> #{eur_prop_id} gasless MetaDEx swap matched live on L1, user dust anchor preserved)."
         )
         return 0
     finally:

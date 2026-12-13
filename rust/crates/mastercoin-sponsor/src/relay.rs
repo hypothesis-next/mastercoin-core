@@ -20,13 +20,18 @@ use mastercoin_tx::sighash::{
 use mastercoin_tx::{
     build_class_c_tx, verify_ecdsa_der, BuildClassCRequest, SecretKey, SpendingKind, UtxoInput,
 };
-use mastercoin_wire::dust::DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::hash160;
 use mastercoin_wire::script::p2sh_p2wpkh_script_sig;
 use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
 
+use crate::dex::{is_test_ecosystem, parse_omni_amount_str, MAX_OMNI_AMOUNT};
 use crate::policy::{SenderQuotaTracker, SponsorPolicy};
 use crate::pool::{SponsorPool, SponsorUtxo};
+
+/// Maximum satoshis above the 3x Omni dust threshold allowed on a gasless user's `vin[0]` anchor.
+/// Prevents accidental sweep of large user BTC UTXOs into `sponsor_change_address`.
+pub const MAX_USER_ANCHOR_EXCESS_SATS: u64 = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct PrepareRequest {
@@ -38,6 +43,23 @@ pub struct PrepareRequest {
     pub property_id: u32,
     pub amount: u64,
     pub recipient_address: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrepareSwapRequest {
+    pub sender_address: String,
+    pub sender_txid: String,
+    pub sender_vout: u32,
+    pub sender_value_sats: u64,
+    pub sender_kind: SpendingKind,
+    pub property_for_sale: u32,
+    /// When `cancel_pair` is false, base-units (willets) of `property_for_sale` to offer.
+    pub amount_for_sale: u64,
+    pub property_desired: u32,
+    /// When `cancel_pair` is false, minimum base-units (willets) of `property_desired` desired.
+    pub amount_desired: u64,
+    /// If true, builds Type 27 `MetaDexCancelPair` instead of Type 25 `MetaDexTrade`.
+    pub cancel_pair: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,8 +166,8 @@ impl GaslessRelay {
                 req.property_id
             ));
         }
-        if req.amount == 0 {
-            return Err("amount must be > 0".to_string());
+        if req.amount == 0 || req.amount > MAX_OMNI_AMOUNT {
+            return Err("amount must be in 1..=MAX_INT_8_BYTES (i64::MAX)".to_string());
         }
 
         let sender_addr = Address::parse(&req.sender_address)
@@ -159,8 +181,44 @@ impl GaslessRelay {
             return Err("sender and recipient addresses must match relay network".to_string());
         }
 
+        // Enforce strict Omni dust anchor bounds on vin[0]:
+        // 1. Blocks sub-Omni-dust inputs (e.g. 546 sat) from siphoning BTC top-ups out of sponsor pool.
+        // 2. Blocks large non-dust inputs (e.g. 50,000 sat) from being swept into sponsor_change_address.
+        let sender_min_dust = omni_dust_threshold(
+            &sender_addr.script_pubkey(),
+            DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        );
+        let recip_min_dust = omni_dust_threshold(
+            &recipient_addr.script_pubkey(),
+            DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        );
+        if req.sender_value_sats < sender_min_dust {
+            return Err(format!(
+                "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
+                req.sender_value_sats, sender_min_dust
+            ));
+        }
+        let max_anchor = sender_min_dust.max(recip_min_dust) + MAX_USER_ANCHOR_EXCESS_SATS;
+        if req.sender_value_sats > max_anchor {
+            return Err(format!(
+                "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
+                req.sender_value_sats, max_anchor
+            ));
+        }
+
         let sender_outpoint = OutPoint::from_display_hex(&req.sender_txid, req.sender_vout)
             .map_err(|e| format!("invalid sender outpoint: {}", e))?;
+
+        // When upstream proxy is configured, verify vin[0] exists on-chain with exact value & scriptPubKey
+        if let Some(client) = &self.proxy_client {
+            verify_sender_utxo_onchain(
+                client,
+                &req.sender_txid,
+                req.sender_vout,
+                req.sender_value_sats,
+                &sender_addr,
+            )?;
+        }
 
         let mut guard = self.inner.lock().unwrap();
         guard.quotas.check_and_record(
@@ -246,8 +304,188 @@ impl GaslessRelay {
         })
     }
 
+    /// Phase 1 (MetaDEx): Validate pair whitelist, lease a sponsor UTXO, and return an unsigned
+    /// Class C Type 25 (`MetaDexTrade`) or Type 27 (`MetaDexCancelPair`) draft.
+    ///
+    /// Returns a 1-for-1 dust-preservation output back to `sender_address` (`vout[2]`) equal to
+    /// `req.sender_value_sats` so the zero-BTC user retains their exact `vin[0]` dust anchor for
+    /// subsequent gasless actions while the sponsor pays strictly `built.fee_sats` (0 sat siphon,
+    /// 0 sat sweep).
+    pub fn prepare_swap(
+        &self,
+        req: &PrepareSwapRequest,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, String> {
+        if req.property_for_sale == 0
+            || req.property_desired == 0
+            || req.property_for_sale == req.property_desired
+        {
+            return Err(
+                "property_for_sale and property_desired must be distinct non-zero IDs".to_string(),
+            );
+        }
+        if is_test_ecosystem(req.property_for_sale) != is_test_ecosystem(req.property_desired) {
+            return Err(
+                "cross-ecosystem MetaDEx trades between main and test ecosystems are invalid"
+                    .to_string(),
+            );
+        }
+        if !self.policy.is_property_allowed(req.property_for_sale) {
+            return Err(format!(
+                "property_for_sale {} is not whitelisted for gasless sponsorship",
+                req.property_for_sale
+            ));
+        }
+        if !self.policy.is_property_allowed(req.property_desired) {
+            return Err(format!(
+                "property_desired {} is not whitelisted for gasless sponsorship",
+                req.property_desired
+            ));
+        }
+
+        let payload = if req.cancel_pair {
+            OmniPayload::MetaDexCancelPair {
+                property_for_sale: req.property_for_sale,
+                property_desired: req.property_desired,
+            }
+        } else {
+            if req.amount_for_sale == 0 || req.amount_desired == 0 {
+                return Err("amount_for_sale and amount_desired must be > 0".to_string());
+            }
+            if req.amount_for_sale > MAX_OMNI_AMOUNT || req.amount_desired > MAX_OMNI_AMOUNT {
+                return Err(
+                    "amount_for_sale and amount_desired must not exceed MAX_INT_8_BYTES (i64::MAX)"
+                        .to_string(),
+                );
+            }
+            OmniPayload::MetaDexTrade {
+                property_for_sale: req.property_for_sale,
+                amount_for_sale: req.amount_for_sale,
+                property_desired: req.property_desired,
+                amount_desired: req.amount_desired,
+            }
+        };
+
+        let sender_addr = Address::parse(&req.sender_address)
+            .map_err(|e| format!("invalid sender_address: {}", e))?;
+        let relay_is_main = self.network == Network::Mainnet;
+        if (sender_addr.network == Network::Mainnet) != relay_is_main {
+            return Err("sender_address must match relay network".to_string());
+        }
+
+        let sender_min_dust = omni_dust_threshold(
+            &sender_addr.script_pubkey(),
+            DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        );
+        if req.sender_value_sats < sender_min_dust {
+            return Err(format!(
+                "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
+                req.sender_value_sats, sender_min_dust
+            ));
+        }
+        let max_anchor = sender_min_dust + MAX_USER_ANCHOR_EXCESS_SATS;
+        if req.sender_value_sats > max_anchor {
+            return Err(format!(
+                "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
+                req.sender_value_sats, max_anchor
+            ));
+        }
+
+        let sender_outpoint = OutPoint::from_display_hex(&req.sender_txid, req.sender_vout)
+            .map_err(|e| format!("invalid sender outpoint: {}", e))?;
+
+        if let Some(client) = &self.proxy_client {
+            verify_sender_utxo_onchain(
+                client,
+                &req.sender_txid,
+                req.sender_vout,
+                req.sender_value_sats,
+                &sender_addr,
+            )?;
+        }
+
+        let mut guard = self.inner.lock().unwrap();
+        guard.quotas.check_and_record(
+            &req.sender_address,
+            now_unix,
+            self.policy.max_txs_per_sender,
+            self.policy.window_secs,
+        )?;
+
+        let sponsor_utxo = guard
+            .pool
+            .acquire_utxo(now_unix, self.policy.max_sponsor_cost_sats)?;
+
+        // Return exact sender_value_sats dust anchor back to sender_addr at vout[2]
+        let build_res = build_class_c_tx(&BuildClassCRequest {
+            payload,
+            recipient: Some(sender_addr.clone()),
+            sender_inputs: vec![UtxoInput {
+                outpoint: sender_outpoint,
+                value_sats: req.sender_value_sats,
+                kind: req.sender_kind,
+                secret_key: None,
+            }],
+            fee_inputs: vec![UtxoInput {
+                outpoint: sponsor_utxo.outpoint.clone(),
+                value_sats: sponsor_utxo.value_sats,
+                kind: sponsor_utxo.kind,
+                secret_key: None,
+            }],
+            change_address: self.sponsor_change_address.clone(),
+            fee_rate_sat_vb: self.policy.fee_rate_sat_vb,
+            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+            reference_amount_sats: Some(req.sender_value_sats),
+        });
+
+        let built = match build_res {
+            Ok(b) => b,
+            Err(e) => {
+                guard.pool.return_utxo(sponsor_utxo);
+                return Err(e);
+            }
+        };
+
+        let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
+        if sponsor_cost_sats > self.policy.max_sponsor_cost_sats {
+            guard.pool.return_utxo(sponsor_utxo);
+            return Err(format!(
+                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat",
+                sponsor_cost_sats, self.policy.max_sponsor_cost_sats
+            ));
+        }
+
+        let expires_at_unix = now_unix + self.policy.lease_ttl_secs;
+        let unsigned_tx_hex = hex::encode(&built.tx.serialize());
+        let payload_hex = built.payload_hex.clone();
+        let fee_sats = built.fee_sats;
+
+        let lease = guard.pool.insert_lease(
+            sender_addr,
+            req.sender_kind,
+            req.sender_value_sats,
+            req.property_for_sale,
+            req.amount_for_sale,
+            sponsor_utxo,
+            built.tx,
+            fee_sats,
+            built.change_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        );
+
+        Ok(PrepareResponse {
+            lease_id: lease.lease_id,
+            unsigned_tx_hex,
+            payload_hex,
+            fee_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        })
+    }
+
     /// Phase 2: Verify untouched skeleton + user's ECDSA signature on `vin[0]`, co-sign `vin[1]`,
-    /// chain sponsor change output, and optionally broadcast through `mastercoin-proxy`.
+    /// chain sponsor change output, and broadcast through `mastercoin-proxy`.
     pub fn finalize(
         &self,
         req: &FinalizeRequest,
@@ -262,6 +500,16 @@ impl GaslessRelay {
             let mut guard = self.inner.lock().unwrap();
             guard.pool.take_lease(&req.lease_id, now_unix)?
         };
+
+        // Prevent unauthenticated SponsorPool poisoning DoS: when an upstream proxy is configured,
+        // callers cannot skip broadcast and commit an unbroadcast phantom change outpoint.
+        if self.proxy_client.is_some() && !req.broadcast {
+            let mut guard = self.inner.lock().unwrap();
+            guard.pool.return_utxo(lease.sponsor_utxo);
+            return Err(
+                "broadcast must be true when upstream proxy_client is configured".to_string(),
+            );
+        }
 
         // 1. Strict skeleton & output equality check (anti-tamper)
         if let Err(e) = verify_unchanged_skeleton(&lease.draft_tx, &tx) {
@@ -298,7 +546,7 @@ impl GaslessRelay {
         let raw_tx_hex = hex::encode(&tx.serialize());
         let txid = tx.txid_hex();
 
-        // 4. Optional broadcast via mastercoin-proxy (rolls back sponsor UTXO on rejection)
+        // 4. Broadcast via mastercoin-proxy when requested (rolls back sponsor UTXO on rejection)
         let mut broadcasted = false;
         if req.broadcast {
             let client = self
@@ -326,7 +574,8 @@ impl GaslessRelay {
             }
         }
 
-        // 5. Commit lease & chain sponsor change UTXO immediately for next gasless user
+        // 5. Commit lease & chain sponsor change UTXO ONLY after successful broadcast
+        //    (or in explicit offline unit-test mode when self.proxy_client.is_none()).
         let change_spk = self.sponsor_change_address.script_pubkey();
         let chained = {
             let mut guard = self.inner.lock().unwrap();
@@ -344,6 +593,127 @@ impl GaslessRelay {
             broadcasted,
         })
     }
+}
+
+fn verify_sender_utxo_onchain(
+    client: &ProxyRpcClient,
+    txid: &str,
+    vout: u32,
+    expected_sats: u64,
+    expected_addr: &Address,
+) -> Result<(), String> {
+    let resp = client
+        .get_raw_transaction_verbose(txid)
+        .map_err(|e| format!("failed to verify sender UTXO via proxy: {}", e))?;
+    if resp.status_code != 200 || resp.body.contains("\"error\":{") {
+        return Err(format!(
+            "sender_txid {} not found on-chain via getrawtransaction",
+            txid
+        ));
+    }
+
+    // Note: `"vin":[{ "txid": "...", "vout": 0 }]` also contains the key `"vout"` with an integer
+    // value! Scan `"vout"` occurrences until the non-whitespace value after `:` starts with `'['`.
+    let mut search_from = 0usize;
+    let mut found_arr: Option<&str> = None;
+    while let Some(rel) = resp.body[search_from..].find("\"vout\"") {
+        let after_key = &resp.body[search_from + rel + "\"vout\"".len()..];
+        if let Some(colon) = after_key.find(':') {
+            let trimmed = after_key[colon + 1..].trim_start();
+            if trimmed.starts_with('[') {
+                found_arr = Some(trimmed);
+                break;
+            }
+        }
+        search_from += rel + "\"vout\"".len();
+    }
+    let arr = found_arr
+        .ok_or_else(|| "malformed getrawtransaction response: missing vout array".to_string())?;
+
+    let expected_spk_hex = hex::encode(&expected_addr.script_pubkey());
+    let mut depth = 0i32;
+    let mut obj_start: Option<usize> = None;
+    let mut in_str = false;
+    let mut escape = false;
+
+    for (i, ch) in arr.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = obj_start.take() {
+                        let entry = &arr[st..=i];
+                        if extract_raw_u32_field(entry, "n") == Some(vout) {
+                            let actual_sats = extract_raw_btc_sats_field(entry, "value")
+                                .ok_or_else(|| "missing value in getrawtransaction vout".to_string())?;
+                            if actual_sats != expected_sats {
+                                return Err(format!(
+                                    "on-chain sender UTXO value {} sat does not match claimed {} sat",
+                                    actual_sats, expected_sats
+                                ));
+                            }
+                            if !entry.contains(&format!("\"hex\":\"{}\"", expected_spk_hex))
+                                && !entry.contains(&format!("\"hex\": \"{}\"", expected_spk_hex))
+                            {
+                                return Err(
+                                    "on-chain sender UTXO scriptPubKey does not match sender_address"
+                                        .to_string(),
+                                );
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+
+    Err(format!(
+        "sender_vout {} not found in on-chain transaction {}",
+        vout, txid
+    ))
+}
+
+fn extract_raw_u32_field(json: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{}\"", key);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+fn extract_raw_btc_sats_field(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{}\"", key);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    let num_str: String = val
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    parse_omni_amount_str(&num_str, true)
 }
 
 /// Ensure the user did not alter version, locktime, outpoints, sequences, outputs, or vin[1].

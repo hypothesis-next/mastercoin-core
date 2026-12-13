@@ -34,14 +34,26 @@ jobs:
 
       - name: Determine version label
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [ -n "${INPUT_VERSION}" ]; then
+            if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME}"
           else
-            echo "tag=dev-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+            TAG="dev-$(git rev-parse --short HEAD)"
           fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: |
@@ -71,8 +83,9 @@ jobs:
         run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
       - name: Package Linux x86_64 tarball
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
           PKG="mastercoin-core-${TAG}-x86_64-linux-gnu"
           mkdir -p "dist/${PKG}/bin"
           cp src/omnicored src/omnicore-cli src/bitcoin-tx src/bitcoin-wallet \
@@ -107,14 +120,26 @@ jobs:
 
       - name: Determine version label
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [ -n "${INPUT_VERSION}" ]; then
+            if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME}"
           else
-            echo "tag=dev-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+            TAG="dev-$(git rev-parse --short HEAD)"
           fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install Homebrew dependencies
         run: |
@@ -149,8 +174,9 @@ jobs:
         run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
       - name: Package macOS arm64 tarball
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
           PKG="mastercoin-core-${TAG}-arm64-apple-darwin"
           mkdir -p "dist/${PKG}/bin"
           cp src/omnicored src/omnicore-cli src/bitcoin-tx src/bitcoin-wallet \
@@ -172,8 +198,118 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
 
+  build-windows-x86_64:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 180
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version label
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [ -n "${INPUT_VERSION}" ]; then
+            if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="dev-$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install mingw-w64 and NSIS dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
+            bsdmainutils curl python3 zip nsis ccache g++-mingw-w64-x86-64-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+
+      - name: Cache depends (x86_64-w64-mingw32)
+        uses: actions/cache@v4
+        with:
+          path: |
+            depends/built
+            depends/sources
+            depends/x86_64-w64-mingw32
+          key: depends-win64-${{ hashFiles('depends/**') }}
+          restore-keys: |
+            depends-win64-
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-release-win64-${{ github.run_id }}
+          restore-keys: |
+            ccache-release-win64-
+
+      - name: Build depends for Windows (x86_64-w64-mingw32)
+        run: make -C depends HOST=x86_64-w64-mingw32 -j"$(nproc)"
+
+      - name: Configure and build Mastercoin Core + Mastercoin-Qt (win64)
+        run: |
+          ./autogen.sh
+          CONFIG_SITE="$PWD/depends/x86_64-w64-mingw32/share/config.site" \
+            ./configure --prefix=/ --disable-bench \
+            CC="ccache x86_64-w64-mingw32-gcc" CXX="ccache x86_64-w64-mingw32-g++"
+          make -j"$(nproc)"
+          make deploy
+          ls -lh omnicore-*-win64-setup.exe
+          test -s omnicore-*-win64-setup.exe
+
+      - name: Build mastercoin-shielded.exe (Rust win64)
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+            cargo build --release --target x86_64-pc-windows-gnu \
+              --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+
+      - name: Package Windows x86_64 zip and NSIS installer
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          PKG="mastercoin-core-${TAG}-win64"
+          mkdir -p "dist/${PKG}/bin"
+          cp src/omnicored.exe src/omnicore-cli.exe src/bitcoin-tx.exe \
+             src/bitcoin-wallet.exe src/bitcoin-util.exe src/qt/omnicore-qt.exe \
+             contrib/mastercoin/poc-rs/target/x86_64-pc-windows-gnu/release/mastercoin-shielded.exe \
+             "dist/${PKG}/bin/"
+          x86_64-w64-mingw32-strip "dist/${PKG}/bin/"*.exe
+          cp README.md COPYING SECURITY.md "dist/${PKG}/"
+          (cd dist && zip -r "${PKG}.zip" "${PKG}")
+          cp omnicore-*-win64-setup.exe "dist/${PKG}-setup.exe"
+          (cd dist && sha256sum "${PKG}.zip" > "${PKG}.zip.sha256")
+          (cd dist && sha256sum "${PKG}-setup.exe" > "${PKG}-setup.exe.sha256")
+          ls -lh dist/*.zip dist/*.exe
+          cat dist/*.sha256
+
+      - name: Upload Windows x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*-win64-setup.exe
+            dist/*.sha256
+
   publish:
-    needs: [build-linux-x86_64, build-macos-arm64]
+    needs: [build-linux-x86_64, build-macos-arm64, build-windows-x86_64]
     if: always() && needs.build-linux-x86_64.result == 'success'
     runs-on: ubuntu-24.04
     steps:
@@ -195,6 +331,8 @@ jobs:
           name: mastercoin-core-release-bundle
           path: |
             release-files/*.tar.gz
+            release-files/*.zip
+            release-files/*-win64-setup.exe
             release-files/SHA256SUMS
 
       - name: Create Draft GitHub Release (on v* tags)
@@ -202,8 +340,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
+          ASSETS=(release-files/*.tar.gz release-files/*.zip release-files/*-win64-setup.exe release-files/SHA256SUMS)
           gh release create "${GITHUB_REF_NAME}" \
-            release-files/*.tar.gz release-files/SHA256SUMS \
+            "${ASSETS[@]}" \
             --draft \
             --title "Mastercoin Core ${GITHUB_REF_NAME}" \
             --generate-notes
+
