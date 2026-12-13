@@ -227,7 +227,7 @@ impl MoneroWalletRpcClient {
             endpoint: endpoint.into(),
             basic_auth: None,
             socks5_proxy: None,
-            timeout_ms: 10_000,
+            timeout_ms: 60_000,
         }
     }
 
