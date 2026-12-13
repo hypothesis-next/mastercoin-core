@@ -55,9 +55,10 @@
             </div>
           </div>
           <div class="posture-badges">
-            <span class="badge emerald">Shielded: ML-KEM-768 + 64-bit Bulletproofs</span>
+            <span class="badge emerald">Shielded: ML-KEM-768 + Shuffled Epoch Batch</span>
+            <span class="badge emerald">Commerce: Private Checkout + Ephemeral 2-of-3 Escrow</span>
             <span class="badge cyan">L1 Quantum: QSB Config A HORS (Signet)</span>
-            <span class="badge amber">Commerce: 0-sat Gasless Sponsor + 2-of-3 Escrow</span>
+            <span class="badge cyan" id="svc-tor-badge">Tor SOCKS5: Not Configured</span>
           </div>
         </article>
 
@@ -93,7 +94,7 @@
             <div class="rail-grid" id="rail-selector">
               <button class="rail-card active" data-mode="shielded_pq" type="button">
                 <div class="rail-title">Private &amp; Post-Quantum</div>
-                <div class="rail-sub">0 vB L1 · ML-KEM-768 + Bulletproofs</div>
+                <div class="rail-sub">0 vB L1 · Shuffled Epoch + ML-KEM-768</div>
               </button>
               <button class="rail-card" data-mode="qsb_l1" type="button">
                 <div class="rail-title">Quantum-Safe L1 (QSB)</div>
@@ -101,7 +102,7 @@
               </button>
               <button class="rail-card" data-mode="gasless_l1" type="button">
                 <div class="rail-title">Gasless Community Dollar</div>
-                <div class="rail-sub">0 sat user BTC fee · Sponsor Relay</div>
+                <div class="rail-sub">Public L1 · 0 sat user BTC fee · Sponsor</div>
               </button>
               <button class="rail-card" data-mode="public_l1" type="button">
                 <div class="rail-title">Public L1 Mastercoin</div>
@@ -113,6 +114,10 @@
               <label class="toggle">
                 <input id="opt-require-pq" type="checkbox" checked />
                 <span><strong>Require Quantum-Safe</strong> — block classical ECDSA rails automatically</span>
+              </label>
+              <label class="toggle">
+                <input id="opt-batched" type="checkbox" checked />
+                <span><strong>Shuffled Epoch Batching (Default)</strong> — hides submission timing &amp; supports <code>--batch-only</code> pools</span>
               </label>
             </div>
 
@@ -162,7 +167,7 @@
               </label>
               <label class="toggle">
                 <input id="opt-escrow" type="checkbox" />
-                <span>2-of-3 Escrow protection (Public L1)</span>
+                <span>2-of-3 Ephemeral Escrow protection (L1)</span>
               </label>
             </div>
 
@@ -375,7 +380,7 @@
       <section class="view" id="view-shielded">
         <header class="view-header">
           <h1>Shielded Layer (Hybrid PQ)</h1>
-          <p>ML-KEM-768 + X25519 stealth envelopes, 64-bit Bulletproofs, and Triptych proofs. Bearer auth token stays server-side in <code>mastercoin-desktop</code>.</p>
+          <p>ML-KEM-768 + X25519 stealth envelopes, 64-bit Bulletproofs, Triptych proofs, Shuffled Epoch Batching, and uniform 2-output cover traffic. Bearer auth token stays server-side in <code>mastercoin-desktop</code>.</p>
         </header>
 
         <div class="grid-2">
@@ -384,6 +389,7 @@
             <div class="row">
               <button class="btn" id="btn-sh-sync" type="button">Sync Pool</button>
               <button class="btn secondary" id="btn-sh-refresh" type="button">Refresh</button>
+              <button class="btn secondary" id="btn-sh-cover" type="button">Send Cover Traffic</button>
               <button class="btn secondary" id="btn-sh-audit" type="button">Export Auditor View Key</button>
             </div>
             <pre class="out" id="out-sh-state">Click Refresh or Sync Pool…</pre>
@@ -409,46 +415,142 @@
               <span>Encrypted Memo</span>
               <input id="sh-memo" type="text" placeholder="Optional private note" />
             </label>
+            <div class="row">
+              <label class="toggle">
+                <input id="sh-batched" type="checkbox" checked />
+                <span><strong>Shuffled Epoch Batching (Default)</strong> — hides submission timing</span>
+              </label>
+            </div>
             <button class="btn" id="btn-sh-send" type="button">Prove &amp; Send Privately</button>
             <pre class="out" id="out-sh-send">Transfer digest appears here…</pre>
           </article>
         </div>
       </section>
 
-      <!-- COMMERCE & SWAP -->
+      <!-- PRIVATE COMMERCE & SETTLEMENT -->
       <section class="view" id="view-commerce">
         <header class="view-header">
-          <h1>Commerce &amp; Gasless Swap</h1>
-          <p>Fee-sponsored Community Dollar transfers, 128-bit MetaDEx quote simulation, and unsigned 2-of-3 escrow settlement drafts.</p>
+          <h1>Private Commerce &amp; Settlement</h1>
+          <p><strong>Super private by default:</strong> merchant payments settle via Hybrid PQ Shielded Epoch Batching (0 vB on L1, encrypted invoice memos, uniform cover traffic) and escrow uses fresh unlinkable per-trade ephemeral keys.</p>
+          <div class="posture-badges">
+            <span class="badge emerald">Default Rail: Shielded PQ · Epoch Batched · 0 vB L1</span>
+            <span class="badge emerald">Escrow: Ephemeral Per-Trade Keys (Zero Key Reuse)</span>
+            <span class="badge cyan">Receipts: Blinded Selective-Disclosure Commitments</span>
+          </div>
         </header>
 
         <div class="grid-2">
           <article class="card">
-            <h3>Sponsor Relay &amp; Community Dollar Status</h3>
-            <button class="btn" id="btn-cm-status" type="button">Refresh Sponsor Status</button>
-            <pre class="out" id="out-cm-status">Click Refresh Sponsor Status…</pre>
-          </article>
-
-          <article class="card">
-            <h3>MetaDEx 128-bit Quote Simulator</h3>
+            <div class="card-kicker">Default · Maximum Privacy</div>
+            <h3>Private Merchant Checkout (0 vB L1)</h3>
+            <p class="muted">Hides buyer, merchant, amount, asset, invoice memo, and submission timing. Encrypted inside ML-KEM-768 + X25519 stealth notes.</p>
+            <label class="field">
+              <span>Merchant Shielded Address JSON</span>
+              <textarea id="cm-priv-recipient" rows="3" placeholder='{"spend_pk":"...","x25519_pk":"...","mlkem768_ek":"..."}'></textarea>
+            </label>
             <div class="row">
               <label class="field grow">
-                <span>Sell Property ID</span>
-                <input id="cm-sell-prop" type="number" min="1" value="3" />
+                <span>Asset ID (1 = OMNI, 31 = USDT)</span>
+                <input id="cm-priv-asset" type="number" min="1" value="1" />
               </label>
               <label class="field grow">
-                <span>Buy Property ID</span>
-                <input id="cm-buy-prop" type="number" min="1" value="1" />
+                <span>Amount (base units)</span>
+                <input id="cm-priv-amount" type="number" min="1" value="100000000" />
               </label>
             </div>
             <label class="field">
-              <span>Sell Amount (base units)</span>
-              <input id="cm-sell-amt" type="number" min="1" value="100000000" />
+              <span>Encrypted Invoice / Order Reference</span>
+              <input id="cm-priv-memo" type="text" placeholder="INV-1042 · encrypted off-chain (zero L1 visibility)" />
             </label>
-            <button class="btn" id="btn-cm-quote" type="button">Simulate Quote</button>
-            <pre class="out" id="out-cm-quote">Quote output appears here…</pre>
+            <div class="row">
+              <label class="toggle">
+                <input id="cm-priv-batched" type="checkbox" checked />
+                <span><strong>Shuffled Epoch Batching (Default)</strong> — blends with pool epoch &amp; works with <code>--batch-only</code></span>
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-cm-priv-pay" type="button">Pay Merchant Privately</button>
+              <button class="btn secondary" id="btn-cm-cover" type="button">Emit Cover Traffic</button>
+            </div>
+            <pre class="out" id="out-cm-priv-pay">Private payment digest appears here…</pre>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">Default Escrow · Zero Static Key Reuse</div>
+            <h3>Private 2-of-3 Ephemeral Escrow</h3>
+            <p class="muted">Derives fresh per-trade tweaked secp256k1 keys (<code>P' = P + t·G</code>) + a blinded receipt commitment so static buyer, seller, and agent keys never appear on L1.</p>
+            <label class="field">
+              <span>Buyer Base Pubkey (66 hex compressed)</span>
+              <input id="cm-esc-buyer" type="text" placeholder="0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" />
+            </label>
+            <label class="field">
+              <span>Seller Base Pubkey (66 hex compressed)</span>
+              <input id="cm-esc-seller" type="text" placeholder="02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5" />
+            </label>
+            <label class="field">
+              <span>Agent Base Pubkey (66 hex compressed)</span>
+              <input id="cm-esc-agent" type="text" placeholder="02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9" />
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Property ID</span>
+                <input id="cm-esc-prop" type="number" min="1" value="1" />
+              </label>
+              <label class="field grow">
+                <span>Amount (base units)</span>
+                <input id="cm-esc-amt" type="number" min="1" value="100000000" />
+              </label>
+              <label class="field grow">
+                <span>Network</span>
+                <select id="cm-esc-net">
+                  <option value="regtest" selected>regtest</option>
+                  <option value="testnet">testnet / signet</option>
+                  <option value="mainnet">mainnet</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">
+              <span>Optional Trade Nonce (blank = fresh CSPRNG per trade)</span>
+              <input id="cm-esc-nonce" type="text" placeholder="Leave blank for automatic fresh 32-byte nonce" />
+            </label>
+            <button class="btn" id="btn-cm-priv-escrow" type="button">Generate Unlinkable Per-Trade Escrow</button>
+            <pre class="out" id="out-cm-priv-escrow">Fresh ephemeral P2SH address &amp; blinded receipt commitment appear here…</pre>
           </article>
         </div>
+
+        <details class="crypto-details" style="margin-top:16px;">
+          <summary><strong>Transparent Public L1 Fallback (Opt-In)</strong> — Sponsor Relay &amp; MetaDEx Quote (reveals addresses &amp; amounts on Bitcoin L1)</summary>
+          <div class="warn-item" style="margin:12px 0;">
+            Privacy notice: Public L1 Sponsor relays and MetaDEx orders expose sender, recipient, property ID, and amount on Bitcoin L1. Use Private Merchant Checkout above unless public L1 settlement is explicitly required.
+          </div>
+          <div class="grid-2">
+            <article class="card">
+              <h3>Sponsor Relay &amp; Community Dollar Status</h3>
+              <button class="btn secondary" id="btn-cm-status" type="button">Refresh Sponsor Status</button>
+              <pre class="out" id="out-cm-status">Click Refresh Sponsor Status…</pre>
+            </article>
+
+            <article class="card">
+              <h3>MetaDEx 128-bit Quote Simulator</h3>
+              <div class="row">
+                <label class="field grow">
+                  <span>Sell Property ID</span>
+                  <input id="cm-sell-prop" type="number" min="1" value="3" />
+                </label>
+                <label class="field grow">
+                  <span>Buy Property ID</span>
+                  <input id="cm-buy-prop" type="number" min="1" value="1" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Sell Amount (base units)</span>
+                <input id="cm-sell-amt" type="number" min="1" value="100000000" />
+              </label>
+              <button class="btn secondary" id="btn-cm-quote" type="button">Simulate Quote</button>
+              <pre class="out" id="out-cm-quote">Quote output appears here…</pre>
+            </article>
+          </div>
+        </details>
       </section>
     </main>
   </div>

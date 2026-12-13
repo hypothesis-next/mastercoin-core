@@ -653,6 +653,65 @@ impl SecretKey {
         sig[32..].copy_from_slice(&s.to_be_bytes());
         Ok(sig)
     }
+
+    /// Derive an additive tweaked secret key `d' = (d + tweak) mod n` (BIP-32 / stealth style).
+    /// Matches [`tweak_compressed_pubkey_add`] non-interactively so counterparties can derive
+    /// fresh per-trade pubkeys from a static pubkey while only the key holder derives `d'`.
+    pub fn tweak_add(&self, tweak: &[u8; 32]) -> Result<Self, String> {
+        let t = U256::from_be_bytes(tweak);
+        if t.is_zero() || t.cmp_u256(&N) != std::cmp::Ordering::Less {
+            return Err("tweak scalar out of range [1, n-1]".to_string());
+        }
+        let d = U256::from_be_bytes(&self.bytes);
+        let d_prime = U256::add_mod(d, t, N);
+        if d_prime.is_zero() {
+            return Err("tweaked secret key reduced to zero".to_string());
+        }
+        let mut out_bytes = d_prime.to_be_bytes();
+        let res = Self {
+            bytes: out_bytes,
+            compressed: self.compressed,
+            network: self.network,
+        };
+        for b in &mut out_bytes {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(res)
+    }
+
+    /// Compute a domain-separated secp256k1 ECDH shared secret `tagged_hash("Mastercoin/ECDH/v1", d * Q)`.
+    pub fn ecdh_shared_secret(&self, peer_pubkey: &[u8; 33]) -> Result<[u8; 32], String> {
+        let peer_pt = Point::from_compressed(peer_pubkey)?;
+        let d = U256::from_be_bytes(&self.bytes);
+        let mut shared_compressed = peer_pt
+            .mul_scalar(d)
+            .to_compressed()
+            .ok_or_else(|| "ECDH shared point at infinity".to_string())?;
+        let secret = tagged_hash("Mastercoin/ECDH/v1", &shared_compressed);
+        for b in &mut shared_compressed {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(secret)
+    }
+}
+
+/// Derive a tweaked compressed public key `P' = P + tweak * G` non-interactively.
+/// Rejects off-curve inputs, out-of-range tweaks, and the point at infinity.
+pub fn tweak_compressed_pubkey_add(
+    pubkey: &[u8; 33],
+    tweak: &[u8; 32],
+) -> Result<[u8; 33], String> {
+    let t = U256::from_be_bytes(tweak);
+    if t.is_zero() || t.cmp_u256(&N) != std::cmp::Ordering::Less {
+        return Err("tweak scalar out of range [1, n-1]".to_string());
+    }
+    let p = Point::from_compressed(pubkey)?;
+    let tg = Point::generator().mul_scalar(t);
+    p.add(&tg)
+        .to_compressed()
+        .ok_or_else(|| "tweaked public key is point at infinity".to_string())
 }
 
 /// BIP-340 / BIP-341 tagged SHA-256 hash: `SHA256(SHA256(tag) || SHA256(tag) || data)`.
@@ -662,7 +721,13 @@ pub fn tagged_hash(tag: &str, data: &[u8]) -> [u8; 32] {
     pre.extend_from_slice(&tag_hash);
     pre.extend_from_slice(&tag_hash);
     pre.extend_from_slice(data);
-    sha256(&pre)
+    let out = sha256(&pre);
+    for b in &mut pre {
+        // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    out
 }
 
 /// Verify a 64-byte BIP-340 Schnorr signature against a 32-byte x-only public key and 32-byte message.
@@ -855,5 +920,54 @@ mod tests {
         let mut bad_pk = [0u8; 33];
         bad_pk[0] = 0x02; // x = 0: y^2 = 7 has no root mod secp256k1 P
         assert!(validate_compressed_pubkey(&bad_pk).is_err());
+    }
+
+    #[test]
+    fn test_tweak_add_and_ecdh_edge_cases() {
+        let mut d1_bytes = [0u8; 32];
+        d1_bytes[31] = 7;
+        let sk1 = SecretKey::from_bytes(d1_bytes, Network::Mainnet).unwrap();
+        let pk1 = sk1.compressed_pubkey();
+
+        let mut d2_bytes = [0u8; 32];
+        d2_bytes[31] = 19;
+        let sk2 = SecretKey::from_bytes(d2_bytes, Network::Mainnet).unwrap();
+        let pk2 = sk2.compressed_pubkey();
+
+        // Standard additive tweak consistency: (d + t)*G == P + t*G
+        let mut tweak = [0u8; 32];
+        tweak[31] = 42;
+        let sk1_t = sk1.tweak_add(&tweak).unwrap();
+        let pk1_t = tweak_compressed_pubkey_add(&pk1, &tweak).unwrap();
+        assert_eq!(sk1_t.compressed_pubkey(), pk1_t);
+
+        // Doubling branch: tweak == d1 -> P + P = 2*P
+        let sk1_dbl = sk1.tweak_add(&d1_bytes).unwrap();
+        let pk1_dbl = tweak_compressed_pubkey_add(&pk1, &d1_bytes).unwrap();
+        assert_eq!(sk1_dbl.compressed_pubkey(), pk1_dbl);
+
+        // Zero tweak and >= N tweak rejected
+        assert!(sk1.tweak_add(&[0u8; 32]).is_err());
+        assert!(tweak_compressed_pubkey_add(&pk1, &[0u8; 32]).is_err());
+        let n_bytes = N.to_be_bytes();
+        assert!(sk1.tweak_add(&n_bytes).is_err());
+        assert!(tweak_compressed_pubkey_add(&pk1, &n_bytes).is_err());
+
+        // Additive inverse tweak (N - d1) reduces to zero / point at infinity -> rejected
+        let neg_d1 = U256::sub_raw(N, U256::from_be_bytes(&d1_bytes)).0.to_be_bytes();
+        assert!(sk1.tweak_add(&neg_d1).is_err());
+        assert!(tweak_compressed_pubkey_add(&pk1, &neg_d1).is_err());
+
+        // Off-curve pubkey rejected in tweak and ECDH
+        let mut bad_pk = [0u8; 33];
+        bad_pk[0] = 0x02;
+        assert!(tweak_compressed_pubkey_add(&bad_pk, &tweak).is_err());
+        assert!(sk1.ecdh_shared_secret(&bad_pk).is_err());
+
+        // ECDH symmetry: ecdh(sk1, pk2) == ecdh(sk2, pk1)
+        let ss12 = sk1.ecdh_shared_secret(&pk2).unwrap();
+        let ss21 = sk2.ecdh_shared_secret(&pk1).unwrap();
+        assert_eq!(ss12, ss21);
+        assert_ne!(ss12, [0u8; 32]);
     }
 }

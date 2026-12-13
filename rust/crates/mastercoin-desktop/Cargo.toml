@@ -7,3 +7,5 @@ repository.workspace = true
 description = "Zero-dependency standalone desktop shell unifying omnicored/mastercoin-proxy, mastercoin-shielded-wallet, and mastercoin-sponsor"
 
 [dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-escrow = { path = "../mastercoin-escrow" }

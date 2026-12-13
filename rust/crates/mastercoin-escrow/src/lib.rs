@@ -10,6 +10,7 @@
 
 pub mod flow;
 pub mod multisig;
+pub mod privacy;
 pub mod reputation;
 
 pub use flow::{
@@ -22,6 +23,12 @@ pub use multisig::{
     assemble_p2sh_multisig_script_sig, build_multisig_redeem_script,
     estimate_p2sh_multisig_input_bytes, legacy_p2sh_sighash, sign_p2sh_multisig_input,
     verify_p2sh_multisig_script_sig, EscrowScript, EscrowTopology, PartialSig,
+};
+pub use privacy::{
+    decrypt_commerce_memo, derive_ephemeral_escrow_pubkey, derive_ephemeral_escrow_seckey,
+    derive_trade_tweak, encrypt_commerce_memo, private_receipt_commitment, random_envelope_nonce,
+    random_trade_nonce, EscrowRole, PrivateCommerceEnvelope, PrivateEscrowSession,
+    MAX_COMMERCE_MEMO_BYTES,
 };
 pub use reputation::{AgentCard, ReceiptOutcome, TradeReceipt};
 

@@ -6,46 +6,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use mastercoin_escrow::privacy::fill_os_random;
+
 use crate::{is_loopback_addr, DesktopConfig};
-
-/// Fills `buf` with cryptographically secure OS random bytes
-/// (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
-pub fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        extern "system" {
-            fn BCryptGenRandom(
-                h_algorithm: *mut core::ffi::c_void,
-                pb_buffer: *mut u8,
-                cb_buffer: u32,
-                dw_flags: u32,
-            ) -> i32;
-        }
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let status = unsafe {
-            BCryptGenRandom(
-                core::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status != 0 {
-            return Err(format!("BCryptGenRandom failed: status=0x{:x}", status));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        use std::fs::File;
-        use std::io::Read;
-        let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {}", e))?;
-        f.read_exact(buf)
-            .map_err(|e| format!("read /dev/urandom: {}", e))
-    }
-}
 
 /// Generates a fresh 256-bit (64 lowercase hex chars) loopback Bearer token.
 pub fn generate_random_hex_32() -> Result<String, String> {
@@ -56,6 +19,62 @@ pub fn generate_random_hex_32() -> Result<String, String> {
         out.push_str(&format!("{:02x}", b));
     }
     Ok(out)
+}
+
+/// Validates a `--pool-addr` target for managed `mastercoin-shielded-wallet`.
+///
+/// Accepts either:
+/// - a loopback `SocketAddr` (`127.0.0.1:port` or `[::1]:port`), returning `use_socks5 = false`
+///   (since Tor exits reject `127.0.0.1` by default), or
+/// - a Tor v3 `.onion:port` hidden service when `socks5_proxy.is_some()`, returning `use_socks5 = true`
+///   (fail-closed if `--socks5` is not configured, per RFC 7686).
+pub fn validate_pool_target(
+    pool_addr: &str,
+    socks5_proxy: Option<SocketAddr>,
+) -> Result<bool, String> {
+    let trimmed = pool_addr.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err("invalid --pool-addr (empty or contains whitespace/control chars)".to_string());
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        if !is_loopback_addr(&sock) {
+            return Err(format!(
+                "refusing non-loopback clearnet --pool-addr {} (use loopback or .onion with --socks5)",
+                sock
+            ));
+        }
+        return Ok(false);
+    }
+    // Check host:port form for RFC 7686 .onion hidden service.
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return Err(format!("invalid --pool-addr '{}' (expected host:port)", trimmed));
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port in --pool-addr '{}'", trimmed))?;
+    if port == 0 {
+        return Err(format!("invalid port 0 in --pool-addr '{}'", trimmed));
+    }
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host.ends_with(".onion") && lower_host.len() > ".onion".len() {
+        let valid_chars = lower_host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !valid_chars || lower_host.starts_with('.') || lower_host.contains("..") {
+            return Err(format!("invalid .onion hostname in --pool-addr '{}'", trimmed));
+        }
+        if socks5_proxy.is_none() {
+            return Err(format!(
+                "refusing .onion --pool-addr '{}' without --socks5 <127.0.0.1:port> (fail-closed RFC 7686)",
+                trimmed
+            ));
+        }
+        return Ok(true);
+    }
+    Err(format!(
+        "refusing non-loopback --pool-addr '{}' (use loopback SocketAddr or .onion:port with --socks5)",
+        trimmed
+    ))
 }
 
 /// Locates a sibling Mastercoin binary next to `mastercoin-desktop` first,
@@ -101,11 +120,9 @@ pub struct ManagedDaemons {
 }
 
 impl ManagedDaemons {
-    pub fn start(cfg: &mut DesktopConfig, pool_addr: SocketAddr) -> Result<Self, String> {
+    pub fn start(cfg: &mut DesktopConfig, pool_addr: &str) -> Result<Self, String> {
         cfg.validate()?;
-        if !is_loopback_addr(&pool_addr) {
-            return Err(format!("refusing non-loopback --pool-addr {}", pool_addr));
-        }
+        let use_socks5 = validate_pool_target(pool_addr, cfg.socks5_proxy)?;
 
         let mut children = Vec::new();
 
@@ -118,15 +135,21 @@ impl ManagedDaemons {
         if !tcp_reachable(cfg.shielded_addr) {
             if let Some(bin) = find_sibling_binary("mastercoin-shielded-wallet") {
                 let tok = cfg.shielded_token_hex.as_deref().unwrap_or("");
-                match Command::new(&bin)
-                    .args([
-                        "--bind",
-                        &cfg.shielded_addr.to_string(),
-                        "--pool",
-                        &pool_addr.to_string(),
-                        "--token-hex",
-                        tok,
-                    ])
+                let mut cmd = Command::new(&bin);
+                cmd.args([
+                    "--bind",
+                    &cfg.shielded_addr.to_string(),
+                    "--pool",
+                    pool_addr.trim(),
+                    "--token-hex",
+                    tok,
+                ]);
+                if use_socks5 {
+                    if let Some(socks5) = cfg.socks5_proxy {
+                        cmd.args(["--socks5", &socks5.to_string()]);
+                    }
+                }
+                match cmd
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -134,9 +157,16 @@ impl ManagedDaemons {
                 {
                     Ok(child) => {
                         println!(
-                            "  [managed] started mastercoin-shielded-wallet (pid {}) on {}",
+                            "  [managed] started mastercoin-shielded-wallet (pid {}) on {}{}",
                             child.id(),
-                            cfg.shielded_addr
+                            cfg.shielded_addr,
+                            if use_socks5 {
+                                cfg.socks5_proxy
+                                    .map(|s| format!(" via Tor SOCKS5 {}", s))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
                         );
                         children.push(("mastercoin-shielded-wallet".to_string(), child));
                     }
@@ -187,5 +217,25 @@ mod tests {
     #[test]
     fn sibling_binary_lookup_returns_none_for_missing_binary() {
         assert!(find_sibling_binary("definitely-not-a-real-mastercoin-binary-xyz").is_none());
+    }
+
+    #[test]
+    fn pool_target_allows_loopback_and_tor_onion_fail_closed() {
+        let socks = Some("127.0.0.1:9050".parse().unwrap());
+        assert_eq!(validate_pool_target("127.0.0.1:18700", None).unwrap(), false);
+        assert_eq!(validate_pool_target("127.0.0.1:18700", socks).unwrap(), false);
+
+        // .onion requires --socks5 (fail-closed RFC 7686)
+        assert!(validate_pool_target("mastercoinpooltest123456.onion:18700", None).is_err());
+        assert_eq!(
+            validate_pool_target("mastercoinpooltest123456.onion:18700", socks).unwrap(),
+            true
+        );
+
+        // Non-loopback clearnet IPs and hostnames rejected
+        assert!(validate_pool_target("192.168.1.5:18700", socks).is_err());
+        assert!(validate_pool_target("pool.example.com:18700", socks).is_err());
+        assert!(validate_pool_target("bad.onion:0", socks).is_err());
+        assert!(validate_pool_target(".onion:18700", socks).is_err());
     }
 }

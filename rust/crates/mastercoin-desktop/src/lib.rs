@@ -18,6 +18,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use mastercoin_escrow::{
+    random_trade_nonce, PrivateEscrowSession, ReceiptOutcome,
+};
+use mastercoin_wire::address::Network;
+use mastercoin_wire::hex;
+
 pub mod supervisor;
 pub mod ux;
 use crate::ux::{
@@ -41,6 +47,7 @@ pub struct DesktopConfig {
     pub shielded_addr: SocketAddr,
     pub shielded_token_hex: Option<String>,
     pub sponsor_addr: SocketAddr,
+    pub socks5_proxy: Option<SocketAddr>,
 }
 
 impl Default for DesktopConfig {
@@ -52,6 +59,7 @@ impl Default for DesktopConfig {
             shielded_addr: "127.0.0.1:18710".parse().unwrap(),
             shielded_token_hex: None,
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
+            socks5_proxy: None,
         }
     }
 }
@@ -89,6 +97,11 @@ impl DesktopConfig {
                 "refusing non-loopback --sponsor-addr {}",
                 self.sponsor_addr
             ));
+        }
+        if let Some(socks5) = self.socks5_proxy {
+            if !is_loopback_addr(&socks5) {
+                return Err(format!("refusing non-loopback --socks5 {}", socks5));
+            }
         }
         Ok(())
     }
@@ -357,7 +370,7 @@ fn handle_connection(
         // L1 Mastercoin read-only proxy bridge
         ("POST", "/api/v1/l1/rpc") => handle_l1_rpc(&mut stream, cfg, body),
 
-        // Phase 4 Shielded Wallet daemon bridge (token kept server-side)
+        // Phase 4 Shielded Wallet daemon bridge (token kept server-side; shuffled epoch batching on by default)
         ("GET", "/api/v1/shielded/address") => {
             proxy_shielded(&mut stream, cfg, "GET", "/wallet/address", None)
         }
@@ -367,14 +380,22 @@ fn handle_connection(
         ("POST", "/api/v1/shielded/sync") => {
             proxy_shielded(&mut stream, cfg, "POST", "/wallet/sync", Some("{}"))
         }
-        ("POST", "/api/v1/shielded/send") => {
-            proxy_shielded(&mut stream, cfg, "POST", "/wallet/send", Some(body))
-        }
+        ("POST", "/api/v1/shielded/send") => match ensure_batched_default(body) {
+            Ok(patched) => proxy_shielded(&mut stream, cfg, "POST", "/wallet/send", Some(&patched)),
+            Err(e) => write_json_error(&mut stream, 400, &e),
+        },
+        ("POST", "/api/v1/shielded/cover") => match validate_cover_body(body) {
+            Ok(norm) => proxy_shielded(&mut stream, cfg, "POST", "/wallet/cover", Some(&norm)),
+            Err(e) => write_json_error(&mut stream, 400, &e),
+        },
         ("GET", "/api/v1/shielded/audit-key") => {
             proxy_shielded(&mut stream, cfg, "GET", "/wallet/audit-key", None)
         }
 
-        // Commerce & Gasless Sponsor daemon bridge
+        // Private-by-default Commerce & Ephemeral 2-of-3 Escrow
+        ("POST", "/api/v1/commerce/private-escrow") => handle_private_escrow(&mut stream, body),
+
+        // Transparent L1 Sponsor & MetaDEx bridge (opt-in fallback)
         ("GET", "/api/v1/commerce/status") => {
             proxy_sponsor(&mut stream, cfg, "GET", "/api/v1/status", None)
         }
@@ -400,14 +421,20 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
     let proxy_up = probe_tcp(cfg.proxy_addr);
     let shielded_up = probe_tcp(cfg.shielded_addr);
     let sponsor_up = probe_tcp(cfg.sponsor_addr);
+    let (socks_configured, socks_addr_str, socks_up) = match cfg.socks5_proxy {
+        Some(a) => (true, a.to_string(), probe_tcp(a)),
+        None => (false, String::new(), false),
+    };
 
     let json = format!(
         concat!(
             "{{\"ok\":true,\"desktop_version\":\"0.1.0\",",
+            "\"commerce_default_privacy\":\"shielded_pq_epoch_batched\",",
             "\"services\":{{",
             "\"proxy\":{{\"addr\":\"{}\",\"reachable\":{}}},",
             "\"shielded_wallet\":{{\"addr\":\"{}\",\"reachable\":{},\"token_configured\":{}}},",
-            "\"sponsor\":{{\"addr\":\"{}\",\"reachable\":{}}}",
+            "\"sponsor\":{{\"addr\":\"{}\",\"reachable\":{}}},",
+            "\"tor_socks5\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}}",
             "}}}}"
         ),
         cfg.proxy_addr,
@@ -417,8 +444,236 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
         cfg.shielded_token_hex.is_some(),
         cfg.sponsor_addr,
         sponsor_up,
+        socks_configured,
+        socks_addr_str,
+        socks_up,
     );
     write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn parse_pubkey_hex(hex_str: &str, label: &str) -> Result<[u8; 33], String> {
+    let raw = hex::decode(hex_str.trim())
+        .map_err(|_| format!("invalid hex for {}", label))?;
+    if raw.len() != 33 {
+        return Err(format!(
+            "{} must be a 33-byte compressed secp256k1 pubkey (66 hex chars)",
+            label
+        ));
+    }
+    let mut out = [0u8; 33];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn handle_private_escrow(stream: &mut TcpStream, body: &str) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let buyer_hex = match take_unique_str(&fields, "buyer_pubkey") {
+        Ok(Some(v)) => v,
+        Ok(None) => return write_json_error(stream, 400, "missing buyer_pubkey"),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let seller_hex = match take_unique_str(&fields, "seller_pubkey") {
+        Ok(Some(v)) => v,
+        Ok(None) => return write_json_error(stream, 400, "missing seller_pubkey"),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let agent_hex = match take_unique_str(&fields, "agent_pubkey") {
+        Ok(Some(v)) => v,
+        Ok(None) => return write_json_error(stream, 400, "missing agent_pubkey"),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let buyer_pk = match parse_pubkey_hex(buyer_hex, "buyer_pubkey") {
+        Ok(k) => k,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let seller_pk = match parse_pubkey_hex(seller_hex, "seller_pubkey") {
+        Ok(k) => k,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let agent_pk = match parse_pubkey_hex(agent_hex, "agent_pubkey") {
+        Ok(k) => k,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let trade_nonce = match take_unique_str(&fields, "trade_nonce") {
+        Ok(Some(s)) if !s.trim().is_empty() => {
+            let raw = match hex::decode(s.trim()) {
+                Ok(v) if v.len() == 32 => v,
+                _ => {
+                    return write_json_error(
+                        stream,
+                        400,
+                        "trade_nonce must be 32 bytes (64 hex chars)",
+                    );
+                }
+            };
+            let mut n = [0u8; 32];
+            n.copy_from_slice(&raw);
+            n
+        }
+        Ok(_) => match random_trade_nonce() {
+            Ok(n) => n,
+            Err(e) => return write_json_error(stream, 500, &e),
+        },
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let network_str = match take_unique_str(&fields, "network") {
+        Ok(Some(v)) => v,
+        Ok(None) => "regtest",
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let network = match network_str.to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => Network::Mainnet,
+        "testnet" | "test" | "signet" => Network::Testnet,
+        "regtest" => Network::Regtest,
+        other => {
+            return write_json_error(
+                stream,
+                400,
+                &format!(
+                    "unsupported network '{}' (use mainnet, testnet, or regtest)",
+                    other
+                ),
+            );
+        }
+    };
+
+    let property_id_u64 = match take_unique_u64(&fields, "property_id") {
+        Ok(Some(v)) => v,
+        Ok(None) => 1,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    if property_id_u64 == 0 || property_id_u64 > u32::MAX as u64 {
+        return write_json_error(stream, 400, "property_id must be in 1..=u32::MAX");
+    }
+    let property_id = property_id_u64 as u32;
+
+    let amount = match take_unique_u64(&fields, "amount") {
+        Ok(Some(v)) => v,
+        Ok(None) => 100_000_000,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    if amount == 0 || amount > i64::MAX as u64 {
+        return write_json_error(stream, 400, "amount must be in 1..=i64::MAX");
+    }
+
+    let session = match PrivateEscrowSession::derive_2of3(
+        buyer_pk,
+        seller_pk,
+        agent_pk,
+        trade_nonce,
+        network,
+    ) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let receipt_salt = match random_trade_nonce() {
+        Ok(s) => s,
+        Err(e) => return write_json_error(stream, 500, &e),
+    };
+    let receipt_commitment = match session.blinded_receipt_commitment(
+        property_id,
+        amount,
+        ReceiptOutcome::HappyPath,
+        &receipt_salt,
+    ) {
+        Ok(c) => c,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let resp = format!(
+        concat!(
+            "{{\"ok\":true,",
+            "\"privacy_mode\":\"ephemeral_2of3_zero_key_reuse\",",
+            "\"trade_id\":\"{}\",",
+            "\"trade_nonce\":\"{}\",",
+            "\"p2sh_address\":\"{}\",",
+            "\"script_hash\":\"{}\",",
+            "\"redeem_script_hex\":\"{}\",",
+            "\"buyer_ephemeral_pubkey\":\"{}\",",
+            "\"seller_ephemeral_pubkey\":\"{}\",",
+            "\"agent_ephemeral_pubkey\":\"{}\",",
+            "\"property_id\":{},",
+            "\"amount\":{},",
+            "\"blinded_receipt_commitment\":\"{}\",",
+            "\"receipt_salt\":\"{}\",",
+            "\"static_keys_exposed_on_l1\":false,",
+            "\"happy_path_agent_visible\":false}}"
+        ),
+        hex::encode(&session.trade_id),
+        hex::encode(&session.trade_nonce),
+        session.escrow_script.address.encode(),
+        hex::encode(&session.escrow_script.script_hash),
+        hex::encode(&session.escrow_script.redeem_script),
+        hex::encode(&session.buyer_ephemeral_pubkey),
+        hex::encode(&session.seller_ephemeral_pubkey),
+        hex::encode(&session.agent_ephemeral_pubkey),
+        property_id,
+        amount,
+        hex::encode(&receipt_commitment),
+        hex::encode(&receipt_salt),
+    );
+    write_http(stream, 200, "application/json", resp.as_bytes())
+}
+
+/// Ensures `POST /api/v1/shielded/send` defaults to Shuffled Epoch Batching (`"batched":true`)
+/// unless the caller explicitly provides a valid unique top-level boolean `"batched"` field.
+///
+/// Always places `"batched":<bool>` first in the JSON object so downstream flat parsers
+/// (`mastercoin-shielded-wallet`) cannot be shadowed by nested `"batched"` keys or memos.
+pub fn ensure_batched_default(body: &str) -> Result<String, String> {
+    let fields = parse_top_level_json_object(body)?;
+    let mut batched_val: Option<bool> = None;
+    let mut other_entries: Vec<&str> = Vec::with_capacity(fields.len());
+
+    for entry in &fields {
+        if entry.key == "batched" {
+            if batched_val.is_some() {
+                return Err("duplicate 'batched' key in shielded send body".to_string());
+            }
+            match entry.value {
+                JsonValue::Bool(b) => batched_val = Some(b),
+                _ => return Err("'batched' must be a JSON boolean (true or false)".to_string()),
+            }
+        } else {
+            other_entries.push(entry.raw_entry);
+        }
+    }
+
+    let batched_bool = batched_val.unwrap_or(true);
+    let mut out = String::with_capacity(body.len() + 18);
+    out.push_str(if batched_bool {
+        "{\"batched\":true"
+    } else {
+        "{\"batched\":false"
+    });
+    for raw in other_entries {
+        out.push(',');
+        out.push_str(raw);
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// Validates `POST /api/v1/shielded/cover` and normalizes it to `{"asset_id":<u32>}`
+/// (defaulting empty or omitted `asset_id` to `1` as required by `mastercoin-shielded-wallet`).
+pub fn validate_cover_body(body: &str) -> Result<String, String> {
+    if body.trim().is_empty() {
+        return Ok("{\"asset_id\":1}".to_string());
+    }
+    let fields = parse_top_level_json_object(body)?;
+    let asset_id = take_unique_u64(&fields, "asset_id")?.unwrap_or(1);
+    if asset_id == 0 || asset_id > u32::MAX as u64 {
+        return Err("asset_id must be in 1..=u32::MAX".to_string());
+    }
+    Ok(format!("{{\"asset_id\":{}}}", asset_id))
 }
 
 fn handle_l1_rpc(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Result<(), String> {
@@ -572,10 +827,7 @@ fn write_http(
 }
 
 fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) -> Result<(), String> {
-    let escaped = msg
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
+    let escaped = crate::ux::escape_json(msg);
     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", escaped);
     write_http(stream, status, "application/json", body.as_bytes())
 }
@@ -620,134 +872,399 @@ fn is_loopback_origin(origin: &str) -> bool {
     }
 }
 
-/// Zero-dependency top-level JSON object string extractor (rejects substring spoofing in params/id).
-fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String> {
-    let bytes = json.as_bytes();
-    let mut i = 0usize;
-    let skip_ws = |idx: &mut usize| {
-        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
-            *idx += 1;
+const MAX_JSON_NESTING_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonValue {
+    Str(String),
+    Bool(bool),
+    Num(String),
+    Null,
+    Compound,
+}
+
+#[derive(Debug, Clone)]
+struct JsonField<'a> {
+    key: String,
+    value: JsonValue,
+    raw_entry: &'a str,
+}
+
+struct StrictJsonCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> StrictJsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
         }
-    };
-    let parse_str = |idx: &mut usize| -> Option<String> {
-        if *idx >= bytes.len() || bytes[*idx] != b'"' {
-            return None;
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
         }
-        *idx += 1;
-        let mut out = String::new();
-        while *idx < bytes.len() {
-            let b = bytes[*idx];
-            *idx += 1;
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\uXXXX escape in JSON string".to_string());
+        }
+        let slice = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
+        if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("non-hex digit in \\uXXXX escape".to_string());
+        }
+        let val = u16::from_str_radix(slice, 16)
+            .map_err(|_| "invalid \\uXXXX escape".to_string())?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+            return Err("expected JSON string".to_string());
+        }
+        self.pos += 1;
+        let mut out: Vec<u8> = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
             if b == b'"' {
-                return Some(out);
+                self.pos += 1;
+                return String::from_utf8(out)
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string());
+            }
+            if b < 0x20 {
+                return Err("unescaped control character in JSON string".to_string());
             }
             if b == b'\\' {
-                if *idx >= bytes.len() {
-                    return None;
+                self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err("unterminated escape in JSON string".to_string());
                 }
-                let esc = bytes[*idx];
-                *idx += 1;
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    _ => return None,
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 > self.bytes.len()
+                                || self.bytes[self.pos] != b'\\'
+                                || self.bytes[self.pos + 1] != b'u'
+                            {
+                                return Err("unpaired high surrogate in JSON string".to_string());
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate in JSON string".to_string());
+                            }
+                            let cp = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            char::from_u32(cp)
+                                .ok_or_else(|| "invalid Unicode scalar".to_string())?
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired low surrogate in JSON string".to_string());
+                        } else {
+                            char::from_u32(code as u32)
+                                .ok_or_else(|| "invalid Unicode scalar".to_string())?
+                        };
+                        let mut utf8_buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
+                    }
+                    _ => return Err("invalid escape sequence in JSON string".to_string()),
                 }
             } else {
-                out.push(b as char);
+                out.push(b);
+                self.pos += 1;
             }
         }
-        None
-    };
-
-    skip_ws(&mut i);
-    if i >= bytes.len() || bytes[i] != b'{' {
-        return None;
+        Err("unterminated JSON string".to_string())
     }
-    i += 1;
-    let mut found: Option<String> = None;
+
+    fn parse_number(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'-' {
+            self.pos += 1;
+        }
+        if self.pos >= self.bytes.len() {
+            return Err("truncated JSON number".to_string());
+        }
+        match self.bytes[self.pos] {
+            b'0' => {
+                self.pos += 1;
+                if self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    return Err("leading zero in JSON number".to_string());
+                }
+            }
+            b'1'..=b'9' => {
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number".to_string()),
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err("trailing decimal point in JSON number".to_string());
+            }
+        }
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
+            self.pos += 1;
+            if self.pos < self.bytes.len()
+                && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+            {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err("missing exponent digits in JSON number".to_string());
+            }
+        }
+        Ok(self.src[start..self.pos].to_string())
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_JSON_NESTING_DEPTH {
+            return Err("JSON nesting depth exceeds limit".to_string());
+        }
+        self.skip_ws();
+        if self.pos >= self.bytes.len() {
+            return Err("unexpected end of JSON value".to_string());
+        }
+        match self.bytes[self.pos] {
+            b'"' => Ok(JsonValue::Str(self.parse_string()?)),
+            b'{' => {
+                self.skip_object(depth + 1)?;
+                Ok(JsonValue::Compound)
+            }
+            b'[' => {
+                self.skip_array(depth + 1)?;
+                Ok(JsonValue::Compound)
+            }
+            b't' => {
+                if self.src[self.pos..].starts_with("true") {
+                    self.pos += 4;
+                    Ok(JsonValue::Bool(true))
+                } else {
+                    Err("invalid JSON literal".to_string())
+                }
+            }
+            b'f' => {
+                if self.src[self.pos..].starts_with("false") {
+                    self.pos += 5;
+                    Ok(JsonValue::Bool(false))
+                } else {
+                    Err("invalid JSON literal".to_string())
+                }
+            }
+            b'n' => {
+                if self.src[self.pos..].starts_with("null") {
+                    self.pos += 4;
+                    Ok(JsonValue::Null)
+                } else {
+                    Err("invalid JSON literal".to_string())
+                }
+            }
+            b'-' | b'0'..=b'9' => Ok(JsonValue::Num(self.parse_number()?)),
+            _ => Err("unexpected token in JSON value".to_string()),
+        }
+    }
+
+    fn skip_object(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_NESTING_DEPTH {
+            return Err("JSON nesting depth exceeds limit".to_string());
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            let _ = self.parse_string()?;
+            self.skip_ws();
+            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b':' {
+                return Err("expected ':' in nested JSON object".to_string());
+            }
+            self.pos += 1;
+            let _ = self.parse_value(depth)?;
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return Err("unterminated nested JSON object".to_string());
+            }
+            match self.bytes[self.pos] {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err("expected ',' or '}' in nested JSON object".to_string()),
+            }
+        }
+    }
+
+    fn skip_array(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_NESTING_DEPTH {
+            return Err("JSON nesting depth exceeds limit".to_string());
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b']' {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            let _ = self.parse_value(depth)?;
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return Err("unterminated JSON array".to_string());
+            }
+            match self.bytes[self.pos] {
+                b',' => {
+                    self.pos += 1;
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err("expected ',' or ']' in JSON array".to_string()),
+            }
+        }
+    }
+}
+
+/// Strictly parses a top-level RFC 8259 JSON object, rejecting trailing commas,
+/// mismatched brackets, invalid escapes, garbage primitives, and trailing characters.
+fn parse_top_level_json_object(json: &str) -> Result<Vec<JsonField<'_>>, String> {
+    let mut cur = StrictJsonCursor::new(json);
+    cur.skip_ws();
+    if cur.pos >= cur.bytes.len() || cur.bytes[cur.pos] != b'{' {
+        return Err("expected JSON object".to_string());
+    }
+    cur.pos += 1;
+    cur.skip_ws();
+    let mut fields = Vec::new();
+    if cur.pos < cur.bytes.len() && cur.bytes[cur.pos] == b'}' {
+        cur.pos += 1;
+        cur.skip_ws();
+        if cur.pos != cur.bytes.len() {
+            return Err("trailing characters after JSON object".to_string());
+        }
+        return Ok(fields);
+    }
 
     loop {
-        skip_ws(&mut i);
-        if i >= bytes.len() {
-            return None;
+        cur.skip_ws();
+        let entry_start = cur.pos;
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if cur.pos >= cur.bytes.len() || cur.bytes[cur.pos] != b':' {
+            return Err("expected ':' after JSON object key".to_string());
         }
-        if bytes[i] == b'}' {
-            return found;
+        cur.pos += 1;
+        let value = cur.parse_value(1)?;
+        let entry_end = cur.pos;
+        fields.push(JsonField {
+            key,
+            value,
+            raw_entry: &json[entry_start..entry_end],
+        });
+        cur.skip_ws();
+        if cur.pos >= cur.bytes.len() {
+            return Err("unterminated JSON object".to_string());
         }
-        let key = parse_str(&mut i)?;
-        skip_ws(&mut i);
-        if i >= bytes.len() || bytes[i] != b':' {
-            return None;
-        }
-        i += 1;
-        skip_ws(&mut i);
-        if i >= bytes.len() {
-            return None;
-        }
-        if key == target_key {
-            // Reject duplicate method keys for safety.
-            if found.is_some() {
-                return None;
+        match cur.bytes[cur.pos] {
+            b',' => {
+                cur.pos += 1;
+                // Strictly require another entry after ',' (rejects trailing comma).
             }
-            found = Some(parse_str(&mut i)?);
-        } else {
-            // Skip arbitrary JSON value (string, nested object/array, or primitive).
-            match bytes[i] {
-                b'"' => {
-                    let _ = parse_str(&mut i)?;
+            b'}' => {
+                cur.pos += 1;
+                cur.skip_ws();
+                if cur.pos != cur.bytes.len() {
+                    return Err("trailing characters after JSON object".to_string());
                 }
-                b'{' | b'[' => {
-                    let mut depth = 0usize;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'"' => {
-                                let _ = parse_str(&mut i)?;
-                                continue;
-                            }
-                            b'{' | b'[' => depth += 1,
-                            b'}' | b']' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    i += 1;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    if depth != 0 {
-                        return None;
-                    }
-                }
-                _ => {
-                    while i < bytes.len()
-                        && bytes[i] != b','
-                        && bytes[i] != b'}'
-                        && !bytes[i].is_ascii_whitespace()
-                    {
-                        i += 1;
-                    }
-                }
+                return Ok(fields);
             }
+            _ => return Err("expected ',' or '}' in JSON object".to_string()),
         }
-        skip_ws(&mut i);
-        if i >= bytes.len() {
-            return None;
-        }
-        if bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'}' {
-            return found;
-        }
-        return None;
     }
+}
+
+fn take_unique_str<'a>(fields: &'a [JsonField<'a>], key: &str) -> Result<Option<&'a str>, String> {
+    let mut found: Option<&'a str> = None;
+    for f in fields {
+        if f.key == key {
+            if found.is_some() {
+                return Err(format!("duplicate '{}' field", key));
+            }
+            match &f.value {
+                JsonValue::Str(s) => found = Some(s.as_str()),
+                _ => return Err(format!("'{}' must be a JSON string", key)),
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn take_unique_u64(fields: &[JsonField<'_>], key: &str) -> Result<Option<u64>, String> {
+    let mut found: Option<u64> = None;
+    for f in fields {
+        if f.key == key {
+            if found.is_some() {
+                return Err(format!("duplicate '{}' field", key));
+            }
+            match &f.value {
+                JsonValue::Num(raw) => {
+                    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("'{}' must be a non-negative integer", key));
+                    }
+                    let v = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("'{}' integer overflow", key))?;
+                    found = Some(v);
+                }
+                _ => return Err(format!("'{}' must be an unsigned integer", key)),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Zero-dependency top-level JSON object string extractor (rejects substring spoofing in params/id).
+fn extract_top_level_json_string(json: &str, target_key: &str) -> Option<String> {
+    let fields = parse_top_level_json_object(json).ok()?;
+    take_unique_str(&fields, target_key).ok()?.map(str::to_string)
 }
 
 #[cfg(test)]
@@ -758,7 +1275,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..8 {
                 if let Ok((mut s, _)) = listener.accept() {
                     let mut buf = [0u8; 4096];
                     let n = s.read(&mut buf).unwrap_or(0);
@@ -771,6 +1288,41 @@ mod tests {
                         ("200 OK", resp_body)
                     } else {
                         ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(raw.as_bytes());
+                }
+            }
+        });
+        addr
+    }
+
+    fn spawn_echo_shielded_mock(expected_auth: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..8 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let ok = req.contains(&format!("Authorization: Bearer {}", expected_auth));
+                    let req_line = req.lines().next().unwrap_or("");
+                    let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    let (status, body) = if ok {
+                        (
+                            "200 OK",
+                            format!(
+                                "{{\"ok\":true,\"line\":\"{}\",\"received\":{}}}",
+                                req_line,
+                                if req_body.is_empty() { "{}" } else { req_body }
+                            ),
+                        )
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string())
                     };
                     let raw = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -798,6 +1350,236 @@ mod tests {
         let mut cfg3 = DesktopConfig::default();
         cfg3.sponsor_addr = "10.0.0.1:8090".parse().unwrap();
         assert!(cfg3.validate().is_err());
+
+        let mut cfg4 = DesktopConfig::default();
+        cfg4.socks5_proxy = Some("192.168.1.2:9050".parse().unwrap());
+        assert!(cfg4.validate().is_err());
+
+        cfg4.socks5_proxy = Some("127.0.0.1:9050".parse().unwrap());
+        assert!(cfg4.validate().is_ok());
+    }
+
+    #[test]
+    fn shielded_send_defaults_to_shuffled_epoch_batching() {
+        // Missing batched key -> prepends "batched":true so downstream flat parsers see it first
+        let patched = ensure_batched_default(r#"{"asset_id":1,"amount":100}"#).unwrap();
+        assert_eq!(patched, r#"{"batched":true,"asset_id":1,"amount":100}"#);
+
+        // Memo or nested object containing "batched":false MUST NOT shadow prepended top-level batched:true
+        let memo_spoof =
+            ensure_batched_default(r#"{"asset_id":1,"memo":"not \"batched\":false"}"#).unwrap();
+        assert!(memo_spoof.starts_with(r#"{"batched":true,"#));
+        let nested_spoof =
+            ensure_batched_default(r#"{"meta":{"batched":false},"asset_id":1}"#).unwrap();
+        assert!(nested_spoof.starts_with(r#"{"batched":true,"#));
+
+        // Explicit top-level batched:false is respected and promoted to front
+        let explicit =
+            ensure_batched_default(r#"{"asset_id":1,"amount":100,"batched":false}"#).unwrap();
+        assert_eq!(explicit, r#"{"batched":false,"asset_id":1,"amount":100}"#);
+
+        // Escaped key \u0062atched is decoded properly as "batched"
+        let escaped_key = ensure_batched_default(r#"{"\u0062atched":false,"asset_id":1}"#).unwrap();
+        assert_eq!(escaped_key, r#"{"batched":false,"asset_id":1}"#);
+
+        // Key with trailing unicode space is distinct from "batched" -> batched:true prepended!
+        let spaced_key =
+            ensure_batched_default(r#"{"batched\u0020":true,"asset_id":1}"#).unwrap();
+        assert!(spaced_key.starts_with(r#"{"batched":true,"#));
+
+        // Non-boolean batched values, duplicate batched keys, malformed JSON MUST be rejected
+        assert!(ensure_batched_default(r#"{"asset_id":1,"batched":null}"#).is_err());
+        assert!(ensure_batched_default(r#"{"asset_id":1,"batched":"true"}"#).is_err());
+        assert!(ensure_batched_default(r#"{"asset_id":1,"batched":1}"#).is_err());
+        assert!(ensure_batched_default(r#"{"batched":false,"batched":true}"#).is_err());
+        assert!(ensure_batched_default(r#"{"asset_id":1,}"#).is_err());
+        assert!(ensure_batched_default(r#"{,"asset_id":1}"#).is_err());
+        assert!(ensure_batched_default(r#"{"a":[1}}"#).is_err());
+        assert!(ensure_batched_default(r#"{"a":GARBAGE}"#).is_err());
+        assert!(ensure_batched_default(r#"{"a":"\u12" ,"batched":false}"#).is_err());
+        assert!(ensure_batched_default(r#"{"a":1}{}"#).is_err());
+        assert!(ensure_batched_default("[]").is_err());
+    }
+
+    #[test]
+    fn validate_cover_body_defaults_and_rejects_malformed_inputs() {
+        assert_eq!(validate_cover_body("").unwrap(), r#"{"asset_id":1}"#);
+        assert_eq!(validate_cover_body("{}").unwrap(), r#"{"asset_id":1}"#);
+        assert_eq!(
+            validate_cover_body(r#"{"asset_id":31}"#).unwrap(),
+            r#"{"asset_id":31}"#
+        );
+        assert!(validate_cover_body("not-json").is_err());
+        assert!(validate_cover_body(r#"{"asset_id":0}"#).is_err());
+        assert!(validate_cover_body(r#"{"asset_id":-1}"#).is_err());
+        assert!(validate_cover_body(r#"{"asset_id":"1"}"#).is_err());
+        assert!(validate_cover_body(r#"{"asset_id":4294967296}"#).is_err());
+        assert!(validate_cover_body(r#"{"asset_id":1,"asset_id":2}"#).is_err());
+    }
+
+    #[test]
+    fn desktop_shell_private_commerce_routes_batched_send_cover_and_ephemeral_escrow() {
+        let mock_proxy = spawn_mock_http(None, r#"{"result":{"omnicoreversion":"0.12.0.1"}}"#);
+        let mock_shielded = spawn_echo_shielded_mock("cafebabe");
+        let mock_sponsor = spawn_mock_http(None, r#"{"ok":true}"#);
+
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock_proxy,
+            proxy_api_key: None,
+            shielded_addr: mock_shielded,
+            shielded_token_hex: Some("cafebabe".to_string()),
+            sponsor_addr: mock_sponsor,
+            socks5_proxy: Some("127.0.0.1:9050".parse().unwrap()),
+        };
+        let mut srv = spawn_desktop_server(cfg).unwrap();
+
+        // 1. Health advertises private-by-default commerce and Tor SOCKS5 config
+        let (st, health) = http_forward(srv.listen_addr, "GET", "/api/v1/health", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(health.contains("\"commerce_default_privacy\":\"shielded_pq_epoch_batched\""));
+        assert!(health.contains("\"tor_socks5\":{\"configured\":true"));
+
+        // 2. POST /api/v1/shielded/send automatically prepends "batched":true
+        let (st, send_resp) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/send",
+            &[],
+            Some(r#"{"asset_id":1,"amount":500,"memo":"private invoice"}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(send_resp.contains(r#""received":{"batched":true,"#), "got: {send_resp}");
+
+        // 3. POST /api/v1/shielded/cover normalizes missing asset_id to 1 and rejects garbage
+        let (st, cover_resp) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/cover",
+            &[],
+            Some("{}"),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(cover_resp.contains("POST /wallet/cover HTTP/1.1"), "got: {cover_resp}");
+        assert!(cover_resp.contains(r#""received":{"asset_id":1}"#), "got: {cover_resp}");
+
+        let (st_bad_cover, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/cover",
+            &[],
+            Some("not-json"),
+        )
+        .unwrap();
+        assert_eq!(st_bad_cover, 400);
+
+        // 4. POST /api/v1/commerce/private-escrow produces unlinkable per-trade P2SH sessions
+        // Valid secp256k1 compressed pubkeys for private keys 1, 2, 3
+        let pk1 = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let pk2 = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        let pk3 = "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+        let req_body = format!(
+            r#"{{"buyer_pubkey":"{}","seller_pubkey":"{}","agent_pubkey":"{}","property_id":1,"amount":25000000,"network":"regtest"}}"#,
+            pk1, pk2, pk3
+        );
+        let (st1, esc1) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/private-escrow",
+            &[],
+            Some(&req_body),
+        )
+        .unwrap();
+        assert_eq!(st1, 200, "esc1: {esc1}");
+        assert!(esc1.contains("\"static_keys_exposed_on_l1\":false"));
+        assert!(esc1.contains("\"blinded_receipt_commitment\":\""));
+        assert!(!esc1.contains(pk1));
+        assert!(!esc1.contains(pk2));
+        assert!(!esc1.contains(pk3));
+
+        let (st2, esc2) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/private-escrow",
+            &[],
+            Some(&req_body),
+        )
+        .unwrap();
+        assert_eq!(st2, 200);
+        // Fresh OS CSPRNG nonce makes every call produce a distinct P2SH address
+        let addr1 = extract_top_level_json_string(&esc1, "p2sh_address").unwrap();
+        let addr2 = extract_top_level_json_string(&esc2, "p2sh_address").unwrap();
+        assert_ne!(addr1, addr2);
+
+        // Zero trade_nonce, duplicate pubkeys, malformed property_id/amount/network -> 400
+        let zero_nonce_req = format!(
+            r#"{{"buyer_pubkey":"{}","seller_pubkey":"{}","agent_pubkey":"{}","trade_nonce":"{}"}}"#,
+            pk1,
+            pk2,
+            pk3,
+            "00".repeat(32)
+        );
+        let (st_zero, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/private-escrow",
+            &[],
+            Some(&zero_nonce_req),
+        )
+        .unwrap();
+        assert_eq!(st_zero, 400);
+
+        let dup_req = format!(
+            r#"{{"buyer_pubkey":"{}","seller_pubkey":"{}","agent_pubkey":"{}"}}"#,
+            pk1, pk1, pk3
+        );
+        let (st_dup, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/private-escrow",
+            &[],
+            Some(&dup_req),
+        )
+        .unwrap();
+        assert_eq!(st_dup, 400);
+
+        // Malformed optional fields MUST return 400 (never silently substitute defaults!)
+        for bad_opt in [
+            format!(r#"{{"buyer_pubkey":"{pk1}","seller_pubkey":"{pk2}","agent_pubkey":"{pk3}","property_id":-1}}"#),
+            format!(r#"{{"buyer_pubkey":"{pk1}","seller_pubkey":"{pk2}","agent_pubkey":"{pk3}","amount":99999999999999999999999}}"#),
+            format!(r#"{{"buyer_pubkey":"{pk1}","seller_pubkey":"{pk2}","agent_pubkey":"{pk3}","amount":"25000000"}}"#),
+            format!(r#"{{"buyer_pubkey":"{pk1}","seller_pubkey":"{pk2}","agent_pubkey":"{pk3}","network":123}}"#),
+            format!(r#"{{"buyer_pubkey":"{pk1}","seller_pubkey":"{pk2}","agent_pubkey":"{pk3}","trade_nonce":123}}"#),
+        ] {
+            let (st_bad, body_bad) = http_forward(
+                srv.listen_addr,
+                "POST",
+                "/api/v1/commerce/private-escrow",
+                &[],
+                Some(&bad_opt),
+            )
+            .unwrap();
+            assert_eq!(st_bad, 400, "expected 400 for {bad_opt}, got {body_bad}");
+        }
+
+        // Control chars in error messages MUST be RFC 8259 escaped
+        let bad_net = format!(
+            r#"{{"buyer_pubkey":"{pk1}","seller_pubkey":"{pk2}","agent_pubkey":"{pk3}","network":"bad\r\tnet"}}"#
+        );
+        let (st_ctrl, body_ctrl) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/commerce/private-escrow",
+            &[],
+            Some(&bad_net),
+        )
+        .unwrap();
+        assert_eq!(st_ctrl, 400);
+        assert!(parse_top_level_json_object(&body_ctrl).is_ok(), "invalid JSON error: {body_ctrl}");
+
+        srv.stop();
     }
 
     #[test]
@@ -819,6 +1601,7 @@ mod tests {
             shielded_addr: mock_shielded,
             shielded_token_hex: Some("deadbeef".to_string()),
             sponsor_addr: mock_sponsor,
+            socks5_proxy: None,
         };
         let mut srv = spawn_desktop_server(cfg).unwrap();
 

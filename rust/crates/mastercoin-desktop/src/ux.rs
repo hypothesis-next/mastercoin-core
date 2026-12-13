@@ -102,6 +102,7 @@ pub struct EstimateRequest {
     pub require_quantum_safe: bool,
     pub source_is_shielded: bool,
     pub escrow_2of3: bool,
+    pub batched_epoch: bool,
     pub auditor_label: String,
 }
 
@@ -140,17 +141,37 @@ pub fn compute_estimate(req: &EstimateRequest) -> Result<SecurityCostEstimate, S
         user_dust_sats,
         qsb_grind_est_usd,
     ) = match req.mode.as_str() {
-        "shielded_pq" => (
-            "PRIVATE · SHIELDED",
-            "Sender, recipient, amount, asset, and memo are hidden from L1 and observers.",
-            "POST-QUANTUM ENCRYPTED (ML-KEM-768 + X25519)",
-            true,
-            "64-bit Bulletproofs IPA (688 B) + Triptych O(log N) + Hybrid ML-KEM-768/X25519 stealth envelope (0 vB on L1)",
-            0u64,
-            0u64,
-            0u64,
-            "0.00",
-        ),
+        "shielded_pq" => {
+            if !req.batched_epoch {
+                warnings.push(
+                    "Immediate unbatched send selected: enable Shuffled Epoch Batching (default) to hide submission timing and work with --batch-only pools."
+                        .to_string(),
+                );
+            }
+            (
+                if req.batched_epoch {
+                    "PRIVATE · SHIELDED · EPOCH BATCHED"
+                } else {
+                    "PRIVATE · SHIELDED (UNBATCHED)"
+                },
+                if req.batched_epoch {
+                    "Sender, recipient, amount, asset, memo, and submission timing are hidden via Shuffled Epoch Batching + Hybrid PQ stealth encryption."
+                } else {
+                    "Sender, recipient, amount, asset, and memo are hidden from L1, but immediate submission reveals timing to the pool."
+                },
+                "POST-QUANTUM ENCRYPTED (ML-KEM-768 + X25519)",
+                true,
+                if req.batched_epoch {
+                    "Shuffled Epoch Batch + 64-bit Bulletproofs IPA (688 B) + Triptych O(log N) + Hybrid ML-KEM-768/X25519 stealth envelope (0 vB on L1)"
+                } else {
+                    "64-bit Bulletproofs IPA (688 B) + Triptych O(log N) + Hybrid ML-KEM-768/X25519 stealth envelope (0 vB on L1)"
+                },
+                0u64,
+                0u64,
+                0u64,
+                "0.00",
+            )
+        }
         "qsb_l1" => {
             warnings.push(
                 "Signet/Testnet milestone rail: QSB_BLOCK remains NEVER_ACTIVATED on Bitcoin mainnet until a separate maintainer activation decision."
@@ -169,17 +190,23 @@ pub fn compute_estimate(req: &EstimateRequest) -> Result<SecurityCostEstimate, S
                 "0.15",
             )
         }
-        "gasless_l1" => (
-            "PUBLIC · SPONSORED L1",
-            "Visible on Bitcoin L1; BTC miner fee and dust are paid by your local/community mastercoin-sponsor relay.",
-            "CLASSICAL ECDSA (NOT QUANTUM-SAFE)",
-            false,
-            "Two-phase sponsored Class C OP_RETURN SimpleSend (~245 vB paid by sponsor; 0 sat user BTC cost)",
-            245u64,
-            0u64,
-            0u64,
-            "0.00",
-        ),
+        "gasless_l1" => {
+            warnings.push(
+                "Transparent L1 commerce rail: sender, recipient, property ID, and amount are visible on Bitcoin L1 and to the sponsor relay. Prefer Private Shielded Checkout for default commerce."
+                    .to_string(),
+            );
+            (
+                "PUBLIC · SPONSORED L1",
+                "Visible on Bitcoin L1; BTC miner fee and dust are paid by your local/community mastercoin-sponsor relay.",
+                "CLASSICAL ECDSA (NOT QUANTUM-SAFE)",
+                false,
+                "Two-phase sponsored Class C OP_RETURN SimpleSend (~245 vB paid by sponsor; 0 sat user BTC cost)",
+                245u64,
+                0u64,
+                0u64,
+                "0.00",
+            )
+        }
         "public_l1" => {
             let vbytes = if req.escrow_2of3 { 401u64 } else { 197u64 };
             (
@@ -188,7 +215,7 @@ pub fn compute_estimate(req: &EstimateRequest) -> Result<SecurityCostEstimate, S
                 "CLASSICAL ECDSA (NOT QUANTUM-SAFE)",
                 false,
                 if req.escrow_2of3 {
-                    "2-of-3 P2SH Multisig Escrow + Class C OP_RETURN SimpleSend (~401 vB)"
+                    "2-of-3 Ephemeral P2SH Multisig Escrow + Class C OP_RETURN SimpleSend (~401 vB)"
                 } else {
                     "Class C OP_RETURN SimpleSend (P2SH-P2WPKH ~197 vB + 3x Omni dust)"
                 },
@@ -226,7 +253,7 @@ pub fn compute_estimate(req: &EstimateRequest) -> Result<SecurityCostEstimate, S
             )
         }
     } else if req.escrow_2of3 {
-        "Public L1 + 2-of-3 Escrow protection enabled".to_string()
+        "Public L1 + 2-of-3 Ephemeral Escrow (use Private Commerce tab for unlinkable per-trade keys)".to_string()
     } else {
         "Public on-chain auditability (no view key needed)".to_string()
     };
@@ -310,6 +337,7 @@ pub fn parse_estimate_json(body: &str) -> EstimateRequest {
         require_quantum_safe: extract_json_bool(body, "require_quantum_safe").unwrap_or(false),
         source_is_shielded: extract_json_bool(body, "source_is_shielded").unwrap_or(false),
         escrow_2of3: extract_json_bool(body, "escrow_2of3").unwrap_or(false),
+        batched_epoch: extract_json_bool(body, "batched_epoch").unwrap_or(true),
         auditor_label: extract_json_str(body, "auditor_label").unwrap_or_default(),
     }
 }
@@ -552,6 +580,7 @@ mod tests {
             require_quantum_safe: true,
             source_is_shielded: true,
             escrow_2of3: false,
+            batched_epoch: true,
             auditor_label: String::new(),
         };
         let est = compute_estimate(&req).unwrap();
@@ -567,13 +596,53 @@ mod tests {
             require_quantum_safe: true,
             source_is_shielded: true,
             escrow_2of3: false,
+            batched_epoch: true,
             auditor_label: "Treasury CPA".to_string(),
         })
         .unwrap();
         assert!(pq.quantum_safe);
         assert!(!pq.blocked_by_quantum_guard);
         assert_eq!(pq.user_total_l1_sats, 0);
+        assert!(pq.privacy_badge.contains("EPOCH BATCHED"));
+        assert!(pq.warnings.is_empty());
         assert!(pq.compliance_summary.contains("Treasury CPA"));
+
+        // Unbatched shielded send warns about timing correlation.
+        let pq_unbatched = compute_estimate(&EstimateRequest {
+            mode: "shielded_pq".to_string(),
+            fee_rate_sat_vb: 10,
+            require_quantum_safe: true,
+            source_is_shielded: false,
+            escrow_2of3: false,
+            batched_epoch: false,
+            auditor_label: String::new(),
+        })
+        .unwrap();
+        assert!(pq_unbatched
+            .warnings
+            .iter()
+            .any(|w| w.contains("Shuffled Epoch Batching")));
+
+        // Gasless L1 warns about transparent L1 visibility.
+        let gasless = compute_estimate(&EstimateRequest {
+            mode: "gasless_l1".to_string(),
+            fee_rate_sat_vb: 5,
+            require_quantum_safe: false,
+            source_is_shielded: false,
+            escrow_2of3: false,
+            batched_epoch: true,
+            auditor_label: String::new(),
+        })
+        .unwrap();
+        assert!(gasless
+            .warnings
+            .iter()
+            .any(|w| w.contains("Transparent L1 commerce rail")));
+
+        // parse_estimate_json defaults to shielded_pq + batched_epoch = true.
+        let parsed = parse_estimate_json("{}");
+        assert_eq!(parsed.mode, "shielded_pq");
+        assert!(parsed.batched_epoch);
 
         let qsb = compute_estimate(&EstimateRequest {
             mode: "qsb_l1".to_string(),
@@ -581,6 +650,7 @@ mod tests {
             require_quantum_safe: true,
             source_is_shielded: false,
             escrow_2of3: false,
+            batched_epoch: true,
             auditor_label: String::new(),
         })
         .unwrap();

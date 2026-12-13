@@ -5,6 +5,10 @@ version = 4
 [[package]]
 name = "mastercoin-desktop"
 version = "0.1.0"
+dependencies = [
+ "mastercoin-escrow",
+ "mastercoin-wire",
+]
 
 [[package]]
 name = "mastercoin-escrow"
