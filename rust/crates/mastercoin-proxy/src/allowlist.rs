@@ -5,7 +5,7 @@
 
 use crate::config::KeyClass;
 
-/// Exact-match read-only allowlist (34 methods).
+/// Exact-match read-only allowlist (36 methods).
 pub const READ_ALLOWLIST: &[&str] = &[
     // Bitcoin Core chain & fee reads
     "getblockchaininfo",
@@ -45,6 +45,9 @@ pub const READ_ALLOWLIST: &[&str] = &[
     "omni_getmetadexhash",
     "omni_getactivedexsells",
     "omni_listpendingtransactions",
+    // Omni Tier 1 DAC voting non-wallet reads (DAC-VOTING-DESIGN.md §3.4)
+    "omni_listproposals",
+    "omni_getproposal",
 ];
 
 /// Exact-match broadcast allowlist (1 method, requires `Broadcast` key class and local tx validation).
@@ -67,10 +70,10 @@ mod tests {
 
     #[test]
     fn test_exact_allowlist_and_wallet_exclusions() {
-        assert_eq!(READ_ALLOWLIST.len(), 34);
+        assert_eq!(READ_ALLOWLIST.len(), 36);
         assert_eq!(BROADCAST_ALLOWLIST.len(), 1);
 
-        // Included reads (including estimatesmartfee, NFT/peg reads, + MetaDEx/DEx reads)
+        // Included reads (including estimatesmartfee, NFT/peg, MetaDEx/DEx, and DAC voting reads)
         for allowed in &[
             "estimatesmartfee",
             "omni_getbalance",
@@ -86,6 +89,8 @@ mod tests {
             "omni_getmetadexhash",
             "omni_getactivedexsells",
             "omni_listpendingtransactions",
+            "omni_listproposals",
+            "omni_getproposal",
         ] {
             assert_eq!(
                 classify_method(allowed),
