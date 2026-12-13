@@ -162,6 +162,11 @@ BasicTestingSetup::~BasicTestingSetup()
     SetMockTime(0s); // Reset mocktime for following tests
     LogInstance().DisconnectTestLogger();
     fs::remove_all(m_path_root);
+    gArgs.LockSettings([](util::Settings& settings) {
+        settings.forced_settings.clear();
+        settings.command_line_options.clear();
+    });
+    gArgs.ClearPathCache();
     gArgs.ClearArgs();
 }
 

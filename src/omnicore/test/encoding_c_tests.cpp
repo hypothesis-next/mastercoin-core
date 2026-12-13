@@ -6,6 +6,7 @@
 
 #include <script/script.h>
 #include <test/util/setup_common.h>
+#include <univalue.h>
 #include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
@@ -65,7 +66,9 @@ BOOST_AUTO_TEST_CASE(class_c_marker)
     BOOST_CHECK_EQUAL(HexStr(vchEmbeddedPayload), HexStr(vchPayload));
 
     // Restore original data carrier size settings
-    gArgs.ClearArgs();
+    gArgs.LockSettings([](util::Settings& settings) {
+        settings.forced_settings.erase("datacarriersize");
+    });
 }
 
 BOOST_AUTO_TEST_CASE(class_c_with_empty_payload)
@@ -87,7 +90,9 @@ BOOST_AUTO_TEST_CASE(class_c_with_empty_payload)
     BOOST_CHECK_EQUAL(vecOutputs.size(), 1);
 
     // Restore original data carrier size settings
-    gArgs.ClearArgs();
+    gArgs.LockSettings([](util::Settings& settings) {
+        settings.forced_settings.erase("datacarriersize");
+    });
 }
 
 

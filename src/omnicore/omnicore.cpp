@@ -1509,15 +1509,13 @@ int mastercore_init(node::NodeContext& node)
     InitDebugLogLevels();
     ShrinkDebugLog();
 
-    if (isNonMainNet()) {
-        exodus_address = exodus_testnet;
-    }
+    exodus_address = isNonMainNet() ? exodus_testnet : exodus_mainnet;
 
     // check for --autocommit option and set transaction commit flag accordingly
-    if (!gArgs.GetBoolArg("-autocommit", true)) {
+    autoCommit = gArgs.GetBoolArg("-autocommit", true);
+    if (!autoCommit) {
         PrintToLog("Process was started with --autocommit set to false. "
                    "Created Omni transactions will not be committed to wallet or broadcast.\n");
-        autoCommit = false;
     }
 
     bool startClean = false;
@@ -1694,12 +1692,14 @@ int mastercore_shutdown()
     ShutdownAllQSBWallets();
 #endif
     if (omniValidationInterface) {
+        UnregisterSharedValidationInterface(omniValidationInterface);
         auto blockIndex = GetActiveChain().Tip();
         if (blockIndex && blockIndex->nHeight > ConsensusParams().GENESIS_BLOCK) {
             PersistInMemoryState(blockIndex);
         }
         omniValidationInterface.reset();
     }
+    g_omni_chainman = nullptr;
     if (pDbTransactionList) {
         delete pDbTransactionList;
         pDbTransactionList = nullptr;
