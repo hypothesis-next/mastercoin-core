@@ -182,12 +182,45 @@ impl OmniRpcClient {
     }
 }
 
+/// Split an arbitrary atomic amount into canonical power-of-10 denominations (up to `max_chunks`
+/// outputs, folding any remainder into the final chunk) to reduce L1 exact-amount fingerprinting.
+pub fn split_canonical_denominations(amount_atomic: u64, max_chunks: usize) -> Vec<u64> {
+    if amount_atomic == 0 {
+        return Vec::new();
+    }
+    let cap = max_chunks.max(1);
+    // Power-of-10 canonical denominations from 10,000.0 down to 0.01 (in 10^-8 atomic units)
+    const DENOMS: &[u64] = &[
+        1_000_000_000_000, // 10,000
+        100_000_000_000,   // 1,000
+        10_000_000_000,    // 100
+        1_000_000_000,     // 10
+        100_000_000,       // 1
+        10_000_000,        // 0.1
+        1_000_000,         // 0.01
+    ];
+    let mut rem = amount_atomic;
+    let mut out = Vec::new();
+    for &d in DENOMS {
+        while rem >= d && out.len() + 1 < cap {
+            out.push(d);
+            rem -= d;
+        }
+    }
+    if rem > 0 {
+        out.push(rem);
+    }
+    out
+}
+
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPegout {
     pub asset_id: u32,
     pub amount_atomic: u64,
     pub exit_address: String,
+    /// Earliest pool epoch at which this peg-out may be broadcast on L1 (timing decorrelation).
+    pub release_after_epoch: u32,
 }
 
 /// Automated Rust L1 Bridge Watcher connecting `omnicored` <-> `ShieldedPoolServer`.
@@ -198,6 +231,10 @@ pub struct L1BridgeWatcher {
     pub peg_address: String,
     pub allowed_assets: BTreeSet<u32>,
     pub min_confirmations: u64,
+    /// Minimum epoch delay before a queued peg-out is broadcast on L1 (0 = immediate).
+    pub pegout_delay_epochs: u32,
+    /// When true, splits mature peg-outs into canonical power-of-10 denominations before broadcast.
+    pub canonical_split_enabled: bool,
     /// Map of L1 sender address -> recipient `HybridShieldedAddress` registered for peg-in.
     pub pegin_intents: BTreeMap<String, HybridShieldedAddress>,
     /// Issuer-frozen L1 exit addresses (blocked at peg-out without freezing the bridge reserve).
@@ -226,6 +263,8 @@ impl L1BridgeWatcher {
             peg_address: peg_address.into(),
             allowed_assets: allowed_assets.iter().copied().collect(),
             min_confirmations,
+            pegout_delay_epochs: 0,
+            canonical_split_enabled: false,
             pegin_intents: BTreeMap::new(),
             frozen_exit_addresses: BTreeSet::new(),
             block_hashes: BTreeMap::new(),
@@ -348,17 +387,65 @@ impl L1BridgeWatcher {
         self.pending_pegouts.push(exit);
     }
 
-    /// Dispatch all non-frozen pending peg-outs on L1 via `omni_send`.
-    /// Returns `(broadcast_txids, blocked_frozen_exits)`.
-    pub fn flush_pegouts(&mut self) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
+    /// Queue a peg-out exit at `current_epoch`, applying `self.pegout_delay_epochs`.
+    pub fn queue_pegout_at_epoch(
+        &mut self,
+        asset_id: u32,
+        amount_atomic: u64,
+        exit_address: impl Into<String>,
+        current_epoch: u32,
+    ) {
+        self.pending_pegouts.push(PendingPegout {
+            asset_id,
+            amount_atomic,
+            exit_address: exit_address.into(),
+            release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
+        });
+    }
+
+    /// Dispatch all mature (`release_after_epoch <= current_epoch`), non-frozen peg-outs on L1
+    /// via `omni_send`, applying optional canonical denomination splitting and Fisher-Yates
+    /// shuffling to decorrelate L1 broadcast order and amounts from L2 epochs.
+    pub fn flush_pegouts_for_epoch(
+        &mut self,
+        current_epoch: u32,
+    ) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         let queued = std::mem::take(&mut self.pending_pegouts);
-        let mut sent = Vec::new();
+        let mut mature = Vec::new();
         let mut blocked = Vec::new();
+
         for exit in queued {
-            if self.frozen_exit_addresses.contains(&exit.exit_address) {
+            if exit.release_after_epoch > current_epoch {
+                self.pending_pegouts.push(exit);
+            } else if self.frozen_exit_addresses.contains(&exit.exit_address) {
                 blocked.push(exit);
-                continue;
+            } else if self.canonical_split_enabled {
+                for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
+                    mature.push(PendingPegout {
+                        asset_id: exit.asset_id,
+                        amount_atomic: chunk,
+                        exit_address: exit.exit_address.clone(),
+                        release_after_epoch: exit.release_after_epoch,
+                    });
+                }
+            } else {
+                mature.push(exit);
             }
+        }
+
+        // Fisher-Yates shuffle mature peg-outs using the OS CSPRNG
+        // (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
+        if mature.len() > 1 {
+            let mut rbuf = [0u8; 8];
+            for i in (1..mature.len()).rev() {
+                crate::secp256k1::fill_os_random(&mut rbuf);
+                let j = (u64::from_le_bytes(rbuf) as usize) % (i + 1);
+                mature.swap(i, j);
+            }
+        }
+
+        let mut sent = Vec::with_capacity(mature.len());
+        for exit in mature {
             let txid = self.rpc.omni_send(
                 &self.peg_address,
                 &exit.exit_address,
@@ -368,6 +455,11 @@ impl L1BridgeWatcher {
             sent.push(txid);
         }
         Ok((sent, blocked))
+    }
+
+    /// Convenience wrapper flushing all peg-outs immediately (`current_epoch = u32::MAX`).
+    pub fn flush_pegouts(&mut self) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
+        self.flush_pegouts_for_epoch(u32::MAX)
     }
 }
 

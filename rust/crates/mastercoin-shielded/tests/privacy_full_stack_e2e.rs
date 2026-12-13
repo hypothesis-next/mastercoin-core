@@ -293,11 +293,13 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         asset_id: 1,
         amount_atomic: 10 * 100_000_000,
         exit_address: "tb1qclean".to_string(),
+        release_after_epoch: 0,
     });
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
         amount_atomic: 5 * 100_000_000,
         exit_address: "tb1qfrozen".to_string(),
+        release_after_epoch: 0,
     });
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent, vec!["tx_pegout_clean".to_string()]);
