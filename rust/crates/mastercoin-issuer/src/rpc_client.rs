@@ -87,7 +87,7 @@ impl ProxyRpcClient {
     pub fn get_balance(&self, address: &str, property_id: u32) -> Result<RpcRawResponse, String> {
         self.call(
             "omni_getbalance",
-            &format!("[\"{}\",{}]", address, property_id),
+            &format!("[\"{}\",{}]", escape_json_str(address), property_id),
         )
     }
 
@@ -95,8 +95,72 @@ impl ProxyRpcClient {
         self.call("estimatesmartfee", &format!("[{}]", conf_target))
     }
 
+    pub fn get_orderbook(
+        &self,
+        property_for_sale: u32,
+        property_desired: Option<u32>,
+    ) -> Result<RpcRawResponse, String> {
+        match property_desired {
+            Some(des) => self.call(
+                "omni_getorderbook",
+                &format!("[{},{}]", property_for_sale, des),
+            ),
+            None => self.call("omni_getorderbook", &format!("[{}]", property_for_sale)),
+        }
+    }
+
+    pub fn get_active_markets(&self) -> Result<RpcRawResponse, String> {
+        self.call("omni_getactivemarkets", "[]")
+    }
+
+    pub fn get_trade_history_for_pair(
+        &self,
+        property_a: u32,
+        property_b: u32,
+        count: u32,
+    ) -> Result<RpcRawResponse, String> {
+        self.call(
+            "omni_gettradehistoryforpair",
+            &format!("[{},{},{}]", property_a, property_b, count),
+        )
+    }
+
+    pub fn list_pending_transactions(&self, address: Option<&str>) -> Result<RpcRawResponse, String> {
+        match address {
+            Some(a) => self.call(
+                "omni_listpendingtransactions",
+                &format!("[\"{}\"]", escape_json_str(a)),
+            ),
+            None => self.call("omni_listpendingtransactions", "[]"),
+        }
+    }
+
+    pub fn get_raw_transaction_verbose(&self, txid: &str) -> Result<RpcRawResponse, String> {
+        self.call(
+            "getrawtransaction",
+            &format!("[\"{}\",true]", escape_json_str(txid)),
+        )
+    }
+
     /// Broadcast a signed raw transaction via `sendrawtransaction` (never retried by proxy).
     pub fn send_raw_transaction(&self, raw_tx_hex: &str) -> Result<RpcRawResponse, String> {
-        self.call("sendrawtransaction", &format!("[\"{}\"]", raw_tx_hex))
+        self.call(
+            "sendrawtransaction",
+            &format!("[\"{}\"]", escape_json_str(raw_tx_hex)),
+        )
     }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
 }

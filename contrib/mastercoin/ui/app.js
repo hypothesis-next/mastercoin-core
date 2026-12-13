@@ -5,6 +5,7 @@
     { btn: "tab-btn-gasless", panel: "panel-gasless" },
     { btn: "tab-btn-escrow", panel: "panel-escrow" },
     { btn: "tab-btn-treasury", panel: "panel-treasury" },
+    { btn: "tab-btn-swap", panel: "panel-swap" },
   ];
 
   tabs.forEach(({ btn, panel }) => {
@@ -233,6 +234,145 @@
   const btnRefresh = document.getElementById("btn-refresh-treasury");
   if (btnRefresh) {
     btnRefresh.addEventListener("click", refreshStatus);
+  }
+
+  // Panel 4: MetaDEx Quote & Gasless Swap / Cancel
+  async function fetchSwapQuote() {
+    const errBox = document.getElementById("sw-error");
+    errBox.hidden = true;
+    const sellProp = parseInt(document.getElementById("sw-sell-prop").value, 10);
+    const buyProp = parseInt(document.getElementById("sw-buy-prop").value, 10);
+    const sellWillets = Math.round(
+      parseFloat(document.getElementById("sw-sell-amt").value || "0") * 1e8
+    );
+    const buyWillets = Math.round(
+      parseFloat(document.getElementById("sw-buy-amt").value || "0") * 1e8
+    );
+
+    try {
+      const url =
+        "/api/v1/dex/quote?sell_property=" +
+        sellProp +
+        "&buy_property=" +
+        buyProp +
+        "&sell_amount=" +
+        sellWillets +
+        "&min_buy_amount=" +
+        buyWillets;
+      const resp = await fetch(url);
+      const q = await resp.json();
+      if (!resp.ok || q.error) {
+        throw new Error(q.error || "Quote failed");
+      }
+      setText(
+        "sw-out-avail",
+        (q.book_available_desired / 1e8).toFixed(4) +
+          " (#" +
+          q.property_desired +
+          (q.live_orderbook ? " · live" : " · empty/offline") +
+          ")"
+      );
+      setText(
+        "sw-out-fill",
+        (q.estimated_fill_desired / 1e8).toFixed(4) +
+          " (" +
+          q.matched_orders +
+          " orders crossed)"
+      );
+      setText(
+        "sw-out-rest",
+        (q.resting_remainder_for_sale / 1e8).toFixed(4) +
+          " (#" +
+          q.property_for_sale +
+          ")"
+      );
+      setText(
+        "sw-out-impact",
+        (q.price_impact_bps / 100).toFixed(2) + "% (" + q.price_impact_bps + " bps)"
+      );
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    }
+  }
+
+  async function prepareGaslessSwap(cancelPair) {
+    const errBox = document.getElementById("sw-error");
+    errBox.hidden = true;
+    if (!cancelPair) {
+      await fetchSwapQuote();
+    }
+
+    const sellProp = parseInt(document.getElementById("sw-sell-prop").value, 10);
+    const buyProp = parseInt(document.getElementById("sw-buy-prop").value, 10);
+    const sellWillets = Math.round(
+      parseFloat(document.getElementById("sw-sell-amt").value || "0") * 1e8
+    );
+    const buyWillets = Math.round(
+      parseFloat(document.getElementById("sw-buy-amt").value || "0") * 1e8
+    );
+    const sender = document.getElementById("sw-sender").value.trim();
+    const kindEl = document.getElementById("sw-sender-kind");
+    const senderKind = kindEl ? kindEl.value : "p2pkh";
+    const utxoParts = document.getElementById("sw-utxo").value.trim().split(":");
+    const txid = utxoParts[0] || "";
+    const vout = parseInt(utxoParts[1] || "2", 10);
+    const sats = parseInt(utxoParts[2] || "1638", 10);
+
+    try {
+      const resp = await fetch("/api/v1/sponsor/prepare-swap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sender_address: sender,
+          sender_txid: txid,
+          sender_vout: vout,
+          sender_value_sats: sats,
+          sender_kind: senderKind,
+          property_for_sale: sellProp,
+          amount_for_sale: cancelPair ? 0 : sellWillets,
+          property_desired: buyProp,
+          amount_desired: cancelPair ? 0 : buyWillets,
+          cancel_pair: cancelPair,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || data.error) {
+        throw new Error(data.error || "Swap sponsorship failed");
+      }
+      setText(
+        "sw-out-lease",
+        data.lease_id + " (" + data.sponsor_cost_sats + " sats covered)"
+      );
+      setText(
+        "sw-out-hex",
+        (cancelPair ? "Type 27 MetaDexCancelPair" : "Type 25 MetaDexTrade") +
+          " payload: " +
+          data.payload_hex +
+          "\n\nunsignedTx: " +
+          data.unsigned_tx_hex
+      );
+      refreshStatus();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    }
+  }
+
+  const btnQuote = document.getElementById("btn-quote-swap");
+  if (btnQuote) btnQuote.addEventListener("click", fetchSwapQuote);
+
+  const swForm = document.getElementById("swap-form");
+  if (swForm) {
+    swForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      prepareGaslessSwap(false);
+    });
+  }
+
+  const btnCancelPair = document.getElementById("btn-cancel-pair");
+  if (btnCancelPair) {
+    btnCancelPair.addEventListener("click", () => prepareGaslessSwap(true));
   }
 
   refreshStatus();

@@ -11,13 +11,15 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_escrow::{
-    build_refund_tx, build_release_tx, build_split_tx, EscrowTerms, EscrowTopology,
+    build_refund_tx, build_release_tx, build_settlement_leg, plan_split_legs, EscrowTerms,
+    EscrowTopology,
 };
 use mastercoin_issuer::fetch_compliance_report;
 use mastercoin_tx::SpendingKind;
 use mastercoin_wire::{hex, Address, OutPoint};
 
-use crate::relay::{FinalizeRequest, GaslessRelay, PrepareRequest};
+use crate::dex::{parse_orderbook_json, simulate_metadex_swap};
+use crate::relay::{FinalizeRequest, GaslessRelay, PrepareRequest, PrepareSwapRequest};
 
 const UI_INDEX_HTML: &str = include_str!("../../../../contrib/mastercoin/ui/index.html");
 const UI_STYLES_CSS: &str = include_str!("../../../../contrib/mastercoin/ui/styles.css");
@@ -248,8 +250,29 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 Err(e) => write_json_error(&mut stream, 422, &e),
             }
         }
+        ("POST", "/api/v1/sponsor/prepare-swap") => {
+            let req = match parse_prepare_swap_json(body) {
+                Ok(r) => r,
+                Err(e) => return write_json_error(&mut stream, 400, &e),
+            };
+            match relay.prepare_swap(&req, GaslessRelay::now_unix()) {
+                Ok(res) => {
+                    let j = format!(
+                        "{{\"lease_id\":\"{}\",\"unsigned_tx_hex\":\"{}\",\"payload_hex\":\"{}\",\"fee_sats\":{},\"sponsor_cost_sats\":{},\"expires_at_unix\":{}}}",
+                        res.lease_id,
+                        res.unsigned_tx_hex,
+                        res.payload_hex,
+                        res.fee_sats,
+                        res.sponsor_cost_sats,
+                        res.expires_at_unix
+                    );
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, 422, &e),
+            }
+        }
         ("POST", "/api/v1/sponsor/finalize") => {
-            let req = match parse_finalize_json(body) {
+            let req = match parse_finalize_json(body, relay.proxy_client.is_some()) {
                 Ok(r) => r,
                 Err(e) => return write_json_error(&mut stream, 400, &e),
             };
@@ -273,6 +296,10 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 Err(e) => write_json_error(&mut stream, 422, &e),
             }
         }
+        ("GET", "/api/v1/dex/quote") => match handle_dex_quote(relay, query) {
+            Ok(json_body) => write_http(&mut stream, 200, "application/json", json_body.as_bytes()),
+            Err(e) => write_json_error(&mut stream, 400, &e),
+        },
         ("POST", "/api/v1/escrow/draft") => match handle_escrow_draft(relay, body) {
             Ok(json_body) => write_http(&mut stream, 200, "application/json", json_body.as_bytes()),
             Err(e) => write_json_error(&mut stream, 400, &e),
@@ -306,6 +333,81 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
     }
 }
 
+fn handle_dex_quote(relay: &GaslessRelay, query: &str) -> Result<String, String> {
+    let mut sell_prop: u32 = 3;
+    let mut buy_prop: u32 = 1;
+    let mut sell_amt: u64 = 100_000_000;
+    let mut min_buy_amt: u64 = 1;
+
+    for kv in query.split('&') {
+        if let Some(v) = kv.strip_prefix("sell_property=") {
+            sell_prop = v.parse().map_err(|_| "invalid sell_property")?;
+        } else if let Some(v) = kv.strip_prefix("buy_property=") {
+            buy_prop = v.parse().map_err(|_| "invalid buy_property")?;
+        } else if let Some(v) = kv.strip_prefix("sell_amount=") {
+            sell_amt = v.parse().map_err(|_| "invalid sell_amount")?;
+        } else if let Some(v) = kv.strip_prefix("min_buy_amount=") {
+            min_buy_amt = v.parse().map_err(|_| "invalid min_buy_amount")?;
+        }
+    }
+
+    let (counter_orders, live_book, div_sale, div_desired) = match &relay.proxy_client {
+        Some(client) => {
+            // Makers on the counter-book are selling `buy_prop` and desiring `sell_prop`
+            let ob_resp = client.get_orderbook(buy_prop, Some(sell_prop))?;
+            if ob_resp.status_code != 200 || ob_resp.body.contains("\"error\":{") {
+                return Err(format!(
+                    "omni_getorderbook failed (HTTP {}): {}",
+                    ob_resp.status_code,
+                    ob_resp.body.trim()
+                ));
+            }
+            let buy_div = client
+                .get_property(buy_prop)
+                .ok()
+                .and_then(|r| extract_json_bool(&r.body, "divisible"))
+                .unwrap_or(true);
+            let sell_div = client
+                .get_property(sell_prop)
+                .ok()
+                .and_then(|r| extract_json_bool(&r.body, "divisible"))
+                .unwrap_or(true);
+            (
+                parse_orderbook_json(&ob_resp.body, buy_div, sell_div),
+                true,
+                sell_div,
+                buy_div,
+            )
+        }
+        None => (Vec::new(), false, true, true),
+    };
+
+    let q = simulate_metadex_swap(
+        sell_prop,
+        sell_amt,
+        buy_prop,
+        min_buy_amt,
+        &counter_orders,
+        div_sale,
+        div_desired,
+    )?;
+
+    Ok(format!(
+        "{{\"live_orderbook\":{},\"property_for_sale\":{},\"amount_for_sale\":{},\"property_desired\":{},\"min_amount_desired\":{},\"estimated_fill_desired\":{},\"immediate_spent_for_sale\":{},\"resting_remainder_for_sale\":{},\"price_impact_bps\":{},\"matched_orders\":{},\"book_available_desired\":{}}}",
+        live_book,
+        q.property_for_sale,
+        q.amount_for_sale,
+        q.property_desired,
+        q.min_amount_desired,
+        q.estimated_fill_desired,
+        q.immediate_spent_for_sale,
+        q.resting_remainder_for_sale,
+        q.price_impact_bps,
+        q.matched_orders,
+        q.book_available_desired
+    ))
+}
+
 fn handle_escrow_draft(relay: &GaslessRelay, body: &str) -> Result<String, String> {
     let topology_name = extract_json_str(body, "topology").unwrap_or_else(|| "2of3".to_string());
     let property_id = extract_json_u64(body, "property_id").unwrap_or(3) as u32;
@@ -324,7 +426,6 @@ fn handle_escrow_draft(relay: &GaslessRelay, body: &str) -> Result<String, Strin
     }
 
     let topology = if topology_name == "3of5" {
-        // Derive 2 deterministic auxiliary panel pubkeys if only 1 primary agent_pk was supplied
         let aux2 = parse_pubkey33(
             "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
         )?;
@@ -411,22 +512,29 @@ fn handle_escrow_draft(relay: &GaslessRelay, body: &str) -> Result<String, Strin
             let distributable = amount.saturating_sub(agent_fee_amount);
             let seller_share = (distributable as u128 * seller_pct as u128 / 100u128) as u64;
             let buyer_share = distributable.saturating_sub(seller_share);
-            let d = build_split_tx(
+            let legs = plan_split_legs(&terms, buyer_share, seller_share, agent_fee_amount)?;
+            let is_final = legs.len() == 1;
+            let d = build_settlement_leg(
                 &terms,
+                &legs[0],
+                is_final,
                 sample_outpoint,
                 sample_escrow_sats,
-                buyer_share,
-                seller_share,
-                agent_fee_amount,
                 None,
                 &buyer_address,
                 relay.policy.fee_rate_sat_vb,
             )?;
+            let ptype = if legs.len() > 1 {
+                "Chained Type 0 SimpleSend"
+            } else {
+                "Type 0 SimpleSend"
+            };
             (
                 d,
-                "Type 7 SendToMany",
+                ptype,
                 format!(
-                    "Dispute Split ({}% Seller / {}% Buyer)",
+                    "Mainnet Chained Split ({} legs · {}% Seller / {}% Buyer)",
+                    legs.len(),
                     seller_pct,
                     100 - seller_pct
                 ),
@@ -443,7 +551,7 @@ fn handle_escrow_draft(relay: &GaslessRelay, body: &str) -> Result<String, Strin
                 relay.policy.fee_rate_sat_vb,
             )?;
             let ptype = if agent_fee_amount > 0 {
-                "Type 7 SendToMany"
+                "Chained Type 0 SimpleSend"
             } else {
                 "Type 0 SimpleSend"
             };
@@ -507,11 +615,42 @@ fn parse_prepare_json(body: &str) -> Result<PrepareRequest, String> {
     })
 }
 
-fn parse_finalize_json(body: &str) -> Result<FinalizeRequest, String> {
+fn parse_prepare_swap_json(body: &str) -> Result<PrepareSwapRequest, String> {
+    let sender_address =
+        extract_json_str(body, "sender_address").ok_or("missing sender_address")?;
+    let sender_txid = extract_json_str(body, "sender_txid").ok_or("missing sender_txid")?;
+    let sender_vout = extract_json_u64(body, "sender_vout").ok_or("missing sender_vout")? as u32;
+    let sender_value_sats =
+        extract_json_u64(body, "sender_value_sats").ok_or("missing sender_value_sats")?;
+    let kind_str = extract_json_str(body, "sender_kind").unwrap_or_else(|| "p2pkh".to_string());
+    let sender_kind = SpendingKind::from_str_name(&kind_str)?;
+    let property_for_sale =
+        extract_json_u64(body, "property_for_sale").ok_or("missing property_for_sale")? as u32;
+    let property_desired =
+        extract_json_u64(body, "property_desired").ok_or("missing property_desired")? as u32;
+    let cancel_pair = extract_json_bool(body, "cancel_pair").unwrap_or(false);
+    let amount_for_sale = extract_json_u64(body, "amount_for_sale").unwrap_or(0);
+    let amount_desired = extract_json_u64(body, "amount_desired").unwrap_or(0);
+
+    Ok(PrepareSwapRequest {
+        sender_address,
+        sender_txid,
+        sender_vout,
+        sender_value_sats,
+        sender_kind,
+        property_for_sale,
+        amount_for_sale,
+        property_desired,
+        amount_desired,
+        cancel_pair,
+    })
+}
+
+fn parse_finalize_json(body: &str, default_broadcast: bool) -> Result<FinalizeRequest, String> {
     let lease_id = extract_json_str(body, "lease_id").ok_or("missing lease_id")?;
     let user_signed_tx_hex =
         extract_json_str(body, "user_signed_tx_hex").ok_or("missing user_signed_tx_hex")?;
-    let broadcast = extract_json_bool(body, "broadcast").unwrap_or(false);
+    let broadcast = extract_json_bool(body, "broadcast").unwrap_or(default_broadcast);
     Ok(FinalizeRequest {
         lease_id,
         user_signed_tx_hex,

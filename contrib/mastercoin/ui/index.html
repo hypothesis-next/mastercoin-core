@@ -30,6 +30,9 @@
       <button type="button" class="mode-tab" role="tab" id="tab-btn-treasury" aria-selected="false" aria-controls="panel-treasury">
         3. Community Reserve &amp; Fee Pool
       </button>
+      <button type="button" class="mode-tab" role="tab" id="tab-btn-swap" aria-selected="false" aria-controls="panel-swap">
+        4. Swap Assets (MetaDEx)
+      </button>
     </nav>
 
     <main>
@@ -266,6 +269,96 @@
                 </tr>
               </tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 4: GASLESS METADEX SIMPLE SWAP -->
+      <section id="panel-swap" class="panel-section" role="tabpanel" aria-labelledby="tab-btn-swap" hidden>
+        <div class="two-col-layout">
+          <div class="surface-card">
+            <h2>Swap Assets on Built-In MetaDEx</h2>
+            <p class="card-lead">
+              Permissionless L1 orderbook settlement (Type 25 <code>MetaDexTrade</code>) — zero listing gatekeeper, zero BTC gas needed, and your <code>vin[0]</code> dust anchor returns automatically to your address.
+            </p>
+            <form id="swap-form" class="field-stack">
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="sw-sell-prop">You Offer (Property)</label>
+                  <select id="sw-sell-prop">
+                    <option value="3">Community USD (#3 · cUSD)</option>
+                    <option value="1">Mastercoin OMNI (#1 · OMNI)</option>
+                    <option value="4">Partner Asset (#4 · cEUR)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="sw-sell-amt">Offer Amount</label>
+                  <input id="sw-sell-amt" type="number" step="0.01" min="0.01" value="50.00" required />
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="sw-buy-prop">You Receive (Property)</label>
+                  <select id="sw-buy-prop">
+                    <option value="1">Mastercoin OMNI (#1 · OMNI)</option>
+                    <option value="4">Partner Asset (#4 · cEUR)</option>
+                    <option value="3">Community USD (#3 · cUSD)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="sw-buy-amt">Minimum Desired (Limit Protection)</label>
+                  <input id="sw-buy-amt" type="number" step="0.01" min="0.01" value="20.00" required />
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="sw-sender">Your Address (<code>vin[0]</code>)</label>
+                  <input id="sw-sender" class="mono-input" type="text" value="mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H" required />
+                </div>
+                <div class="field-group">
+                  <label for="sw-sender-kind">Script Type</label>
+                  <select id="sw-sender-kind">
+                    <option value="p2pkh">P2PKH (Legacy · 1,638 sat anchor)</option>
+                    <option value="p2sh-p2wpkh">P2SH-P2WPKH (Wrapped SegWit · 1,620 sat anchor)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="sw-utxo">Dust Anchor (<code>txid:vout:sats</code>)</label>
+                <input id="sw-utxo" class="mono-input" type="text" value="15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b:2:1638" required />
+              </div>
+
+              <div class="fee-banner">
+                <span>L1 Miner Fee &amp; Dust Preservation</span>
+                <strong>$0.00 Gas · Dust Anchor Returned to You</strong>
+              </div>
+
+              <div class="btn-row">
+                <button type="button" class="btn-secondary" id="btn-quote-swap">Preview 128-bit Orderbook Quote</button>
+                <button type="submit" class="btn-primary" id="btn-prepare-swap">Prepare Gasless Swap (Type 25)</button>
+                <button type="button" class="btn-secondary" id="btn-cancel-pair">Gasless Cancel Pair (Type 27)</button>
+              </div>
+            </form>
+            <div id="sw-error" class="error-box" hidden></div>
+          </div>
+
+          <div class="surface-card">
+            <h2>128-Bit Quote &amp; Sponsored Draft</h2>
+            <p class="card-lead">Live counter-book simulation from <code>omni_getorderbook</code> plus non-custodial lease.</p>
+            <ul class="spec-list">
+              <li class="spec-item"><span class="spec-label">Counter-Book Liquidity</span><span class="spec-val" id="sw-out-avail">—</span></li>
+              <li class="spec-item"><span class="spec-label">Immediate Estimated Fill</span><span class="spec-val" id="sw-out-fill">—</span></li>
+              <li class="spec-item"><span class="spec-label">Resting Limit Remainder</span><span class="spec-val" id="sw-out-rest">—</span></li>
+              <li class="spec-item"><span class="spec-label">Price Impact vs Top Ask</span><span class="spec-val" id="sw-out-impact">—</span></li>
+              <li class="spec-item"><span class="spec-label">Sponsorship Lease</span><span class="spec-val" id="sw-out-lease">—</span></li>
+            </ul>
+            <div class="code-drawer" id="sw-out-hex">Click "Preview 128-bit Orderbook Quote" or "Prepare Gasless Swap" to inspect the Type 25 / Type 27 Class C draft.</div>
+            <div class="honesty-note">
+              <strong>Sovereign settlement note:</strong> On-chain MetaDEx orders settle at Bitcoin block intervals (~10 min) with zero custody and zero listing committee; unfilled remainders rest on-chain until matched or cancelled via Type 27.
+            </div>
           </div>
         </div>
       </section>
