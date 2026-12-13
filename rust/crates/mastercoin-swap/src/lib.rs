@@ -14,6 +14,8 @@
 pub mod btc_rpc;
 pub mod daemon;
 pub mod dleq;
+pub mod journal;
+pub mod live;
 pub mod monero_leg;
 pub mod omni_leg;
 pub mod secp340;
