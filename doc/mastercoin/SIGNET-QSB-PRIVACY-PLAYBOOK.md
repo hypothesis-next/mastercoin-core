@@ -171,19 +171,38 @@ Send Antony the confirmed Signet `txid` — and post it on **Issue #65** with yo
 
 ---
 
-## Part 3 — Instant Private Post-Quantum Transfers (0 GPU · < 1 Second)
+## Part 3 — Instant Private Post-Quantum & Private QSB Transfers (0 GPU · < 1 Second)
 
-Want to send **privately** (hiding sender, recipient, amount, asset, and memo with **ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych**, `0 vB` on L1)? No GPU required!
+Want to send **privately** (hiding sender, recipient, amount, asset, and memo with **ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych**, `0 vB` on L1)? No GPU required for shielded transfers!
 
-1. **In Mastercoin-Qt:**
-   - Open the **Shielded** tab (`Alt+8`) → click **Start Local Daemon** (zero-config).
-   - Paste the other person's single-string **`mscs1...` Shielded Unified Address** (zero JSON), pick Asset ID + Amount + optional Encrypted Memo, and click **Prove & Send Privately**.
-2. **Or in Mastercoin Desktop (Dark-Mode Shell):**
-   ```sh
-   mastercoin-desktop --managed --open
-   ```
-   - Save each other in **Contacts** (storing L1 + Shielded PQ `mscs1...` + QSB `qsbt1...` under one name).
-   - Open **Send Studio**, select **Private & Post-Quantum**, check the live **Security & Cost Receipt** (`0 sat`, `POST-QUANTUM ENCRYPTED`), and click **Prove & Send Privately**.
+### 1. Shared Pool Setup (Required for Two-Person Transfers Across Separate Machines)
+For David's private transfer to show up in Antony's wallet, both local `mastercoin-shielded-wallet` daemons must connect to the **same** running `mastercoin-shielded-pool` (plus its 2-of-3 `mastercoin-shielded-operator` quorum and `mastercoin-shielded-bridge` pointed at Signet):
+
+```sh
+# On the host running the shared Signet pool (expose via TLS reverse proxy or Tor .onion):
+mastercoin-shielded-pool --bind 127.0.0.1:18700 --admin-token-hex <64HEX> \
+  --assets 1,31 --ring-size 16 --min-batch-size 2 --flush-interval-secs 30 --batch-only \
+  --operator http://op1.onion:18721 --operator http://op2.onion:18722 --operator http://op3.onion:18723 \
+  --socks5 127.0.0.1:9050
+
+# On BOTH Antony's and David's machines, point the local wallet daemon at that same pool:
+mastercoin-shielded-wallet --bind 127.0.0.1:18710 \
+  --pool <SHARED_POOL_HOST:PORT_OR_ONION> --socks5 127.0.0.1:9050 \
+  --token-hex <LOCAL_64HEX_TOKEN> --wallet-file shielded.mcw --passphrase "<PASSPHRASE>"
+```
+
+### 2. Sending Privately (or Bridging QSB → Private `mscs1...`)
+- **QSB → Private Shielded Transfer ("Private QSB"):** Fund/peg into the Signet shielded bridge from your quantum-safe QSB UTXO (or spend a QSB UTXO to the bridge deposit address), wait for `mastercoin-shielded-bridge` to credit your shielded note, and then send privately to the recipient's single-string **`mscs1...`** address. Because the shielded pool uses ML-KEM-768 + X25519 + Triptych + 64-bit Bulletproofs + shuffled epoch batching, the recipient, amount, asset, and link to your QSB UTXO stay hidden.
+- **QSB-Anchored Shielded Checkpoint (`MSC1`):** To anchor a 48-byte shielded pool state root (`MSC1 || pool_tag_8B || epoch_4B || state_root_32B`) on-chain with quantum-safe authorization, open **Mastercoin-Qt → Quantum (`Alt+0`) → Step 4 → Shielded Anchor**, click **Encode Shielded MSC1 Anchor**, and export/grind the resulting 3-input / 2-output QSB spend.
+- **In Mastercoin-Qt:**
+  - Open the **Shielded** tab (`Alt+8`) → connect to your local `mastercoin-shielded-wallet` (or click **Start Local Daemon** for local testing).
+  - Paste the other person's single-string **`mscs1...` Shielded Unified Address** (zero JSON), pick Asset ID + Amount + optional Encrypted Memo, and click **Prove & Send Privately**.
+- **Or in Mastercoin Desktop (Dark-Mode Shell):**
+  ```sh
+  mastercoin-desktop --managed --open
+  ```
+  - Save each other in **Contacts** (storing L1 + Shielded PQ `mscs1...` + QSB `qsbt1...` under one name).
+  - Open **Send Studio**, select **Private & Post-Quantum**, check the live **Security & Cost Receipt** (`0 sat`, `POST-QUANTUM ENCRYPTED`), and click **Prove & Send Privately**.
 
 ---
 
@@ -229,13 +248,13 @@ cargo build --release -p mastercoin-mcp --manifest-path rust/Cargo.toml
 ### 3. Ready-to-Paste Prompts for Your AI
 
 - **Prompt for Antony (Receiver):**
-  > "Use the `mastercoin` MCP tools to check my Signet status and balance, give me a Signet faucet address if my balance is under 0.002 sBTC, create a QSB `qst1...` address, and fetch my Shielded Hybrid-PQ address so I can share both with David."
+  > "Use the `mastercoin` MCP tools to check my Signet status and balance, give me a Signet faucet address if my balance is under 0.002 sBTC, create a QSB address and return its single-string `qsbt1...` payment code, and fetch my single-string `mscs1...` Shielded Unified Address so I can share them with David (no JSON)."
 
 - **Prompt for David (Sender):**
-  > "Use the `mastercoin` MCP tools to check my Signet balance and UTXO count. If I have at least 0.002 sBTC, create a QSB address, show me a dry-run to fund it with 0.001 sBTC (wait for my confirmation before broadcasting), and once confirmed export an audited zero-secret GPU grind bundle targeting Antony's address for my RunPod/local GPU."
+  > "Use the `mastercoin` MCP tools to check my Signet balance and UTXO count. If I have at least 0.002 sBTC, create a QSB address, show me a dry-run to fund it with 0.001 sBTC (wait for my confirmation before broadcasting), and once confirmed export an audited zero-secret GPU grind bundle (works even while my wallet stays locked) targeting Antony's `tb1q...` address or `qsbt1...` payment code for my RunPod/local GPU."
 
 - **Prompt for Private Send:**
-  > "Compare the security and cost of `shielded_pq` vs `qsb_l1` using `estimate_security_and_cost`, sync my shielded wallet, and prepare a dry-run private post-quantum send of 1.0 OMNI (`asset_id=1`, `amount=100000000`) to David's shielded address."
+  > "Compare the security and cost of `shielded_pq` vs `qsb_l1` using `estimate_security_and_cost`, sync my shielded wallet against our shared Signet pool, and prepare a dry-run private post-quantum send of 1.0 OMNI (`asset_id=1`, `amount=100000000`) to David's `mscs1...` shielded unified address."
 
 - **Prompt for Resuming a Dropped GPU Grind:**
   > "Call `qsb_resume_checkpoint` with my `grind_checkpoint.json` contents, tell me which stages are solved, whether I can split Round 1 and Round 2 across two GPUs, and give me the next non-overlapping range (or the final `assemble` command if all 3 stages are solved)."
