@@ -795,6 +795,9 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     ReserveDestination reservedest(&wallet, change_type);
     unsigned int outputs_to_subtract_fee_from = 0; // The number of outputs which we are subtracting the fee from
     for (const auto& recipient : vecSend) {
+        if (recipient.scriptPubKey.empty()) {
+            return util::Error{_("Recipient script cannot be empty")};
+        }
         recipients_sum += recipient.nAmount;
 
         if (recipient.fSubtractFeeFromAmount) {
