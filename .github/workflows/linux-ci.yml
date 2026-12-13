@@ -32,6 +32,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/maintained' && github.ref != 'refs/heads/main' }}
+
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
@@ -87,8 +91,6 @@ jobs:
 
       - name: Omni functional tests
         run: |
-          python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 \
-            omni_calculate_fee.py omni_reorg.py omni_clientexpiry.py omni_metadexprices.py \
-            omni_metadexphase3.py omni_stov1.py omni_deactivation.py omni_freeze.py \
-            omni_freedexspec.py omni_dexversionsspec.py omni_feecache.py omni_delegation.py \
-            omni_nonfungibletokens.py omni_safeaddress.py omni_blocktxbatch.py omni_rpclogging.py omni_funded_send.py
+          mapfile -t OMNI_TESTS < <(cd test/functional && ls omni_*.py | sort)
+          echo "Running ${#OMNI_TESTS[@]} Omni functional tests: ${OMNI_TESTS[*]}"
+          python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 "${OMNI_TESTS[@]}"
