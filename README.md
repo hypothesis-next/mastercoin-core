@@ -3,7 +3,7 @@
   Mastercoin Core
 </h1>
 
-Mastercoin Core is [Antony Vo](https://github.com/voantony)'s maintained fork of
+Mastercoin Core is the maintained fork of
 [Omni Core](https://github.com/OmniLayer/omnicore), the reference client for the
 Omni Layer protocol on Bitcoin. Mastercoin is the protocol's original name,
 from 2013. The desktop wallet is called Mastercoin-Qt.
@@ -126,7 +126,7 @@ What changed here on top of upstream `develop`:
 - `e80206aff` `<cstdint>` includes so the tree builds with GCC 15
 - `f4147fec3` Linux CI also runs on pushes to `maintained`
 - `b3f96767b` README-FORK and the fork banner
-- The fixes from Antony's upstream PRs
+- The fixes from the upstream PRs filed from this fork
   [#1323](https://github.com/OmniLayer/omnicore/pull/1323),
   [#1324](https://github.com/OmniLayer/omnicore/pull/1324),
   [#1325](https://github.com/OmniLayer/omnicore/pull/1325),
@@ -135,7 +135,7 @@ What changed here on top of upstream `develop`:
   [#1328](https://github.com/OmniLayer/omnicore/pull/1328) and
   [#1329](https://github.com/OmniLayer/omnicore/pull/1329), plus a docs page on
   reducing transaction fees. All seven PRs are still open upstream.
-- Five more of Antony's fixes were also opened upstream on 11 Dec 2026 -
+- Five more fixes were also opened upstream on 11 Dec 2026 -
   [#1335](https://github.com/OmniLayer/omnicore/pull/1335) (empty fee cache),
   [#1336](https://github.com/OmniLayer/omnicore/pull/1336) (NFT DB range
   overlap), [#1337](https://github.com/OmniLayer/omnicore/pull/1337) (the
