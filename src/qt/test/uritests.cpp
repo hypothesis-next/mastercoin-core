@@ -161,5 +161,41 @@ void URITests::uriTests()
     QVERIFY(!QsbDialog::buildOmniClassCPayloadHex("abc", encodedOmni, omniErr));
     QVERIFY(!QsbDialog::buildOmniClassCPayloadHex("zzzz", encodedOmni, omniErr));
     QVERIFY(!QsbDialog::buildOmniClassCPayloadHex(QString(160, 'a'), encodedOmni, omniErr));
+
+    // OP_RETURN payload classifier & bounds validation
+    QString payloadKind, payloadErr;
+    QVERIFY(QsbDialog::validateOpReturnPayloadHex("", payloadKind, payloadErr));
+    QVERIFY(QsbDialog::validateOpReturnPayloadHex(encodedOmni, payloadKind, payloadErr));
+    QVERIFY(payloadKind.contains("Omni"));
+    const QString msc1Hex = QStringLiteral("4d534331") + QString(16, '1') + QStringLiteral("00000001") + QString(64, '2');
+    QVERIFY(QsbDialog::validateOpReturnPayloadHex(msc1Hex, payloadKind, payloadErr));
+    QVERIFY(payloadKind.contains("MSC1"));
+    QVERIFY(!QsbDialog::validateOpReturnPayloadHex(QString(162, 'a'), payloadKind, payloadErr));
+
+    // GPU solution JSON loader checks
+    quint32 solLock = 0, solSeq = 0;
+    std::vector<int> solR1, solR2;
+    QString solErr;
+    QVERIFY(QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":700123,\"sequence\":4294967290,\"round1_indices\":[0,1,2],\"round2_indices\":[3,4,5]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(solLock == 700123U);
+    QVERIFY(solSeq == 4294967290U);
+    QVERIFY(solR1 == (std::vector<int>{0, 1, 2}));
+    QVERIFY(solR2 == (std::vector<int>{3, 4, 5}));
+    // Default sequence when omitted
+    QVERIFY(QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"nLockTime\":42,\"r1\":[7],\"r2\":[8]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(solLock == 42U);
+    QVERIFY(solSeq == 0xfffffffeU);
+    // Rejects missing fields, negative indices, and out-of-range locktime
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(QStringLiteral("{}"), solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":-1,\"round1_indices\":[0],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":1,\"round1_indices\":[-2],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
 #endif
 }

@@ -67,6 +67,25 @@ public:
                                           QString& classCHexOut,
                                           QString& errOut);
 
+    /**
+     * Validates an optional OP_RETURN payload hex string (even-length hex,
+     * <= 80 bytes) and returns a human-readable classification label.
+     */
+    static bool validateOpReturnPayloadHex(const QString& payloadHex,
+                                           QString& kindOut,
+                                           QString& errOut);
+
+    /**
+     * Parses a GPU solver result JSON string containing locktime, optional
+     * sequence (default 0xfffffffe), round1_indices, and round2_indices.
+     */
+    static bool parseGpuSolutionJson(const QString& jsonText,
+                                     quint32& locktimeOut,
+                                     quint32& sequenceOut,
+                                     std::vector<int>& round1Out,
+                                     std::vector<int>& round2Out,
+                                     QString& errOut);
+
 private Q_SLOTS:
     void onRefreshPoolClicked();
     void onCreateAddressClicked();
@@ -75,13 +94,17 @@ private Q_SLOTS:
     void onCopyShareBundleClicked();
     void onSaveShareBundleClicked();
     void onFundAddressClicked();
+    void onInspectTxidClicked();
     void onRegisterFundingClicked();
     void onEncodeOmniPayloadClicked();
     void onExportGrindClicked();
     void onCopyGrindClicked();
     void onSaveGrindClicked();
+    void onLoadSolutionJsonClicked();
     void onCreateSpendClicked();
     void onCopySpendHexClicked();
+    void onTestMempoolAcceptClicked();
+    void onBroadcastSpendClicked();
 
 private:
     bool runWalletRpc(const std::string& method, const UniValue& params, UniValue& resultOut, QString& errOut);
@@ -109,16 +132,17 @@ private:
     QString m_lastCreatedConfig;
     int m_lastCreatedScriptSize{0};
 
-    // Fund / Register QSB funding
+    // Fund / Inspect / Register QSB funding
     QLineEdit* m_fundAddrEdit{nullptr};
     QLineEdit* m_fundAmountEdit{nullptr};
     QPushButton* m_fundBtn{nullptr};
     QLineEdit* m_regTxidEdit{nullptr};
     QSpinBox* m_regVoutSpin{nullptr};
+    QPushButton* m_inspectTxidBtn{nullptr};
     QPushButton* m_regFundingBtn{nullptr};
     QPlainTextEdit* m_fundOutput{nullptr};
 
-    // Export GPU grind bundle & Create QSB spend
+    // Export GPU grind bundle & Create / Test / Broadcast QSB spend
     QLineEdit* m_spendTxidEdit{nullptr};
     QSpinBox* m_spendVoutSpin{nullptr};
     QLineEdit* m_spendDestEdit{nullptr};
@@ -137,14 +161,21 @@ private:
     QPlainTextEdit* m_grindOutput{nullptr};
     QString m_lastGrindBundleJson;
 
+    QPushButton* m_loadSolutionBtn{nullptr};
     QLineEdit* m_spendLocktimeEdit{nullptr};
     QLineEdit* m_spendSequenceEdit{nullptr};
     QLineEdit* m_round1Edit{nullptr};
     QLineEdit* m_round2Edit{nullptr};
     QPushButton* m_createSpendBtn{nullptr};
     QPushButton* m_copySpendHexBtn{nullptr};
+    QPushButton* m_testMempoolBtn{nullptr};
+    QPushButton* m_broadcastSpendBtn{nullptr};
     QPlainTextEdit* m_spendOutput{nullptr};
     QString m_lastSpendRawTx;
+    QString m_lastSpendTxid;
+    QString m_lastSpendDestAddr;
+    bool m_lastSpendDestIsQsb{false};
+    int m_lastSpendDestQsbVout{0};
 };
 
 #endif // BITCOIN_QT_QSBDIALOG_H

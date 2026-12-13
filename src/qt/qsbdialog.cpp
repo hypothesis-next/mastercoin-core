@@ -154,6 +154,108 @@ bool QsbDialog::buildOmniClassCPayloadHex(const QString& rawSimpleSendHex,
     return true;
 }
 
+bool QsbDialog::validateOpReturnPayloadHex(const QString& payloadHex,
+                                           QString& kindOut,
+                                           QString& errOut)
+{
+    const QString cleaned = payloadHex.trimmed().toLower();
+    if (cleaned.isEmpty()) {
+        kindOut = QObject::tr("none (plain BTC QSB spend)");
+        return true;
+    }
+    if ((cleaned.size() % 2) != 0) {
+        errOut = QObject::tr("OP_RETURN payload hex must have even length.");
+        return false;
+    }
+    static const QRegularExpression hexRe(QStringLiteral("^[0-9a-f]+$"));
+    if (!hexRe.match(cleaned).hasMatch()) {
+        errOut = QObject::tr("OP_RETURN payload contains non-hex characters.");
+        return false;
+    }
+    const int nBytes = cleaned.size() / 2;
+    if (nBytes > 80) {
+        errOut = QObject::tr("OP_RETURN payload (%1 bytes) exceeds standard 80-byte relay limit.").arg(nBytes);
+        return false;
+    }
+    if (cleaned.startsWith(QStringLiteral("6f6d6e69"))) {
+        kindOut = QObject::tr("Omni Class C / Shielded Peg-in (%1 bytes)").arg(nBytes);
+    } else if (cleaned.startsWith(QStringLiteral("4d534331")) && nBytes == 48) {
+        kindOut = QObject::tr("Shielded Pool MSC1 checkpoint anchor (48 bytes)");
+    } else {
+        kindOut = QObject::tr("Custom OP_RETURN payload (%1 bytes)").arg(nBytes);
+    }
+    return true;
+}
+
+bool QsbDialog::parseGpuSolutionJson(const QString& jsonText,
+                                     quint32& locktimeOut,
+                                     quint32& sequenceOut,
+                                     std::vector<int>& round1Out,
+                                     std::vector<int>& round2Out,
+                                     QString& errOut)
+{
+    UniValue doc;
+    if (!doc.read(jsonText.toStdString()) || !doc.isObject()) {
+        errOut = QObject::tr("GPU solution file is not a valid JSON object.");
+        return false;
+    }
+
+    auto readU32Field = [&](const char* k1, const char* k2, quint32& out, bool required, quint32 defVal) -> bool {
+        const UniValue& v1 = find_value(doc, k1);
+        const UniValue& v = !v1.isNull() ? v1 : (k2 ? find_value(doc, k2) : NullUniValue);
+        if (v.isNull()) {
+            if (required) {
+                errOut = QObject::tr("GPU solution JSON is missing required field '%1'.").arg(QString::fromLatin1(k1));
+                return false;
+            }
+            out = defVal;
+            return true;
+        }
+        if (!v.isNum()) {
+            errOut = QObject::tr("GPU solution field '%1' must be an unsigned 32-bit integer.").arg(QString::fromLatin1(k1));
+            return false;
+        }
+        const int64_t raw = v.getInt<int64_t>();
+        if (raw < 0 || raw > 0xffffffffLL) {
+            errOut = QObject::tr("GPU solution field '%1' is out of uint32 range.").arg(QString::fromLatin1(k1));
+            return false;
+        }
+        out = static_cast<quint32>(raw);
+        return true;
+    };
+
+    auto readIndicesField = [&](const char* k1, const char* k2, std::vector<int>& out) -> bool {
+        out.clear();
+        const UniValue& v1 = find_value(doc, k1);
+        const UniValue& v = !v1.isNull() ? v1 : (k2 ? find_value(doc, k2) : NullUniValue);
+        if (!v.isArray() || v.empty()) {
+            errOut = QObject::tr("GPU solution JSON is missing non-empty array '%1'.").arg(QString::fromLatin1(k1));
+            return false;
+        }
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (!v[i].isNum()) {
+                errOut = QObject::tr("GPU solution array '%1' must contain non-negative integers.").arg(QString::fromLatin1(k1));
+                out.clear();
+                return false;
+            }
+            const int idx = v[i].getInt<int>();
+            if (idx < 0) {
+                errOut = QObject::tr("GPU solution array '%1' contains negative index.").arg(QString::fromLatin1(k1));
+                out.clear();
+                return false;
+            }
+            out.push_back(idx);
+        }
+        return true;
+    };
+
+    if (!readU32Field("locktime", "nLockTime", locktimeOut, /*required=*/true, 0)) return false;
+    if (!readU32Field("sequence", "qsb_sequence", sequenceOut, /*required=*/false, 0xfffffffeU)) return false;
+    if (!readIndicesField("round1_indices", "r1", round1Out)) return false;
+    if (!readIndicesField("round2_indices", "r2", round2Out)) return false;
+    return true;
+}
+
 QsbDialog::QsbDialog(QWidget* parent)
     : QWidget(parent)
 {
@@ -252,10 +354,12 @@ QsbDialog::QsbDialog(QWidget* parent)
     m_regTxidEdit->setPlaceholderText(tr("External funding txid (64-hex)"));
     m_regVoutSpin = new QSpinBox(fundGroup);
     m_regVoutSpin->setRange(0, 65535);
+    m_inspectTxidBtn = new QPushButton(tr("Inspect TXID"), fundGroup);
     m_regFundingBtn = new QPushButton(tr("Register Funding Outpoint"), fundGroup);
     regRow->addWidget(m_regTxidEdit, 3);
     regRow->addWidget(new QLabel(tr("vout:"), fundGroup));
     regRow->addWidget(m_regVoutSpin);
+    regRow->addWidget(m_inspectTxidBtn);
     regRow->addWidget(m_regFundingBtn);
     fundLayout->addRow(tr("External Funding:"), regRow);
 
@@ -265,8 +369,8 @@ QsbDialog::QsbDialog(QWidget* parent)
     fundLayout->addRow(tr("Result:"), m_fundOutput);
     mainLayout->addWidget(fundGroup);
 
-    // 4. Export Public-Only GPU Grind Bundle & Build Quantum-Safe Spend Group
-    auto* spendGroup = new QGroupBox(tr("4. Export GPU Grind Bundle (exportqsbgrind) & Build Quantum-Safe Spend (createqsbspend)"), content);
+    // 4. Export Public-Only GPU Grind Bundle & Build / Broadcast Quantum-Safe Spend Group
+    auto* spendGroup = new QGroupBox(tr("4. Export GPU Grind Bundle (exportqsbgrind), Build & Broadcast Quantum-Safe Spend"), content);
     auto* spendLayout = new QFormLayout(spendGroup);
 
     auto* outpointRow = new QHBoxLayout();
@@ -280,7 +384,7 @@ QsbDialog::QsbDialog(QWidget* parent)
     spendLayout->addRow(tr("QSB UTXO:"), outpointRow);
 
     m_spendDestEdit = new QLineEdit(spendGroup);
-    m_spendDestEdit->setPlaceholderText(tr("Destination address (classical or pending QSB address from Step 2)"));
+    m_spendDestEdit->setPlaceholderText(tr("Destination address (classical, shielded pool custody, or pending QSB from Step 2)"));
     spendLayout->addRow(tr("Destination:"), m_spendDestEdit);
 
     auto* omniEncRow = new QHBoxLayout();
@@ -334,11 +438,13 @@ QsbDialog::QsbDialog(QWidget* parent)
     m_copyGrindBtn->setEnabled(false);
     m_saveGrindBtn = new QPushButton(tr("Save grind_bundle.json..."), spendGroup);
     m_saveGrindBtn->setEnabled(false);
+    m_loadSolutionBtn = new QPushButton(tr("Load GPU Solution JSON..."), spendGroup);
     grindBtnRow->addWidget(m_exportGrindBtn);
     grindBtnRow->addWidget(m_copyGrindBtn);
     grindBtnRow->addWidget(m_saveGrindBtn);
+    grindBtnRow->addWidget(m_loadSolutionBtn);
     grindBtnRow->addStretch();
-    spendLayout->addRow(tr("GPU Grind Export:"), grindBtnRow);
+    spendLayout->addRow(tr("GPU Grind I/O:"), grindBtnRow);
 
     m_grindOutput = new QPlainTextEdit(spendGroup);
     m_grindOutput->setReadOnly(true);
@@ -366,8 +472,14 @@ QsbDialog::QsbDialog(QWidget* parent)
     m_createSpendBtn = new QPushButton(tr("Build Quantum-Safe Spend"), spendGroup);
     m_copySpendHexBtn = new QPushButton(tr("Copy Raw TX Hex"), spendGroup);
     m_copySpendHexBtn->setEnabled(false);
+    m_testMempoolBtn = new QPushButton(tr("Test Mempool Accept"), spendGroup);
+    m_testMempoolBtn->setEnabled(false);
+    m_broadcastSpendBtn = new QPushButton(tr("Broadcast Spend TX"), spendGroup);
+    m_broadcastSpendBtn->setEnabled(false);
     spendBtnRow->addWidget(m_createSpendBtn);
     spendBtnRow->addWidget(m_copySpendHexBtn);
+    spendBtnRow->addWidget(m_testMempoolBtn);
+    spendBtnRow->addWidget(m_broadcastSpendBtn);
     spendBtnRow->addStretch();
     spendLayout->addRow(QString(), spendBtnRow);
 
@@ -389,13 +501,17 @@ QsbDialog::QsbDialog(QWidget* parent)
     connect(m_copyShareBundleBtn, &QPushButton::clicked, this, &QsbDialog::onCopyShareBundleClicked);
     connect(m_saveShareBundleBtn, &QPushButton::clicked, this, &QsbDialog::onSaveShareBundleClicked);
     connect(m_fundBtn, &QPushButton::clicked, this, &QsbDialog::onFundAddressClicked);
+    connect(m_inspectTxidBtn, &QPushButton::clicked, this, &QsbDialog::onInspectTxidClicked);
     connect(m_regFundingBtn, &QPushButton::clicked, this, &QsbDialog::onRegisterFundingClicked);
     connect(m_encodeOmniBtn, &QPushButton::clicked, this, &QsbDialog::onEncodeOmniPayloadClicked);
     connect(m_exportGrindBtn, &QPushButton::clicked, this, &QsbDialog::onExportGrindClicked);
     connect(m_copyGrindBtn, &QPushButton::clicked, this, &QsbDialog::onCopyGrindClicked);
     connect(m_saveGrindBtn, &QPushButton::clicked, this, &QsbDialog::onSaveGrindClicked);
+    connect(m_loadSolutionBtn, &QPushButton::clicked, this, &QsbDialog::onLoadSolutionJsonClicked);
     connect(m_createSpendBtn, &QPushButton::clicked, this, &QsbDialog::onCreateSpendClicked);
     connect(m_copySpendHexBtn, &QPushButton::clicked, this, &QsbDialog::onCopySpendHexClicked);
+    connect(m_testMempoolBtn, &QPushButton::clicked, this, &QsbDialog::onTestMempoolAcceptClicked);
+    connect(m_broadcastSpendBtn, &QPushButton::clicked, this, &QsbDialog::onBroadcastSpendClicked);
 }
 
 void QsbDialog::setWalletModel(WalletModel* model)
@@ -621,6 +737,69 @@ void QsbDialog::onFundAddressClicked()
     setStatus(tr("QSB address funded and outpoint registered."));
 }
 
+void QsbDialog::onInspectTxidClicked()
+{
+    const QString txid = m_regTxidEdit->text().trimmed();
+    if (txid.size() != 64) {
+        setStatus(tr("Enter a 64-hex transaction ID to inspect."), true);
+        return;
+    }
+
+    UniValue params(UniValue::VARR);
+    params.push_back(txid.toStdString());
+    params.push_back(true); // verbose decoded JSON
+
+    UniValue result;
+    QString err;
+    if (!runWalletRpc("getrawtransaction", params, result, err)) {
+        setStatus(tr("getrawtransaction failed: %1 (ensure -txindex=1 or tx is in wallet/mempool)").arg(err), true);
+        return;
+    }
+
+    QStringList lines;
+    const UniValue& confs = find_value(result, "confirmations");
+    lines << tr("TXID: %1 (confirmations: %2)")
+                 .arg(txid)
+                 .arg(confs.isNum() ? QString::number(confs.getInt<int>()) : QStringLiteral("0 / mempool"));
+
+    int qsbFound = 0;
+    const UniValue& vouts = find_value(result, "vout");
+    if (vouts.isArray()) {
+        for (size_t i = 0; i < vouts.size(); ++i) {
+            const UniValue& vo = vouts[i];
+            const UniValue& spk = find_value(vo, "scriptPubKey");
+            const UniValue& typeVal = find_value(spk, "type");
+            const UniValue& addrVal = find_value(spk, "address");
+            const UniValue& valVal = find_value(vo, "value");
+            const UniValue& nVal = find_value(vo, "n");
+            const int voutIdx = nVal.isNum() ? nVal.getInt<int>() : static_cast<int>(i);
+            const QString typeStr = typeVal.isStr() ? QString::fromStdString(typeVal.get_str()) : QStringLiteral("unknown");
+            const QString addrStr = addrVal.isStr() ? QString::fromStdString(addrVal.get_str()) : QString();
+            const QString valStr = valVal.isNum() ? QString::fromStdString(valVal.getValStr()) : QStringLiteral("0");
+
+            if (typeStr == QStringLiteral("qsb_bare")) {
+                ++qsbFound;
+                lines << tr("  vout %1: [QUANTUM-SAFE QSB] %2 BTC -> %3").arg(voutIdx).arg(valStr, addrStr);
+                if (qsbFound == 1) {
+                    m_regVoutSpin->setValue(voutIdx);
+                    if (!addrStr.isEmpty()) {
+                        m_fundAddrEdit->setText(addrStr);
+                    }
+                }
+            } else {
+                lines << tr("  vout %1: [%2] %3 BTC %4").arg(voutIdx).arg(typeStr, valStr, addrStr);
+            }
+        }
+    }
+
+    m_fundOutput->setPlainText(lines.join(QStringLiteral("\n")));
+    if (qsbFound > 0) {
+        setStatus(tr("Detected %1 bare QSB output(s) — auto-filled QSB address & vout for registration.").arg(qsbFound));
+    } else {
+        setStatus(tr("Inspected transaction %1 (no bare QSB outputs found).").arg(txid));
+    }
+}
+
 void QsbDialog::onRegisterFundingClicked()
 {
     const QString addr = m_fundAddrEdit->text().trimmed();
@@ -690,6 +869,12 @@ void QsbDialog::onExportGrindClicked()
     }
 
     const QString omniHex = m_omniPayloadEdit->text().trimmed();
+    QString payloadKind, payloadErr;
+    if (!validateOpReturnPayloadHex(omniHex, payloadKind, payloadErr)) {
+        setStatus(payloadErr, true);
+        return;
+    }
+
     const QString helperTxid = m_helperTxidEdit->text().trimmed();
     const QString helper2Txid = m_helper2TxidEdit->text().trimmed();
     if (!helperTxid.isEmpty() && helperTxid.size() != 64) {
@@ -764,6 +949,7 @@ void QsbDialog::onExportGrindClicked()
     // Compact summary in the UI preview while keeping full bundle in m_lastGrindBundleJson
     UniValue summary(UniValue::VOBJ);
     summary.pushKV("contains_preimages", false);
+    summary.pushKV("payload_type", payloadKind.toStdString());
     for (const char* key : {"funding_txid", "funding_vout", "helper_txid", "helper_vout",
                             "helper2_txid", "helper2_vout", "input_count", "vout_count",
                             "qsb_input_index", "omni_payload_hex",
@@ -774,7 +960,7 @@ void QsbDialog::onExportGrindClicked()
     }
     summary.pushKV("full_bundle_bytes", static_cast<int>(m_lastGrindBundleJson.toUtf8().size()));
     m_grindOutput->setPlainText(QString::fromStdString(summary.write(2)));
-    setStatus(tr("Exported public-only GPU grind bundle (contains_preimages: false; helper UTXO(s) pinned for createqsbspend)."));
+    setStatus(tr("Exported public-only GPU grind bundle (%1; contains_preimages: false; helper UTXO(s) pinned).").arg(payloadKind));
 }
 
 void QsbDialog::onCopyGrindClicked()
@@ -814,6 +1000,49 @@ void QsbDialog::onSaveGrindClicked()
     setStatus(tr("Saved public-only GPU grind bundle to %1 (safe to transfer to GPU machine).").arg(filename));
 }
 
+void QsbDialog::onLoadSolutionJsonClicked()
+{
+    const QString filename = QFileDialog::getOpenFileName(
+        this,
+        tr("Load GPU Grind Solution JSON"),
+        QString(),
+        tr("JSON Files (*.json);;All Files (*)"));
+    if (filename.isEmpty()) return;
+
+    QFile file(filename);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        setStatus(tr("Failed to open solution file %1: %2").arg(filename, file.errorString()), true);
+        return;
+    }
+    const QString contents = QString::fromUtf8(file.read(1024 * 1024));
+    file.close();
+
+    quint32 locktime = 0;
+    quint32 sequence = 0xfffffffeU;
+    std::vector<int> r1, r2;
+    QString parseErr;
+    if (!parseGpuSolutionJson(contents, locktime, sequence, r1, r2, parseErr)) {
+        setStatus(parseErr, true);
+        return;
+    }
+
+    auto joinIndices = [](const std::vector<int>& idxs) {
+        QStringList parts;
+        for (int v : idxs) parts << QString::number(v);
+        return parts.join(QStringLiteral(", "));
+    };
+
+    m_spendLocktimeEdit->setText(QString::number(locktime));
+    m_spendSequenceEdit->setText(QString::number(sequence));
+    m_round1Edit->setText(joinIndices(r1));
+    m_round2Edit->setText(joinIndices(r2));
+    setStatus(tr("Loaded GPU solution JSON (nLockTime=%1, nSequence=%2, R1=%3 indices, R2=%4 indices).")
+                  .arg(locktime)
+                  .arg(sequence)
+                  .arg(r1.size())
+                  .arg(r2.size()));
+}
+
 void QsbDialog::onCreateSpendClicked()
 {
     if (!m_walletModel) {
@@ -837,6 +1066,12 @@ void QsbDialog::onCreateSpendClicked()
     }
 
     const QString omniHex = m_omniPayloadEdit->text().trimmed();
+    QString payloadKind, payloadErr;
+    if (!validateOpReturnPayloadHex(omniHex, payloadKind, payloadErr)) {
+        setStatus(payloadErr, true);
+        return;
+    }
+
     const QString helperTxid = m_helperTxidEdit->text().trimmed();
     const QString helper2Txid = m_helper2TxidEdit->text().trimmed();
     if (!helperTxid.isEmpty() && helperTxid.size() != 64) {
@@ -891,11 +1126,23 @@ void QsbDialog::onCreateSpendClicked()
     }
 
     const UniValue& rawTxVal = find_value(result, "rawtx");
+    const UniValue& txidVal = find_value(result, "txid");
+    const UniValue& destIsQsbVal = find_value(result, "dest_is_qsb");
+    const UniValue& destQsbVoutVal = find_value(result, "dest_qsb_vout");
+
     m_lastSpendRawTx = rawTxVal.isStr() ? QString::fromStdString(rawTxVal.get_str()) : QString();
-    m_copySpendHexBtn->setEnabled(!m_lastSpendRawTx.isEmpty());
+    m_lastSpendTxid = txidVal.isStr() ? QString::fromStdString(txidVal.get_str()) : QString();
+    m_lastSpendDestAddr = dest;
+    m_lastSpendDestIsQsb = destIsQsbVal.isBool() && destIsQsbVal.get_bool();
+    m_lastSpendDestQsbVout = destQsbVoutVal.isNum() ? destQsbVoutVal.getInt<int>() : 0;
+
+    const bool hasRawTx = !m_lastSpendRawTx.isEmpty();
+    m_copySpendHexBtn->setEnabled(hasRawTx);
+    m_testMempoolBtn->setEnabled(hasRawTx);
+    m_broadcastSpendBtn->setEnabled(hasRawTx);
 
     m_spendOutput->setPlainText(QString::fromStdString(result.write(2)));
-    setStatus(tr("Quantum-safe spend built successfully."));
+    setStatus(tr("Quantum-safe spend built (%1). Click Test Mempool Accept before broadcasting.").arg(payloadKind));
 }
 
 void QsbDialog::onCopySpendHexClicked()
@@ -906,4 +1153,105 @@ void QsbDialog::onCopySpendHexClicked()
     }
     QApplication::clipboard()->setText(m_lastSpendRawTx);
     setStatus(tr("Signed quantum-safe spend rawtx hex copied to clipboard."));
+}
+
+void QsbDialog::onTestMempoolAcceptClicked()
+{
+    if (m_lastSpendRawTx.isEmpty()) {
+        setStatus(tr("Build a quantum-safe spend first."), true);
+        return;
+    }
+
+    UniValue rawTxArr(UniValue::VARR);
+    rawTxArr.push_back(m_lastSpendRawTx.toStdString());
+    UniValue params(UniValue::VARR);
+    params.push_back(rawTxArr);
+
+    UniValue result;
+    QString err;
+    if (!runWalletRpc("testmempoolaccept", params, result, err)) {
+        setStatus(tr("testmempoolaccept failed: %1").arg(err), true);
+        return;
+    }
+
+    m_spendOutput->setPlainText(QString::fromStdString(result.write(2)));
+    if (result.isArray() && !result.empty() && result[0].isObject()) {
+        const UniValue& allowed = find_value(result[0], "allowed");
+        if (allowed.isBool() && allowed.get_bool()) {
+            setStatus(tr("Mempool accept check PASSED — transaction is valid and ready to broadcast."));
+            return;
+        }
+        const UniValue& reason = find_value(result[0], "reject-reason");
+        setStatus(tr("Mempool accept check REJECTED: %1")
+                      .arg(reason.isStr() ? QString::fromStdString(reason.get_str()) : tr("unknown reason")),
+                  true);
+        return;
+    }
+    setStatus(tr("testmempoolaccept completed."));
+}
+
+void QsbDialog::onBroadcastSpendClicked()
+{
+    if (m_lastSpendRawTx.isEmpty()) {
+        setStatus(tr("Build a quantum-safe spend first."), true);
+        return;
+    }
+
+    const QString detail = m_lastSpendDestIsQsb
+        ? tr("Destination (QSB-to-QSB rotation): %1 (vout %2)").arg(m_lastSpendDestAddr).arg(m_lastSpendDestQsbVout)
+        : tr("Destination: %1").arg(m_lastSpendDestAddr);
+
+    const auto confirm = QMessageBox::question(
+        this,
+        tr("Broadcast Quantum-Safe Spend"),
+        tr("Broadcast signed QSB spend transaction?\n\nTXID: %1\n%2\n\nThis transmits the transaction to the Bitcoin/Mastercoin network. Continue?")
+            .arg(m_lastSpendTxid, detail),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (confirm != QMessageBox::Yes) return;
+
+    UniValue params(UniValue::VARR);
+    params.push_back(m_lastSpendRawTx.toStdString());
+
+    UniValue result;
+    QString err;
+    if (!runWalletRpc("sendrawtransaction", params, result, err)) {
+        setStatus(tr("sendrawtransaction failed: %1").arg(err), true);
+        return;
+    }
+
+    const QString broadcastTxid = result.isStr() ? QString::fromStdString(result.get_str()) : m_lastSpendTxid;
+    m_spendOutput->setPlainText(tr("Broadcast TXID: %1").arg(broadcastTxid));
+    setStatus(tr("Quantum-safe spend broadcast successfully: %1").arg(broadcastTxid));
+
+    if (m_lastSpendDestIsQsb && !m_lastSpendDestAddr.isEmpty() && broadcastTxid.size() == 64) {
+        const auto regConfirm = QMessageBox::question(
+            this,
+            tr("Register Rotated QSB UTXO"),
+            tr("Your spend paid a pending QSB address (%1) at vout %2.\n\n"
+               "Register %3:%2 in your wallet now so you can spend it later?")
+                .arg(m_lastSpendDestAddr)
+                .arg(m_lastSpendDestQsbVout)
+                .arg(broadcastTxid),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::Yes);
+        if (regConfirm == QMessageBox::Yes) {
+            UniValue regParams(UniValue::VARR);
+            regParams.push_back(m_lastSpendDestAddr.toStdString());
+            regParams.push_back(broadcastTxid.toStdString());
+            regParams.push_back(m_lastSpendDestQsbVout);
+            UniValue regRes;
+            QString regErr;
+            if (runWalletRpc("registerqsbfunding", regParams, regRes, regErr)) {
+                m_spendTxidEdit->setText(broadcastTxid);
+                m_spendVoutSpin->setValue(m_lastSpendDestQsbVout);
+                m_fundOutput->setPlainText(QString::fromStdString(regRes.write(2)));
+                setStatus(tr("Broadcast %1 and registered rotated QSB UTXO %1:%2.")
+                              .arg(broadcastTxid)
+                              .arg(m_lastSpendDestQsbVout));
+            } else {
+                setStatus(tr("Broadcast succeeded (%1), but auto-registration failed: %2").arg(broadcastTxid, regErr), true);
+            }
+        }
+    }
 }
