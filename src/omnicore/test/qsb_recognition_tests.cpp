@@ -3,9 +3,11 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <omnicore/omnicore.h>
+#include <omnicore/qsb/qsb_script_assembler.h>
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
 
+#include <coins.h>
 #include <key_io.h>
 #include <hash.h>
 #include <policy/policy.h>
@@ -320,6 +322,96 @@ BOOST_AUTO_TEST_CASE(qsb_omni_safesolver_matches_core_solver)
     BOOST_CHECK(omniSolutions[0] == coreSolutions[0]);
 
     SelectParams(CBaseChainParams::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(qsb_real_config_a_assembler_recognized)
+{
+    SelectParams(CBaseChainParams::REGTEST);
+
+    QSBConfig cfg = QSBConfig::ConfigA();
+    QSBScriptMaterial mat = QSBScriptAssembler::GenerateMaterial(cfg, /*seed_rng=*/42);
+    CScript script = QSBScriptAssembler::Assemble(mat, cfg);
+    BOOST_REQUIRE(script.size() >= 5000 && script.size() <= 10000);
+
+    std::vector<std::vector<unsigned char>> coreSolutions;
+    BOOST_CHECK_EQUAL(Solver(script, coreSolutions), TxoutType::QSB_BARE);
+    BOOST_REQUIRE_EQUAL(coreSolutions.size(), 1u);
+
+    uint160 expected = Hash160(script);
+    BOOST_CHECK(coreSolutions[0] == std::vector<unsigned char>(expected.begin(), expected.end()));
+
+    TxoutType omniType;
+    std::vector<std::vector<unsigned char>> omniSolutions;
+    BOOST_CHECK(SafeSolver(script, omniType, omniSolutions));
+    BOOST_CHECK_EQUAL(omniType, TxoutType::QSB_BARE);
+    BOOST_CHECK(omniSolutions == coreSolutions);
+
+    std::vector<std::vector<unsigned char>> commitments;
+    BOOST_CHECK(SolverQSB(script, commitments));
+    BOOST_CHECK_EQUAL(commitments.size(), 300u);
+
+    CTxDestination dest;
+    BOOST_CHECK(ExtractDestination(script, dest));
+    BOOST_REQUIRE(std::holds_alternative<QSBHash>(dest));
+    BOOST_CHECK(std::get<QSBHash>(dest) == QSBHash(expected));
+
+    SelectParams(CBaseChainParams::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(qsb_inputs_nonstandard_by_default)
+{
+    CScript qsbScript = BuildQSBBareScript(/*sha256Mode=*/true, /*nCommitments=*/40);
+    CCoinsView coinsDummy;
+    CCoinsViewCache coins(&coinsDummy);
+
+    COutPoint prevout(uint256::ONE, 0);
+    coins.AddCoin(prevout, Coin(CTxOut(100000, qsbScript), /*nHeightIn=*/1, /*fCoinBaseIn=*/false), /*possible_overwrite=*/false);
+
+    CMutableTransaction spendTx;
+    spendTx.vin.emplace_back(prevout);
+    spendTx.vout.emplace_back(90000, CScript() << OP_TRUE);
+
+    BOOST_CHECK(!AreInputsStandard(CTransaction(spendTx), coins));
+}
+
+BOOST_AUTO_TEST_CASE(qsb_matcher_rejects_unspendable_or_nonadjacent_scripts)
+{
+    CScript base = BuildQSBBareScript(/*sha256Mode=*/true, /*nCommitments=*/40);
+    std::vector<std::vector<unsigned char>> sol;
+    std::vector<std::vector<unsigned char>> commits;
+
+    // 1. Push > 520 bytes (MAX_SCRIPT_ELEMENT_SIZE) -> rejected
+    CScript bigPush = base;
+    bigPush << std::vector<unsigned char>(521, 0x42);
+    BOOST_CHECK_EQUAL(Solver(bigPush, sol), TxoutType::NONSTANDARD);
+    BOOST_CHECK(!SolverQSB(bigPush, commits));
+
+    // 2. Disabled opcode (OP_CAT) -> rejected
+    CScript withCat = base;
+    withCat << OP_CAT;
+    BOOST_CHECK_EQUAL(Solver(withCat, sol), TxoutType::NONSTANDARD);
+    BOOST_CHECK(!SolverQSB(withCat, commits));
+
+    // 3. > 201 consensus ops -> rejected
+    CScript tooManyOps = base;
+    for (int i = 0; i < 200; ++i) {
+        tooManyOps << OP_NOP;
+    }
+    BOOST_CHECK_EQUAL(Solver(tooManyOps, sol), TxoutType::NONSTANDARD);
+    BOOST_CHECK(!SolverQSB(tooManyOps, commits));
+
+    // 4. Non-adjacent pinning push (<push> OP_NOP <pinning>) -> rejected
+    CScript nonAdj;
+    nonAdj << std::vector<unsigned char>(71, 0x00) << OP_NOP
+           << OP_OVER << OP_CHECKSIGVERIFY << OP_SHA256 << OP_SWAP << OP_CHECKSIGVERIFY;
+    for (size_t i = 0; i < 40; ++i) {
+        nonAdj << std::vector<unsigned char>(20, static_cast<unsigned char>(i));
+    }
+    while (nonAdj.size() < 6000) {
+        nonAdj << std::vector<unsigned char>(64, 0x01);
+    }
+    BOOST_CHECK_EQUAL(Solver(nonAdj, sol), TxoutType::NONSTANDARD);
+    BOOST_CHECK(!SolverQSB(nonAdj, commits));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

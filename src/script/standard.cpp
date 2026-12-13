@@ -152,20 +152,72 @@ static bool MatchMultisig(const CScript& script, int& required_sigs, std::vector
  * ENTIRE scriptPubKey so no partial-script or branch-wrapping modification can
  * collide with another script's QSBHash.
  */
+static bool IsDisallowedQSBOpcode(opcodetype opcode)
+{
+    if (opcode > OP_NOP10) {
+        return true;
+    }
+    switch (opcode) {
+        // Control flow & unspendable
+        case OP_IF:
+        case OP_NOTIF:
+        case OP_VERIF:
+        case OP_VERNOTIF:
+        case OP_ELSE:
+        case OP_ENDIF:
+        case OP_RETURN:
+        // Reserved / sighash-mutating / disabled consensus opcodes
+        case OP_RESERVED:
+        case OP_VER:
+        case OP_RESERVED1:
+        case OP_RESERVED2:
+        case OP_CODESEPARATOR:
+        case OP_CAT:
+        case OP_SUBSTR:
+        case OP_LEFT:
+        case OP_RIGHT:
+        case OP_INVERT:
+        case OP_AND:
+        case OP_OR:
+        case OP_XOR:
+        case OP_2MUL:
+        case OP_2DIV:
+        case OP_MUL:
+        case OP_DIV:
+        case OP_MOD:
+        case OP_LSHIFT:
+        case OP_RSHIFT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int DecodeSmallPushInt(opcodetype opcode, const std::vector<unsigned char>& data)
+{
+    if (opcode == OP_0) return 0;
+    if (opcode >= OP_1 && opcode <= OP_16) return static_cast<int>(opcode) - static_cast<int>(OP_1) + 1;
+    if (opcode == 0x01 && data.size() == 1 && data[0] >= 1 && data[0] <= 20) return data[0];
+    return -1;
+}
+
 static bool MatchQSBBare(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& vSolutionsRet)
 {
-    // Size gate: QSB scripts are large bare scripts (Config A baseline ~9,650 bytes)
+    // Size gate: QSB scripts are large bare scripts (Config A baseline ~9,783 bytes)
     if (scriptPubKey.size() < 5000 || scriptPubKey.size() > 10000) {
         return false;
     }
 
     // Walk the entire script strictly on opcode boundaries from begin() to end().
-    opcodetype window_ops[5] = {};
-    size_t window_offsets[5] = {};
+    // Track a 6-op sliding window: [<sig_nonce push>, OP_OVER, OP_CHECKSIGVERIFY, OP_RIPEMD160|OP_SHA256, OP_SWAP, OP_CHECKSIGVERIFY]
+    opcodetype window_ops[6] = {};
+    size_t window_offsets[6] = {};
+    bool window_is_sig_push[6] = {};
     size_t window_len = 0;
-    bool seen_initial_push = false;
     bool found_pinning = false;
     size_t commitment_count = 0;
+    int op_count = 0;
+    int prev_push_int = -1;
 
     CScript::const_iterator pc = scriptPubKey.begin();
     while (pc < scriptPubKey.end()) {
@@ -175,45 +227,53 @@ static bool MatchQSBBare(const CScript& scriptPubKey, std::vector<std::vector<un
         if (!scriptPubKey.GetOp(pc, opcode, data)) {
             return false;
         }
-
-        // Reject control-flow / unspendable opcodes so dead branches cannot wrap QSB commitments.
-        switch (opcode) {
-            case OP_IF:
-            case OP_NOTIF:
-            case OP_VERIF:
-            case OP_VERNOTIF:
-            case OP_ELSE:
-            case OP_ENDIF:
-            case OP_RETURN:
-                return false;
-            default:
-                break;
+        if (data.size() > MAX_SCRIPT_ELEMENT_SIZE) {
+            return false;
+        }
+        if (IsDisallowedQSBOpcode(opcode)) {
+            return false;
         }
 
-        if (!found_pinning) {
-            if (opcode >= 0x01 && opcode <= OP_PUSHDATA4 && !data.empty()) {
-                seen_initial_push = true;
+        if (opcode > OP_16) {
+            if (++op_count > MAX_OPS_PER_SCRIPT) {
+                return false;
             }
-            if (window_len < 5) {
+            if (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY) {
+                if (prev_push_int >= 0) {
+                    op_count += prev_push_int;
+                    if (op_count > MAX_OPS_PER_SCRIPT) {
+                        return false;
+                    }
+                }
+            }
+        }
+        prev_push_int = DecodeSmallPushInt(opcode, data);
+
+        const bool is_sig_push = (opcode >= 0x01 && opcode <= OP_PUSHDATA4 && !data.empty() && data.size() <= 73);
+        if (!found_pinning) {
+            if (window_len < 6) {
                 window_ops[window_len] = opcode;
                 window_offsets[window_len] = op_offset;
+                window_is_sig_push[window_len] = is_sig_push;
                 ++window_len;
             } else {
-                for (size_t i = 0; i < 4; ++i) {
+                for (size_t i = 0; i < 5; ++i) {
                     window_ops[i] = window_ops[i + 1];
                     window_offsets[i] = window_offsets[i + 1];
+                    window_is_sig_push[i] = window_is_sig_push[i + 1];
                 }
-                window_ops[4] = opcode;
-                window_offsets[4] = op_offset;
+                window_ops[5] = opcode;
+                window_offsets[5] = op_offset;
+                window_is_sig_push[5] = is_sig_push;
             }
-            if (window_len == 5 &&
-                seen_initial_push &&
-                window_offsets[0] <= 200 &&
-                window_ops[0] == OP_OVER &&
-                window_ops[1] == OP_CHECKSIGVERIFY &&
-                (window_ops[2] == OP_RIPEMD160 || window_ops[2] == OP_SHA256) &&
-                window_ops[3] == OP_SWAP &&
-                window_ops[4] == OP_CHECKSIGVERIFY) {
+            if (window_len == 6 &&
+                window_is_sig_push[0] &&
+                window_offsets[1] <= 200 &&
+                window_ops[1] == OP_OVER &&
+                window_ops[2] == OP_CHECKSIGVERIFY &&
+                (window_ops[3] == OP_RIPEMD160 || window_ops[3] == OP_SHA256) &&
+                window_ops[4] == OP_SWAP &&
+                window_ops[5] == OP_CHECKSIGVERIFY) {
                 found_pinning = true;
             }
         } else if (data.size() == 20 && opcode == 0x14) {

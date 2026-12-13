@@ -282,6 +282,53 @@ bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std
  *    where <hash-op> is OP_RIPEMD160 (0xa6) or OP_SHA256 (0xa8)
  * 3. HORS commitments: 20-byte hash pushes following the pinning section
  */
+static bool IsDisallowedQSBOpcodeOmni(opcodetype opcode)
+{
+    if (opcode > OP_NOP10) {
+        return true;
+    }
+    switch (opcode) {
+        case OP_IF:
+        case OP_NOTIF:
+        case OP_VERIF:
+        case OP_VERNOTIF:
+        case OP_ELSE:
+        case OP_ENDIF:
+        case OP_RETURN:
+        case OP_RESERVED:
+        case OP_VER:
+        case OP_RESERVED1:
+        case OP_RESERVED2:
+        case OP_CODESEPARATOR:
+        case OP_CAT:
+        case OP_SUBSTR:
+        case OP_LEFT:
+        case OP_RIGHT:
+        case OP_INVERT:
+        case OP_AND:
+        case OP_OR:
+        case OP_XOR:
+        case OP_2MUL:
+        case OP_2DIV:
+        case OP_MUL:
+        case OP_DIV:
+        case OP_MOD:
+        case OP_LSHIFT:
+        case OP_RSHIFT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int DecodeSmallPushIntOmni(opcodetype opcode, const std::vector<unsigned char>& data)
+{
+    if (opcode == OP_0) return 0;
+    if (opcode >= OP_1 && opcode <= OP_16) return static_cast<int>(opcode) - static_cast<int>(OP_1) + 1;
+    if (opcode == 0x01 && data.size() == 1 && data[0] >= 1 && data[0] <= 20) return data[0];
+    return -1;
+}
+
 bool SolverQSB(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& commitmentsRet)
 {
     commitmentsRet.clear();
@@ -294,11 +341,13 @@ bool SolverQSB(const CScript& scriptPubKey, std::vector<std::vector<unsigned cha
     const size_t MIN_COMMITMENTS = 20;  // minimum to recognize as QSB
     const size_t MAX_COMMITMENTS = 400; // 2 rounds x 150 max + margin
 
-    opcodetype window_ops[5] = {};
-    size_t window_offsets[5] = {};
+    opcodetype window_ops[6] = {};
+    size_t window_offsets[6] = {};
+    bool window_is_sig_push[6] = {};
     size_t window_len = 0;
-    bool seen_initial_push = false;
     bool foundPinning = false;
+    int op_count = 0;
+    int prev_push_int = -1;
 
     CScript::const_iterator pc = scriptPubKey.begin();
     while (pc < scriptPubKey.end()) {
@@ -309,46 +358,53 @@ bool SolverQSB(const CScript& scriptPubKey, std::vector<std::vector<unsigned cha
             commitmentsRet.clear();
             return false;
         }
-
-        // Reject control-flow / unspendable opcodes so dead branches cannot wrap QSB commitments.
-        switch (opcode) {
-            case OP_IF:
-            case OP_NOTIF:
-            case OP_VERIF:
-            case OP_VERNOTIF:
-            case OP_ELSE:
-            case OP_ENDIF:
-            case OP_RETURN:
-                commitmentsRet.clear();
-                return false;
-            default:
-                break;
+        if (data.size() > MAX_SCRIPT_ELEMENT_SIZE || IsDisallowedQSBOpcodeOmni(opcode)) {
+            commitmentsRet.clear();
+            return false;
         }
 
-        if (!foundPinning) {
-            if (opcode >= 0x01 && opcode <= OP_PUSHDATA4 && !data.empty()) {
-                seen_initial_push = true;
+        if (opcode > OP_16) {
+            if (++op_count > MAX_OPS_PER_SCRIPT) {
+                commitmentsRet.clear();
+                return false;
             }
-            if (window_len < 5) {
+            if (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY) {
+                if (prev_push_int >= 0) {
+                    op_count += prev_push_int;
+                    if (op_count > MAX_OPS_PER_SCRIPT) {
+                        commitmentsRet.clear();
+                        return false;
+                    }
+                }
+            }
+        }
+        prev_push_int = DecodeSmallPushIntOmni(opcode, data);
+
+        const bool is_sig_push = (opcode >= 0x01 && opcode <= OP_PUSHDATA4 && !data.empty() && data.size() <= 73);
+        if (!foundPinning) {
+            if (window_len < 6) {
                 window_ops[window_len] = opcode;
                 window_offsets[window_len] = op_offset;
+                window_is_sig_push[window_len] = is_sig_push;
                 ++window_len;
             } else {
-                for (size_t i = 0; i < 4; ++i) {
+                for (size_t i = 0; i < 5; ++i) {
                     window_ops[i] = window_ops[i + 1];
                     window_offsets[i] = window_offsets[i + 1];
+                    window_is_sig_push[i] = window_is_sig_push[i + 1];
                 }
-                window_ops[4] = opcode;
-                window_offsets[4] = op_offset;
+                window_ops[5] = opcode;
+                window_offsets[5] = op_offset;
+                window_is_sig_push[5] = is_sig_push;
             }
-            if (window_len == 5 &&
-                seen_initial_push &&
-                window_offsets[0] <= 200 &&
-                window_ops[0] == OP_OVER &&
-                window_ops[1] == OP_CHECKSIGVERIFY &&
-                (window_ops[2] == OP_RIPEMD160 || window_ops[2] == OP_SHA256) &&
-                window_ops[3] == OP_SWAP &&
-                window_ops[4] == OP_CHECKSIGVERIFY) {
+            if (window_len == 6 &&
+                window_is_sig_push[0] &&
+                window_offsets[1] <= 200 &&
+                window_ops[1] == OP_OVER &&
+                window_ops[2] == OP_CHECKSIGVERIFY &&
+                (window_ops[3] == OP_RIPEMD160 || window_ops[3] == OP_SHA256) &&
+                window_ops[4] == OP_SWAP &&
+                window_ops[5] == OP_CHECKSIGVERIFY) {
                 foundPinning = true;
             }
         } else if (data.size() == 20 && opcode == 0x14) { // 0x14 = push exactly 20 bytes
