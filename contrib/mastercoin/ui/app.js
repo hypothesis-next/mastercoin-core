@@ -92,10 +92,70 @@
       } else {
         setText("tr-backend-info", "No upstream proxy configured");
       }
+      if (typeof data.sponsor_msc_bond === "string") {
+        setText(
+          "tr-sponsor-bond",
+          data.sponsor_msc_bonded
+            ? "Bonded · " + data.sponsor_msc_bond + " MSC (#1)"
+            : "Unbonded (0 MSC · opt-in)"
+        );
+      } else {
+        setText("tr-sponsor-bond", "Unbonded (no upstream proxy)");
+      }
     } catch (_e) {
       dot.classList.add("offline");
       setText("relay-status-text", "Offline preview mode");
     }
+  }
+
+  // Panel 2: Opt-In On-Chain Operator MSC (#1) Bond Verification
+  const obForm = document.getElementById("operator-bond-form");
+  if (obForm) {
+    obForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const errBox = document.getElementById("ob-error");
+      const outBox = document.getElementById("ob-result");
+      errBox.hidden = true;
+      outBox.hidden = true;
+      const addr = (document.getElementById("ob-address").value || "").trim();
+      const capPct = parseInt(document.getElementById("ob-cap-bps").value, 10);
+      if (!addr || !Number.isFinite(capPct) || capPct < 1 || capPct > 100) {
+        errBox.textContent = "Enter a valid address and trade cap percentage (1–100).";
+        errBox.hidden = false;
+        return;
+      }
+      try {
+        const resp = await fetch(
+          "/api/v1/operator/bond?address=" +
+            encodeURIComponent(addr) +
+            "&capacity_bps=" +
+            encodeURIComponent(String(capPct * 100))
+        );
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "HTTP " + resp.status);
+        const tierLabel = data.bonded ? "BONDED OPERATOR" : "UNBONDED (0 MSC · opt-in)";
+        outBox.textContent =
+          tierLabel +
+          " · " +
+          data.address +
+          "\nAvailable Bond: " +
+          data.bond_msc +
+          " MSC (#1) | Reserved: " +
+          data.reserved_msc +
+          " | Frozen: " +
+          data.frozen_msc +
+          "\nRecommended Max Escrow (" +
+          Math.round(data.capacity_bps / 100) +
+          "%): " +
+          data.recommended_max_trade_msc +
+          " MSC\nNote: " +
+          data.disclosure;
+        outBox.hidden = false;
+      } catch (e) {
+        errBox.textContent = "Bond verification failed: " + e.message;
+        errBox.hidden = false;
+      }
+    });
   }
 
   // Panel 3: Live Address Balance Lookup

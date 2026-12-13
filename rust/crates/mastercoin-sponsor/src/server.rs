@@ -10,6 +10,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use mastercoin_escrow::reputation::{
+    evaluate_operator_bond, parse_divisible_willets, DEFAULT_BOND_CAPACITY_BPS,
+};
 use mastercoin_escrow::{
     build_refund_tx, build_release_tx, build_settlement_leg, plan_split_legs, EscrowTerms,
     EscrowTopology,
@@ -204,6 +207,29 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                                 ",\"live_state_hash\":\"{}\"",
                                 escape_json(&sh)
                             ));
+                        }
+                    }
+                }
+                let sp_addr = relay.sponsor_change_address.to_base58();
+                if let Ok(bond_resp) = client.get_balance(&sp_addr, 1) {
+                    if bond_resp.status_code == 200
+                        && !bond_resp.body.contains("\"error\":{")
+                    {
+                        if let Some(bal_str) = extract_json_str(&bond_resp.body, "balance") {
+                            if let Ok(willets) = parse_divisible_willets(&bal_str) {
+                                let status = evaluate_operator_bond(
+                                    &sp_addr,
+                                    willets,
+                                    0,
+                                    0,
+                                    DEFAULT_BOND_CAPACITY_BPS,
+                                );
+                                live_extra.push_str(&format!(
+                                    ",\"sponsor_msc_bond\":\"{}\",\"sponsor_msc_bonded\":{}",
+                                    escape_json(&bal_str),
+                                    status.bonded
+                                ));
+                            }
                         }
                     }
                 }
@@ -425,6 +451,74 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                     &mut stream,
                     502,
                     &format!("upstream omni_getbalance failed (HTTP {})", resp.status_code),
+                ),
+                Err(e) => write_json_error(&mut stream, 502, &e),
+            }
+        }
+        ("GET", "/api/v1/operator/bond") => {
+            let mut address: Option<String> = None;
+            let mut capacity_bps: u16 = DEFAULT_BOND_CAPACITY_BPS;
+            for kv in query.split('&') {
+                if let Some(v) = kv.strip_prefix("address=") {
+                    address = Some(v.to_string());
+                } else if let Some(v) = kv.strip_prefix("capacity_bps=") {
+                    match v.parse::<u16>() {
+                        Ok(bps) if bps <= 10_000 => capacity_bps = bps,
+                        _ => {
+                            return write_json_error(
+                                &mut stream,
+                                400,
+                                "capacity_bps must be an integer in 0..=10000",
+                            )
+                        }
+                    }
+                }
+            }
+            let addr = match address {
+                Some(a) if !a.is_empty() => a,
+                _ => return write_json_error(&mut stream, 400, "missing address query parameter"),
+            };
+            if let Err(e) = Address::parse(&addr) {
+                return write_json_error(&mut stream, 400, &format!("invalid address: {}", e));
+            }
+            let client = match &relay.proxy_client {
+                Some(c) => c,
+                None => {
+                    return write_json_error(
+                        &mut stream,
+                        503,
+                        "no upstream mastercoin-proxy configured on this relay",
+                    )
+                }
+            };
+            match client.get_balance(&addr, 1) {
+                Ok(resp) if resp.status_code == 200 && !resp.body.contains("\"error\":{") => {
+                    let bal_s = extract_json_str(&resp.body, "balance")
+                        .unwrap_or_else(|| "0".to_string());
+                    let res_s = extract_json_str(&resp.body, "reserved")
+                        .unwrap_or_else(|| "0".to_string());
+                    let frz_s = extract_json_str(&resp.body, "frozen")
+                        .unwrap_or_else(|| "0".to_string());
+                    let bal_w = match parse_divisible_willets(&bal_s) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            return write_json_error(
+                                &mut stream,
+                                502,
+                                &format!("invalid upstream MSC balance: {}", e),
+                            )
+                        }
+                    };
+                    let res_w = parse_divisible_willets(&res_s).unwrap_or(0);
+                    let frz_w = parse_divisible_willets(&frz_s).unwrap_or(0);
+                    let status = evaluate_operator_bond(&addr, bal_w, res_w, frz_w, capacity_bps);
+                    let j = status.to_json();
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Ok(resp) => write_json_error(
+                    &mut stream,
+                    502,
+                    &format!("upstream omni_getbalance(MSC #1) failed (HTTP {})", resp.status_code),
                 ),
                 Err(e) => write_json_error(&mut stream, 502, &e),
             }

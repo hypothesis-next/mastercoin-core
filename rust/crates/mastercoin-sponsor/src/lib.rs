@@ -295,8 +295,10 @@ mod tests {
         assert!(html.contains("Mastercoin Commerce &amp; Community Dollar"));
         assert!(html.contains("Address Balance Lookup"));
         assert!(html.contains("tr-backend-info"));
+        assert!(html.contains("Verify Arbitrator / Operator MSC (#1) Bond"));
+        assert!(html.contains("tr-sponsor-bond"));
 
-        // 2. Serves GET /api/v1/status & validates GET /api/v1/balance
+        // 2. Serves GET /api/v1/status & validates GET /api/v1/balance & GET /api/v1/operator/bond
         let st = http_raw(
             srv.listen_addr,
             "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -320,6 +322,18 @@ mod tests {
             "GET /api/v1/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property=3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
         assert!(bal_no_proxy.starts_with("HTTP/1.1 503"), "{}", bal_no_proxy);
+
+        let bond_bad_bps = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/operator/bond?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&capacity_bps=20000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(bond_bad_bps.starts_with("HTTP/1.1 400"), "{}", bond_bad_bps);
+
+        let bond_no_proxy = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/operator/bond?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(bond_no_proxy.starts_with("HTTP/1.1 503"), "{}", bond_no_proxy);
 
         // 3. Serves POST /api/v1/escrow/draft (2-of-3 split)
         let escrow_body = r#"{"topology":"2of3","property_id":3,"amount":25000000000,"buyer_pubkey":"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","seller_pubkey":"02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5","agent_pubkey":"02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","fee_bps":50,"refund_locktime":890000,"mode":"split","seller_pct":60}"#;

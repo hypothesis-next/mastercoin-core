@@ -1574,6 +1574,19 @@ def main() -> int:
         bl_json = json.loads(bl_text)
         assert st_bl == 200 and bl_json["balance"] == "0.12000000", bl_json
 
+        st_ob, ob_text = http_request(
+            f"http://127.0.0.1:{idx_sponsor_port}/api/v1/operator/bond?address={ISSUER_ADDR}"
+        )
+        ob_json = json.loads(ob_text)
+        assert (
+            st_ob == 200
+            and ob_json["ok"] is True
+            and ob_json["property_id"] == 1
+            and ob_json["tier"] == "unbonded"
+            and ob_json["bonded"] is False
+            and "does not slash" in ob_json["disclosure"]
+        ), ob_json
+
         # 14d. Live gasless Taproot (bcrt1p) transfer broadcast through mastercoin-indexer serve!
         st_tr, tr_raw = rpc_call(
             idx_proxy_url, "getrawtransaction", [tr_stm["txid"], True], headers=ro_headers

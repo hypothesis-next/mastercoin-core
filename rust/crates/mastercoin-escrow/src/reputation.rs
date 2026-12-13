@@ -390,3 +390,147 @@ fn escape_json(s: &str) -> String {
     }
     out
 }
+
+/// Default recommended trade-size cap as a fraction of an operator's unencumbered MSC (`#1`)
+/// bond (`2500 bps` = 25% of bonded MSC; `REVIVAL-ROADMAP.md` lines 78–83).
+pub const DEFAULT_BOND_CAPACITY_BPS: u16 = 2_500;
+
+/// Mandatory honesty disclosure (`COMMERCE-PRIMITIVES.md` §1.5): operator bonds are
+/// publicly verifiable reputational skin-in-the-game, not consensus-slashed collateral.
+pub const OPERATOR_BOND_DISCLOSURE: &str =
+    "Opt-in reputational MSC (#1) bond verified against live L1 state; Omni consensus does not slash operator bonds. Unbonded (0 MSC) operators may still operate freely.";
+
+/// Live on-chain MSC (`#1`) operator bond verification snapshot for an escrow arbitrator,
+/// gasless sponsor relay, or shielded pool operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorBondStatus {
+    pub address: String,
+    pub available_willets: u64,
+    pub reserved_willets: u64,
+    pub frozen_willets: u64,
+    pub bonded: bool,
+    pub tier: &'static str,
+    pub capacity_bps: u16,
+    pub recommended_max_trade_willets: u64,
+}
+
+impl OperatorBondStatus {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"ok\":true,\"address\":\"{}\",\"property_id\":1,\"bond_msc\":\"{}\",\"reserved_msc\":\"{}\",\"frozen_msc\":\"{}\",\"bonded\":{},\"tier\":\"{}\",\"capacity_bps\":{},\"recommended_max_trade_msc\":\"{}\",\"disclosure\":\"{}\"}}",
+            escape_json(&self.address),
+            format_divisible_willets(self.available_willets),
+            format_divisible_willets(self.reserved_willets),
+            format_divisible_willets(self.frozen_willets),
+            self.bonded,
+            self.tier,
+            self.capacity_bps,
+            format_divisible_willets(self.recommended_max_trade_willets),
+            escape_json(OPERATOR_BOND_DISCLOSURE),
+        )
+    }
+}
+
+/// Parse an Omni divisible decimal string (e.g. `"12.50000000"`, `"0"`, `"5.25"`) into exact
+/// integer willets (`1e-8`) without floating-point rounding.
+pub fn parse_divisible_willets(s: &str) -> Result<u64, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("empty divisible amount".to_string());
+    }
+    let (whole_s, frac_s) = match trimmed.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (trimmed, ""),
+    };
+    if whole_s.is_empty()
+        || !whole_s.bytes().all(|b| b.is_ascii_digit())
+        || !frac_s.bytes().all(|b| b.is_ascii_digit())
+        || frac_s.len() > 8
+    {
+        return Err(format!("invalid divisible amount '{}'", trimmed));
+    }
+    let whole = whole_s
+        .parse::<u64>()
+        .map_err(|_| format!("divisible whole part overflow '{}'", trimmed))?;
+    let mut frac: u64 = 0;
+    for b in frac_s.bytes() {
+        frac = frac * 10 + (b - b'0') as u64;
+    }
+    for _ in frac_s.len()..8 {
+        frac *= 10;
+    }
+    let total = whole
+        .checked_mul(100_000_000)
+        .and_then(|v| v.checked_add(frac))
+        .filter(|&v| v <= MAX_INT_8_BYTES)
+        .ok_or_else(|| format!("divisible amount '{}' exceeds MAX_INT_8_BYTES", trimmed))?;
+    Ok(total)
+}
+
+/// Format exact integer willets into an 8-decimal Omni divisible string.
+pub fn format_divisible_willets(willets: u64) -> String {
+    format!("{}.{:08}", willets / 100_000_000, willets % 100_000_000)
+}
+
+/// Evaluate an operator's opt-in MSC (`#1`) bond status from live L1 balance fields.
+/// Only unencumbered `available_willets` count toward the active bond; `reserved` and
+/// `frozen` amounts are reported separately and excluded from capacity.
+pub fn evaluate_operator_bond(
+    address: impl Into<String>,
+    available_willets: u64,
+    reserved_willets: u64,
+    frozen_willets: u64,
+    capacity_bps: u16,
+) -> OperatorBondStatus {
+    let clamped_bps = capacity_bps.min(10_000);
+    let bonded = available_willets > 0;
+    let tier = if bonded { "bonded" } else { "unbonded" };
+    let recommended_max_trade_willets =
+        (((available_willets as u128) * (clamped_bps as u128)) / 10_000u128) as u64;
+    OperatorBondStatus {
+        address: address.into(),
+        available_willets,
+        reserved_willets,
+        frozen_willets,
+        bonded,
+        tier,
+        capacity_bps: clamped_bps,
+        recommended_max_trade_willets,
+    }
+}
+
+#[cfg(test)]
+mod bond_tests {
+    use super::*;
+
+    #[test]
+    fn test_operator_bond_evaluation_unbonded_and_bonded() {
+        assert_eq!(parse_divisible_willets("0").unwrap(), 0);
+        assert_eq!(parse_divisible_willets("12.50000000").unwrap(), 1_250_000_000);
+        assert_eq!(parse_divisible_willets("0.00000001").unwrap(), 1);
+        assert!(parse_divisible_willets("-1.0").is_err());
+        assert!(parse_divisible_willets("1.000000001").is_err());
+
+        // 0 MSC available (even with reserved MSC) is unbonded — opt-in, zero gate
+        let unbonded = evaluate_operator_bond("bcrt1p0", 0, 500_000_000, 0, DEFAULT_BOND_CAPACITY_BPS);
+        assert!(!unbonded.bonded);
+        assert_eq!(unbonded.tier, "unbonded");
+        assert_eq!(unbonded.recommended_max_trade_willets, 0);
+
+        // 40.00000000 MSC bonded at 2500 bps -> 10.00000000 MSC recommended max trade
+        let bonded = evaluate_operator_bond(
+            "bc1qoperator",
+            4_000_000_000,
+            100_000_000,
+            0,
+            DEFAULT_BOND_CAPACITY_BPS,
+        );
+        assert!(bonded.bonded);
+        assert_eq!(bonded.tier, "bonded");
+        assert_eq!(bonded.recommended_max_trade_willets, 1_000_000_000);
+        let j = bonded.to_json();
+        assert!(j.contains("\"bond_msc\":\"40.00000000\""), "{}", j);
+        assert!(j.contains("\"recommended_max_trade_msc\":\"10.00000000\""), "{}", j);
+        assert!(j.contains("\"tier\":\"bonded\""), "{}", j);
+    }
+}
