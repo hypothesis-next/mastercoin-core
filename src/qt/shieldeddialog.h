@@ -12,6 +12,7 @@ class QLabel;
 class QLineEdit;
 class QNetworkAccessManager;
 class QPlainTextEdit;
+class QProcess;
 class QPushButton;
 class QSpinBox;
 class QTableWidget;
@@ -29,12 +30,16 @@ class ShieldedDialog : public QWidget
 
 public:
     explicit ShieldedDialog(QWidget* parent = nullptr);
-    ~ShieldedDialog() override = default;
+    ~ShieldedDialog() override;
 
     /** Returns true iff url uses http:// on a strict loopback host (127.0.0.1, localhost, ::1). */
     static bool isLocalhostUrl(const QUrl& url);
 
+    /** Generates a cryptographically secure 256-bit (64 lowercase hex chars) loopback Bearer token. */
+    static QString generateLoopbackTokenHex();
+
 private Q_SLOTS:
+    void onToggleDaemonClicked();
     void onSyncClicked();
     void onRefreshClicked();
     void onCopyAddressClicked();
@@ -49,9 +54,11 @@ private:
     void populateBalancesTable(const QJsonObject& balancesObj, int noteCount);
 
     QNetworkAccessManager* m_nam{nullptr};
+    QProcess* m_daemonProc{nullptr};
 
     QLineEdit* m_urlEdit{nullptr};
     QLineEdit* m_tokenEdit{nullptr};
+    QPushButton* m_startDaemonBtn{nullptr};
     QPushButton* m_syncBtn{nullptr};
     QPushButton* m_refreshBtn{nullptr};
     QLabel* m_statusLabel{nullptr};

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+pub mod supervisor;
 pub mod ux;
 use crate::ux::{compute_estimate, extract_json_str, parse_contact_json, parse_estimate_json, ContactBook};
 
