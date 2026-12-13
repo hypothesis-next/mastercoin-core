@@ -13,6 +13,10 @@ use mastercoin_tx::{
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script, p2tr_script_pubkey};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
+use mastercoin_wire::vote::{
+    offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
+    FLAG_ALLOW_OFFCHAIN_BALLOTS, FLAG_INCLUDE_RESERVES,
+};
 use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
 
 fn usage() {
@@ -22,6 +26,9 @@ fn usage() {
 Usage:
   mastercoin-tx derive-address --wif <wif> [--network <mainnet|testnet|regtest>]
   mastercoin-tx payload simple-send --property <id> --amount <willets>
+  mastercoin-tx payload proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>]
+  mastercoin-tx payload proposal-vote --proposal-id <64hex> --choice <0..16>
+  mastercoin-tx payload offchain-vote-digest --network <mainnet|testnet|signet|regtest> --proposal-id <64hex> --voter <address> --choice <0..16> --nonce <u64>
   mastercoin-tx payload decode <payload_hex>
   mastercoin-tx estimate-fee --inputs <p2wpkh|p2sh-p2wpkh|p2pkh[,...]> --rate <sat/vB> [--payload-bytes <n>]
   mastercoin-tx build-send \\
@@ -39,6 +46,8 @@ Usage:
   mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-swap ...
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
+  mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-proposal-vote --proposal-id <64hex> --choice <0..16> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh> [--sats <n>] --wif <wif>
   mastercoin-tx decode-tx <raw_tx_hex>
 "
@@ -121,14 +130,100 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("proposal-create") => {
+            let payload = parse_proposal_create_payload(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("proposal-vote") => {
+            let payload = parse_proposal_vote_payload(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("offchain-vote-digest") => {
+            let mut network_tag: Option<String> = None;
+            let mut proposal_id: Option<[u8; 32]> = None;
+            let mut voter: Option<String> = None;
+            let mut choice: Option<u8> = None;
+            let mut nonce: Option<u64> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--network" => {
+                        i += 1;
+                        network_tag = Some(args.get(i).ok_or("missing --network value")?.clone());
+                    }
+                    "--proposal-id" => {
+                        i += 1;
+                        let s = args.get(i).ok_or("missing --proposal-id value")?;
+                        proposal_id = Some(proposal_id_from_hex(s).map_err(|e| e.to_string())?);
+                    }
+                    "--voter" => {
+                        i += 1;
+                        voter = Some(args.get(i).ok_or("missing --voter value")?.clone());
+                    }
+                    "--choice" => {
+                        i += 1;
+                        choice = Some(
+                            args.get(i)
+                                .ok_or("missing --choice value")?
+                                .parse()
+                                .map_err(|_| "invalid --choice u8")?,
+                        );
+                    }
+                    "--nonce" => {
+                        i += 1;
+                        nonce = Some(
+                            args.get(i)
+                                .ok_or("missing --nonce value")?
+                                .parse()
+                                .map_err(|_| "invalid --nonce u64")?,
+                        );
+                    }
+                    other => return Err(format!("unknown flag '{}'", other)),
+                }
+                i += 1;
+            }
+            let digest = offchain_ballot_digest(
+                network_tag.as_deref().ok_or("--network is required")?,
+                &proposal_id.ok_or("--proposal-id is required")?,
+                voter.as_deref().ok_or("--voter is required")?,
+                choice.ok_or("--choice is required")?,
+                nonce.ok_or("--nonce is required")?,
+            )
+            .map_err(|e| e.to_string())?;
+            println!("{{\"ballot_digest_hex\":\"{}\"}}", hex::encode(&digest));
+            Ok(())
+        }
         Some("decode") => {
             let h = args.get(1).ok_or("missing payload hex")?;
             let bytes = hex::decode(h).map_err(|e| e.to_string())?;
             let decoded = OmniPayload::decode(&bytes).map_err(|e| e.to_string())?;
-            println!("{:?}", decoded);
+            if let Some(mcvt_res) = McvtMessage::from_anydata_payload(&decoded) {
+                println!("{:?} | mcvt={:?}", decoded, mcvt_res);
+            } else {
+                println!("{:?}", decoded);
+            }
             Ok(())
         }
-        _ => Err("usage: mastercoin-tx payload <simple-send | decode> ...".to_string()),
+        _ => Err(
+            "usage: mastercoin-tx payload <simple-send | proposal-create | proposal-vote | offchain-vote-digest | decode> ..."
+                .to_string(),
+        ),
     }
 }
 
@@ -1157,6 +1252,215 @@ fn cmd_build_set_nft_data(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_proposal_create_payload(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut snapshot_height: Option<u32> = None;
+    let mut close_height: Option<u32> = None;
+    let mut options_count: Option<u8> = None;
+    let mut quorum_bps: Option<u16> = None;
+    let mut threshold_bps: Option<u16> = None;
+    let mut proposal_hash: Option<[u8; 32]> = None;
+    let mut flags: u8 = 0;
+    let mut min_proposer_bps: u16 = 0;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--snapshot-height" => {
+                i += 1;
+                snapshot_height = Some(
+                    args.get(i)
+                        .ok_or("missing --snapshot-height")?
+                        .parse()
+                        .map_err(|_| "invalid --snapshot-height u32")?,
+                );
+            }
+            "--close-height" => {
+                i += 1;
+                close_height = Some(
+                    args.get(i)
+                        .ok_or("missing --close-height")?
+                        .parse()
+                        .map_err(|_| "invalid --close-height u32")?,
+                );
+            }
+            "--options" => {
+                i += 1;
+                options_count = Some(
+                    args.get(i)
+                        .ok_or("missing --options")?
+                        .parse()
+                        .map_err(|_| "invalid --options u8")?,
+                );
+            }
+            "--quorum-bps" => {
+                i += 1;
+                quorum_bps = Some(
+                    args.get(i)
+                        .ok_or("missing --quorum-bps")?
+                        .parse()
+                        .map_err(|_| "invalid --quorum-bps u16")?,
+                );
+            }
+            "--threshold-bps" => {
+                i += 1;
+                threshold_bps = Some(
+                    args.get(i)
+                        .ok_or("missing --threshold-bps")?
+                        .parse()
+                        .map_err(|_| "invalid --threshold-bps u16")?,
+                );
+            }
+            "--proposal-hash" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --proposal-hash")?;
+                proposal_hash = Some(proposal_id_from_hex(s).map_err(|e| e.to_string())?);
+            }
+            "--allow-offchain" => {
+                flags |= FLAG_ALLOW_OFFCHAIN_BALLOTS;
+            }
+            "--include-reserves" => {
+                flags |= FLAG_INCLUDE_RESERVES;
+            }
+            "--min-proposer-bps" => {
+                i += 1;
+                min_proposer_bps = args
+                    .get(i)
+                    .ok_or("missing --min-proposer-bps")?
+                    .parse()
+                    .map_err(|_| "invalid --min-proposer-bps u16")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let msg = McvtMessage::ProposalCreate(ProposalCreate {
+        property_id: property_id.ok_or("--property is required")?,
+        snapshot_height: snapshot_height.ok_or("--snapshot-height is required")?,
+        close_height: close_height.ok_or("--close-height is required")?,
+        options_count: options_count.ok_or("--options is required")?,
+        quorum_bps: quorum_bps.ok_or("--quorum-bps is required")?,
+        threshold_bps: threshold_bps.ok_or("--threshold-bps is required")?,
+        flags,
+        proposal_hash: proposal_hash.ok_or("--proposal-hash is required")?,
+        min_proposer_bps,
+    });
+    msg.to_anydata_payload().map_err(|e| e.to_string())
+}
+
+fn parse_proposal_vote_payload(args: &[String]) -> Result<OmniPayload, String> {
+    let mut proposal_id: Option<[u8; 32]> = None;
+    let mut choice: Option<u8> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--proposal-id" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --proposal-id")?;
+                proposal_id = Some(proposal_id_from_hex(s).map_err(|e| e.to_string())?);
+            }
+            "--choice" => {
+                i += 1;
+                choice = Some(
+                    args.get(i)
+                        .ok_or("missing --choice")?
+                        .parse()
+                        .map_err(|_| "invalid --choice u8")?,
+                );
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let msg = McvtMessage::ProposalVote(ProposalVote {
+        proposal_id: proposal_id.ok_or("--proposal-id is required")?,
+        choice: choice.ok_or("--choice is required")?,
+    });
+    msg.to_anydata_payload().map_err(|e| e.to_string())
+}
+
+fn split_tx_flags(
+    args: &[String],
+) -> Result<(Vec<String>, Vec<UtxoInput>, Vec<UtxoInput>, Option<Address>, u64), String> {
+    let mut payload_args = Vec::new();
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate u64")?;
+            }
+            other => {
+                payload_args.push(other.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok((payload_args, sender_inputs, fee_inputs, change_addr, fee_rate))
+}
+
+fn cmd_build_proposal(args: &[String], is_create: bool) -> Result<(), String> {
+    let (payload_args, sender_inputs, fee_inputs, change_addr, fee_rate) = split_tx_flags(args)?;
+    let payload = if is_create {
+        parse_proposal_create_payload(&payload_args)?
+    } else {
+        parse_proposal_vote_payload(&payload_args)?
+    };
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload,
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -1175,6 +1479,8 @@ fn main() -> ExitCode {
         "build-set-nft-data" => cmd_build_set_nft_data(&args[2..]),
         "build-swap" => cmd_build_swap(&args[2..]),
         "build-activate-feature" => cmd_build_activate_feature(&args[2..]),
+        "build-proposal-create" => cmd_build_proposal(&args[2..], true),
+        "build-proposal-vote" => cmd_build_proposal(&args[2..], false),
         "sign-input" => cmd_sign_input(&args[2..]),
         "decode-tx" => cmd_decode_tx(&args[2..]),
         "-h" | "--help" | "help" => {
@@ -1189,5 +1495,84 @@ fn main() -> ExitCode {
             eprintln!("error: {}", e);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_proposal_create_and_vote_cli_payload_parsing_and_tx_build() {
+        let create_args: Vec<String> = [
+            "--property", "3",
+            "--snapshot-height", "100",
+            "--close-height", "200",
+            "--options", "2",
+            "--quorum-bps", "2500",
+            "--threshold-bps", "6667",
+            "--proposal-hash", &"ab".repeat(32),
+            "--allow-offchain",
+            "--include-reserves",
+            "--min-proposer-bps", "100",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let create_payload = parse_proposal_create_payload(&create_args).unwrap();
+        let mcvt = McvtMessage::from_anydata_payload(&create_payload)
+            .unwrap()
+            .unwrap();
+        match mcvt {
+            McvtMessage::ProposalCreate(c) => {
+                assert_eq!(c.property_id, 3);
+                assert_eq!(c.snapshot_height, 100);
+                assert_eq!(c.close_height, 200);
+                assert_eq!(c.flags, FLAG_ALLOW_OFFCHAIN_BALLOTS | FLAG_INCLUDE_RESERVES);
+                assert_eq!(c.min_proposer_bps, 100);
+            }
+            _ => panic!("expected ProposalCreate"),
+        }
+
+        // Build a signed Class C tx for PROPOSAL_VOTE and verify Class C round-trip extraction
+        let sk = SecretKey::from_bytes([0x11; 32], Network::Regtest).unwrap();
+        let addr = Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest);
+        let vote_args: Vec<String> = [
+            "--proposal-id", &"cd".repeat(32),
+            "--choice", "1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let vote_payload = parse_proposal_vote_payload(&vote_args).unwrap();
+        let built = build_class_c_tx(&BuildClassCRequest {
+            payload: vote_payload,
+            recipient: None,
+            sender_inputs: vec![UtxoInput {
+                outpoint: OutPoint {
+                    txid: [0x22; 32],
+                    vout: 0,
+                },
+                value_sats: 100_000,
+                kind: SpendingKind::P2wpkh,
+                secret_key: Some(sk),
+            }],
+            fee_inputs: Vec::new(),
+            change_address: addr,
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+            reference_amount_sats: None,
+        })
+        .unwrap();
+        assert!(built.signed);
+        let (_, extracted) = extract_tx_omni_class_c_payload(&built.tx).unwrap();
+        let dec = OmniPayload::decode(&extracted).unwrap();
+        assert_eq!(
+            McvtMessage::from_anydata_payload(&dec).unwrap().unwrap(),
+            McvtMessage::ProposalVote(ProposalVote {
+                proposal_id: [0xcd; 32],
+                choice: 1,
+            })
+        );
     }
 }
