@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::process::Command;
 
+use mastercoin_desktop::supervisor::ManagedDaemons;
 use mastercoin_desktop::{spawn_desktop_server, DesktopConfig};
 
 fn usage() {
@@ -18,7 +19,9 @@ fn usage() {
            --proxy-key <key>                 Optional X-API-Key for mastercoin-proxy\n\
            --shielded-addr <127.0.0.1:port>  Local mastercoin-shielded-wallet (default: 127.0.0.1:18710)\n\
            --shielded-token <64hex>          Bearer token for mastercoin-shielded-wallet (kept server-side)\n\
+           --pool-addr <127.0.0.1:port>      Shielded pool address for --managed wallet (default: 127.0.0.1:18700)\n\
            --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
+           --managed                         Auto-start local sibling daemons with an auto-generated loopback token\n\
            --open                            Open the desktop UI in the default browser\n\
            -h, --help                        Show this help message"
     );
@@ -35,6 +38,8 @@ fn open_browser(url: &str) {
 
 fn main() {
     let mut cfg = DesktopConfig::default();
+    let mut pool_addr: SocketAddr = "127.0.0.1:18700".parse().unwrap();
+    let mut managed = false;
     let mut should_open = false;
 
     let mut args = std::env::args().skip(1);
@@ -44,6 +49,7 @@ fn main() {
                 usage();
                 return;
             }
+            "--managed" => managed = true,
             "--open" => should_open = true,
             "--listen" => {
                 let v = args.next().unwrap_or_else(|| {
@@ -87,6 +93,16 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--pool-addr" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --pool-addr");
+                    std::process::exit(2);
+                });
+                pool_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --pool-addr '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
             "--sponsor-addr" => {
                 let v = args.next().unwrap_or_else(|| {
                     eprintln!("missing value for --sponsor-addr");
@@ -104,6 +120,18 @@ fn main() {
             }
         }
     }
+
+    let _managed_guard = if managed {
+        match ManagedDaemons::start(&mut cfg, pool_addr) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("error starting managed daemons: {}", e);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let srv = match spawn_desktop_server(cfg.clone()) {
         Ok(s) => s,

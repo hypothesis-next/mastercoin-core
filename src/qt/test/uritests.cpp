@@ -96,5 +96,12 @@ void URITests::uriTests()
     QVERIFY(!QsbDialog::parseIndicesList("", qsbIdx));
     QVERIFY(!QsbDialog::parseIndicesList("1, -2, 3", qsbIdx));
     QVERIFY(!QsbDialog::parseIndicesList("1, abc, 3", qsbIdx));
+
+    // Loopback Bearer token generator checks
+    const QString tok1 = ShieldedDialog::generateLoopbackTokenHex();
+    const QString tok2 = ShieldedDialog::generateLoopbackTokenHex();
+    QVERIFY(tok1.size() == 64);
+    QVERIFY(tok2.size() == 64);
+    QVERIFY(tok1 != tok2);
 #endif
 }

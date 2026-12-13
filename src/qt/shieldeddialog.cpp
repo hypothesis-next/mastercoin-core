@@ -6,6 +6,9 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -19,14 +22,40 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
+#include <QRandomGenerator>
 #include <QScrollArea>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QTableWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace {
 constexpr int kRequestTimeoutMs = 15000;
+
+void attachTimeout(QNetworkReply* reply, int timeoutMs)
+{
+    QTimer::singleShot(timeoutMs, reply, [reply]() {
+        if (reply->isRunning()) reply->abort();
+    });
+}
+
+QString findSiblingBinary(const QString& baseName)
+{
+#ifdef Q_OS_WIN
+    const QString binName = baseName.endsWith(QStringLiteral(".exe")) ? baseName : baseName + QStringLiteral(".exe");
+#else
+    const QString binName = baseName;
+#endif
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString sibling = QDir(appDir).filePath(binName);
+    if (QFileInfo::exists(sibling) && QFileInfo(sibling).isExecutable()) {
+        return sibling;
+    }
+    return QStandardPaths::findExecutable(binName);
+}
 } // namespace
 
 bool ShieldedDialog::isLocalhostUrl(const QUrl& url)
@@ -40,9 +69,35 @@ bool ShieldedDialog::isLocalhostUrl(const QUrl& url)
            host == QStringLiteral("::1");
 }
 
+QString ShieldedDialog::generateLoopbackTokenHex()
+{
+    QByteArray raw(32, 0);
+    auto* rng = QRandomGenerator::system();
+    for (int i = 0; i < 8; ++i) {
+        const quint32 w = rng->generate();
+        raw[i * 4 + 0] = static_cast<char>((w >> 24) & 0xff);
+        raw[i * 4 + 1] = static_cast<char>((w >> 16) & 0xff);
+        raw[i * 4 + 2] = static_cast<char>((w >> 8) & 0xff);
+        raw[i * 4 + 3] = static_cast<char>(w & 0xff);
+    }
+    return QString::fromLatin1(raw.toHex());
+}
+
+ShieldedDialog::~ShieldedDialog()
+{
+    if (m_daemonProc && m_daemonProc->state() != QProcess::NotRunning) {
+        m_daemonProc->terminate();
+        if (!m_daemonProc->waitForFinished(1500)) {
+            m_daemonProc->kill();
+            m_daemonProc->waitForFinished(1000);
+        }
+    }
+}
+
 ShieldedDialog::ShieldedDialog(QWidget* parent)
     : QWidget(parent),
-      m_nam(new QNetworkAccessManager(this))
+      m_nam(new QNetworkAccessManager(this)),
+      m_daemonProc(new QProcess(this))
 {
     auto* outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(0, 0, 0, 0);
@@ -71,18 +126,20 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
 
     m_tokenEdit = new QLineEdit(connGroup);
     m_tokenEdit->setEchoMode(QLineEdit::Password);
-    m_tokenEdit->setPlaceholderText(tr("64-hex Bearer token (--token-hex)"));
+    m_tokenEdit->setPlaceholderText(tr("Auto-generated on Start Local Daemon, or paste 64-hex --token-hex"));
     connLayout->addRow(tr("Bearer Token (hex):"), m_tokenEdit);
 
     auto* connBtnRow = new QHBoxLayout();
+    m_startDaemonBtn = new QPushButton(tr("Start Local Daemon"), connGroup);
     m_syncBtn = new QPushButton(tr("Sync Pool"), connGroup);
     m_refreshBtn = new QPushButton(tr("Refresh Address && Balances"), connGroup);
+    connBtnRow->addWidget(m_startDaemonBtn);
     connBtnRow->addWidget(m_syncBtn);
     connBtnRow->addWidget(m_refreshBtn);
     connBtnRow->addStretch();
     connLayout->addRow(QString(), connBtnRow);
 
-    m_statusLabel = new QLabel(tr("Idle — start `mastercoin-shielded-wallet` locally and click Refresh or Sync."), connGroup);
+    m_statusLabel = new QLabel(tr("Idle — click Start Local Daemon (zero-config) or connect to an existing local wallet."), connGroup);
     m_statusLabel->setWordWrap(true);
     connLayout->addRow(tr("Status:"), m_statusLabel);
     mainLayout->addWidget(connGroup);
@@ -177,11 +234,63 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     scroll->setWidget(content);
     outerLayout->addWidget(scroll);
 
+    connect(m_startDaemonBtn, &QPushButton::clicked, this, &ShieldedDialog::onToggleDaemonClicked);
     connect(m_syncBtn, &QPushButton::clicked, this, &ShieldedDialog::onSyncClicked);
     connect(m_refreshBtn, &QPushButton::clicked, this, &ShieldedDialog::onRefreshClicked);
     connect(m_copyAddrBtn, &QPushButton::clicked, this, &ShieldedDialog::onCopyAddressClicked);
     connect(m_sendBtn, &QPushButton::clicked, this, &ShieldedDialog::onSendClicked);
     connect(m_exportAuditBtn, &QPushButton::clicked, this, &ShieldedDialog::onExportAuditKeyClicked);
+
+    connect(m_daemonProc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int code, QProcess::ExitStatus) {
+        m_startDaemonBtn->setText(tr("Start Local Daemon"));
+        setStatus(tr("Local mastercoin-shielded-wallet exited (code %1).").arg(code), code != 0);
+    });
+}
+
+void ShieldedDialog::onToggleDaemonClicked()
+{
+    if (m_daemonProc->state() != QProcess::NotRunning) {
+        m_daemonProc->terminate();
+        if (!m_daemonProc->waitForFinished(1500)) {
+            m_daemonProc->kill();
+        }
+        m_startDaemonBtn->setText(tr("Start Local Daemon"));
+        setStatus(tr("Stopped local mastercoin-shielded-wallet daemon."));
+        return;
+    }
+
+    const QUrl base(m_urlEdit->text().trimmed());
+    if (!isLocalhostUrl(base)) {
+        setStatus(tr("Refused: Wallet Daemon URL must be http://127.0.0.1:<port>, localhost, or [::1]."), true);
+        return;
+    }
+    const QString bin = findSiblingBinary(QStringLiteral("mastercoin-shielded-wallet"));
+    if (bin.isEmpty()) {
+        setStatus(tr("Could not find `mastercoin-shielded-wallet` next to Mastercoin-Qt or in PATH."), true);
+        return;
+    }
+
+    QString token = m_tokenEdit->text().trimmed();
+    if (token.isEmpty()) {
+        token = generateLoopbackTokenHex();
+        m_tokenEdit->setText(token);
+    }
+
+    const QString bindAddr = QStringLiteral("%1:%2").arg(base.host()).arg(base.port(18710));
+    const QStringList args{
+        QStringLiteral("--bind"), bindAddr,
+        QStringLiteral("--pool"), QStringLiteral("127.0.0.1:18700"),
+        QStringLiteral("--token-hex"), token
+    };
+    m_daemonProc->start(bin, args);
+    if (!m_daemonProc->waitForStarted(3000)) {
+        setStatus(tr("Failed to start %1: %2").arg(bin, m_daemonProc->errorString()), true);
+        return;
+    }
+
+    m_startDaemonBtn->setText(tr("Stop Local Daemon"));
+    setStatus(tr("Started local mastercoin-shielded-wallet on %1 — connecting...").arg(bindAddr));
+    QTimer::singleShot(600, this, &ShieldedDialog::onRefreshClicked);
 }
 
 bool ShieldedDialog::validateEndpoint(QUrl& baseOut, QString& tokenOut)
@@ -193,7 +302,7 @@ bool ShieldedDialog::validateEndpoint(QUrl& baseOut, QString& tokenOut)
     }
     tokenOut = m_tokenEdit->text().trimmed();
     if (tokenOut.isEmpty()) {
-        setStatus(tr("Enter the Bearer token (--token-hex) for your local mastercoin-shielded-wallet daemon."), true);
+        setStatus(tr("Enter the Bearer token (--token-hex) or click Start Local Daemon."), true);
         return false;
     }
     return true;
@@ -226,10 +335,10 @@ void ShieldedDialog::onSyncClicked()
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
 
     setStatus(tr("Syncing shielded notes from pool..."));
     QNetworkReply* reply = m_nam->post(req, QByteArray("{}"));
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -252,9 +361,9 @@ void ShieldedDialog::fetchAddress(const QUrl& base, const QString& token)
     url.setPath(QStringLiteral("/wallet/address"));
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
 
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -275,9 +384,9 @@ void ShieldedDialog::fetchBalances(const QUrl& base, const QString& token)
     url.setPath(QStringLiteral("/wallet/balance"));
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
 
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -348,10 +457,10 @@ void ShieldedDialog::onSendClicked()
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(60000);
 
     setStatus(tr("Generating 64-bit Bulletproof + Triptych proof and submitting to pool..."));
     QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    attachTimeout(reply, 60000);
     connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -388,9 +497,9 @@ void ShieldedDialog::onExportAuditKeyClicked()
     url.setPath(QStringLiteral("/wallet/audit-key"));
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
 
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
