@@ -252,7 +252,10 @@ moves from the sender's `BALANCE` to the sender's `BOND_RESERVE` (§6);
 deposit time (an oracle-set-style change of the bond property's issuer to
 the flagged issuer after flagging makes further deposits invalid; existing
 bond is not confiscated — it stays redeemable-against, which only helps
-holders).
+holders). To bound per-depositor tranche bloat in `g_peg_bond_tranches`, a
+deposit must meet the property's bond-equivalent dust floor: at least the
+par bond amount corresponding to `Entry.min_redeem` (under the fixed ratio
+in Phase A, or at the conservative price in Phase B once a price exists).
 
 ### Type 58 — Issue against bond
 
@@ -667,13 +670,17 @@ signatures the rest of the protocol uses. No oracle key can move funds.
   epoch was public — as pending — for the whole preceding epoch, so a holder
   who dislikes it can cancel under §5 before it can settle anything of
   theirs. **Issuance (type 58, §7.3) and bond withdrawal execution (type 60,
-  §5)** use the **conservative price** `min(last_price, pending_price)`
-  whenever a pending price exists (`pending_block > 0`): on a pending drop,
+  §5)** use the **conservative price** `min(last_price, pending_price,
+  next_pending_price)` across active and scheduled slots: on a pending drop,
   issuance and withdrawal tighten immediately (closing the 1-epoch issuer
   front-running window on 10–49% crashes below the 50% breaker); on a
   pending rise, they still wait the full epoch for `pending_price` to
-  promote. A newer round completing while a price is pending replaces the
-  pending price and restarts its one-epoch delay.
+  promote. A newer round completing while Slot 1 (`pending_*`) is already
+  scheduled stages into Slot 2 (`next_pending_*`) so continuous heartbeats
+  never starve Slot 1's promotion; if a third distinct round completes before
+  Slot 1 promotes, Slot 2 retains `min(next_pending_price, median)` without
+  advancing `next_pending_block` so an adverse mid-epoch price cannot be
+  overwritten upward.
   This resolves the deferral cancel-window problem raised in the #38
   round-2 comment (2026-12-12); §8.3's deferral text is amended to match.
 - Median, not mean: a single wild attestation inside a round moves the

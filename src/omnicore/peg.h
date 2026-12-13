@@ -180,6 +180,7 @@ struct PegWithdrawRequest {
 struct PegOracleRound {
     int32_t first_block{0};
     bool wrote_slot1{false};
+    bool wrote_slot2{false};
     // oracle address -> (price_1e8, backed_supply)
     std::map<std::string, std::pair<uint64_t, uint64_t>> attestations;
 };

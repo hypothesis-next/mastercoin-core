@@ -347,6 +347,7 @@ BASE_SCRIPTS = [
     'wallet_migration.py',
     'p2p_ibd_txrelay.py',
     'omni_calculate_fee.py',
+    'omni_peg_reorg.py',
     'omni_reorg.py',
     'omni_clientexpiry.py',
     'omni_metadexprices.py',

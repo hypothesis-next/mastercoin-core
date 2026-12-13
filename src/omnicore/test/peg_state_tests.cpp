@@ -518,8 +518,8 @@ BOOST_AUTO_TEST_CASE(redteam_rule6_bridge_cancel_withdraw_and_breaker_fixes)
 
     // 3. RT-2: Bond issuer dilutes supply via Type 55 grant at block 17!
     BOOST_CHECK_EQUAL(runTx(bondIssuer, bondIssuer, 17, CreatePayload_Grant(bondId, 500 * COIN, "")), 0);
-    // Attacker tries 1-satoshi Type 57 deposit at block 17 BEFORE any Type 58 attempt!
-    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 17, CreatePayload_BondDeposit(pegId, 1)), 0);
+    // Attacker tries a minimal valid Type 57 deposit (1 COIN = par(min_redeem)) at block 17 BEFORE any Type 58 attempt!
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 17, CreatePayload_BondDeposit(pegId, 1 * COIN)), 0);
     // Rule 6 re-baseline guard MUST NOT have re-baselined (last_attestation_block=10 < last_grant_block=17)
     BOOST_CHECK_NE(runTx(pegIssuer, "", 17, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
 
@@ -710,12 +710,57 @@ BOOST_AUTO_TEST_CASE(redteam_conservative_osm_price_and_stale_exit_windfall_sink
     ProcessPegEpochSettlement(58, settleHash);
     BOOST_CHECK_GT(GetTokenBalance(holder, bondId, BALANCE), holderBondBefore);
 
-    // 8. End-to-end STALE_EXIT settlement increments sp.sunk_windfall_bond and debits tranches pro-rata!
-    //    Reset pegId at block 60: bond=120 (60 issuer + 60 confederate), supply=100, price=$1.00, buffer=12000.
+    // 8. Type 57 bond deposit dust floor (§5): min_redeem=1 COIN at $1.00 -> par=1 COIN.
+    //    Deposit < 1 COIN must fail; deposit >= 1 COIN must succeed.
     BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
     sp.sunk_windfall_bond = 0;
     sp.last_price = 1 * COIN;
     sp.last_attestation_block = 60;
+    sp.pending_price = 0;
+    sp.pending_block = 0;
+    sp.next_pending_price = 0;
+    sp.next_pending_block = 0;
+    sp.issuance_breaker_active = false;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegId, sp, 60));
+    BOOST_REQUIRE(update_tally_map(confederate, bondId, 2 * COIN, BALANCE));
+    BOOST_CHECK_NE(runTx(confederate, "", 60, CreatePayload_BondDeposit(pegId, COIN / 2)), 0);
+    BOOST_CHECK_EQUAL(runTx(confederate, "", 60, CreatePayload_BondDeposit(pegId, 1 * COIN)), 0);
+
+    // 9. Two-slot OSM Slot 2 min-clamp (§8.2): a 3rd+ distinct round in the same epoch
+    //    cannot overwrite an adverse mid-epoch price in Slot 2 upward, but a lower price does tighten it.
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+    sp.pending_price = 1 * COIN;
+    sp.pending_block = 60;
+    sp.next_pending_price = 0;
+    sp.next_pending_block = 0;
+    sp.issuance_breaker_active = false;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegId, sp, 60));
+    g_peg_oracle_rounds.clear();
+    // Round 2 at block 62 -> writes Slot 2 = $0.80
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 62, CreatePayload_PriceAttestation(pegId, static_cast<uint64_t>(8 * COIN / 10), 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 62, CreatePayload_PriceAttestation(pegId, static_cast<uint64_t>(8 * COIN / 10), 0)), 0);
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+    BOOST_CHECK_EQUAL(sp.next_pending_price, static_cast<uint64_t>(8 * COIN / 10));
+    BOOST_CHECK_EQUAL(sp.next_pending_block, 62);
+    // Round 3 at block 70 (> attest_window_blocks=6 after 62) with higher price $1.00 -> Slot 2 stays $0.80
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 70, CreatePayload_PriceAttestation(pegId, static_cast<uint64_t>(1 * COIN), 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 70, CreatePayload_PriceAttestation(pegId, static_cast<uint64_t>(1 * COIN), 0)), 0);
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+    BOOST_CHECK_EQUAL(sp.next_pending_price, static_cast<uint64_t>(8 * COIN / 10));
+    BOOST_CHECK_EQUAL(sp.next_pending_block, 62);
+    // Round 4 at block 78 with lower price $0.70 -> Slot 2 tightens to $0.70
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 78, CreatePayload_PriceAttestation(pegId, static_cast<uint64_t>(7 * COIN / 10), 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 78, CreatePayload_PriceAttestation(pegId, static_cast<uint64_t>(7 * COIN / 10), 0)), 0);
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+    BOOST_CHECK_EQUAL(sp.next_pending_price, static_cast<uint64_t>(7 * COIN / 10));
+    BOOST_CHECK_EQUAL(sp.next_pending_block, 62);
+
+    // 10. End-to-end STALE_EXIT settlement increments sp.sunk_windfall_bond and debits tranches pro-rata!
+    //     Reset pegId at block 80: bond=120 (60 issuer + 60 confederate), supply=100, price=$1.00, buffer=12000.
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+    sp.sunk_windfall_bond = 0;
+    sp.last_price = 1 * COIN;
+    sp.last_attestation_block = 80;
     sp.pending_price = 0;
     sp.pending_block = 0;
     sp.next_pending_price = 0;
@@ -725,24 +770,24 @@ BOOST_AUTO_TEST_CASE(redteam_conservative_osm_price_and_stale_exit_windfall_sink
     const int64_t curConfTranche = GetPegBondTranche(pegId, confederate);
     const int64_t addIss = 60 * COIN - curIssTranche;
     const int64_t addConf = 60 * COIN - curConfTranche;
-    if (addIss > 0) {
+    if (addIss != 0) {
         BOOST_REQUIRE(update_tally_map(pegIssuer, bondId, addIss, BOND_RESERVE));
         g_peg_bond_tranches[std::make_pair(pegId, pegIssuer)] = 60 * COIN;
     }
-    if (addConf > 0) {
+    if (addConf != 0) {
         BOOST_REQUIRE(update_tally_map(confederate, bondId, addConf, BOND_RESERVE));
         g_peg_bond_tranches[std::make_pair(pegId, confederate)] = 60 * COIN;
     }
     sp.bond_total = 120 * COIN;
-    BOOST_REQUIRE(pDbSpInfo->updateSP(pegId, sp, 60));
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegId, sp, 80));
     // Ensure total supply is 100 COIN (currently 90 COIN at pegIssuer): move 40 to holder + grant 10 to holder
     BOOST_REQUIRE(update_tally_map(pegIssuer, pegId, -40 * COIN, BALANCE));
     BOOST_REQUIRE(update_tally_map(holder, pegId, 50 * COIN, BALANCE));
-    BOOST_CHECK_EQUAL(runTx(holder, "", 60, CreatePayload_RedeemRequest(pegId, 50 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(holder, "", 80, CreatePayload_RedeemRequest(pegId, 50 * COIN)), 0);
 
-    // Jump past 10*144 = 1440 blocks (epoch boundary 10 + 251*6 = 1516, age = 1456 > 1440)
+    // Jump past 10*144 = 1440 blocks (epoch boundary 10 + 254*6 = 1534, age = 1454 > 1440)
     const int64_t holderBondPreStale = GetTokenBalance(holder, bondId, BALANCE);
-    ProcessPegEpochSettlement(1516, settleHash);
+    ProcessPegEpochSettlement(1534, settleHash);
     BOOST_CHECK_EQUAL(GetTokenBalance(holder, bondId, BALANCE) - holderBondPreStale, 50 * COIN);
     // Pro-rata tranche debit: each depositor went from 60 -> 35 COIN
     BOOST_CHECK_EQUAL(GetPegBondTranche(pegId, pegIssuer), 35 * COIN);

@@ -3672,6 +3672,25 @@ int CMPTransaction::logicMath_BondDeposit()
     if (isFreezingEnabledOrPending(sp.bond_property)) return (PKT_ERROR_TOKENS - 48);
 
     const int64_t amount = static_cast<int64_t>(nValue);
+    if (sp.min_redeem > 0 && sp.min_redeem <= static_cast<uint64_t>(MAX_INT_8_BYTES)) {
+        int64_t minBondDeposit = 0;
+        bool hasFloor = false;
+        if (sp.peg_mode == PEG_MODE_PHASE_A) {
+            hasFloor = PegPhaseAPar(static_cast<int64_t>(sp.min_redeem), sp.ratio_num, sp.ratio_den, minBondDeposit);
+        } else if (sp.peg_mode == PEG_MODE_PHASE_B) {
+            const uint64_t consPrice = PegConservativePrice(
+                sp.last_price, sp.pending_price, sp.pending_block,
+                sp.next_pending_price, sp.next_pending_block);
+            if (consPrice > 0) {
+                hasFloor = PegPhaseBPar(
+                    static_cast<int64_t>(sp.min_redeem), sp.isDivisible(),
+                    consPrice, bondSP.isDivisible(), minBondDeposit);
+            }
+        }
+        if (hasFloor && minBondDeposit > 0 && minBondDeposit < INT64_MAX && amount < minBondDeposit) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+    }
     if (GetTokenBalance(sender, sp.bond_property, BALANCE) < amount) return (PKT_ERROR_TOKENS - 25);
     if (sp.bond_total > MAX_INT_8_BYTES - amount) return (PKT_ERROR_TOKENS - 23);
 
@@ -3955,6 +3974,7 @@ int CMPTransaction::logicMath_PriceAttestation()
     if (round.attestations.empty() || block - round.first_block >= PEG_DEFAULT_ATTEST_WINDOW_BLOCKS) {
         round.first_block = block;
         round.wrote_slot1 = false;
+        round.wrote_slot2 = false;
         round.attestations.clear();
     }
     round.attestations[sender] = std::make_pair(peg_price, peg_backed_supply);
@@ -4008,15 +4028,23 @@ int CMPTransaction::logicMath_PriceAttestation()
         //   median price in-place without advancing pending_block.
         // - Otherwise (new round while Slot 1 is already scheduled), stage into Slot 2 (next_pending_*)
         //   so continuous heartbeats never starve Slot 1's promotion.
+        // - If a 3rd+ distinct round completes while Slot 2 is already occupied, keep the conservative
+        //   minimum in Slot 2 without advancing next_pending_block so an adverse mid-epoch price
+        //   cannot be overwritten upward before promotion.
         if (sp.pending_block == 0) {
             sp.pending_price = medianPrice;
             sp.pending_block = block;
             round.wrote_slot1 = true;
         } else if (round.wrote_slot1) {
             sp.pending_price = medianPrice;
-        } else {
+        } else if (sp.next_pending_block == 0) {
             sp.next_pending_price = medianPrice;
             sp.next_pending_block = block;
+            round.wrote_slot2 = true;
+        } else if (round.wrote_slot2) {
+            sp.next_pending_price = medianPrice;
+        } else {
+            sp.next_pending_price = std::min(sp.next_pending_price, medianPrice);
         }
 
         sp.update_block = pindex->GetBlockHash();
