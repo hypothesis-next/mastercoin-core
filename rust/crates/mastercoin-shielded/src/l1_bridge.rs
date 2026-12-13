@@ -433,16 +433,14 @@ impl L1BridgeWatcher {
             }
         }
 
-        // Fisher-Yates shuffle mature peg-outs using `/dev/urandom`
+        // Fisher-Yates shuffle mature peg-outs using the OS CSPRNG
+        // (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
         if mature.len() > 1 {
-            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-                let mut rbuf = [0u8; 8];
-                for i in (1..mature.len()).rev() {
-                    if f.read_exact(&mut rbuf).is_ok() {
-                        let j = (u64::from_le_bytes(rbuf) as usize) % (i + 1);
-                        mature.swap(i, j);
-                    }
-                }
+            let mut rbuf = [0u8; 8];
+            for i in (1..mature.len()).rev() {
+                crate::secp256k1::fill_os_random(&mut rbuf);
+                let j = (u64::from_le_bytes(rbuf) as usize) % (i + 1);
+                mature.swap(i, j);
             }
         }
 

@@ -1041,8 +1041,9 @@ pub fn build_hybrid_pegin_note(
 }
 
 /// Select a strictly ascending, unique decoy ring of size `ring_size` containing `real_idx`
-/// using recency-weighted randomized sampling from `/dev/urandom` (75% quadratic recency
-/// concentration toward recent pool notes + 25% uniform history coverage).
+/// using recency-weighted randomized sampling from the OS CSPRNG (`BCryptGenRandom` on Windows,
+/// `/dev/urandom` on Unix): 75% quadratic recency concentration toward recent pool notes + 25%
+/// uniform history coverage.
 ///
 /// Prevents the classic oldest-note-decoy heuristic where picking `[0, 1, 2, ...]` lets an
 /// observer identify the real input as the newest note in the ring.
@@ -1061,8 +1062,6 @@ pub fn select_decoy_ring_recency_weighted(
         return Ok((ring, real_idx));
     }
 
-    use std::fs::File;
-    let mut urandom = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
     let mut selected = BTreeSet::new();
     selected.insert(real_idx as u32);
 
@@ -1072,9 +1071,7 @@ pub fn select_decoy_ring_recency_weighted(
 
     while selected.len() < ring_size && attempts < max_attempts {
         attempts += 1;
-        urandom
-            .read_exact(&mut rbuf)
-            .map_err(|e| format!("read /dev/urandom: {e}"))?;
+        crate::secp256k1::fill_os_random(&mut rbuf);
         let r_mode = rbuf[0] & 0x03; // 0,1,2 -> recency-weighted (75%); 3 -> uniform (25%)
         let r_val = u64::from_le_bytes(rbuf[8..16].try_into().unwrap());
         let candidate = if r_mode < 3 {
