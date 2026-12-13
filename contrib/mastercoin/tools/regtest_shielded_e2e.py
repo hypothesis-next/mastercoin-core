@@ -133,7 +133,11 @@ def resolve_bin(bin_dir: Path, name: str) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Mastercoin Shielded Privacy Full-Stack Regtest E2E")
-    parser.add_argument("--omnicored", default="./src/omnicored", help="Path to omnicored binary")
+    parser.add_argument(
+        "--omnicored",
+        default=None,
+        help="Path to omnicored binary (auto-detects ./src/omnicored if omitted; fails if explicit path is missing)",
+    )
     parser.add_argument(
         "--rust-bin-dir",
         default="./rust/target/release",
@@ -157,15 +161,35 @@ def main() -> int:
     wallet_bin = resolve_bin(bin_dir, "mastercoin-shielded-wallet")
     bridge_bin = resolve_bin(bin_dir, "mastercoin-shielded-bridge")
 
-    use_omnicored = not args.pool_only and Path(args.omnicored).is_file()
-    if not args.pool_only and not use_omnicored:
-        print(
-            f"[info] omnicored not found at {args.omnicored}; running in --pool-only mode "
-            f"(pass --omnicored /path/to/omnicored for live L1 anchoring)."
-        )
+    if args.pool_only:
+        omnicored_path = None
+        use_omnicored = False
+    elif args.omnicored is not None:
+        omnicored_path = Path(args.omnicored)
+        if not omnicored_path.is_file():
+            raise FileNotFoundError(f"explicit --omnicored binary not found: {omnicored_path}")
+        use_omnicored = True
+    else:
+        default_omni = Path("./src/omnicored")
+        if default_omni.is_file():
+            omnicored_path = default_omni
+            use_omnicored = True
+        else:
+            omnicored_path = None
+            use_omnicored = False
+            print(
+                "[info] omnicored not found at ./src/omnicored; running in --pool-only mode "
+                "(pass --omnicored /path/to/omnicored for live L1 anchoring)."
+            )
 
     tmpdir = Path(tempfile.mkdtemp(prefix="mc-shielded-e2e-"))
     procs: list[subprocess.Popen] = []
+    log_files: list = []
+
+    def open_log(name: str):
+        f = open(tmpdir / name, "wb")
+        log_files.append(f)
+        return f
 
     try:
         rpc_url = None
@@ -173,7 +197,7 @@ def main() -> int:
         miner_addr = None
 
         # 1. Optional live omnicored -regtest
-        if use_omnicored:
+        if use_omnicored and omnicored_path is not None:
             rpc_port = pick_free_port()
             p2p_port = pick_free_port()
             rpc_user = "mc"
@@ -182,10 +206,10 @@ def main() -> int:
             rpc_auth = "Basic " + base64.b64encode(f"{rpc_user}:{rpc_pass}".encode()).decode()
             datadir = tmpdir / "omnicored"
             datadir.mkdir(parents=True, exist_ok=True)
-            omni_log = open(tmpdir / "omnicored.log", "wb")
+            omni_log = open_log("omnicored.log")
             omni_proc = subprocess.Popen(
                 [
-                    str(args.omnicored),
+                    str(omnicored_path),
                     "-regtest",
                     f"-datadir={datadir}",
                     f"-rpcport={rpc_port}",
@@ -228,11 +252,12 @@ def main() -> int:
         else:
             print("[1/7] Skipping omnicored (--pool-only mode)")
 
-        # 2. Launch 3 Rust federation operator signers
+        # 2. Launch 3 Rust federation operator signers (health-checked; 2-of-3 quorum signing covered in pool_and_wallet_e2e.rs)
         print("[2/7] Launching 3 x mastercoin-shielded-operator ...")
         for i in range(1, 4):
             op_port = pick_free_port()
             op_tok = secrets.token_hex(32)
+            op_log = open_log(f"op{i}.log")
             op_proc = subprocess.Popen(
                 [
                     str(op_bin),
@@ -243,8 +268,8 @@ def main() -> int:
                     "--token-hex",
                     op_tok,
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=op_log,
+                stderr=op_log,
             )
             procs.append(op_proc)
             op_info = wait_for_http_ready(
@@ -258,6 +283,7 @@ def main() -> int:
         pool_admin_tok = secrets.token_hex(32)
         wal_path = tmpdir / "pool.wal"
         print(f"[3/7] Launching mastercoin-shielded-pool on 127.0.0.1:{pool_port} ...")
+        pool_log = open_log("pool.log")
         pool_proc = subprocess.Popen(
             [
                 str(pool_bin),
@@ -272,8 +298,8 @@ def main() -> int:
                 "--wal",
                 str(wal_path),
             ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=pool_log,
+            stderr=pool_log,
         )
         procs.append(pool_proc)
         pool_status = wait_for_http_ready(f"http://127.0.0.1:{pool_port}/v2/status", proc=pool_proc)
@@ -285,7 +311,9 @@ def main() -> int:
         alice_tok = secrets.token_hex(32)
         bob_tok = secrets.token_hex(32)
         print(f"[4/7] Launching Alice (:{alice_port}) & Bob (:{bob_port}) encrypted MCW1 wallet daemons ...")
+        wallet_procs: dict[str, subprocess.Popen] = {}
         for name, port, tok in [("alice", alice_port, alice_tok), ("bob", bob_port, bob_tok)]:
+            w_log = open_log(f"wallet_{name}.log")
             w_proc = subprocess.Popen(
                 [
                     str(wallet_bin),
@@ -300,17 +328,26 @@ def main() -> int:
                     "--passphrase",
                     f"{name}-regtest-pass",
                 ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=w_log,
+                stderr=w_log,
             )
             procs.append(w_proc)
+            wallet_procs[name] = w_proc
 
         alice_hdrs = {"Authorization": f"Bearer {alice_tok}", "Content-Type": "application/json"}
         bob_hdrs = {"Authorization": f"Bearer {bob_tok}", "Content-Type": "application/json"}
         pool_hdrs = {"Authorization": f"Bearer {pool_admin_tok}", "Content-Type": "application/json"}
 
-        alice_addr = wait_for_http_ready(f"http://127.0.0.1:{alice_port}/wallet/address", headers=alice_hdrs)
-        bob_addr = wait_for_http_ready(f"http://127.0.0.1:{bob_port}/wallet/address", headers=bob_hdrs)
+        alice_addr = wait_for_http_ready(
+            f"http://127.0.0.1:{alice_port}/wallet/address",
+            headers=alice_hdrs,
+            proc=wallet_procs["alice"],
+        )
+        bob_addr = wait_for_http_ready(
+            f"http://127.0.0.1:{bob_port}/wallet/address",
+            headers=bob_hdrs,
+            proc=wallet_procs["bob"],
+        )
         assert len(alice_addr["mlkem768_ek"]) == 1184 * 2
         assert len(bob_addr["mlkem768_ek"]) == 1184 * 2
 
@@ -437,6 +474,12 @@ def main() -> int:
                     p.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     p.kill()
+                    p.wait(timeout=5)
+        for f in log_files:
+            try:
+                f.close()
+            except OSError:
+                pass
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

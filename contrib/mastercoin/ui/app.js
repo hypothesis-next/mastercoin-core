@@ -387,6 +387,23 @@
     return { baseUrl, token };
   }
 
+  function parseWilletsExact(rawStr) {
+    const s = String(rawStr || "").trim();
+    if (!/^\d+(?:\.\d{1,8})?$/.test(s)) {
+      throw new Error("Enter a positive decimal amount with up to 8 decimal places.");
+    }
+    const [whole, frac = ""] = s.split(".");
+    const padded = frac.padEnd(8, "0");
+    const bi = BigInt(whole) * 100000000n + BigInt(padded);
+    if (bi <= 0n) {
+      throw new Error("Amount must be greater than 0.");
+    }
+    if (bi > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error("Amount exceeds safe integer limit.");
+    }
+    return Number(bi);
+  }
+
   async function walletDaemonFetch(path, method, payload) {
     const { baseUrl, token } = getShieldedConfig();
     const opts = {
@@ -400,7 +417,16 @@
       opts.body = JSON.stringify(payload);
     }
     const resp = await fetch(baseUrl + path, opts);
-    const data = await resp.json();
+    const text = await resp.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch (_e) {
+      if (!resp.ok) {
+        throw new Error("Wallet daemon HTTP " + resp.status + ": " + text.slice(0, 120));
+      }
+      throw new Error("Invalid JSON from wallet daemon");
+    }
     if (!resp.ok || data.error) {
       throw new Error(data.error || "Wallet daemon HTTP " + resp.status);
     }
@@ -470,8 +496,7 @@
       errBox.hidden = true;
       try {
         const assetId = parseInt(document.getElementById("sh-asset-id").value, 10);
-        const amountFloat = parseFloat(document.getElementById("sh-amount").value);
-        const willets = Math.round(amountFloat * 1e8);
+        const willets = parseWilletsExact(document.getElementById("sh-amount").value);
         const spendPk = document.getElementById("sh-recip-spend").value.trim();
         const x25519Pk = document.getElementById("sh-recip-x25519").value.trim();
         const mlkemEk = document.getElementById("sh-recip-mlkem").value.trim();
