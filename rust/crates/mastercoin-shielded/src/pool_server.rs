@@ -330,6 +330,9 @@ pub struct EpochFlushPolicy {
     /// If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever
     /// at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing.
     pub flush_interval_secs: u64,
+    /// When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403
+    /// so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`.
+    pub batch_only: bool,
 }
 
 /// Running multi-threaded zero-dependency Rust HTTP/1.1 Shielded Pool Server.
@@ -526,7 +529,7 @@ fn handle_pool_http(
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
         let assets: Vec<String> = st.allowed_assets.iter().map(|a| a.to_string()).collect();
         let resp = format!(
-            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
+            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
             hex::encode(&st.pool_id),
             st.epoch,
             st.notes.len(),
@@ -535,6 +538,7 @@ fn handle_pool_http(
             st.pending_epoch_txs.len(),
             policy.min_batch_size,
             policy.flush_interval_secs,
+            policy.batch_only,
             assets.join(","),
             hex::encode(&st.state_root())
         );
@@ -542,13 +546,36 @@ fn handle_pool_http(
         return;
     }
 
-    if req_line.starts_with("GET /v2/notes ") {
+    if req_line.starts_with("GET /v2/notes ") || req_line.starts_with("GET /v2/notes?") {
+        let target = req_line.split_whitespace().nth(1).unwrap_or("");
+        let since: usize = if let Some(query) = target.strip_prefix("/v2/notes?") {
+            match query.strip_prefix("since=").and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) => n,
+                None => {
+                    write_json(
+                        stream,
+                        "400 Bad Request",
+                        r#"{"error":"invalid query parameter; expected ?since=<uint>"}"#,
+                    );
+                    return;
+                }
+            }
+        } else if target == "/v2/notes" {
+            0
+        } else {
+            write_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+            return;
+        };
+
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut items = Vec::with_capacity(st.notes.len());
-        for (i, n) in st.notes.iter().enumerate() {
+        let total = st.notes.len();
+        let start = since.min(total);
+        let mut items = Vec::with_capacity(total - start);
+        for (offset, n) in st.notes[start..].iter().enumerate() {
+            let global_idx = start + offset;
             items.push(format!(
                 r#"{{"index":{},"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
-                i,
+                global_idx,
                 hex::encode(&n.commitment),
                 hex::encode(&n.note_pk),
                 hex::encode(&n.envelope_bytes)
@@ -560,9 +587,11 @@ fn handle_pool_http(
             .map(|nf| format!(r#""{}""#, hex::encode(nf)))
             .collect();
         let resp = format!(
-            r#"{{"notes":[{}],"nullifiers":[{}]}}"#,
+            r#"{{"notes":[{}],"nullifiers":[{}],"total_notes":{},"next_since":{}}}"#,
             items.join(","),
-            nfs.join(",")
+            nfs.join(","),
+            total,
+            total
         );
         write_json(stream, "200 OK", &resp);
         return;
@@ -630,6 +659,14 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("POST /v2/transfer ") {
+        if policy.batch_only {
+            write_json(
+                stream,
+                "403 Forbidden",
+                r#"{"error":"immediate transfers disabled in batch_only mode; use /v2/epoch/submit"}"#,
+            );
+            return;
+        }
         let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
             write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
             return;

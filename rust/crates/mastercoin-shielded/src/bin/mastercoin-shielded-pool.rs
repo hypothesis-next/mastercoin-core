@@ -22,7 +22,7 @@ USAGE:\n\
   mastercoin-shielded-pool --bind <127.0.0.1:port> --admin-token-hex <64hex>\n\
                            [--pool-id-hex <64hex>] [--assets 1,31] [--ring-size 16] [--wal <path>]\n\
                            [--operator <id>,<host:port>,<66hex_pubkey>,<64hex_token>]... [--quorum <M>]\n\
-                           [--socks5 <127.0.0.1:9050>] [--min-batch-size <N>] [--flush-interval-secs <S>]\n\
+                           [--socks5 <127.0.0.1:9050>] [--min-batch-size <N>] [--flush-interval-secs <S>] [--batch-only]\n\
   mastercoin-shielded-pool --help\n"
 }
 
@@ -37,6 +37,7 @@ struct ParsedArgs {
     socks5: Option<String>,
     min_batch_size: Option<String>,
     flush_interval_secs: Option<String>,
+    batch_only: bool,
     operators: Vec<String>,
 }
 
@@ -60,6 +61,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         socks5: None,
         min_batch_size: None,
         flush_interval_secs: None,
+        batch_only: false,
         operators: Vec::new(),
     };
     let mut i = 1;
@@ -113,6 +115,13 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--flush-interval-secs" => {
                 let v = next_val(&mut i, "--flush-interval-secs")?;
                 set_once(&mut out.flush_interval_secs, "--flush-interval-secs", v)?;
+            }
+            "--batch-only" => {
+                if out.batch_only {
+                    return Err("duplicate flag '--batch-only'".to_string());
+                }
+                out.batch_only = true;
+                i += 1;
             }
             "--operator" => {
                 let v = next_val(&mut i, "--operator")?;
@@ -411,6 +420,7 @@ fn main() -> ExitCode {
     let policy = EpochFlushPolicy {
         min_batch_size,
         flush_interval_secs,
+        batch_only: parsed.batch_only,
     };
     let op_count = coordinator.as_ref().map(|c| c.endpoints.len()).unwrap_or(0);
     let quorum_m = coordinator.as_ref().map(|c| c.quorum).unwrap_or(0);
@@ -427,14 +437,15 @@ fn main() -> ExitCode {
             }
         };
     println!(
-        "{{\"status\":\"listening\",\"bind\":\"{}\",\"pool_id\":\"{}\",\"operators\":{},\"quorum\":{},\"tor_socks5\":{},\"min_batch_size\":{},\"flush_interval_secs\":{}}}",
+        "{{\"status\":\"listening\",\"bind\":\"{}\",\"pool_id\":\"{}\",\"operators\":{},\"quorum\":{},\"tor_socks5\":{},\"min_batch_size\":{},\"flush_interval_secs\":{},\"batch_only\":{}}}",
         server.bind_addr,
         hex::encode(&pool_id),
         op_count,
         quorum_m,
         tor_enabled,
         min_batch_size,
-        flush_interval_secs
+        flush_interval_secs,
+        parsed.batch_only
     );
     loop {
         thread::sleep(Duration::from_secs(60));
