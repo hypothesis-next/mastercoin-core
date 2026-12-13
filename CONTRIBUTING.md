@@ -146,6 +146,6 @@ those channels belong to other projects.
 Maintainer
 ----------
 
-Mastercoin Core is maintained by Antony Vo (voantony). Maintainers of
-adopted components keep credit for their work; direction, activation
-heights, and merges are the maintainer's call.
+Mastercoin Core is maintained by the mastercoin-MSC maintainers.
+Maintainers of adopted components keep credit for their work; direction,
+activation heights, and merges are the maintainer's call.
