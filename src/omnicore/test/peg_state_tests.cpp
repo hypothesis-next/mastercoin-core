@@ -8,6 +8,7 @@
 #include <omnicore/peg.h>
 #include <omnicore/persistence.h>
 #include <omnicore/rules.h>
+#include <omnicore/sp.h>
 #include <omnicore/tally.h>
 #include <omnicore/tx.h>
 #include <omnicore/utilsbitcoin.h>
