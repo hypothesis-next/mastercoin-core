@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <omnicore/consensushash.h>
 #include <omnicore/createpayload.h>
 #include <omnicore/dbspinfo.h>
 #include <omnicore/omnicore.h>
@@ -987,13 +988,10 @@ BOOST_AUTO_TEST_CASE(redteam_native_omni_bond_type70_self_bond_same_block_rule6_
     const std::string oracle2    = "1OracleRT2000000000000000000000004";
 
     auto runTxOnChain = [](const std::string& from, const std::string& to, int blk, int txIdx, std::vector<unsigned char> pkt) {
-        const CBlockIndex* blkIdx = GetActiveChain()[blk];
-        BOOST_REQUIRE(blkIdx != nullptr);
         uint256 h;
         h.SetNull();
         CMPTransaction tx;
         tx.Set(from, to, 0, h, blk, txIdx, pkt.data(), static_cast<unsigned int>(pkt.size()), OMNI_CLASS_C, 0);
-        tx.SetBlockIndex(blkIdx);
         tx.unlockLogic();
         return tx.interpretPacket();
     };
@@ -1006,7 +1004,6 @@ BOOST_AUTO_TEST_CASE(redteam_native_omni_bond_type70_self_bond_same_block_rule6_
     {
         CMPTransaction tx54;
         tx54.Set(pegIssuer, "", 0, omniPegTxid, 10, 1, pOmniBond.data(), static_cast<unsigned int>(pOmniBond.size()), OMNI_CLASS_C, 0);
-        tx54.SetBlockIndex(GetActiveChain()[10]);
         tx54.unlockLogic();
         BOOST_CHECK_EQUAL(tx54.interpretPacket(), 0);
     }
