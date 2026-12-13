@@ -166,4 +166,33 @@ std::vector<unsigned char> ComputeSHA256(const std::vector<unsigned char>& data)
  */
 std::vector<unsigned char> ComputeHash160(const std::vector<unsigned char>& data);
 
+class CScript;
+struct CMutableTransaction;
+
+/**
+ * Compute the real 32-byte SHA-256 digest of `full_script` after applying
+ * Bitcoin Core's FindAndDelete(full_script, sig_to_delete).
+ */
+std::vector<unsigned char> ComputeScriptCodeDigest(
+    const CScript& full_script,
+    const std::vector<unsigned char>& sig_to_delete);
+
+/**
+ * Full pinning verification bound to the actual spending transaction.
+ *
+ * Performs all VerifyPinningResult() checks (on-curve pubkey, HASH match,
+ * complete strict BIP 66 low-S DER puzzle hash) AND recomputes the exact
+ * legacy SIGHASH_ALL digest for (result.sequence, result.locktime) with
+ * FindAndDelete(full_script, pin_sig), verifying that result.recovered_pubkey
+ * cryptographically verifies pin_sig against that sighash.
+ */
+bool VerifyPinningResultWithTx(
+    const QSBPinningResult& result,
+    const CMutableTransaction& unsigned_tx,
+    const CScript& full_script,
+    const std::vector<unsigned char>& pin_sig,
+    unsigned int input_index,
+    QSBVerifyError& error,
+    QSBHashMode hash_mode = QSBHashMode::SHA256);
+
 #endif // OMNICORE_QSB_LOCAL_VERIFIER_H

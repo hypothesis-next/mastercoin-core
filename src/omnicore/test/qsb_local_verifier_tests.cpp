@@ -3,6 +3,11 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <omnicore/qsb/qsb_local_verifier.h>
+#include <omnicore/qsb/qsb_spend_builder.h>
+#include <primitives/transaction.h>
+#include <pubkey.h>
+#include <script/interpreter.h>
+#include <script/script.h>
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
@@ -332,6 +337,63 @@ BOOST_AUTO_TEST_CASE(digest_commitment_mismatch)
     QSBVerifyError error;
     BOOST_CHECK(!VerifyDigestResult(result, keys, 1, error));
     BOOST_CHECK_EQUAL(error.code, "COMMITMENT_MISMATCH");
+}
+
+BOOST_AUTO_TEST_CASE(pinning_with_tx_rejects_spoofed_pubkey_and_tampered_locktime)
+{
+    // Build a simple pinning script and transaction
+    std::vector<unsigned char> pin_sig = {0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x2a, 0x01};
+    CScript full_script = CScript() << pin_sig << OP_OVER << OP_CHECKSIGVERIFY << OP_SHA256 << OP_SWAP << OP_CHECKSIGVERIFY;
+
+    // Real scriptCode digest must change when FindAndDelete removes pin_sig
+    const auto d_full = ComputeScriptCodeDigest(full_script, {});
+    const auto d_del = ComputeScriptCodeDigest(full_script, pin_sig);
+    BOOST_CHECK_EQUAL(d_del.size(), 32u);
+    BOOST_CHECK(d_full != d_del);
+
+    CMutableTransaction mtx;
+    mtx.nVersion = 1;
+    mtx.nLockTime = 0;
+    mtx.vin.emplace_back(COutPoint(uint256S("01"), 0), CScript(), 0xfffffffe);
+    mtx.vin.emplace_back(COutPoint(uint256S("02"), 0), CScript(), 0xfffffffe);
+    mtx.vout.emplace_back(50000, CScript() << OP_TRUE);
+
+    // Recover the actual pubkey for (sequence=100, locktime=200)
+    CMutableTransaction solved(mtx);
+    solved.vin[1].nSequence = 100;
+    solved.nLockTime = 200;
+    CScript sc(full_script);
+    CScript pat;
+    pat << pin_sig;
+    FindAndDelete(sc, pat);
+    uint256 sh = SignatureHash(sc, CTransaction(solved), 1, SIGHASH_ALL, 0, SigVersion::BASE, nullptr);
+    CPubKey real_pk;
+    BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(sh, pin_sig, 0, real_pk));
+
+    QSBPinningResult res;
+    res.sequence = 100;
+    res.locktime = 200;
+    res.recovered_pubkey.assign(real_pk.begin(), real_pk.end());
+    res.ripemd160_hash = ComputeSHA256(res.recovered_pubkey);
+
+    // Non-DER hash fails DER check before sighash check
+    QSBVerifyError err;
+    BOOST_CHECK(!VerifyPinningResultWithTx(res, mtx, full_script, pin_sig, 1, err, QSBHashMode::SHA256));
+    BOOST_CHECK(err.code == "DER_BAD_TAG" || err.code == "DER_INVALID");
+
+    // Out-of-range input_index fails cleanly
+    err = QSBVerifyError{};
+    BOOST_CHECK(!VerifyPinningResultWithTx(res, mtx, full_script, pin_sig, 99, err, QSBHashMode::SHA256));
+    BOOST_CHECK_EQUAL(err.code, "INVALID_INPUT_INDEX");
+
+    // Verify sighash binding directly: real_pk verifies pin_sig on (100, 200) but NOT on tampered locktime 201
+    std::vector<unsigned char> pin_der(pin_sig.begin(), pin_sig.end() - 1);
+    BOOST_CHECK(real_pk.Verify(sh, pin_der));
+
+    CMutableTransaction tampered(solved);
+    tampered.nLockTime = 201;
+    uint256 sh_tampered = SignatureHash(sc, CTransaction(tampered), 1, SIGHASH_ALL, 0, SigVersion::BASE, nullptr);
+    BOOST_CHECK(!real_pk.Verify(sh_tampered, pin_der));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

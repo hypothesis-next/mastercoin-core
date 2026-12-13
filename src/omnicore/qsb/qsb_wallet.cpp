@@ -17,7 +17,12 @@
 #include <key_io.h>
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/walletutils.h>
+#include <policy/feerate.h>
+#include <policy/policy.h>
+#include <script/interpreter.h>
 #include <script/standard.h>
+#include <serialize.h>
+#include <streams.h>
 #include <uint256.h>
 #ifdef ENABLE_WALLET
 #include <boost/signals2/connection.hpp>
@@ -241,13 +246,19 @@ bool QSBWallet::AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script, QS
 
     script = QSBScriptAssembler::Assemble(material, config);
 
-    if (out_material) {
-        *out_material = material;
-    }
-
     if (script.size() < 5000 || script.size() > 10000) {
         script.clear();
         return false;
+    }
+
+    // Replace placeholder midstates with real SHA-256 digests of the assembled
+    // scriptCode after FindAndDelete so GPU solvers & local verifiers bind to
+    // the exact scriptPubKey.
+    material.rounds[0].scriptcode_midstate = ComputeScriptCodeDigest(script, material.pin_sig);
+    material.rounds[1].scriptcode_midstate = ComputeScriptCodeDigest(script, material.sig_r2);
+
+    if (out_material) {
+        *out_material = material;
     }
 
     return true;
@@ -542,6 +553,161 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
         }
     }
 
+    return true;
+}
+
+bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
+                                  const COutPoint& qsbOutpoint,
+                                  const CScript& destScript,
+                                  const std::vector<unsigned char>& omniPayload,
+                                  QSBGrindBundle& outBundle,
+                                  std::string& outError,
+                                  const std::optional<COutPoint>& helperOutpoint,
+                                  CAmount feeSat)
+{
+    if (!m_initialized.load()) {
+        outError = "QSB wallet not initialized";
+        return false;
+    }
+    if (destScript.empty()) {
+        outError = "destination script cannot be empty";
+        return false;
+    }
+    if (!omniPayload.empty()) {
+        outError = "QSB: SIGHASH_SINGLE bug precondition failed (QSB input index < output count). "
+                   "Config A 2-input spends support 1 output; omit omni_payload.";
+        return false;
+    }
+
+    const std::string key = OutpointKey(qsbOutpoint);
+
+    // Copy ONLY public fields under lock — never copy or expose secret HORS preimages.
+    QSBConfig cfg;
+    CScript full_script;
+    CAmount funding_amount = 0;
+    std::vector<unsigned char> pin_sig, sig_r1, sig_r2;
+    std::vector<std::vector<unsigned char>> r1_dummies, r2_dummies;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        auto it = m_material_store.find(key);
+        if (it == m_material_store.end()) {
+            outError = "No QSB material found for outpoint " + key;
+            return false;
+        }
+        const StoredMaterial& sm = it->second;
+        if (sm.material.rounds.size() < 2) {
+            outError = "Stored QSB material is incomplete";
+            return false;
+        }
+        cfg = sm.config;
+        full_script = sm.script.empty() ? QSBScriptAssembler::Assemble(sm.material, sm.config) : sm.script;
+        funding_amount = sm.amount;
+        pin_sig = sm.material.pin_sig;
+        sig_r1 = sm.material.sig_r1;
+        sig_r2 = sm.material.sig_r2;
+        r1_dummies = sm.material.rounds[0].dummy_sigs;
+        r2_dummies = sm.material.rounds[1].dummy_sigs;
+    }
+
+    if (full_script.empty()) {
+        outError = "Failed to obtain full QSB scriptPubKey";
+        return false;
+    }
+
+    interfaces::Wallet* activeWallet = iWallet ? iWallet : m_wallet;
+    COutPoint helperPoint;
+    CAmount helperAmount = 0;
+    if (helperOutpoint.has_value()) {
+        helperPoint = *helperOutpoint;
+        if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
+            outError = "helper outpoint not found, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+            return false;
+        }
+        if (helperPoint == qsbOutpoint) {
+            outError = "helper outpoint must differ from the QSB outpoint";
+            return false;
+        }
+    } else if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount)) {
+        outError = "no available helper UTXO in wallet: fund a wallet output "
+                   "or pass helper_txid/helper_vout explicitly";
+        return false;
+    }
+
+    const CAmount effectiveFee = (feeSat > 0) ? feeSat : 31000;
+    if (funding_amount <= 0 || helperAmount <= 0 || !MoneyRange(funding_amount) ||
+        !MoneyRange(helperAmount) || !MoneyRange(effectiveFee) ||
+        funding_amount > MAX_MONEY - helperAmount) {
+        outError = "QSB: input/fee amounts out of valid money range";
+        return false;
+    }
+    const CAmount total_in = funding_amount + helperAmount;
+    if (effectiveFee >= total_in) {
+        outError = "fee equals or exceeds total input value";
+        return false;
+    }
+    const CAmount output_value = total_in - effectiveFee;
+    CTxOut dest_out(output_value, destScript);
+    if (IsDust(dest_out, CFeeRate(DUST_RELAY_TX_FEE))) {
+        outError = "QSB: destination output value (" + std::to_string(output_value) +
+                   " sats) is below dust threshold (" +
+                   std::to_string(GetDustThreshold(dest_out, CFeeRate(DUST_RELAY_TX_FEE))) + " sats)";
+        return false;
+    }
+
+    // Build canonical legacy SIGHASH_ALL preimage fragments matching
+    // avihu28/Quantum-Safe-Bitcoin-Transactions/config_a/pipeline/qsb_pipeline.py
+    const int32_t tx_version = 1;
+    const uint32_t helper_seq = 0xfffffffe;
+
+    CDataStream ss_in0(SER_NETWORK, PROTOCOL_VERSION);
+    ss_in0 << helperPoint << CScript() << helper_seq;
+
+    CDataStream ss_in1_prefix(SER_NETWORK, PROTOCOL_VERSION);
+    ss_in1_prefix << qsbOutpoint;
+
+    CDataStream ss_out(SER_NETWORK, PROTOCOL_VERSION);
+    ss_out << dest_out;
+
+    CScript pin_sc(full_script);
+    {
+        CScript pat;
+        pat << pin_sig;
+        FindAndDelete(pin_sc, pat);
+    }
+
+    CDataStream ss_pin_prefix(SER_NETWORK, PROTOCOL_VERSION);
+    ss_pin_prefix << tx_version;
+    WriteCompactSize(ss_pin_prefix, 2); // 2 inputs: helper (0) + QSB (1)
+    ss_pin_prefix << helperPoint << CScript() << helper_seq;
+    ss_pin_prefix << qsbOutpoint << pin_sc;
+
+    outBundle = QSBGrindBundle{};
+    outBundle.funding_outpoint = qsbOutpoint;
+    outBundle.funding_amount = funding_amount;
+    outBundle.helper_outpoint = helperPoint;
+    outBundle.helper_amount = helperAmount;
+    outBundle.helper_sequence = helper_seq;
+    outBundle.dest_script = destScript;
+    outBundle.output_value = output_value;
+    outBundle.fee_sat = effectiveFee;
+    outBundle.tx_version = tx_version;
+    outBundle.qsb_input_index = 1;
+    outBundle.config = cfg;
+    outBundle.full_script = full_script;
+    outBundle.pin_sig = pin_sig;
+    outBundle.sig_r1 = sig_r1;
+    outBundle.sig_r2 = sig_r2;
+    outBundle.pin_scriptcode_sha256 = ComputeScriptCodeDigest(full_script, pin_sig);
+    outBundle.round1_dummy_sigs = std::move(r1_dummies);
+    outBundle.round2_dummy_sigs = std::move(r2_dummies);
+    auto stream_to_vec = [](const CDataStream& ss) {
+        const unsigned char* p = UCharCast(ss.data());
+        return std::vector<unsigned char>(p, p + ss.size());
+    };
+    outBundle.txin0_preimage = stream_to_vec(ss_in0);
+    outBundle.txin1_prefix = stream_to_vec(ss_in1_prefix);
+    outBundle.serialized_output = stream_to_vec(ss_out);
+    outBundle.pin_prefix = stream_to_vec(ss_pin_prefix);
     return true;
 }
 
