@@ -317,4 +317,86 @@ BOOST_AUTO_TEST_CASE(peg_feature_inactive_on_signet_and_derived_params)
     BOOST_CHECK_EQUAL(derived.PEGGED_FEATURE_BLOCK, kNever);
 }
 
+BOOST_AUTO_TEST_CASE(createpayload_issuance_pegged_phase_a_and_b_roundtrip)
+{
+    const int oldPegBlock = ConsensusParams().PEGGED_FEATURE_BLOCK;
+    struct RestorePegBlock {
+        int oldVal;
+        ~RestorePegBlock() { MutableConsensusParams().PEGGED_FEATURE_BLOCK = oldVal; }
+    } restore{oldPegBlock};
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 100;
+
+    uint256 txid;
+    txid.SetNull();
+
+    // Phase A roundtrip
+    auto pA = CreatePayload_IssuancePegged(
+        OMNI_PROPERTY_MSC,
+        MSC_PROPERTY_TYPE_DIVISIBLE,
+        0,
+        "Finance",
+        "InKind",
+        "BondedOMNI",
+        "https://mastercoin.org",
+        "Phase A",
+        PEG_MODE_PHASE_A,
+        1,
+        2,
+        1,
+        0,
+        6,
+        100000,
+        144,
+        0,
+        {});
+    CMPTransaction txA;
+    txA.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+            pA.data(), static_cast<unsigned int>(pA.size()), OMNI_CLASS_C, 0);
+    BOOST_REQUIRE(txA.interpret_Transaction());
+    BOOST_CHECK(txA.isPegFlagged());
+    BOOST_CHECK_EQUAL(txA.getPegMode(), PEG_MODE_PHASE_A);
+    BOOST_CHECK_EQUAL(txA.getPegBondProperty(), 1u);
+    BOOST_CHECK_EQUAL(txA.getPegRatioNum(), 2u);
+    BOOST_CHECK_EQUAL(txA.getPegRatioDen(), 1u);
+    BOOST_CHECK_EQUAL(txA.getPegEpochBlocks(), 6u);
+    BOOST_CHECK_EQUAL(txA.getPegMinRedeem(), 100000u);
+    BOOST_CHECK_EQUAL(txA.getPegWithdrawDelayBlocks(), 144u);
+    BOOST_CHECK(txA.getPegOracles().empty());
+
+    // Phase B roundtrip
+    std::vector<std::string> oracles = {
+        "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+        "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh",
+        "1BitcoinEaterAddressDontSendf59kuE",
+    };
+    auto pB = CreatePayload_IssuancePegged(
+        OMNI_PROPERTY_MSC,
+        MSC_PROPERTY_TYPE_DIVISIBLE,
+        0,
+        "Finance",
+        "USDParity",
+        "MasterUSD",
+        "https://mastercoin.org",
+        "Phase B",
+        PEG_MODE_PHASE_B,
+        1,
+        0,
+        0,
+        12000,
+        6,
+        500000,
+        144,
+        2,
+        oracles);
+    CMPTransaction txB;
+    txB.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+            pB.data(), static_cast<unsigned int>(pB.size()), OMNI_CLASS_C, 0);
+    BOOST_REQUIRE(txB.interpret_Transaction());
+    BOOST_CHECK(txB.isPegFlagged());
+    BOOST_CHECK_EQUAL(txB.getPegMode(), PEG_MODE_PHASE_B);
+    BOOST_CHECK_EQUAL(txB.getPegCoverageBufferBps(), 12000u);
+    BOOST_CHECK_EQUAL(txB.getPegOracleThreshold(), 2u);
+    BOOST_CHECK(txB.getPegOracles() == oracles);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

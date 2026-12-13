@@ -16,8 +16,12 @@
 #include <chain.h>
 #include <fs.h>
 #include <hash.h>
+#include <rpc/client.h>
+#include <rpc/server.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
+#include <univalue.h>
+#include <util/strencodings.h>
 #include <validation.h>
 #include <validationinterface.h>
 
@@ -304,6 +308,157 @@ BOOST_AUTO_TEST_CASE(peg_shared_collateral_bond_reserve_isolation)
     BOOST_CHECK_EQUAL(GetTokenBalance(addrBob, bondProp, BOND_RESERVE), 300);
     BOOST_CHECK_EQUAL(GetTokenBalance(addrBob, bondProp, BALANCE), 1700);
     BOOST_CHECK_EQUAL(getTotalTokens(bondProp), 10000);
+}
+
+BOOST_AUTO_TEST_CASE(peg_inspection_and_createpayload_rpcs)
+{
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 10;
+
+    auto callRpc = [&](const std::string& method, const std::vector<std::string>& args) -> UniValue {
+        JSONRPCRequest req;
+        req.context = &m_node;
+        req.strMethod = method;
+        req.params = RPCConvertValues(method, args);
+        if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+        return tableRPC.execute(req);
+    };
+
+    const std::string regIssuer = "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r";
+    const std::string regOracle2 = "mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H";
+
+    // 1. Verify all 7 omni_createpayload_* RPCs + vRPCConvertParams string conversions
+    UniValue p54Hex = callRpc("omni_createpayload_issuancepegged", {
+        "1", "2", "0", "Finance", "USD", "MasterUSD", "https://msc.org", "PhaseB",
+        "2", "1", "0", "0", "12000", "6", "1.0", "144", "2",
+        "[\"" + regIssuer + "\",\"" + regOracle2 + "\"]"
+    });
+    std::vector<unsigned char> p54 = ParseHex(p54Hex.get_str());
+    BOOST_CHECK_GT(p54.size(), 38u);
+
+    UniValue p57Hex = callRpc("omni_createpayload_bonddeposit", {"1", "10.0"});
+    BOOST_CHECK_EQUAL(ParseHex(p57Hex.get_str()).size(), 16u);
+
+    UniValue p58Hex = callRpc("omni_createpayload_issueagainstbond", {"1", "25.0"});
+    BOOST_CHECK_EQUAL(ParseHex(p58Hex.get_str()).size(), 16u);
+
+    UniValue p59Hex = callRpc("omni_createpayload_redeemrequest", {"1", "5.0"});
+    BOOST_CHECK_EQUAL(ParseHex(p59Hex.get_str()).size(), 16u);
+
+    UniValue p60ReqHex = callRpc("omni_createpayload_bondwithdraw", {"1", "2.0", "0"});
+    BOOST_CHECK_EQUAL(ParseHex(p60ReqHex.get_str()).size(), 17u);
+    // Execute/cancel (actions 1 and 2) MUST accept "0"
+    UniValue p60ExecHex = callRpc("omni_createpayload_bondwithdraw", {"1", "0", "1"});
+    BOOST_CHECK_EQUAL(ParseHex(p60ExecHex.get_str()).size(), 17u);
+
+    UniValue p61Hex = callRpc("omni_createpayload_priceattestation", {"1", "65000.0", "0"});
+    BOOST_CHECK_EQUAL(ParseHex(p61Hex.get_str()).size(), 24u);
+
+    UniValue p62Hex = callRpc("omni_createpayload_oraclesetupdate", {
+        "1", "1", "[\"" + regIssuer + "\"]"
+    });
+    BOOST_CHECK_GT(ParseHex(p62Hex.get_str()).size(), 10u);
+
+    // 2. Verify omni_getpeginfo across Phase A ("in-kind") and Phase B ("usd-parity") regimes
+    const int tipHeight = GetActiveChain().Height(); // 100 in TestChain100Setup
+    const uint256 blkHash = GetActiveChain()[tipHeight]->GetBlockHash();
+
+    CMPSPInfo::Entry bondSp;
+    bondSp.issuer = regIssuer;
+    bondSp.updateIssuer(50, 0, regIssuer);
+    bondSp.creation_block = blkHash;
+    bondSp.update_block = blkHash;
+    bondSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    bondSp.name = "CollateralAsset";
+    bondSp.fixed = true;
+    bondSp.manual = false;
+    bondSp.num_tokens = 1000 * COIN;
+    const uint32_t bondId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, bondSp, 50);
+    BOOST_REQUIRE(update_tally_map(regIssuer, bondId, 1000 * COIN, BALANCE));
+
+    // Phase A pegged property (must NEVER be labeled USD peg per PEG-DESIGN.md §7.1)
+    CMPSPInfo::Entry pegASp;
+    pegASp.issuer = regIssuer;
+    pegASp.updateIssuer(80, 0, regIssuer);
+    pegASp.creation_block = blkHash;
+    pegASp.update_block = blkHash;
+    pegASp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    pegASp.name = "InKindAsset";
+    pegASp.manual = true;
+    pegASp.peg_flag = true;
+    pegASp.peg_creation_block = 80;
+    pegASp.peg_mode = PEG_MODE_PHASE_A;
+    pegASp.bond_property = bondId;
+    pegASp.ratio_num = 1;
+    pegASp.ratio_den = 1;
+    pegASp.epoch_blocks = 6;
+    pegASp.min_redeem = 1 * COIN;
+    pegASp.withdraw_delay_blocks = 144;
+    pegASp.bond_total = 100 * COIN;
+    const uint32_t pegAId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, pegASp, 80);
+
+    UniValue infoA = callRpc("omni_getpeginfo", {std::to_string(pegAId)});
+    BOOST_CHECK_EQUAL(infoA["pegged"].get_bool(), true);
+    BOOST_CHECK_EQUAL(infoA["pegmodelabel"].get_str(), "in-kind");
+    BOOST_CHECK_EQUAL(infoA["regime"].get_str(), "IN_KIND_BACKED");
+    BOOST_CHECK(infoA["coveragebps"].isNull());
+
+    // Phase B pegged property: check OPEN -> CUSHION -> RECOVERY + pending price activation epoch
+    CMPSPInfo::Entry pegBSp;
+    pegBSp.issuer = regIssuer;
+    pegBSp.updateIssuer(88, 0, regIssuer);
+    pegBSp.creation_block = blkHash;
+    pegBSp.update_block = blkHash;
+    pegBSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    pegBSp.name = "ParityUSD";
+    pegBSp.manual = true;
+    pegBSp.peg_flag = true;
+    pegBSp.peg_creation_block = 88;
+    pegBSp.peg_mode = PEG_MODE_PHASE_B;
+    pegBSp.bond_property = bondId;
+    pegBSp.coverage_buffer_bps = 12000;
+    pegBSp.epoch_blocks = 6;
+    pegBSp.min_redeem = 1 * COIN;
+    pegBSp.withdraw_delay_blocks = 144;
+    pegBSp.bond_total = 130 * COIN;      // 130 collateral units at $1.00 = $130
+    pegBSp.last_price = 1 * COIN;        // $1.00
+    pegBSp.last_attestation_block = 95;
+    pegBSp.pending_price = 2 * COIN;     // $2.00 pending completed at block 97
+    pegBSp.pending_block = 97;           // minTarget = 103 -> epoch ceil((103-88)/6)=3 -> block 88+18=106
+    pegBSp.is_bridge_bond = true;
+    pegBSp.active_backed_supply = 1000 * COIN;
+    pegBSp.oracle_threshold = 2;
+    pegBSp.oracles = {regIssuer, regOracle2};
+    const uint32_t pegBId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, pegBSp, 88);
+
+    // Supply = 100 USD (80 BALANCE + 20 REDEEM_RESERVE queued) => coverage = 13000 bps (OPEN)
+    BOOST_REQUIRE(update_tally_map(regIssuer, pegBId, 80 * COIN, BALANCE));
+    BOOST_REQUIRE(update_tally_map(regIssuer, pegBId, 20 * COIN, REDEEM_RESERVE));
+    g_peg_redeem_queue[{pegBId, 2, regIssuer}] = 20 * COIN;
+
+    UniValue infoOpen = callRpc("omni_getpeginfo", {std::to_string(pegBId)});
+    BOOST_CHECK_EQUAL(infoOpen["pegmodelabel"].get_str(), "usd-parity");
+    BOOST_CHECK_EQUAL(infoOpen["regime"].get_str(), "OPEN");
+    BOOST_CHECK_EQUAL(infoOpen["coveragebps"].getInt<uint64_t>(), 13000u);
+    BOOST_CHECK_EQUAL(infoOpen["queuedredemptions"].get_str(), "20.00000000");
+    BOOST_CHECK_EQUAL(infoOpen["queuedentries"].getInt<uint64_t>(), 1u);
+    BOOST_CHECK_EQUAL(infoOpen["pendingactivationepoch"].getInt<uint64_t>(), 3u);
+    BOOST_CHECK_EQUAL(infoOpen["pendingactivationblock"].getInt<int64_t>(), 106);
+    BOOST_CHECK_EQUAL(infoOpen["isbridgebond"].get_bool(), true);
+    BOOST_CHECK_EQUAL(infoOpen["activebackedsupply"].get_str(), "1000.00000000");
+
+    // Lower bond_total to 110 ($110 / $100 = 11000 bps -> CUSHION)
+    pegBSp.bond_total = 110 * COIN;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegBId, pegBSp, tipHeight));
+    UniValue infoCushion = callRpc("omni_getpeginfo", {std::to_string(pegBId)});
+    BOOST_CHECK_EQUAL(infoCushion["regime"].get_str(), "CUSHION");
+    BOOST_CHECK_EQUAL(infoCushion["coveragebps"].getInt<uint64_t>(), 11000u);
+
+    // Lower bond_total to 85 ($85 / $100 = 8500 bps -> RECOVERY)
+    pegBSp.bond_total = 85 * COIN;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegBId, pegBSp, tipHeight));
+    UniValue infoRecovery = callRpc("omni_getpeginfo", {std::to_string(pegBId)});
+    BOOST_CHECK_EQUAL(infoRecovery["regime"].get_str(), "RECOVERY");
+    BOOST_CHECK_EQUAL(infoRecovery["coveragebps"].getInt<uint64_t>(), 8500u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

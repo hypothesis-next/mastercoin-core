@@ -288,6 +288,7 @@ test_fuzz_fuzz_SOURCES = \
  test/fuzz/node_eviction.cpp \
  test/fuzz/omni_parse_tx.cpp \
  test/fuzz/omni_payload_parse.cpp \
+ test/fuzz/omni_peg_parse.cpp \
  test/fuzz/omni_script_parse.cpp \
  test/fuzz/p2p_transport_serialization.cpp \
  test/fuzz/parse_hd_keypath.cpp \
