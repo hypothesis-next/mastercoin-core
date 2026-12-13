@@ -32,6 +32,9 @@ static void ParseRecipients(const UniValue& address_amounts, const UniValue& sub
         if (!IsValidDestination(dest)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Bitcoin address: ") + address);
         }
+        if (std::holds_alternative<QSBHash>(dest)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Cannot pay directly to a QSB address without its full bare script: " + address);
+        }
 
         if (destinations.count(dest)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid parameter, duplicated address: ") + address);
@@ -543,6 +546,9 @@ void FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& fee_out,
 
             if (!IsValidDestination(dest)) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Change address must be a valid bitcoin address");
+            }
+            if (std::holds_alternative<QSBHash>(dest)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Change address cannot be a QSB address");
             }
 
             coinControl.destChange = dest;

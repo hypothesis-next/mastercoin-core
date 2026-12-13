@@ -31,8 +31,7 @@ pub struct DecoyInputM2 {
     pub c_in_blinded: [u8; 33],
     pub nullifier: [u8; 33],
     /// Kind-tagged membership/spend proof (see `shielded_v2::InputProofV2`):
-    /// Triptych when the decoy ring size is a power of two >= 2 (the usual
-    /// case — the DEX relay uses 16), linear ring proof otherwise.
+    /// M2 mandates power-of-two decoy rings >= 2 and Triptych proofs only (`P4-F7`).
     pub proof: InputProofV2,
 }
 
@@ -158,16 +157,27 @@ impl<'a> Cursor<'a> {
 }
 
 impl ShieldedTransferM2 {
-    pub fn digest(&self) -> [u8; 32] {
+    /// Canonical transaction digest binding pool_id, every referenced ring note's
+    /// `(index, commitment C_i, note_pk P_i)`, input commitments & nullifiers,
+    /// outputs (commitments, blinded asset tags, note pubkeys, envelopes), and exits.
+    pub fn digest(&self, pool_notes: &[(AffinePoint, AffinePoint)]) -> Result<[u8; 32], String> {
         let mut h = Sha256::new();
-        h.update(b"Mastercoin:ShieldedTx:M2");
+        h.update(b"Mastercoin:ShieldedTx:M2:v2");
         h.update(&[self.version]);
         h.update(&self.pool_id);
         h.update(&(self.inputs.len() as u16).to_be_bytes());
         for inp in &self.inputs {
             h.update(&(inp.ring_indices.len() as u16).to_be_bytes());
             for &idx in &inp.ring_indices {
+                let &(c_i, p_i) = pool_notes
+                    .get(idx as usize)
+                    .ok_or_else(|| format!("M2 digest: ring index {} out of range", idx))?;
+                if !c_i.is_on_curve() || !p_i.is_on_curve() {
+                    return Err(format!("M2 digest: ring note {} off-curve", idx));
+                }
                 h.update(&idx.to_be_bytes());
+                h.update(&c_i.to_bytes());
+                h.update(&p_i.to_bytes());
             }
             h.update(&inp.c_in_blinded);
             h.update(&inp.nullifier);
@@ -188,7 +198,7 @@ impl ShieldedTransferM2 {
             h.update(&(ab.len() as u16).to_be_bytes());
             h.update(ab);
         }
-        h.finalize()
+        Ok(h.finalize())
     }
 
     pub fn serialize(&self) -> Vec<u8> {
@@ -455,16 +465,16 @@ pub fn prove_transfer_m2(
         if w.ring_indices.is_empty() || w.secret_pos_in_ring >= w.ring_indices.len() {
             return Err("invalid decoy ring_indices or secret_pos_in_ring".to_string());
         }
-        // Validate strictly ascending unique indices
+        // Validate strictly ascending unique indices and bounds for every ring member
         for pair in w.ring_indices.windows(2) {
             if pair[0] >= pair[1] {
                 return Err("ring_indices must be strictly ascending and unique".to_string());
             }
         }
-        let real_note_idx = w.ring_indices[w.secret_pos_in_ring] as usize;
-        if real_note_idx >= pool_notes.len() {
+        if (*w.ring_indices.last().unwrap() as usize) >= pool_notes.len() {
             return Err("ring index out of bounds".to_string());
         }
+        let real_note_idx = w.ring_indices[w.secret_pos_in_ring] as usize;
         let (c_k, _p_k) = pool_notes[real_note_idx];
         let delta = random_scalar_from_urandom();
         let c_in_blinded = point_add(c_k, mul_g_ct(delta));
@@ -548,7 +558,7 @@ pub fn prove_transfer_m2(
             s: Scalar::ZERO,
         },
     };
-    let msg = tx.digest();
+    let msg = tx.digest(pool_notes)?;
 
     for (i, w) in input_witnesses.iter().enumerate() {
         let decoy_ring: Vec<(AffinePoint, AffinePoint)> = w
@@ -598,10 +608,6 @@ pub fn verify_transfer_m2(
         return Err("empty inputs or outputs/exits".to_string());
     }
 
-    let msg = tx.digest();
-    let mut seen_nullifiers: BTreeSet<[u8; 33]> = BTreeSet::new();
-    let mut sum_in = AffinePoint::INFINITY;
-
     for (i, inp) in tx.inputs.iter().enumerate() {
         if inp.ring_indices.is_empty() {
             return Err(format!("input {} empty ring_indices", i));
@@ -614,6 +620,13 @@ pub fn verify_transfer_m2(
         if (*inp.ring_indices.last().unwrap() as usize) >= pool_notes.len() {
             return Err(format!("input {} ring index out of range", i));
         }
+    }
+
+    let msg = tx.digest(pool_notes)?;
+    let mut seen_nullifiers: BTreeSet<[u8; 33]> = BTreeSet::new();
+    let mut sum_in = AffinePoint::INFINITY;
+
+    for (i, inp) in tx.inputs.iter().enumerate() {
         if !seen_nullifiers.insert(inp.nullifier) {
             return Err(format!("input {} duplicate nullifier", i));
         }
@@ -637,7 +650,8 @@ pub fn verify_transfer_m2(
                 false
             }
             InputProofV2::Triptych(tp) => {
-                triptych_depth(decoy_ring.len()).is_some()
+                (tp.depth as usize) <= crate::triptych::MAX_DEPTH
+                    && triptych_depth(decoy_ring.len()).is_some()
                     && decoy_ring.len() == (1usize << tp.depth)
                     && verify_triptych(&decoy_ring, c_in, nf, &inp_msg, tp)
             }

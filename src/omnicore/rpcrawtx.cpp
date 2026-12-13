@@ -7,6 +7,7 @@
 #include <coins.h>
 #include <core_io.h>
 #include <interfaces/wallet.h>
+#include <key_io.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <rpc/server.h>
@@ -222,6 +223,9 @@ static UniValue omni_createrawtx_reference(const JSONRPCRequest& request)
 
     CMutableTransaction tx = ParseMutableTransaction(request.params[0]);
     std::string destination = ParseAddress(request.params[1]);
+    if (std::holds_alternative<QSBHash>(DecodeDestination(destination))) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Cannot pay directly to a QSB address without its full bare script");
+    }
     int64_t amount = (request.params.size() > 2) ? ParseAmount(request.params[2], true): 0;
 
     // extend the transaction
@@ -275,6 +279,9 @@ static UniValue omni_createrawtx_change(const JSONRPCRequest& request)
     CMutableTransaction tx = ParseMutableTransaction(request.params[0]);
     std::vector<PrevTxsEntry> prevTxsParsed = ParsePrevTxs(request.params[1]);
     std::string destination = ParseAddress(request.params[2]);
+    if (std::holds_alternative<QSBHash>(DecodeDestination(destination))) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Change address cannot be a QSB address");
+    }
     int64_t txFee = AmountFromValue(request.params[3]);
     uint32_t nOut = request.params.size() > 4 ? request.params[4].getInt<int64_t>() : 0;
 

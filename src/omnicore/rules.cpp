@@ -335,6 +335,60 @@ CTestNetConsensusParams::CTestNetConsensusParams()
 }
 
 /**
+ * Constructor for signet consensus parameters.
+ */
+CSigNetConsensusParams::CSigNetConsensusParams()
+{
+    // Exodus related:
+    exodusBonusPerWeek = 0.00;
+    exodusDeadline = 1377993600;
+    exodusReward = 100;
+    GENESIS_BLOCK = 1;
+    LAST_EXODUS_BLOCK = std::numeric_limits<int>::max();
+    // Notice range for feature activations:
+    MIN_ACTIVATION_BLOCKS = 0;
+    MAX_ACTIVATION_BLOCKS = 999999;
+    // Waiting period for enabling freezing
+    OMNI_FREEZE_WAIT_PERIOD = 0;
+    // Script related:
+    PUBKEYHASH_BLOCK = 0;
+    SCRIPTHASH_BLOCK = 0;
+    MULTISIG_BLOCK = 0;
+    NULLDATA_BLOCK = 0;
+    WITNESS_V0_BLOCK = 0;
+    WITNESS_V1_BLOCK = 0;
+    QSB_BLOCK = 0; // QSB enabled immediately on signet
+    // Transaction restrictions:
+    MSC_ALERT_BLOCK = 0;
+    MSC_SEND_BLOCK = 0;
+    MSC_DEX_BLOCK = 0;
+    MSC_SP_BLOCK = 0;
+    MSC_MANUALSP_BLOCK = 0;
+    MSC_STO_BLOCK = 0;
+    MSC_METADEX_BLOCK = 0;
+    MSC_SEND_ALL_BLOCK = 0;
+    MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK;
+    MSC_STOV1_BLOCK = 0;
+    MSC_ANYDATA_BLOCK = 0;
+    MSC_NONFUNGIBLE_BLOCK = 0;
+    MSC_DELEGATED_ISSUANCE_BLOCK = 0;
+    MSC_SEND_TO_MANY_BLOCK = 0;
+    MSC_NFT_BLOCK = NEVER_ACTIVATED_BLOCK;
+    // Other feature activations:
+    GRANTEFFECTS_FEATURE_BLOCK = 0;
+    DEXMATH_FEATURE_BLOCK = 0;
+    SPCROWDCROSSOVER_FEATURE_BLOCK = 0;
+    TRADEALLPAIRS_FEATURE_BLOCK = 0;
+    FEES_FEATURE_BLOCK = 0;
+    FREEZENOTICE_FEATURE_BLOCK = 0;
+    FREEDEX_FEATURE_BLOCK = 0;
+    NONFUNGIBLETOKEN_ISSUER_DATA = 0;
+    AMOUNTBOUNDS_FEATURE_BLOCK = 0;
+    // Authority is rotated from the start on signet, mirroring testnet
+    AUTHORITY_ROTATION_BLOCK = 0;
+}
+
+/**
  * Constructor for regtest consensus parameters.
  */
 CRegTestConsensusParams::CRegTestConsensusParams()
@@ -392,6 +446,8 @@ CRegTestConsensusParams::CRegTestConsensusParams()
 static CMainConsensusParams mainConsensusParams;
 //! Consensus parameters for testnet
 static CTestNetConsensusParams testNetConsensusParams;
+//! Consensus parameters for signet
+static CSigNetConsensusParams sigNetConsensusParams;
 //! Consensus parameters for regtest mode
 static CRegTestConsensusParams regTestConsensusParams;
 
@@ -405,6 +461,9 @@ CConsensusParams& ConsensusParams(const std::string& network)
     }
     if (network == "test") {
         return testNetConsensusParams;
+    }
+    if (network == "signet") {
+        return sigNetConsensusParams;
     }
     if (network == "regtest") {
         return regTestConsensusParams;
@@ -440,6 +499,7 @@ void ResetConsensusParams()
 {
     mainConsensusParams = CMainConsensusParams();
     testNetConsensusParams = CTestNetConsensusParams();
+    sigNetConsensusParams = CSigNetConsensusParams();
     regTestConsensusParams = CRegTestConsensusParams();
 }
 

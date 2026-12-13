@@ -4,6 +4,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
+use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::{
     burn_revoke, enable_freezing, fetch_compliance_report, freeze_address, issue_managed_property,
     mint_grant, unfreeze_address, IssuerFunding, ProxyRpcClient,
@@ -81,6 +82,13 @@ fn finish_tx(built: &BuiltTransaction, flags: &CommonFlags) -> Result<(), String
             .ok_or("--api-key is required with --broadcast")?;
         let client = ProxyRpcClient::new(addr, key);
         let resp = client.send_raw_transaction(&raw_hex)?;
+        if resp.status_code != 200 || jsonrpc_has_error(&resp.body) {
+            return Err(format!(
+                "broadcast rejected (HTTP {}): {}",
+                resp.status_code,
+                resp.body.trim()
+            ));
+        }
         Some(format!(
             "{{\"http_status\":{},\"body\":{}}}",
             resp.status_code,

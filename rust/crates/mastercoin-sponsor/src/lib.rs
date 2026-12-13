@@ -1,0 +1,670 @@
+//! Zero-dependency Non-Custodial Gasless Fee-Sponsor Relay & Commerce/Treasury Web Server.
+//!
+//! Implements the human-facing UX layer from issue #70 (iteration v2):
+//! - Zero-BTC-balance users send whitelisted Omni assets by signing `vin[0]` locally while
+//!   `mastercoin-sponsor` leases and co-signs `vin[1]` under strict property whitelists,
+//!   per-tx satoshi cost caps, and sliding-window sender quotas.
+//! - Instant mempool change-output chaining so consecutive members can transact gaslessly
+//!   back-to-back without waiting for a block confirmation.
+//! - Built-in HTTP server hosting the Vanilla HTML/CSS/JS Commerce & Community Dollar Desk
+//!   (Gasless Pay, 2-of-3 / 3-of-5 Protected Escrow Checkout, and Live Reserve & Fee Pool).
+
+pub mod dex;
+pub mod policy;
+pub mod pool;
+pub mod relay;
+pub mod server;
+
+pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
+pub use policy::{SenderQuotaTracker, SponsorPolicy};
+pub use pool::{SponsorLease, SponsorPool, SponsorUtxo};
+pub use relay::{
+    verify_unchanged_skeleton, verify_user_vin0_signature, FinalizeRequest, FinalizeResponse,
+    GaslessRelay, PrepareRequest, PrepareResponse, PrepareSwapRequest,
+};
+pub use server::{spawn_sponsor_server, RunningSponsorServer};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+
+    use mastercoin_tx::sighash::{sign_p2pkh_input, sign_p2sh_p2wpkh_input};
+    use mastercoin_tx::{SecretKey, SpendingKind};
+    use mastercoin_wire::{hex, Address, Network, OutPoint, Transaction};
+
+    fn test_key(seed: u8) -> SecretKey {
+        let mut raw = [0u8; 32];
+        raw[31] = seed;
+        SecretKey::from_bytes(raw, Network::Regtest).unwrap()
+    }
+
+    fn make_relay(allowed_props: Vec<u32>, max_txs_per_sender: u32) -> (Arc<GaslessRelay>, SecretKey) {
+        let sponsor_sk = test_key(90);
+        let utxo = SponsorUtxo {
+            outpoint: OutPoint {
+                txid: [0x55; 32],
+                vout: 0,
+            },
+            value_sats: 100_000,
+            kind: SpendingKind::P2pkh,
+        };
+        let policy = SponsorPolicy {
+            allowed_properties: allowed_props,
+            fee_rate_sat_vb: 5,
+            max_sponsor_cost_sats: 5_000,
+            max_txs_per_sender,
+            window_secs: 3_600,
+            lease_ttl_secs: 120,
+        };
+        let relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk.clone(),
+            SpendingKind::P2pkh,
+            vec![utxo],
+            policy,
+            None,
+        )
+        .unwrap();
+        (Arc::new(relay), sponsor_sk)
+    }
+
+    #[test]
+    fn gasless_p2pkh_and_p2sh_p2wpkh_two_phase_and_mempool_chaining() {
+        let (relay, _sponsor_sk) = make_relay(vec![3], 10);
+
+        let user1_sk = test_key(11);
+        let user1_addr = Address::p2pkh_from_pubkey(&user1_sk.compressed_pubkey(), Network::Regtest);
+
+        let user2_sk = test_key(22);
+        let user2_addr =
+            Address::p2sh_p2wpkh_from_pubkey(&user2_sk.compressed_pubkey(), Network::Regtest);
+
+        let merchant_sk = test_key(33);
+        let merchant_addr =
+            Address::p2pkh_from_pubkey(&merchant_sk.compressed_pubkey(), Network::Regtest);
+
+        // --- Transfer 1: P2PKH user holds ONLY 1,638 sat (3 * 546) Omni dust anchor, 0 extra BTC ---
+        let prep1 = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: user1_addr.to_base58(),
+                    sender_txid: "aa".repeat(32),
+                    sender_vout: 1,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 2_500_000_000, // 25.00000000 cUSD
+                    recipient_address: merchant_addr.to_base58(),
+                },
+                1_700_000_000,
+            )
+            .expect("prepare 1");
+
+        // Because user's 1,638 sat covers the recipient's 1,638 sat P2PKH dust reference output,
+        // the sponsor pays ONLY the pure miner fee!
+        assert_eq!(prep1.sponsor_cost_sats, prep1.fee_sats);
+
+        // User signs vin[0] offline
+        let mut tx1 = Transaction::deserialize(&hex::decode(&prep1.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut tx1, 0, &user1_sk).expect("user1 signs vin[0]");
+
+        let fin1 = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep1.lease_id,
+                    user_signed_tx_hex: hex::encode(&tx1.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_005,
+            )
+            .expect("finalize 1");
+        assert_eq!(fin1.chained_change_vout, Some(1));
+
+        // --- Transfer 2: Back-to-back P2SH-P2WPKH user immediately spends chained sponsor change! ---
+        let prep2 = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: user2_addr.to_base58(),
+                    sender_txid: "bb".repeat(32),
+                    sender_vout: 1,
+                    sender_value_sats: 1_620,
+                    sender_kind: SpendingKind::P2shP2wpkh,
+                    property_id: 3,
+                    amount: 1_000_000_000,
+                    recipient_address: merchant_addr.to_base58(),
+                },
+                1_700_000_010,
+            )
+            .expect("prepare 2 using chained change UTXO");
+
+        let mut tx2 = Transaction::deserialize(&hex::decode(&prep2.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2sh_p2wpkh_input(&mut tx2, 0, 1_620, &user2_sk).expect("user2 signs segwit vin[0]");
+
+        let fin2 = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep2.lease_id,
+                    user_signed_tx_hex: hex::encode(&tx2.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_015,
+            )
+            .expect("finalize 2");
+
+        let (avail, leases, rem_sats, tot_txs, tot_sats) = relay.pool_snapshot();
+        assert_eq!(avail, 1);
+        assert_eq!(leases, 0);
+        assert_eq!(tot_txs, 2);
+        assert_eq!(tot_sats, fin1.sponsor_cost_sats + fin2.sponsor_cost_sats);
+        assert_eq!(rem_sats, 100_000 - tot_sats);
+    }
+
+    #[test]
+    fn rejects_unwhitelisted_property_tampered_outputs_wrong_signer_and_quota_abuse() {
+        let (relay, _sponsor_sk) = make_relay(vec![3], 1);
+        let user_sk = test_key(15);
+        let wrong_sk = test_key(16);
+        let user_addr = Address::p2pkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+        let recip_addr = Address::p2pkh_from_pubkey(&wrong_sk.compressed_pubkey(), Network::Regtest);
+
+        // 1. Unwhitelisted property #99 rejected before touching quota or pool
+        let bad_prop = relay.prepare(
+            &PrepareRequest {
+                sender_address: user_addr.to_base58(),
+                sender_txid: "cc".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 1_620,
+                sender_kind: SpendingKind::P2pkh,
+                property_id: 99,
+                amount: 100_000,
+                recipient_address: recip_addr.to_base58(),
+            },
+            1_700_000_000,
+        );
+        assert!(bad_prop.is_err());
+
+        // 2. Valid prepare, then attacker tampers with output value -> rejected & UTXO returned to pool!
+        let prep = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "cc".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 100_000,
+                    recipient_address: recip_addr.to_base58(),
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+
+        // Quota=1 per hour: second prepare by same sender within window is throttled
+        let throttled = relay.prepare(
+            &PrepareRequest {
+                sender_address: user_addr.to_base58(),
+                sender_txid: "dd".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 1_638,
+                sender_kind: SpendingKind::P2pkh,
+                property_id: 3,
+                amount: 100_000,
+                recipient_address: recip_addr.to_base58(),
+            },
+            1_700_000_010,
+        );
+        assert!(throttled.is_err());
+
+        let mut tampered =
+            Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
+        // Attacker tries to redirect 10,000 sat from sponsor change (vout[1]) to recipient (vout[2])
+        tampered.outputs[1].value -= 10_000;
+        tampered.outputs[2].value += 10_000;
+        sign_p2pkh_input(&mut tampered, 0, &user_sk).unwrap();
+
+        let err = relay.finalize(
+            &FinalizeRequest {
+                lease_id: prep.lease_id,
+                user_signed_tx_hex: hex::encode(&tampered.serialize()),
+                broadcast: false,
+            },
+            1_700_000_005,
+        );
+        assert!(err.is_err());
+        // Sponsor UTXO was safely rolled back to the pool
+        assert_eq!(relay.pool_snapshot().0, 1);
+
+        // 3. Wrong key signing vin[0] on a fresh sender -> rejected
+        let other_addr = Address::p2pkh_from_pubkey(&test_key(44).compressed_pubkey(), Network::Regtest);
+        let prep_wrong = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: other_addr.to_base58(),
+                    sender_txid: "ee".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 100_000,
+                    recipient_address: recip_addr.to_base58(),
+                },
+                1_700_000_020,
+            )
+            .unwrap();
+        let mut wrong_sig_tx =
+            Transaction::deserialize(&hex::decode(&prep_wrong.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut wrong_sig_tx, 0, &wrong_sk).unwrap();
+        assert!(relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep_wrong.lease_id,
+                    user_signed_tx_hex: hex::encode(&wrong_sig_tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_025,
+            )
+            .is_err());
+        assert_eq!(relay.pool_snapshot().0, 1);
+    }
+
+    #[test]
+    fn http_server_serves_web_ui_escrow_draft_and_sponsor_endpoints() {
+        let (relay, _sk) = make_relay(vec![1, 3], 10);
+        let mut srv =
+            spawn_sponsor_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&relay)).unwrap();
+
+        fn http_raw(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        }
+
+        // 1. Serves Vanilla HTML UI at GET /
+        let html = http_raw(
+            srv.listen_addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(html.starts_with("HTTP/1.1 200 OK"));
+        assert!(html.contains("Mastercoin Commerce &amp; Community Dollar"));
+
+        // 2. Serves GET /api/v1/status
+        let st = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(st.contains("\"available_sats\":100000"));
+
+        // 3. Serves POST /api/v1/escrow/draft (2-of-3 split)
+        let escrow_body = r#"{"topology":"2of3","property_id":3,"amount":25000000000,"buyer_pubkey":"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","seller_pubkey":"02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5","agent_pubkey":"02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","fee_bps":50,"refund_locktime":890000,"mode":"split","seller_pct":60}"#;
+        let req = format!(
+            "POST /api/v1/escrow/draft HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            escrow_body.len(),
+            escrow_body
+        );
+        let es_resp = http_raw(srv.listen_addr, &req);
+        assert!(es_resp.starts_with("HTTP/1.1 200 OK"), "{}", es_resp);
+        assert!(es_resp.contains("\"quorum\":\"2-of-3\""));
+        assert!(es_resp.contains("\"payload_type\":\"Chained Type 0 SimpleSend\""));
+
+        // 4. Serves GET /api/v1/dex/quote
+        let dex_q = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/dex/quote?sell_property=3&buy_property=1&sell_amount=500000000&min_buy_amount=100000000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(dex_q.starts_with("HTTP/1.1 200 OK"), "{}", dex_q);
+        assert!(dex_q.contains("\"resting_remainder_for_sale\":500000000"));
+
+        srv.stop();
+    }
+
+    #[test]
+    fn metadex_128bit_quote_and_gasless_swap_and_cancel() {
+        // 1. Parse omni_getorderbook JSON and verify 128-bit multi-level matching + slippage bps
+        let sample_rpc = r#"{"result":[
+            {"address":"mMaker1","txid":"1111","amountremaining":"10.00000000","amounttofill":"20.00000000"},
+            {"address":"mMaker2","txid":"2222","amountremaining":"10.00000000","amounttofill":"25.00000000"}
+        ]}"#;
+        let book = parse_orderbook_json(sample_rpc, true, true);
+        assert_eq!(book.len(), 2);
+
+        // Taker offers 50 cUSD (#3) wanting >= 15 OMNI (#1) (limit <= 3.33 cUSD/OMNI).
+        // Crosses both levels: pays 20 + 25 = 45 cUSD, receives 20 OMNI, 5 cUSD rests on book!
+        // Best ask = 2.00 cUSD/OMNI; avg paid = 45/20 = 2.25 cUSD/OMNI -> +12.50% = 1250 bps impact.
+        let quote = simulate_metadex_swap(
+            3,
+            50_00000000,
+            1,
+            15_00000000,
+            &book,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(quote.matched_orders, 2);
+        assert_eq!(quote.estimated_fill_desired, 20_00000000);
+        assert_eq!(quote.immediate_spent_for_sale, 45_00000000);
+        assert_eq!(quote.resting_remainder_for_sale, 5_00000000);
+        assert_eq!(quote.price_impact_bps, 1250);
+
+        // 2. Non-custodial 2-phase Gasless Type 25 MetaDexTrade + Type 27 MetaDexCancelPair
+        let (relay, _sk) = make_relay(vec![1, 3], 10);
+        let user_sk = test_key(25);
+        let user_addr = Address::p2pkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+
+        // Unwhitelisted desired property (#99) rejected
+        assert!(relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "ab".repeat(32),
+                    sender_vout: 2,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 25_00000000,
+                    property_desired: 99,
+                    amount_desired: 10_00000000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+
+        // Whitelisted #3 -> #1 gasless swap preserves user's 1,638-sat dust anchor at vout[2]!
+        let prep_swap = relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "ab".repeat(32),
+                    sender_vout: 2,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 25_00000000,
+                    property_desired: 1,
+                    amount_desired: 10_00000000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .expect("prepare gasless swap");
+        assert_eq!(prep_swap.sponsor_cost_sats, prep_swap.fee_sats);
+
+        let mut swap_tx =
+            Transaction::deserialize(&hex::decode(&prep_swap.unsigned_tx_hex).unwrap()).unwrap();
+        // Verify vout[2] returns the 1,638-sat dust anchor back to user_addr
+        assert_eq!(swap_tx.outputs[2].script_pubkey, user_addr.script_pubkey());
+        assert_eq!(swap_tx.outputs[2].value, 1_638);
+
+        sign_p2pkh_input(&mut swap_tx, 0, &user_sk).unwrap();
+        let fin_swap = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep_swap.lease_id,
+                    user_signed_tx_hex: hex::encode(&swap_tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_005,
+            )
+            .expect("finalize gasless swap");
+
+        // User immediately uses their returned vout[2] dust anchor to gaslessly cancel pair (Type 27)!
+        let prep_cancel = relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: fin_swap.txid,
+                    sender_vout: 2,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 0,
+                    property_desired: 1,
+                    amount_desired: 0,
+                    cancel_pair: true,
+                },
+                1_700_000_010,
+            )
+            .expect("prepare gasless cancel-pair");
+        let mut cancel_tx =
+            Transaction::deserialize(&hex::decode(&prep_cancel.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut cancel_tx, 0, &user_sk).unwrap();
+        relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep_cancel.lease_id,
+                    user_signed_tx_hex: hex::encode(&cancel_tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_015,
+            )
+            .expect("finalize gasless cancel-pair");
+    }
+
+    #[test]
+    fn adversarial_qa_regressions() {
+        use crate::dex::OrderbookEntry;
+        use mastercoin_issuer::ProxyRpcClient;
+
+        // 1. Indivisible properties in omni_getorderbook JSON must NOT be inflated by 10^8,
+        //    and `"result":null` with `[...]` inside `"error"` must return an empty book.
+        let indiv_rpc = r#"{"result":[
+            {"address":"mIndiv","txid":"aaaa","propertyidforsaleisdivisible":false,"amountremaining":"10","propertyiddesiredisdivisible":true,"amounttofill":"25.00000000"}
+        ]}"#;
+        let parsed = parse_orderbook_json(indiv_rpc, true, true);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].amount_remaining, 10);
+        assert_eq!(parsed[0].amount_to_fill, 25_00000000);
+
+        let err_rpc = r#"{"result":null,"error":{"code":-8,"message":"bad [{\"amountremaining\":\"99\"}]"}}"#;
+        assert!(parse_orderbook_json(err_rpc, true, true).is_empty());
+
+        // 2. mdex.cpp partial-fill parity:
+        //    - unfillable indivisible order (requires 100 units for 1 indivisible token when taker offers 50)
+        //      is skipped (`continue`, not `break`), allowing the next divisible order behind it to fill;
+        //    - partial fill pays exact ceil(would_pay) and retains remaining rem_sale.
+        let mixed_book = vec![
+            OrderbookEntry {
+                seller: "mBigIndiv".into(),
+                txid: "01".into(),
+                amount_remaining: 1,      // 1 indivisible unit
+                amount_to_fill: 100,      // costs 100 sale units
+            },
+            OrderbookEntry {
+                seller: "mSmall".into(),
+                txid: "02".into(),
+                amount_remaining: 10,     // 10 units
+                amount_to_fill: 100,      // 10 sale units per 1 desired unit
+            },
+        ];
+        // Taker offers 55 sale units wanting >= 5 desired units (limit <= 11 sale/desired):
+        // - Level 1 (1 for 100): partial_desired = floor(55 * 1 / 100) = 0 -> skipped via `continue`!
+        // - Level 2 (10 for 100): partial_desired = floor(55 * 10 / 100) = 5 -> would_pay = ceil(5 * 100 / 10) = 50!
+        //   Remaining 5 sale units (`55 - 50 = 5`) rest on the book!
+        let q_partial = simulate_metadex_swap(3, 55, 4, 5, &mixed_book, false, false).unwrap();
+        assert_eq!(q_partial.matched_orders, 1);
+        assert_eq!(q_partial.estimated_fill_desired, 5);
+        assert_eq!(q_partial.immediate_spent_for_sale, 50);
+        assert_eq!(q_partial.resting_remainder_for_sale, 5);
+
+        // 3. Extreme i64::MAX-scale quantities in price_impact_bps must never overflow u128,
+        //    and > i64::MAX or cross-ecosystem pairs (#3 main vs #2 test) must be rejected.
+        let whale_book = vec![
+            OrderbookEntry {
+                seller: "w1".into(),
+                txid: "w1".into(),
+                amount_remaining: 200_000_000_000_000_000, // 2e17
+                amount_to_fill: 200_000_000_000_000_000,
+            },
+            OrderbookEntry {
+                seller: "w2".into(),
+                txid: "w2".into(),
+                amount_remaining: 200_000_000_000_000_000,
+                amount_to_fill: 300_000_000_000_000_000, // 3e17
+            },
+        ];
+        let whale_q = simulate_metadex_swap(
+            3,
+            500_000_000_000_000_000,
+            1,
+            300_000_000_000_000_000,
+            &whale_book,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(whale_q.matched_orders, 2);
+        assert_eq!(whale_q.price_impact_bps, 2500); // avg 1.25 vs best 1.00 = +25.00% = 2500 bps
+        assert!(simulate_metadex_swap(3, (i64::MAX as u64) + 1, 1, 1, &[], true, true).is_err());
+        assert!(simulate_metadex_swap(3, 1000, 2, 1000, &[], true, true).is_err()); // main #3 vs test #2
+
+        // 4. Dust-top-up BTC siphon (546 sat) and excess user BTC sweep (50,000 sat) MUST be rejected,
+        //    and 1,800-sat dust anchor in prepare_swap returns exact 1,800 sat at vout[2] (0 sweep).
+        let (relay, sponsor_sk) = make_relay(vec![1, 2, 3], 20);
+        let user_sk = test_key(77);
+        let user_addr = Address::p2pkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+
+        // 546-sat siphon attempt via Type 27 cancel_pair -> REJECTED!
+        assert!(relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "11".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 546,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 0,
+                    property_desired: 1,
+                    amount_desired: 0,
+                    cancel_pair: true,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+
+        // 50,000-sat accidental user BTC sweep -> REJECTED!
+        assert!(relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "12".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 50_000,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 100_000,
+                    property_desired: 1,
+                    amount_desired: 100_000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+
+        // Cross-ecosystem (#3 main vs #2 test) rejected even if both are whitelisted
+        assert!(relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "13".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 100_000,
+                    property_desired: 2,
+                    amount_desired: 100_000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .is_err());
+
+        // 1,800-sat user anchor returns exact 1,800 sat at vout[2] with sponsor_cost_sats == fee_sats
+        let prep_1800 = relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "14".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_800,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 100_000,
+                    property_desired: 1,
+                    amount_desired: 100_000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+        assert_eq!(prep_1800.sponsor_cost_sats, prep_1800.fee_sats);
+        let tx_1800 =
+            Transaction::deserialize(&hex::decode(&prep_1800.unsigned_tx_hex).unwrap()).unwrap();
+        assert_eq!(tx_1800.outputs[2].value, 1_800);
+
+        // 5. SponsorPool poisoning DoS prevention: when proxy_client is configured, finalize with
+        //    broadcast: false MUST be rejected and return the real sponsor UTXO back to the pool.
+        let mut live_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk.clone(),
+            SpendingKind::P2pkh,
+            vec![SponsorUtxo {
+                outpoint: OutPoint::from_display_hex(&"99".repeat(32), 0).unwrap(),
+                value_sats: 100_000,
+                kind: SpendingKind::P2pkh,
+            }],
+            SponsorPolicy {
+                allowed_properties: vec![1, 3],
+                fee_rate_sat_vb: 5,
+                max_sponsor_cost_sats: 5_000,
+                max_txs_per_sender: 10,
+                window_secs: 3600,
+                lease_ttl_secs: 120,
+            },
+            None,
+        )
+        .unwrap();
+        // Prepare lease before attaching proxy_client, then attach proxy_client to test finalize gate
+        let lease_res = live_relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "15".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 100_000,
+                    property_desired: 1,
+                    amount_desired: 100_000,
+                    cancel_pair: false,
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+        live_relay.proxy_client = Some(ProxyRpcClient::new("127.0.0.1:9".parse().unwrap(), "k"));
+        let mut signed_unbcast =
+            Transaction::deserialize(&hex::decode(&lease_res.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut signed_unbcast, 0, &user_sk).unwrap();
+        let poison_attempt = live_relay.finalize(
+            &FinalizeRequest {
+                lease_id: lease_res.lease_id,
+                user_signed_tx_hex: hex::encode(&signed_unbcast.serialize()),
+                broadcast: false,
+            },
+            1_700_000_005,
+        );
+        assert!(poison_attempt.is_err());
+        // Real 100,000-sat sponsor UTXO is intact in SponsorPool (zero phantom outpoint chained!)
+        let (avail, active, sats, txs, _) = live_relay.pool_snapshot();
+        assert_eq!((avail, active, sats, txs), (1, 0, 100_000, 0));
+    }
+}

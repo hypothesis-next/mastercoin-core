@@ -16,24 +16,56 @@ Bitcoin transaction, and when L1 fees spiked (2017, the inscription era)
 moving a token here cost dollars while the same transfer elsewhere cost
 cents; issuers did the arithmetic and left. The design answer is to
 touch the expensive layer only where one fee is amortized over many
-actions: issuance and settlement stay on L1 (rare, large events),
-distribution is batched into single transactions carrying many
-recipients, and circulation moves to L2 rails that net back to Bitcoin
-occasionally (Phase 5; designed, not yet built). The fee environment
-also helps: the mempool has sat near minimum relay fees for much of the
-past year, so even a plain L1 token send costs cents again.
+actions: issuance and settlement stay on L1 (rare, large events), and
+circulation moves to L2 rails that net back to Bitcoin occasionally
+(Phase 5; designed, not yet built). An earlier draft of this section
+also claimed batched distribution into single transactions carrying
+many recipients; that claim is withdrawn — Send-to-Many is
+never-activated, and Class C encoding caps it at ~7 recipients per
+transaction regardless. The L2 leg is stated plainly, because the
+earlier draft's "Lightning-class" framing misstated it: the Phase 4
+pool is 2-of-3 federated custody. Pre-signed nLockTime exits protect
+un-admitted peg-ins only; once value circulates in-pool, balances rely
+on the federation, checked by zero-knowledge solvency proofs on every
+transfer and L1 anti-equivocation anchors. The fee environment also
+helps: the mempool has sat near minimum relay fees for much of the past
+year, so the miner fee on a plain L1 token send is cents again — but
+the miner fee is not the whole cost. Every Omni reference output locks
+~1,620–1,638 sat of 3× dust, SegWit and Taproot addresses are
+consensus-rejected on mainnet today, and P2SH spends measure ~400 vB.
+The 3× dust multiplier is a 2014 safety margin, not a necessity; it is
+on the fee agenda for review under the principle that this protocol
+carries no artificial friction.
 
 The offer, to a person or a community: issue your own asset on Bitcoin
 with one transaction — no new chain, no custodian, no listing committee;
-trade it immediately on the built-in MetaDEx, which nobody can delist
-you from because there is no list; trade safely with strangers (escrow
-with dispute rulings that can split a settlement — partial refunds
-included — reversible sends, rate-limited addresses, Phase 3); and hold
-OMNI, the asset protocol fees distribute to pro rata by consensus rule,
-a mechanism that has existed since the beginning and has simply never
-had activity to feed on. Private stablecoins are the expected leading
-edge (Phase 5): a community's own dollar, settled on Bitcoin,
-transacting internally at near-zero marginal cost.
+settle it on the built-in MetaDEx, which nobody can delist you from
+because there is no list — L1 and the MetaDEx are the sovereign reserve
+ledger and settlement court, while retail onboarding and everyday
+trading happen inside L2 (a 10-minute-block order book was empty in
+2015–16 at sub-cent fees too; features were part of the problem, and
+this design says so); trade safely with strangers (the
+convention-variant 2-of-3 escrow works on mainnet today, with dispute
+rulings that can split a settlement — partial refunds included;
+reversible sends and rate-limited addresses are designed, not built,
+Phase 3); transact privately by default in the Phase 4 shielded layer —
+sender, receiver, amount, and asset graph hidden, protected against
+harvest-now-decrypt-later by hybrid post-quantum ML-KEM-768 + X25519
+envelopes — while issuers and treasurers can export read-only view
+keys to an auditor and anchor solvency and bonded-redemption reserves
+on Bitcoin L1; and hold OMNI, whose demand in this design comes from
+supply-side sinks, not from a tax on anyone's trades: it is the
+eligible bond collateral for consensus pegs (PEG-DESIGN §4.2), it is
+burned by the live mainnet Send-To-Owners v0 distribution mechanism,
+and it is the bond federation operators and escrow agents post. An
+earlier draft of this section promised that protocol fees distribute
+to OMNI holders pro rata; that was wrong twice over — FEATURE_FEES was
+never activated on mainnet, and it stays off by principle: the
+maintainer has decided this protocol will not tax trades to pay
+holders. No unnecessary tax, no artificial friction. Private
+stablecoins are the expected leading edge (Phase 5): a community's own
+dollar, settled on Bitcoin, transacting internally at near-zero
+marginal cost.
 
 An economy starts with one issuer, one real asset, one community —
 then the second. No airdrops, no listing chase, no price talk. The full

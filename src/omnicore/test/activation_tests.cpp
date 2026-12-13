@@ -25,8 +25,9 @@ BOOST_AUTO_TEST_CASE(authority_rotation_param_defaults)
 {
     // Mainnet: not scheduled, so the rotation ships inert
     BOOST_CHECK_EQUAL(ConsensusParams("main").AUTHORITY_ROTATION_BLOCK, std::numeric_limits<int>::max());
-    // Testnet and regtest: rotated from the start, exercising the steward sets
+    // Testnet, signet, and regtest: rotated from the start, exercising the steward sets
     BOOST_CHECK_EQUAL(ConsensusParams("test").AUTHORITY_ROTATION_BLOCK, 0);
+    BOOST_CHECK_EQUAL(ConsensusParams("signet").AUTHORITY_ROTATION_BLOCK, 0);
     BOOST_CHECK_EQUAL(ConsensusParams("regtest").AUTHORITY_ROTATION_BLOCK, 0);
 }
 

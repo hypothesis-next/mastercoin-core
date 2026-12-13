@@ -87,32 +87,67 @@ pub fn write_compact_size(out: &mut Vec<u8>, n: usize) {
     }
 }
 
+/// Maximum Bitcoin serialized object size (`MAX_SIZE` = 32 MiB).
+pub const MAX_SERIALIZED_SIZE: usize = 0x0200_0000;
+
+/// Maximum consensus `CAmount` / `TxOut` value (`21,000,000 BTC` in satoshis).
+pub const MAX_MONEY_SATS: u64 = 2_100_000_000_000_000;
+
 fn read_bytes<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], WireError> {
-    if *pos + len > data.len() {
+    let end = pos.checked_add(len).ok_or(WireError::UnexpectedEof)?;
+    if end > data.len() {
         return Err(WireError::UnexpectedEof);
     }
-    let slice = &data[*pos..*pos + len];
-    *pos += len;
+    let slice = &data[*pos..end];
+    *pos = end;
     Ok(slice)
 }
 
 pub fn read_compact_size(data: &[u8], pos: &mut usize) -> Result<usize, WireError> {
     let first = read_bytes(data, pos, 1)?[0];
-    match first {
-        0..=252 => Ok(first as usize),
+    let n: u64 = match first {
+        0..=252 => u64::from(first),
         0xfd => {
             let b = read_bytes(data, pos, 2)?;
-            Ok(u16::from_le_bytes([b[0], b[1]]) as usize)
+            let v = u16::from_le_bytes([b[0], b[1]]);
+            if v < 253 {
+                return Err(WireError::InvalidTransaction(
+                    "non-canonical CompactSize (0xfd < 253)".to_string(),
+                ));
+            }
+            u64::from(v)
         }
         0xfe => {
             let b = read_bytes(data, pos, 4)?;
-            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+            let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if v < 0x1_0000 {
+                return Err(WireError::InvalidTransaction(
+                    "non-canonical CompactSize (0xfe < 0x10000)".to_string(),
+                ));
+            }
+            u64::from(v)
         }
         0xff => {
             let b = read_bytes(data, pos, 8)?;
-            Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize)
+            let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            if v < 0x1_0000_0000 {
+                return Err(WireError::InvalidTransaction(
+                    "non-canonical CompactSize (0xff < 0x100000000)".to_string(),
+                ));
+            }
+            v
         }
+    };
+    let n_usize = usize::try_from(n).map_err(|_| {
+        WireError::InvalidTransaction("CompactSize overflows platform usize".to_string())
+    })?;
+    if n_usize > MAX_SERIALIZED_SIZE {
+        return Err(WireError::InvalidTransaction(format!(
+            "CompactSize {} exceeds MAX_SIZE {}",
+            n_usize, MAX_SERIALIZED_SIZE
+        )));
     }
+    Ok(n_usize)
 }
 
 impl Transaction {
@@ -178,6 +213,13 @@ impl Transaction {
 
     /// Deserialize a legacy or BIP141 SegWit transaction.
     pub fn deserialize(data: &[u8]) -> Result<Self, WireError> {
+        if data.len() > MAX_SERIALIZED_SIZE {
+            return Err(WireError::InvalidTransaction(format!(
+                "transaction size {} exceeds MAX_SIZE {}",
+                data.len(),
+                MAX_SERIALIZED_SIZE
+            )));
+        }
         let mut pos = 0usize;
         let vb = read_bytes(data, &mut pos, 4)?;
         let version = i32::from_le_bytes([vb[0], vb[1], vb[2], vb[3]]);
@@ -194,13 +236,23 @@ impl Transaction {
                     )));
                 }
                 segwit = true;
-                read_compact_size(data, &mut pos)?
+                let count = read_compact_size(data, &mut pos)?;
+                if count == 0 {
+                    return Err(WireError::InvalidTransaction(
+                        "segwit marker present with zero inputs".to_string(),
+                    ));
+                }
+                count
             } else {
                 pos -= 1;
                 read_compact_size(data, &mut pos)?
             }
         };
 
+        // Minimum serialized TxIn is 32 (txid) + 4 (vout) + 1 (script len) + 4 (seq) = 41 bytes.
+        if in_count > (data.len() - pos) / 41 {
+            return Err(WireError::UnexpectedEof);
+        }
         let mut inputs = Vec::with_capacity(in_count);
         for _ in 0..in_count {
             let txid_slice = read_bytes(data, &mut pos, 32)?;
@@ -221,12 +273,22 @@ impl Transaction {
         }
 
         let out_count = read_compact_size(data, &mut pos)?;
+        // Minimum serialized TxOut is 8 (value) + 1 (script len) = 9 bytes.
+        if out_count > (data.len() - pos) / 9 {
+            return Err(WireError::UnexpectedEof);
+        }
         let mut outputs = Vec::with_capacity(out_count);
         for _ in 0..out_count {
             let val_b = read_bytes(data, &mut pos, 8)?;
             let value = u64::from_le_bytes([
                 val_b[0], val_b[1], val_b[2], val_b[3], val_b[4], val_b[5], val_b[6], val_b[7],
             ]);
+            if value > i64::MAX as u64 {
+                return Err(WireError::InvalidTransaction(format!(
+                    "TxOut value {} overflows signed 64-bit CAmount",
+                    value
+                )));
+            }
             let script_len = read_compact_size(data, &mut pos)?;
             let script_pubkey = read_bytes(data, &mut pos, script_len)?.to_vec();
             outputs.push(TxOut {
@@ -238,12 +300,21 @@ impl Transaction {
         if segwit {
             for inp in &mut inputs {
                 let stack_len = read_compact_size(data, &mut pos)?;
+                // Each witness stack item needs at least 1 byte for its CompactSize length.
+                if stack_len > data.len() - pos {
+                    return Err(WireError::UnexpectedEof);
+                }
                 let mut stack = Vec::with_capacity(stack_len);
                 for _ in 0..stack_len {
                     let item_len = read_compact_size(data, &mut pos)?;
                     stack.push(read_bytes(data, &mut pos, item_len)?.to_vec());
                 }
                 inp.witness = stack;
+            }
+            if !inputs.iter().any(|i| !i.witness.is_empty()) {
+                return Err(WireError::InvalidTransaction(
+                    "BIP141 segwit flag set with all-empty witnesses".to_string(),
+                ));
             }
         }
 
@@ -324,5 +395,44 @@ mod tests {
         assert_eq!(Transaction::deserialize(&raw_segwit).unwrap(), tx);
         // Weight = base*3 + total
         assert_eq!(tx.weight(), raw_legacy.len() * 3 + raw_segwit.len());
+    }
+
+    #[test]
+    fn test_deserialize_rejects_oom_noncanonical_and_dummy_segwit() {
+        // 1. OOM bomb: 0xff + u64::MAX input count in tiny 13-byte payload must fail without allocating
+        let oom_in = [
+            0x02, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert!(Transaction::deserialize(&oom_in).is_err());
+
+        // 2. Non-canonical CompactSize: 0xfd encoding value 1 (< 253)
+        let non_canon = [0x02, 0x00, 0x00, 0x00, 0xfd, 0x01, 0x00];
+        assert!(Transaction::deserialize(&non_canon).is_err());
+
+        // 3. Dummy SegWit marker (0x00, 0x01) with all-empty witnesses must be rejected per BIP-141
+        let mut dummy_sw = Vec::new();
+        dummy_sw.extend_from_slice(&2i32.to_le_bytes());
+        dummy_sw.extend_from_slice(&[0x00, 0x01]); // marker + flag
+        dummy_sw.push(1); // 1 input
+        dummy_sw.extend_from_slice(&[0x11u8; 32]);
+        dummy_sw.extend_from_slice(&0u32.to_le_bytes());
+        dummy_sw.push(0); // empty scriptSig
+        dummy_sw.extend_from_slice(&DEFAULT_SEQUENCE.to_le_bytes());
+        dummy_sw.push(1); // 1 output
+        dummy_sw.extend_from_slice(&1_000u64.to_le_bytes());
+        dummy_sw.push(0); // empty scriptPubKey
+        dummy_sw.push(0); // 0 witness items!
+        dummy_sw.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Transaction::deserialize(&dummy_sw).is_err());
+
+        // 4. TxOut value > i64::MAX must be rejected
+        let mut bad_val = Vec::new();
+        bad_val.extend_from_slice(&2i32.to_le_bytes());
+        bad_val.push(0); // 0 inputs
+        bad_val.push(1); // 1 output
+        bad_val.extend_from_slice(&(u64::MAX).to_le_bytes());
+        bad_val.push(0);
+        bad_val.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Transaction::deserialize(&bad_val).is_err());
     }
 }

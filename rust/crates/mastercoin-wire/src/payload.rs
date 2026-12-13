@@ -210,12 +210,16 @@ pub enum OmniPayload {
     FreezeTokens {
         property_id: u32,
         amount: u64,
-        address_bytes: [u8; 21],
+        /// Either 21 bytes (`version || hash160`, total payload 37 B) or 33 bytes
+        /// (`witness_version || 32-byte witness hash`, total payload 49 B).
+        address_bytes: Vec<u8>,
     },
     UnfreezeTokens {
         property_id: u32,
         amount: u64,
-        address_bytes: [u8; 21],
+        /// Either 21 bytes (`version || hash160`, total payload 37 B) or 33 bytes
+        /// (`witness_version || 32-byte witness hash`, total payload 49 B).
+        address_bytes: Vec<u8>,
     },
     AnyData {
         data: Vec<u8>,
@@ -248,7 +252,8 @@ pub enum OmniPayload {
 }
 
 fn push_cstr_truncated(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
+    let clean = s.split('\0').next().unwrap_or("");
+    let bytes = clean.as_bytes();
     let len = bytes.len().min(255);
     out.extend_from_slice(&bytes[..len]);
     out.push(0x00);
@@ -314,6 +319,23 @@ fn read_cstr(data: &[u8], pos: &mut usize) -> Result<String, WireError> {
     Ok(s)
 }
 
+/// Read an optional trailing C-string matching `CMPTransaction`'s zero-padded packet buffer
+/// (`Grant`, `Revoke`, `SetNonFungibleData`, `OmniCoreAlert`).
+fn read_cstr_or_eof(data: &[u8], pos: &mut usize) -> String {
+    if *pos >= data.len() {
+        return String::new();
+    }
+    let start = *pos;
+    while *pos < data.len() && data[*pos] != 0 {
+        *pos += 1;
+    }
+    let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
+    if *pos < data.len() {
+        *pos += 1;
+    }
+    s
+}
+
 impl OmniPayload {
     pub fn freeze_tokens_for_address(
         property_id: u32,
@@ -324,7 +346,7 @@ impl OmniPayload {
         Ok(OmniPayload::FreezeTokens {
             property_id,
             amount,
-            address_bytes: addr.to_omni_address_bytes(),
+            address_bytes: addr.to_omni_address_bytes().to_vec(),
         })
     }
 
@@ -337,7 +359,7 @@ impl OmniPayload {
         Ok(OmniPayload::UnfreezeTokens {
             property_id,
             amount,
-            address_bytes: addr.to_omni_address_bytes(),
+            address_bytes: addr.to_omni_address_bytes().to_vec(),
         })
     }
 
@@ -648,9 +670,11 @@ impl OmniPayload {
                 p.extend_from_slice(&tx_type::ORACLE_SET_UPDATE.to_be_bytes());
                 p.extend_from_slice(&property_id.to_be_bytes());
                 p.push(*oracle_threshold);
-                p.push(oracles.len() as u8);
-                for addr in oracles {
-                    p.extend_from_slice(addr.as_bytes());
+                let count = oracles.len().min(MAX_PEG_ORACLES);
+                p.push(count as u8);
+                for addr in &oracles[..count] {
+                    let clean = addr.split('\0').next().unwrap_or("");
+                    p.extend_from_slice(clean.as_bytes());
                     p.push(0x00);
                 }
             }
@@ -746,7 +770,8 @@ impl OmniPayload {
                 p.extend_from_slice(&tx_type::OMNICORE_ALERT.to_be_bytes());
                 p.extend_from_slice(&alert_type.to_be_bytes());
                 p.extend_from_slice(&expiry_value.to_be_bytes());
-                p.extend_from_slice(message.as_bytes());
+                let clean = message.split('\0').next().unwrap_or("");
+                p.extend_from_slice(clean.as_bytes());
                 p.push(0x00);
             }
             OmniPayload::Unknown {
@@ -764,6 +789,7 @@ impl OmniPayload {
 
     /// Decode a raw Omni payload (without the 4-byte `"omni"` marker).
     pub fn decode(data: &[u8]) -> Result<Self, WireError> {
+        const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
         let mut pos = 0;
         let version = read_u16_be(data, &mut pos)?;
         let kind = read_u16_be(data, &mut pos)?;
@@ -797,6 +823,9 @@ impl OmniPayload {
             (0, tx_type::SEND_TO_MANY) => {
                 let property_id = read_u32_be(data, &mut pos)?;
                 let count = read_u8(data, &mut pos)? as usize;
+                if count > (data.len() - pos) / 9 {
+                    return Err(WireError::UnexpectedEof);
+                }
                 let mut outputs = Vec::with_capacity(count);
                 for _ in 0..count {
                     let vout = read_u8(data, &mut pos)?;
@@ -808,6 +837,14 @@ impl OmniPayload {
                     outputs,
                 })
             }
+            (0, tx_type::DEX_SELL) => Ok(OmniPayload::DexSell {
+                property_id: read_u32_be(data, &mut pos)?,
+                amount_for_sale: read_u64_be(data, &mut pos)?,
+                amount_desired: read_u64_be(data, &mut pos)?,
+                time_limit: read_u8(data, &mut pos)?,
+                min_fee: read_u64_be(data, &mut pos)?,
+                sub_action: 0,
+            }),
             (1, tx_type::DEX_SELL) => Ok(OmniPayload::DexSell {
                 property_id: read_u32_be(data, &mut pos)?,
                 amount_for_sale: read_u64_be(data, &mut pos)?,
@@ -906,18 +943,23 @@ impl OmniPayload {
             (0, tx_type::GRANT) => Ok(OmniPayload::Grant {
                 property_id: read_u32_be(data, &mut pos)?,
                 amount: read_u64_be(data, &mut pos)?,
-                info: read_cstr(data, &mut pos)?,
+                info: read_cstr_or_eof(data, &mut pos),
             }),
             (0, tx_type::REVOKE) => Ok(OmniPayload::Revoke {
                 property_id: read_u32_be(data, &mut pos)?,
                 amount: read_u64_be(data, &mut pos)?,
-                memo: read_cstr(data, &mut pos)?,
+                memo: read_cstr_or_eof(data, &mut pos),
             }),
             (0, tx_type::BOND_DEPOSIT) => {
                 let property_id = read_u32_be(data, &mut pos)?;
                 let amount = read_u64_be(data, &mut pos)?;
                 if pos != data.len() {
                     return Err(WireError::InvalidPayload("trailing bytes in BondDeposit".into()));
+                }
+                if amount > MAX_INT_8_BYTES {
+                    return Err(WireError::InvalidPayload(
+                        "BondDeposit amount exceeds MAX_INT_8_BYTES".into(),
+                    ));
                 }
                 Ok(OmniPayload::BondDeposit {
                     property_id,
@@ -930,6 +972,11 @@ impl OmniPayload {
                 if pos != data.len() {
                     return Err(WireError::InvalidPayload("trailing bytes in IssueAgainstBond".into()));
                 }
+                if amount > MAX_INT_8_BYTES {
+                    return Err(WireError::InvalidPayload(
+                        "IssueAgainstBond amount exceeds MAX_INT_8_BYTES".into(),
+                    ));
+                }
                 Ok(OmniPayload::IssueAgainstBond {
                     property_id,
                     amount,
@@ -940,6 +987,11 @@ impl OmniPayload {
                 let amount = read_u64_be(data, &mut pos)?;
                 if pos != data.len() {
                     return Err(WireError::InvalidPayload("trailing bytes in RedeemRequest".into()));
+                }
+                if amount > MAX_INT_8_BYTES {
+                    return Err(WireError::InvalidPayload(
+                        "RedeemRequest amount exceeds MAX_INT_8_BYTES".into(),
+                    ));
                 }
                 Ok(OmniPayload::RedeemRequest {
                     property_id,
@@ -953,6 +1005,11 @@ impl OmniPayload {
                 if pos != data.len() {
                     return Err(WireError::InvalidPayload("trailing bytes in BondWithdraw".into()));
                 }
+                if amount > MAX_INT_8_BYTES {
+                    return Err(WireError::InvalidPayload(
+                        "BondWithdraw amount exceeds MAX_INT_8_BYTES".into(),
+                    ));
+                }
                 Ok(OmniPayload::BondWithdraw {
                     property_id,
                     amount,
@@ -965,6 +1022,11 @@ impl OmniPayload {
                 let backed_supply = read_u64_be(data, &mut pos)?;
                 if pos != data.len() {
                     return Err(WireError::InvalidPayload("trailing bytes in PriceAttestation".into()));
+                }
+                if price > MAX_INT_8_BYTES || backed_supply > MAX_INT_8_BYTES {
+                    return Err(WireError::InvalidPayload(
+                        "PriceAttestation value exceeds MAX_INT_8_BYTES".into(),
+                    ));
                 }
                 Ok(OmniPayload::PriceAttestation {
                     property_id,
@@ -990,7 +1052,18 @@ impl OmniPayload {
                 }
                 let mut oracles = Vec::with_capacity(oracle_count);
                 for _ in 0..oracle_count {
-                    oracles.push(read_cstr(data, &mut pos)?);
+                    let s = read_cstr(data, &mut pos)?;
+                    if s.is_empty() {
+                        return Err(WireError::InvalidPayload(
+                            "empty oracle address in OracleSetUpdate".into(),
+                        ));
+                    }
+                    if oracles.iter().any(|prev| prev == &s) {
+                        return Err(WireError::InvalidPayload(
+                            "duplicate oracle address in OracleSetUpdate".into(),
+                        ));
+                    }
+                    oracles.push(s);
                 }
                 if pos != data.len() {
                     return Err(WireError::InvalidPayload("trailing bytes in OracleSetUpdate".into()));
@@ -1019,29 +1092,40 @@ impl OmniPayload {
             (0, tx_type::FREEZE_TOKENS) => {
                 let property_id = read_u32_be(data, &mut pos)?;
                 let amount = read_u64_be(data, &mut pos)?;
-                if pos + 21 > data.len() {
+                let rem = data.len() - pos;
+                if rem < 21 {
                     return Err(WireError::UnexpectedEof);
                 }
-                let mut address_bytes = [0u8; 21];
-                address_bytes.copy_from_slice(&data[pos..pos + 21]);
+                // `interpret_FreezeTokens` accepts ONLY 37-byte (21B addr) or 49-byte (33B witness addr) packets.
+                if rem != 21 && rem != 33 {
+                    return Err(WireError::InvalidPayload(format!(
+                        "FreezeTokens address field must be 21 or 33 bytes, got {}",
+                        rem
+                    )));
+                }
                 Ok(OmniPayload::FreezeTokens {
                     property_id,
                     amount,
-                    address_bytes,
+                    address_bytes: data[pos..].to_vec(),
                 })
             }
             (0, tx_type::UNFREEZE_TOKENS) => {
                 let property_id = read_u32_be(data, &mut pos)?;
                 let amount = read_u64_be(data, &mut pos)?;
-                if pos + 21 > data.len() {
+                let rem = data.len() - pos;
+                if rem < 21 {
                     return Err(WireError::UnexpectedEof);
                 }
-                let mut address_bytes = [0u8; 21];
-                address_bytes.copy_from_slice(&data[pos..pos + 21]);
+                if rem != 21 && rem != 33 {
+                    return Err(WireError::InvalidPayload(format!(
+                        "UnfreezeTokens address field must be 21 or 33 bytes, got {}",
+                        rem
+                    )));
+                }
                 Ok(OmniPayload::UnfreezeTokens {
                     property_id,
                     amount,
-                    address_bytes,
+                    address_bytes: data[pos..].to_vec(),
                 })
             }
             (0, tx_type::ANYDATA) => Ok(OmniPayload::AnyData {
@@ -1052,7 +1136,7 @@ impl OmniPayload {
                 token_start: read_u64_be(data, &mut pos)?,
                 token_end: read_u64_be(data, &mut pos)?,
                 issuer: read_u8(data, &mut pos)?,
-                data: read_cstr(data, &mut pos)?,
+                data: read_cstr_or_eof(data, &mut pos),
             }),
             (65535, tx_type::DEACTIVATE_FEATURE) => Ok(OmniPayload::DeactivateFeature {
                 feature_id: read_u16_be(data, &mut pos)?,
@@ -1065,7 +1149,7 @@ impl OmniPayload {
             (65535, tx_type::OMNICORE_ALERT) => Ok(OmniPayload::OmniCoreAlert {
                 alert_type: read_u16_be(data, &mut pos)?,
                 expiry_value: read_u32_be(data, &mut pos)?,
-                message: read_cstr(data, &mut pos)?,
+                message: read_cstr_or_eof(data, &mut pos),
             }),
             _ => Ok(OmniPayload::Unknown {
                 version,
@@ -1521,5 +1605,96 @@ mod tests {
         };
         let enc_b = phase_b.encode();
         assert_eq!(OmniPayload::decode(&enc_b).unwrap(), phase_b);
+    }
+
+    #[test]
+    fn test_payload_security_and_consensus_parity_regressions() {
+        // 1. Embedded NUL in metadata strings must be stripped before encoding so fields cannot shift
+        let nul_fixed = OmniPayload::IssuanceFixed {
+            ecosystem: 1,
+            property_type: 1,
+            previous_property_id: 0,
+            category: "Cat\0InjectedSubcat".into(),
+            subcategory: "Sub".into(),
+            name: "Tok".into(),
+            url: "".into(),
+            data: "".into(),
+            amount: 42,
+        };
+        let dec_fixed = OmniPayload::decode(&nul_fixed.encode()).unwrap();
+        match dec_fixed {
+            OmniPayload::IssuanceFixed {
+                category,
+                subcategory,
+                amount,
+                ..
+            } => {
+                assert_eq!(category, "Cat");
+                assert_eq!(subcategory, "Sub");
+                assert_eq!(amount, 42);
+            }
+            other => panic!("unexpected decoded variant: {:?}", other),
+        }
+
+        // 2. Grant / Revoke without trailing NUL byte (16-byte raw packet) decodes cleanly
+        let raw_grant_no_nul = hex::decode("000000370000000800000000000003e8").unwrap();
+        assert_eq!(
+            OmniPayload::decode(&raw_grant_no_nul).unwrap(),
+            OmniPayload::Grant {
+                property_id: 8,
+                amount: 1000,
+                info: String::new(),
+            }
+        );
+
+        // 3. DexSell v0 (33 bytes) decodes with sub_action = 0
+        let raw_dex_v0 =
+            hex::decode("00000014000000010000000005f5e1000000000001312d000a0000000000002710")
+                .unwrap();
+        match OmniPayload::decode(&raw_dex_v0).unwrap() {
+            OmniPayload::DexSell { sub_action, .. } => assert_eq!(sub_action, 0),
+            other => panic!("expected DexSell, got {:?}", other),
+        }
+
+        // 4. FreezeTokens accepts 37B (21B addr) and 49B (33B witness addr), rejects 38B trailing byte
+        let mut freeze_37 = OmniPayload::freeze_tokens_for_address(
+            4,
+            0,
+            "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+        )
+        .unwrap()
+        .encode();
+        assert_eq!(freeze_37.len(), 37);
+        assert!(OmniPayload::decode(&freeze_37).is_ok());
+        freeze_37.push(0x99);
+        assert!(OmniPayload::decode(&freeze_37).is_err());
+
+        let freeze_49 = OmniPayload::FreezeTokens {
+            property_id: 4,
+            amount: 0,
+            address_bytes: vec![0x00; 33],
+        }
+        .encode();
+        assert_eq!(freeze_49.len(), 49);
+        assert!(OmniPayload::decode(&freeze_49).is_ok());
+
+        // 5. BondDeposit > i64::MAX and duplicate OracleSetUpdate oracles must be rejected
+        let bad_bond = OmniPayload::BondDeposit {
+            property_id: 1,
+            amount: (i64::MAX as u64) + 1,
+        }
+        .encode();
+        assert!(OmniPayload::decode(&bad_bond).is_err());
+
+        let dup_oracles = OmniPayload::OracleSetUpdate {
+            property_id: 1,
+            oracle_threshold: 2,
+            oracles: vec![
+                "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh".into(),
+                "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh".into(),
+            ],
+        }
+        .encode();
+        assert!(OmniPayload::decode(&dup_oracles).is_err());
     }
 }

@@ -5,10 +5,13 @@
 //! Plugs into the pair-agnostic [`crate::swap_leg::SwapLeg`] trait alongside
 //! [`crate::taproot_leg::BitcoinTaprootLeg`].
 
+use std::fmt;
 use std::io::{Read, Write};
+use std::sync::atomic::{compiler_fence, Ordering};
 
 use mastercoin_wire::hex;
 
+use crate::dleq::{ed_add_mod_l, ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 
 // ---------------------------------------------------------------------------
@@ -318,12 +321,61 @@ impl MoneroWalletRpcClient {
 
     /// `sweep_all` -> sweep unlocked balance to `dest_address`, returning first `tx_hash`.
     pub fn sweep_all(&self, dest_address: &str) -> Result<String, SwapError> {
-        let params = format!(r#"{{"address":"{}","account_index":0}}"#, dest_address);
+        let params = format!(
+            r#"{{"address":"{}","account_index":0}}"#,
+            json_escape(dest_address)
+        );
         let resp = self.call_raw("sweep_all", &params)?;
         extract_json_string(&resp, "tx_hash")
             .or_else(|| extract_first_array_string(&resp, "tx_hash_list"))
             .ok_or_else(|| SwapError::Rpc(format!("missing tx_hash in sweep_all: {resp}")))
     }
+
+    /// `generate_from_keys` -> provision a spendable lock wallet from derived `(spendkey, viewkey)`
+    /// once the adaptor secret `t` has been revealed on the Bitcoin/Omni Taproot leg.
+    pub fn generate_from_keys(
+        &self,
+        filename: &str,
+        address: &str,
+        spendkey_hex: &str,
+        viewkey_hex: &str,
+        password: &str,
+        restore_height: u64,
+    ) -> Result<(), SwapError> {
+        let params = format!(
+            r#"{{"restore_height":{},"filename":"{}","address":"{}","spendkey":"{}","viewkey":"{}","password":"{}","autosave_current":true}}"#,
+            restore_height,
+            json_escape(filename),
+            json_escape(address),
+            json_escape(spendkey_hex),
+            json_escape(viewkey_hex),
+            json_escape(password),
+        );
+        let _ = self.call_raw("generate_from_keys", &params)?;
+        Ok(())
+    }
+
+    /// `refresh` -> synchronize the currently open wallet with the Monero daemon.
+    pub fn refresh(&self) -> Result<(), SwapError> {
+        let _ = self.call_raw("refresh", "{}")?;
+        Ok(())
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            c if (c as u32) < 0x20 => out.push_str(&format!(r#"\u{:04x}"#, c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -399,17 +451,96 @@ fn parse_incoming_transfers(json: &str) -> Vec<MoneroIncomingTransfer> {
 }
 
 // ---------------------------------------------------------------------------
+// Monero Ed25519 Spend-Key Derivation (`x_a + t mod L`) & Zeroization
+// ---------------------------------------------------------------------------
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte inside `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Derive the compressed 32-byte Ed25519 public key for a Monero little-endian private key scalar.
+pub fn monero_public_from_secret_le(secret_le: &[u8; 32]) -> [u8; 32] {
+    let sk = ed_reduce_mod_l(U256::from_le_bytes(secret_le));
+    ed_point_to_bytes(ed_mul_g_ct(sk))
+}
+
+/// Combine an optional local Monero Ed25519 private spend-key share `x_a` (32-byte little-endian)
+/// with the revealed Taproot adaptor secret `t` (32-byte big-endian) modulo the Ed25519 subgroup
+/// order `ED_L`, returning the combined Monero spend key `(x_a + t) mod ED_L` in canonical
+/// 32-byte little-endian encoding.
+pub fn combine_monero_spend_keys(
+    local_spend_share_le: Option<&[u8; 32]>,
+    adaptor_secret_be: &[u8; 32],
+) -> Result<[u8; 32], SwapError> {
+    let t_ed = ed_reduce_mod_l(U256::from_be_bytes(adaptor_secret_be));
+    if t_ed.is_zero() {
+        return Err(SwapError::Crypto(
+            "adaptor secret reduces to zero mod Ed25519 L".to_string(),
+        ));
+    }
+    let combined = match local_spend_share_le {
+        Some(share_le) => {
+            let x_a = ed_reduce_mod_l(U256::from_le_bytes(share_le));
+            ed_add_mod_l(x_a, t_ed)
+        }
+        None => t_ed,
+    };
+    if combined.is_zero() {
+        return Err(SwapError::Crypto(
+            "combined Monero spend key is zero mod Ed25519 L".to_string(),
+        ));
+    }
+    Ok(combined.to_le_bytes())
+}
+
+// ---------------------------------------------------------------------------
 // Pair-Agnostic `SwapLeg` Implementation for Monero (`MoneroAdapterLeg`)
 // ---------------------------------------------------------------------------
+
+/// Optional `monero-wallet-rpc` provisioning parameters for importing the derived
+/// combined spend key `(x_a + t) mod L` via `generate_from_keys` + `refresh`
+/// immediately before sweeping locked XMR.
+#[derive(Clone)]
+pub struct MoneroWalletProvision {
+    /// Shared Ed25519 private view key `v_lock` (32-byte little-endian scalar).
+    pub view_sk_le: [u8; 32],
+    /// Monero blockchain height to restore from when importing keys.
+    pub restore_height: u64,
+    /// Wallet filename passed to `monero-wallet-rpc` `generate_from_keys`.
+    pub wallet_filename: String,
+    /// Wallet password passed to `monero-wallet-rpc` `generate_from_keys`.
+    pub password: String,
+}
+
+impl fmt::Debug for MoneroWalletProvision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoneroWalletProvision")
+            .field("view_sk_le", &"[redacted]")
+            .field("restore_height", &self.restore_height)
+            .field("wallet_filename", &self.wallet_filename)
+            .field("password", &"[redacted]")
+            .finish()
+    }
+}
 
 /// Stage C Monero `monero-wallet-rpc` adapter implementing [`SwapLeg`].
 #[derive(Clone, Debug)]
 pub struct MoneroAdapterLeg {
     pub network: MoneroNetwork,
-    /// Shared Ed25519 spend public key `S_lock = S_a + S_b` (32 bytes).
+    /// Shared Ed25519 spend public key `S_lock = S_a + T_ed` (32 bytes).
     pub lock_spend_pk: [u8; 32],
     /// Shared Ed25519 view public key `V_lock = V_a + V_b` (32 bytes).
     pub lock_view_pk: [u8; 32],
+    /// Optional local Ed25519 private spend-key share `x_a` (32-byte little-endian scalar).
+    /// When `Some(x_a)`, claiming derives `(x_a + t) mod L` and verifies it matches `lock_spend_pk`.
+    /// When `None`, claiming derives `t mod L` directly and verifies `t * G_ed == lock_spend_pk`.
+    pub local_spend_share: Option<[u8; 32]>,
+    /// Optional wallet provisioning config for live `generate_from_keys` + `refresh` before sweep.
+    pub claim_wallet_provision: Option<MoneroWalletProvision>,
     /// Destination address for claiming / sweeping the locked XMR once secret `t` is known.
     pub claim_dest_address: String,
     /// Destination address for refund sweep if the swap aborts.
@@ -421,6 +552,25 @@ pub struct MoneroAdapterLeg {
 impl MoneroAdapterLeg {
     pub fn lock_standard_address(&self) -> String {
         encode_monero_standard_address(self.network, &self.lock_spend_pk, &self.lock_view_pk)
+    }
+
+    /// Derive the full Monero Ed25519 private spend key (`(x_a + t) mod L` or `t mod L`)
+    /// from the revealed 32-byte big-endian Taproot adaptor secret `t`, and cryptographically
+    /// verify that its public key matches `self.lock_spend_pk`.
+    pub fn derive_claim_spend_key(
+        &self,
+        adaptor_secret_be: &[u8; 32],
+    ) -> Result<[u8; 32], SwapError> {
+        let mut combined_sk_le =
+            combine_monero_spend_keys(self.local_spend_share.as_ref(), adaptor_secret_be)?;
+        let derived_pk = monero_public_from_secret_le(&combined_sk_le);
+        if derived_pk != self.lock_spend_pk {
+            zeroize_bytes(&mut combined_sk_le);
+            return Err(SwapError::InvalidProof(
+                "derived Monero spend key does not match lock_spend_pk".to_string(),
+            ));
+        }
+        Ok(combined_sk_le)
     }
 }
 
@@ -472,34 +622,46 @@ impl SwapLeg for MoneroAdapterLeg {
     }
 
     fn claim_with_secret(&self, secret: &[u8; 32]) -> Result<ClaimArtifact, SwapError> {
-        // Once the combined spend key `(s_a + secret)` is loaded into the lock wallet,
-        // sweep_all sends the locked XMR to `claim_dest_address`.
+        // Derive and verify the combined Monero spend key `(x_a + t) mod L` from the
+        // adaptor secret `t` revealed on the Bitcoin/Omni Taproot leg.
+        let mut combined_sk_le = self.derive_claim_spend_key(secret)?;
+        let provision_res = if let Some(prov) = &self.claim_wallet_provision {
+            if monero_public_from_secret_le(&prov.view_sk_le) != self.lock_view_pk {
+                Err(SwapError::InvalidProof(
+                    "Monero view_sk_le does not match lock_view_pk".to_string(),
+                ))
+            } else {
+                let lock_addr = self.lock_standard_address();
+                let spend_hex = hex::encode(&combined_sk_le);
+                let view_hex = hex::encode(&prov.view_sk_le);
+                self.rpc
+                    .generate_from_keys(
+                        &prov.wallet_filename,
+                        &lock_addr,
+                        &spend_hex,
+                        &view_hex,
+                        &prov.password,
+                        prov.restore_height,
+                    )
+                    .and_then(|()| self.rpc.refresh())
+            }
+        } else {
+            Ok(())
+        };
+        zeroize_bytes(&mut combined_sk_le);
+        provision_res?;
+
         let tx_hash = self.rpc.sweep_all(&self.claim_dest_address)?;
         Ok(ClaimArtifact {
-            txid_or_hex: format!("{}:{}", tx_hash, hex::encode(secret)),
-            revealed_secret: Some(*secret),
+            txid_or_hex: tx_hash,
+            revealed_secret: None,
         })
     }
 
-    fn extract_secret_from_claim(&self, claim: &ClaimArtifact) -> Result<[u8; 32], SwapError> {
-        if let Some(s) = claim.revealed_secret {
-            return Ok(s);
-        }
-        let (_, secret_hex) = claim
-            .txid_or_hex
-            .split_once(':')
-            .ok_or_else(|| SwapError::InvalidProof("missing secret in XMR claim artifact".to_string()))?;
-        let bytes = hex::decode(secret_hex)
-            .map_err(|e| SwapError::InvalidProof(format!("invalid secret hex: {e}")))?;
-        if bytes.len() != 32 {
-            return Err(SwapError::InvalidProof(format!(
-                "expected 32-byte secret, got {}",
-                bytes.len()
-            )));
-        }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&bytes);
-        Ok(out)
+    fn extract_secret_from_claim(&self, _claim: &ClaimArtifact) -> Result<[u8; 32], SwapError> {
+        Err(SwapError::InvalidState(
+            "Monero RingCT claims do not reveal adaptor secrets on-chain; extract the secret from the Taproot adaptor leg first".to_string(),
+        ))
     }
 
     fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
@@ -507,5 +669,86 @@ impl SwapLeg for MoneroAdapterLeg {
         Ok(RefundArtifact {
             txid_or_hex: tx_hash,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dleq::{ed_add, ed_bytes_to_point, ED_L};
+    use mastercoin_wire::hash::sha256;
+
+    #[test]
+    fn test_combine_monero_spend_keys_matches_ed25519_point_sum_and_wraps_mod_l() {
+        // Test both normal addition and modular wraparound across ED_L.
+        let (x_a_near_l, _) = ED_L.sub(U256::from_u64(7));
+        let x_a_le = x_a_near_l.to_le_bytes();
+        let t_be = U256::from_u64(19).to_be_bytes();
+
+        let combined_le = combine_monero_spend_keys(Some(&x_a_le), &t_be).expect("combine");
+        // (L - 7) + 19 mod L == 12
+        assert_eq!(U256::from_le_bytes(&combined_le), U256::from_u64(12));
+
+        let x_a_pk = monero_public_from_secret_le(&x_a_le);
+        let t_pk = ed_point_to_bytes(ed_mul_g_ct(U256::from_be_bytes(&t_be)));
+        let sum_pk = ed_point_to_bytes(ed_add(
+            ed_bytes_to_point(&x_a_pk).unwrap(),
+            ed_bytes_to_point(&t_pk).unwrap(),
+        ));
+        assert_eq!(monero_public_from_secret_le(&combined_le), sum_pk);
+
+        // Zero adaptor secret must be rejected
+        assert!(matches!(
+            combine_monero_spend_keys(Some(&x_a_le), &[0u8; 32]),
+            Err(SwapError::Crypto(_))
+        ));
+        // Cancellation (x_a + t == 0 mod L) must be rejected
+        assert!(matches!(
+            combine_monero_spend_keys(Some(&x_a_le), &U256::from_u64(7).to_be_bytes()),
+            Err(SwapError::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn test_monero_leg_derives_spend_key_and_rejects_secret_extraction() {
+        let x_a = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"maker-xmr-share")));
+        let x_a_le = x_a.to_le_bytes();
+        let mut t_be = [0u8; 32];
+        t_be[8..32].copy_from_slice(&sha256(b"adaptor-secret-192")[0..24]);
+        let combined_le = combine_monero_spend_keys(Some(&x_a_le), &t_be).unwrap();
+        let lock_spend_pk = monero_public_from_secret_le(&combined_le);
+        let lock_view_pk = monero_public_from_secret_le(&sha256(b"shared-view-key"));
+
+        let leg = MoneroAdapterLeg {
+            network: MoneroNetwork::Stagenet,
+            lock_spend_pk,
+            lock_view_pk,
+            local_spend_share: Some(x_a_le),
+            claim_wallet_provision: None,
+            claim_dest_address: "5dest".to_string(),
+            refund_dest_address: "5refund".to_string(),
+            min_confs: 10,
+            rpc: MoneroWalletRpcClient::new("127.0.0.1:1"),
+        };
+
+        assert_eq!(leg.derive_claim_spend_key(&t_be).unwrap(), combined_le);
+
+        // Wrong secret must fail before touching RPC
+        let mut wrong_t = t_be;
+        wrong_t[31] ^= 1;
+        assert!(matches!(
+            leg.claim_with_secret(&wrong_t),
+            Err(SwapError::InvalidProof(_))
+        ));
+
+        // Monero RingCT claims never reveal adaptor secrets on-chain
+        let fake_claim = ClaimArtifact {
+            txid_or_hex: "deadbeef".to_string(),
+            revealed_secret: Some(t_be),
+        };
+        assert!(matches!(
+            leg.extract_secret_from_claim(&fake_claim),
+            Err(SwapError::InvalidState(_))
+        ));
     }
 }

@@ -59,6 +59,18 @@ BOOST_AUTO_TEST_CASE(exodus_address_regtest)
     SelectParams(CBaseChainParams::MAIN);
 }
 
+BOOST_AUTO_TEST_CASE(exodus_address_signet)
+{
+    SelectParams(CBaseChainParams::SIGNET);
+
+    BOOST_CHECK(CTxDestination(DecodeDestination("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv")) ==
+                ExodusAddress());
+    BOOST_CHECK(!(CTxDestination(DecodeDestination("moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP")) ==
+                ExodusAddress()));
+
+    SelectParams(CBaseChainParams::MAIN);
+}
+
 BOOST_AUTO_TEST_CASE(exodus_crowdsale_address_testnet)
 {
     SelectParams(CBaseChainParams::TESTNET);

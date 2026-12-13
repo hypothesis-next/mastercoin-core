@@ -312,7 +312,7 @@ pub fn script_schnorr_sign(sk: Scalar, msg: &[u8], nonce: Scalar) -> Option<Schn
 pub fn claim_witness(
     lock: &BtcLockScript,
     completed_sig: &SchnorrProof,
-    t: AdaptorSecret,
+    t: &AdaptorSecret,
 ) -> Vec<Vec<u8>> {
     vec![
         encode_script_sig(completed_sig),
@@ -644,6 +644,8 @@ impl BtcSwapLock {
             let extracted = adaptor_extract(
                 pre,
                 &completed,
+                &self.lock.taker_pk,
+                ctx.sighash_msg,
                 &self.spec.t_secp_bytes,
                 &self.spec.t_ed_bytes,
             )
@@ -653,7 +655,7 @@ impl BtcSwapLock {
             }
         }
         self.state = BtcLockState::Claimed;
-        self.claimed_secret = Some(t);
+        self.claimed_secret = Some(t.clone());
         Ok(t)
     }
 
@@ -821,6 +823,8 @@ mod tests {
         let extracted = adaptor_extract(
             &vector_pre_sig(),
             &vector_completed_sig(),
+            &taker_pk(),
+            &unhex(v::ADAPTOR_MSG),
             &unhex33(v::DLEQ_V1_T_SECP),
             &unhex32(v::DLEQ_V1_T_ED),
         )
@@ -832,13 +836,13 @@ mod tests {
         // the t preimage - satisfies the script, and the state machine
         // cross-checks the extraction against the revealed preimage.
         let msg = unhex(v::ADAPTOR_MSG);
-        let witness = claim_witness(&lock, &vector_completed_sig(), t);
+        let witness = claim_witness(&lock, &vector_completed_sig(), &t);
         let recovered = swap
             .claim(&witness, &ctx(&msg, 3), Some(&vector_pre_sig()))
             .unwrap();
         assert_eq!(recovered, t);
         assert_eq!(swap.state, BtcLockState::Claimed);
-        assert_eq!(swap.claimed_secret, Some(t));
+        assert_eq!(swap.claimed_secret.as_ref(), Some(&t));
 
         // Terminal state: no second claim, no refund after claim.
         assert_eq!(
@@ -864,7 +868,7 @@ mod tests {
         // level even though the signature is the genuine completed one.
         let wrong_t = AdaptorSecret::from_u256(U256::from_u64(0xDEAD_BEEF)).unwrap();
         assert_ne!(sha256(&wrong_t.to_be_bytes()), lock.t_hash);
-        let witness = claim_witness(&lock, &vector_completed_sig(), wrong_t);
+        let witness = claim_witness(&lock, &vector_completed_sig(), &wrong_t);
         let res = swap.claim(&witness, &ctx(&msg, 3), None);
         assert_eq!(
             res,
@@ -889,7 +893,7 @@ mod tests {
             Scalar::from_u64(0xFEED),
         )
         .unwrap();
-        let witness = claim_witness(&lock, &impostor, vector_t());
+        let witness = claim_witness(&lock, &impostor, &vector_t());
         let res = swap.claim(&witness, &ctx(&msg, 3), None);
         assert_eq!(res, Err(BtcLockError::Script(ScriptError::CheckSigFailed)));
         assert_eq!(swap.state, BtcLockState::Locked);
@@ -940,7 +944,7 @@ mod tests {
         assert_eq!(swap.state, BtcLockState::Refunded);
 
         // No claim after refund.
-        let claim = claim_witness(&lock, &vector_completed_sig(), vector_t());
+        let claim = claim_witness(&lock, &vector_completed_sig(), &vector_t());
         assert_eq!(
             swap.claim(&claim, &ctx(&unhex(v::ADAPTOR_MSG), 200), None),
             Err(BtcLockError::WrongState)
@@ -955,7 +959,7 @@ mod tests {
         let lock = vector_lock();
         let other = BtcLockScript::new(vector_t_hash(), taker_pk(), maker_pk(), 288).unwrap();
         let msg = unhex(v::ADAPTOR_MSG);
-        let witness = claim_witness(&other, &vector_completed_sig(), vector_t());
+        let witness = claim_witness(&other, &vector_completed_sig(), &vector_t());
         assert_eq!(
             verify_p2wsh_spend(&lock, &witness, &ctx(&msg, 3)),
             Err(ScriptError::WitnessScriptMismatch)
@@ -983,7 +987,7 @@ mod tests {
             nonce,
         )
         .unwrap();
-        let completed = adaptor_complete(&pre, vector_t(), &spec.t_secp_bytes).unwrap();
+        let completed = adaptor_complete(&pre, &vector_t(), &spec.t_secp_bytes).unwrap();
         assert!(verify_completed_adaptor_sig(
             &taker_pk(),
             &claim_msg,
@@ -991,7 +995,7 @@ mod tests {
         ));
 
         swap.mark_locked(900_000).unwrap();
-        let witness = claim_witness(&lock, &completed, vector_t());
+        let witness = claim_witness(&lock, &completed, &vector_t());
         let recovered = swap
             .claim(&witness, &ctx(&claim_msg, 6), Some(&pre))
             .unwrap();

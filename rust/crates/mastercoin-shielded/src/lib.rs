@@ -14,8 +14,10 @@
 
 pub mod bulletproofs;
 pub mod keccak;
+pub mod l1_bridge;
 pub mod merkle;
 pub mod operator;
+pub mod pool_server;
 pub mod pq_kem;
 pub mod secp256k1;
 pub mod sha256;
@@ -25,4 +27,6 @@ pub mod shielded_v2;
 pub mod surjection;
 pub mod triptych;
 pub mod wal;
+pub mod wallet_daemon;
+pub mod wallet_store;
 pub mod zeroize;

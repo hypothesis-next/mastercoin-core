@@ -1,0 +1,13 @@
+[package]
+name = "mastercoin-sponsor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency non-custodial gasless fee-sponsor relay and commerce/treasury web server for Mastercoin"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }
+mastercoin-escrow = { path = "../mastercoin-escrow" }
+mastercoin-issuer = { path = "../mastercoin-issuer" }
