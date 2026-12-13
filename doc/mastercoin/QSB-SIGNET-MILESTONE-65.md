@@ -83,22 +83,18 @@ Expected search work for Config A (`n=150`, `R1 = 8 + 1b`, `R2 = 7 + 2b`, SHA-25
 - **Round 2:** ~2^44.2 evaluations over 9-of-150 `round2_dummy_sigs` subsets.
 - **Total:** ~3 × 2^44.2 evaluations (~2–4 GPU-hours on an 8× RTX 4090 rig / ~\$50–\$100 cloud GPU fleet via `avihu28/Quantum-Safe-Bitcoin-Transactions/config_a/gpu`).
 
-**Combining multiple GPUs, cloud providers, or collaborators:** Because Config A search ranges are stateless and **Round 1** & **Round 2** are independent once Pinning hits, you can combine local GPUs, RunPod/Vast.ai, Colab, Morpheus, and collaborators in one command using `contrib/mastercoin/qsb/qsb_cloud_gpu.py`:
+**Built-in midstate-cached CUDA auto-runner & live multi-GPU fleet:** Mastercoin Core ships a self-contained dual-target CUDA / C++17 solver (`contrib/mastercoin/qsb/qsb_grinder.cu`) + auto-runner (`qsb_gpu_runner.py`) with SHA-256 midstate caching (even for ~9.8 KB QSB→QSB outputs), an 8-bit precomputed $G$ table, dual-`recid` recovery, Montgomery batch inversion, and spendable-only `nSequence`/`nLockTime` ranges:
 
 ```sh
-# 1) Assign weighted non-overlapping ranges (re-run after Pinning hits to split Round 1 & Round 2 in parallel)
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
-  --bundle grind_bundle.json \
-  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:collab-gpu:1"
+# Single-machine 1-command auto-build & grind (writes Mastercoin-Qt gpu_solution.json):
+python3 contrib/mastercoin/qsb/qsb_gpu_runner.py run \
+  --bundle grind_bundle.json --checkpoint grind_checkpoint.json --solution-out gpu_solution.json
 
-# 2) Merge checkpoints from separate machines (enforces identical bundle_sha256 & matching Pinning values)
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint merge \
-  --out grind_checkpoint.json pc_ckpt.json runpod_ckpt.json colab_ckpt.json
-
-# 3) Export Mastercoin-Qt gpu_solution.json (or emit the CLI assemble command)
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint export-solution \
-  --checkpoint grind_checkpoint.json --out gpu_solution.json
+# Or zero-babysitting multi-GPU / multi-provider / collaborative fleet (auto-switches Pinning -> R1 & R2):
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet serve --bundle grind_bundle.json
+python3 contrib/mastercoin/qsb/qsb_gpu_runner.py worker --coordinator http://127.0.0.1:8765 --token <TOKEN>
 ```
+*(Offline air-gapped coordination via `qsb_cloud_gpu.py fleet plan`, `checkpoint merge`, and `checkpoint export-solution` is also supported; see `contrib/mastercoin/qsb/README.md`.)*
 
 Record:
 - `SOLVED_SEQUENCE` (`uint32`)

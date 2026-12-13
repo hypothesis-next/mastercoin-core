@@ -2,93 +2,98 @@
 
 Spend a Quantum-Safe Bitcoin (QSB Config A HORS) UTXO using whichever GPU option fits your privacy preference — **zero private keys or HORS preimages ever leave your computer**.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/main/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb)
 
 ## Choose Your Privacy Tier
 
 | Option | Privacy | Account Needed? | Setup |
 | --- | --- | --- | --- |
-| **1. Local NVIDIA GPU** | **Maximum** (100% offline, \$0) | None | Run `qsb_signet_grind.py` + local CUDA solver |
+| **1. Local NVIDIA GPU (Built-In Auto-Runner)** | **Maximum** (100% offline, \$0) | None | 1 command: `qsb_gpu_runner.py run --bundle grind_bundle.json` |
 | **2. Decentralized GPU (Morpheus / Lumerin)** | **High** (no Google/cloud KYC) | Wallet / API key | Built into `mastercoind` / `omnicored` (`qsb_morpheus_client` + `qsb_lumerin_transport`) |
-| **3. Ephemeral Cloud GPU (RunPod / Vast.ai / SSH)** | **Medium-High** (no Google login) | Provider only | 1-line copy-paste from `qsb_cloud_gpu.py export-paste --provider runpod` |
-| **4. One-Click Google Colab** | **Standard** (public nonce only; zero keys) | Google login | Click **Open In Colab** above & paste your `QSB1:...` token |
-| **5. Mixed GPU Fleet (Combine Any of 1–4 + Friends)** | **Your choice** (zero keys ever leave local wallet) | Whichever providers you include | 1 command: `qsb_cloud_gpu.py fleet plan --bundle grind_bundle.json --workers ...` |
+| **3. Ephemeral Cloud GPU (RunPod / Vast.ai / SSH)** | **Medium-High** (no Google login) | Provider only | `qsb_cloud_gpu.py export-paste --provider runpod` + `qsb_gpu_runner.py run` |
+| **4. One-Click Google Colab** | **Standard** (public nonce only; zero keys) | Google login | Click **Open In Colab** above & paste your `QSB1:...` token (or `COORDINATOR_URL`) |
+| **5. Live Auto-Coordinating Mixed Fleet (Best Multi-GPU)** | **Your choice** (zero keys ever leave local wallet) | Whichever providers you include | Start `qsb_cloud_gpu.py fleet serve`, run `qsb_gpu_runner.py worker` on every GPU! |
 
-> **Why cloud GPUs cannot steal your funds:** `exportqsbgrind` exports only the public unsigned transaction template and hash target. `qsb_cloud_gpu.py` audits every bundle and refuses to emit anything containing secret-like fields. When the GPU(s) return `(sequence, locktime, round1_indices, round2_indices)`, your local wallet cryptographically verifies the hit (`verify_solution`) before signing with your private HORS preimages inside `mastercoind` (`omnicored`).
+> **Why cloud GPUs cannot steal your funds:** `exportqsbgrind` exports only the public unsigned transaction template and hash target. `qsb_cloud_gpu.py` and `qsb_gpu_runner.py` audit every bundle and refuse to emit or run anything containing secret-like fields. When the GPU(s) return `(sequence, locktime, round1_indices, round2_indices)`, your local wallet cryptographically verifies the hit (`verify_solution`) before signing with your private HORS preimages inside `mastercoind` (`omnicored`).
 
-## 3-Step Copy-Paste Flow (Single Provider)
+## Built-In Midstate-Cached CUDA / C++17 Solver (`qsb_grinder.cu`)
 
-### Step 1 — Export a public-only grind bundle locally
+Mastercoin Core now ships a self-contained dual-target CUDA / C++17 Config A solver (`qsb_grinder.cu`) with `qsb_gpu_runner.py` — **no manual wiring or editing of external solver code required**:
+
+- **SHA-256 midstate caching:** Stage 1 (Pinning) caches the SHA-256 midstate right up to `nLockTime` (reducing GPU hashing to **1–2 blocks per candidate**, even for ~9.8 KB QSB→QSB outputs!). Stages 2 & 3 (Round 1 / Round 2) iterate 7-subset prefixes in high-tail colex order so ~70–95% of `scriptCode` stays pre-hashed in the midstate.
+- **8-bit precomputed affine table for $k \cdot G$:** At most 31 mixed additions and **0 point doublings** per candidate.
+- **Dual-`recid` recovery + Montgomery batch inversion:** Computes $Z = (-z \cdot r^{-1}) G$ once and checks both `recid = 0` ($Z + P_0$) and `recid = 1` ($Z - P_0$) — **2× hit rate for ~1× EC work**, with 1 modular inversion per 128 pubkeys.
+- **3-byte early-exit DER filter** (`0x30 0x1d 0x02`) before strict BIP 66 low-S DER validation.
+- **Spendable-only Pinning search:** Restricts `qsb_sequence` to `0x80000000..0xFFFFFFFE` (BIP 68 disabled) and `nLockTime` to `[500_000_000, 1_500_000_000)` (always final) so GPUs never waste time on timelocked hits.
+
+## 1-Command Local / Cloud Standalone Run
+
 ```sh
+# 1. Export public-only grind bundle from Mastercoin-Qt (Alt+0) or CLI:
 python3 contrib/mastercoin/qsb/qsb_signet_grind.py prepare \
   --txid <FUNDING_TXID> --vout <VOUT> --destination <DEST_ADDR> \
   --out grind_bundle.json
-```
 
-### Step 2 — Generate your 1-click Colab token or RunPod/Vast.ai 1-liner
-```sh
-# For 1-click Google Colab:
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider colab
-
-# For RunPod / Vast.ai / any SSH GPU box (more private, no Google login):
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider runpod
-
-# For Morpheus / Lumerin decentralized GPU:
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider morpheus
-```
-
-### Step 3 — Verify & sign locally (or load into Mastercoin-Qt → Quantum tab `Alt+0`)
-```sh
-python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \
+# 2. Auto-compile CUDA (auto-detects sm_XX) and run all 3 stages with atomic checkpoints:
+python3 contrib/mastercoin/qsb/qsb_gpu_runner.py run \
   --bundle grind_bundle.json \
-  --sequence <SEQUENCE> \
-  --locktime <LOCKTIME> \
-  --round1-indices '[...]' \
-  --round2-indices '[...]' \
-  --test-accept
-```
+  --checkpoint grind_checkpoint.json \
+  --solution-out gpu_solution.json
 
-## Combine Multiple GPUs, Cloud Providers & People (1-Command Fleet Mode)
-
-Yes — **you can freely mix any combination of GPUs, cloud providers, and collaborators on a single QSB transaction**! Because Config A grinding is stateless across non-overlapping search ranges (and **Round 1** and **Round 2** are completely independent once **Stage 1 Pinning** hits), you can run your local RTX GPU, a RunPod/Vast.ai pod, Google Colab, Morpheus, and a friend's PC (`peer:...`) at the same time — with **zero private keys ever leaving the sender's wallet**.
-
-Supported `--workers` format: `<provider>:<label>[:<weight>]` where `<provider>` is one of `local`, `runpod`, `vast`, `colab`, `morpheus`, `ssh`, or `peer`, and `<weight>` (default `1`) scales that worker's non-overlapping range size to match its GPU speed:
-
-```sh
-# 1. Stage 1 (Pinning): split non-overlapping ranges across your entire mixed fleet in ONE command
-#    (creates/updates grind_checkpoint.json and prints ready-to-paste cards for each worker)
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
-  --bundle grind_bundle.json \
-  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:david-4060:1"
-
-# 2. As soon as ANY worker finds Pinning (sequence, locktime), stop the others and record it:
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit \
-  --checkpoint grind_checkpoint.json --stage pinning \
-  --sequence <SEQ> --locktime <LT> --worker runpod:8x4090
-
-# 3. Re-run the EXACT SAME `fleet plan` command — it now detects Pinning is solved and
-#    automatically weight-balances your fleet across Round 1 and Round 2 IN PARALLEL
-#    (embedding the fixed sequence & locktime into every worker's paste card!):
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
-  --bundle grind_bundle.json \
-  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:david-4060:1"
-
-# 4. (Optional) If workers saved separate checkpoint files (e.g. Colab Google Drive + RunPod + PC),
-#    merge them safely into one checkpoint (verifies identical bundle_sha256, zero secrets,
-#    and guarantees Round 1/2 hits match the exact same Stage 1 Pinning sequence & locktime):
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint merge \
-  --out grind_checkpoint.json pc_ckpt.json colab_ckpt.json runpod_ckpt.json
-
-# 5. Export a Mastercoin-Qt compatible gpu_solution.json (1-click load in Quantum tab Alt+0 ->
-#    "Load GPU Solution JSON...") OR emit the local CLI `assemble` command:
-python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint export-solution \
-  --checkpoint grind_checkpoint.json --out gpu_solution.json
-
+# 3. Load gpu_solution.json in Mastercoin-Qt (Quantum Alt+0 -> "Load GPU Solution JSON...")
+#    OR assemble & broadcast via CLI:
 python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint assemble-cmd \
   --checkpoint grind_checkpoint.json --bundle grind_bundle.json
 ```
 
-*(Pass `--json` to `fleet plan` for machine-readable output that AI assistants or automation scripts can parse directly.)*
+## Combine Multiple GPUs, Cloud Providers & People (Live Auto-Switching Fleet Mode)
+
+Throw **any mix of hardware** at a single QSB spend — local RTX PCs + RunPod/Vast.ai + Google Colab + a friend's PC — with **zero babysitting**:
+
+```sh
+# 1. On your local machine, start the zero-secret HTTP coordinator (prints a 256-bit Bearer token):
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet serve \
+  --bundle grind_bundle.json \
+  --checkpoint grind_checkpoint.json \
+  --solution-out gpu_solution.json \
+  --bind 127.0.0.1 --port 8765
+
+# 2. Run this ONE command on EVERY GPU box (tunnel over SSH for remote pods, or paste
+#    COORDINATOR_URL + COORDINATOR_TOKEN into Step 1 of Google Colab):
+python3 contrib/mastercoin/qsb/qsb_gpu_runner.py worker \
+  --coordinator http://127.0.0.1:8765 \
+  --token <BEARER_TOKEN> \
+  --worker rtx4090-1
+```
+
+What happens automatically:
+- Fast GPUs lease more chunks dynamically; if a Colab session disconnects, its expired chunk is **automatically reclaimed** and given to another GPU.
+- The millisecond **any** GPU solves Stage 1 (`pinning`), the coordinator verifies the hit, signals every other worker via `/v1/heartbeat` to **stop Pinning immediately**, and splits them across **Round 1 & Round 2 in parallel**.
+- The millisecond all 3 stages are solved, the coordinator writes a Mastercoin-Qt compatible `gpu_solution.json` and shuts all workers down cleanly!
+
+### Offline / Static Multi-GPU Fleet Plan (No Live Server Needed)
+
+Prefer zero network ports (air-gapped or manual copy-paste across providers/friends)? Use `fleet plan` + `checkpoint merge`:
+
+```sh
+# 1. Stage 1 (Pinning): split non-overlapping ranges across your entire mixed fleet in ONE command
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
+  --bundle grind_bundle.json \
+  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:david-4060:1"
+
+# 2. Record Pinning hit, then re-run `fleet plan` to split Round 1 & Round 2 in parallel:
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit \
+  --checkpoint grind_checkpoint.json --stage pinning \
+  --sequence <SEQ> --locktime <LT> --worker runpod:8x4090
+
+# 3. Merge separate checkpoint files (verifies bundle_sha256, zero secrets & matching Pinning values):
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint merge \
+  --out grind_checkpoint.json pc_ckpt.json colab_ckpt.json runpod_ckpt.json
+
+# 4. Export Mastercoin-Qt gpu_solution.json or CLI assemble command:
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint export-solution \
+  --checkpoint grind_checkpoint.json --out gpu_solution.json
+```
 
 ## Crash-Proof Checkpoint & Resume (Single-Worker / Manual Commands)
 
