@@ -54,8 +54,11 @@ are specified in PR #95 for Phase 3); transact privately by default in
 the Phase 4 shielded layer — sender, receiver, amount, and asset graph
 hidden, protected against harvest-now-decrypt-later by hybrid
 post-quantum ML-KEM-768 + X25519 envelopes — while issuers and
-treasurers can export read-only view keys to an auditor and anchor
-solvency and bonded-redemption reserves on Bitcoin L1; and hold OMNI,
+treasurers enforce selective compliance through rule-gated, revocable,
+time-boxed programmable disclosure capabilities (superseding permanent
+static view keys; `PRIVACY-FOUNDATION.md` §2.4, issue #132) and anchor
+solvency, Guix-backed operator attestation receipts, and bonded-redemption
+reserves on Bitcoin L1; and hold OMNI,
 whose demand in this design comes from three supply-side sinks, not
 from a tax on anyone's trades:
 
@@ -208,12 +211,19 @@ maintainer height decision. Activation sequence:
 ## Phase 4 — Shielded federation & privacy assurance (core built — audit & pilot remaining)
 
 12. **Private, cheap L2 circulation (`mastercoin-shielded`).** Peg in
-    via an ordinary Omni send, circulate off-chain with hidden sender,
-    receiver, amount, and asset graph (Triptych ring proofs + 64-bit
-    Bulletproofs + ML-KEM-768/X25519 hybrid PQ envelopes + auditor
-    view-key export), and anchor 48-byte pool-bound state roots on
-    Bitcoin L1. `OMNILAB-EVAL.md` §1 rejected OmniBOLT (frozen LND
-    v0.14.2); the shielded federation pool is the shipped architecture.
+    via an ordinary Omni send (`shield`), circulate off-chain with hidden
+    sender, receiver, amount, and asset graph (Triptych ring proofs +
+    64-bit Bulletproofs + ML-KEM-768/X25519 hybrid PQ envelopes +
+    programmable, revocable, time-boxed disclosure rules superseding
+    static view keys), and peg out (`unshield`) while anchoring 48-byte
+    pool-bound state roots and Guix-backed operator attestation receipts
+    on Bitcoin L1 (`PRIVACY-FOUNDATION.md` §2.4, issue #132). Force-exit
+    is a named invariant with its limit stated plainly: pre-signed
+    `nLockTime` exits cover un-admitted peg-ins only and degrade after
+    the first in-pool transfer (mitigated by operator deposit sweeps
+    before refund maturity). `OMNILAB-EVAL.md` §1 rejected OmniBOLT
+    (frozen LND v0.14.2); the shielded federation pool is the shipped
+    architecture.
     - **Built on `maintained`:** `ShieldedPoolServer`,
       `ShieldedWalletServer`, 2-of-3 operator quorum, encrypted wallet
       store, SOCKS5/Tor transport, shuffled epoch batching, recency-
@@ -230,8 +240,9 @@ maintainer height decision. Activation sequence:
     reporting) and `mastercoin-proxy` are built and regtest-verified.
     The pilot thesis: pair Mastercoin's decade-live managed-property L1
     with the Phase 4 shielded layer so retail users get default privacy
-    while the issuer's compliance desk keeps read-only view-key
-    auditability, settled on Bitcoin. Gate: one live issuer pilot.
+    while the issuer's compliance desk uses programmable, time-boxed
+    disclosure rules (issue #132), settled on Bitcoin. Gate: one live
+    issuer pilot.
 14. **DEX & trustless atomic swaps (issue #30).**
     - **(a) MetaDEx UX:** live 128-bit quote simulator and gasless Type
       25 swap flow shipped in `mastercoin-sponsor` + `mastercoin-desktop`.

@@ -27,7 +27,16 @@ Reuse the shielded **statement** (encrypted note, public nullifier, zero-knowled
 
 **Auditable.** A public spec, a second implementation that replays the same chain to the same root, reproducible builds, and a review of the circuit against the spec. Those bind software to a document. They do not make a false statement true. The paper's replay rule is the audit hook. RGB's yellowpaper is a spec repo, and it has no `LICENSE` file.
 
-A view key is selective disclosure. It is not a proof that the issuer learned nothing. Freeze and an honest peg-out are watched on Omni and against published liabilities. They are not zero-knowledge statements.
+A static view key is unbounded selective disclosure, not a proof that the issuer learned nothing. Under the pool design amendments (issue #132, detailed in [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4), static view keys are superseded for production use by **programmable disclosure rules** (rule-gated, revocable, time-boxed capabilities expressed as data, enforced per request by the pool, and expiring by default). Freeze and an honest peg-out are watched on Omni and against published liabilities. They are not zero-knowledge statements.
+
+## Pool boundary amendments (Issue #132)
+
+Four interface and assurance patterns sit on top of the federation boundary above — with **no TEE/enclave dependency** and **no L1 consensus changes**:
+
+- **Programmable disclosure rules:** Disclosure capabilities carry explicit scope predicates and mandatory expiry epochs, are enforced per request, and can be revoked early in the transcript rather than handing out permanent static view keys.
+- **`shield` / `unshield` + encrypted allowance semantics:** Wallets integrate against one conceptual interface (`shield` for public → confidential peg-in, `unshield` for disclosure-gated confidential → public peg-out, plus Pedersen-committed encrypted allowances), while all settlement remains Mastercoin's own Omni pegs and ZK pool proofs.
+- **Operator attestation receipts:** Federation and watcher operators publish signed build hashes and Guix reproducible-build attestations ([reproducible-build.md](reproducible-build.md), issue #62) as first-class records in the pool accounting trail, anchored alongside epoch checkpoints — software-state accountability without enclave hardware.
+- **Force-exit invariant (limits disclosed):** Pre-signed `nLockTime` Omni refunds guarantee unilateral L1 exit for *un-admitted* peg-ins only. That guarantee **degrades after the first in-pool transfer** once backing UTXOs are swept/co-mingled; honest operators sweep credited deposits before `nLockTime` maturity to prevent double-exits, and post-transfer balances rely on the 2-of-3 quorum + ZK solvency proofs + L1 anti-equivocation anchors until BitVM optimistic exits land.
 
 ## In, out, and OMNI
 
