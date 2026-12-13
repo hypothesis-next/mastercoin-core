@@ -105,6 +105,63 @@ impl BitcoinRpcClient {
         Ok(decoded_body)
     }
 
+    /// Forward a raw JSON-RPC request body to the upstream Bitcoin Core node and return
+    /// `(http_status_code, decoded_json_body)` without re-encoding.
+    pub fn forward_raw(&self, body: &[u8]) -> Result<(u16, String), String> {
+        let header = format!(
+            "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.addr,
+            self.auth_header,
+            body.len(),
+        );
+        let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)
+            .map_err(|e| format!("RPC connect {} failed: {}", self.addr, e))?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        stream
+            .write_all(header.as_bytes())
+            .and_then(|_| stream.write_all(body))
+            .map_err(|e| format!("RPC forward write failed: {}", e))?;
+
+        let mut raw = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("RPC forward read failed: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() + n > MAX_RPC_RESPONSE_BYTES {
+                return Err("RPC response exceeded 32 MiB cap".to_string());
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+
+        let header_end = find_subslice(&raw, b"\r\n\r\n")
+            .ok_or_else(|| "malformed HTTP response from upstream RPC".to_string())?;
+        let header_str = std::str::from_utf8(&raw[..header_end])
+            .map_err(|_| "non-UTF8 HTTP headers from upstream RPC".to_string())?;
+        let status_line = header_str.lines().next().unwrap_or("");
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(502);
+        let body_bytes = &raw[header_end + 4..];
+        let is_chunked = header_str
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked");
+        let assembled_bytes = if is_chunked {
+            decode_chunked_bytes(body_bytes)?
+        } else {
+            body_bytes.to_vec()
+        };
+        let decoded_body = String::from_utf8(assembled_bytes)
+            .map_err(|_| "non-UTF8 JSON body from upstream RPC".to_string())?;
+        Ok((status_code, decoded_body))
+    }
+
     pub fn get_block_count(&self) -> Result<u32, String> {
         let resp = self.call("getblockcount", "[]")?;
         let raw = extract_json_raw(&resp, "result").ok_or("missing result in getblockcount")?;
@@ -126,8 +183,22 @@ impl BitcoinRpcClient {
         block_hash: &str,
         network: Network,
     ) -> Result<Vec<ParsedOmniTx>, String> {
+        let (_prev, txs) = self.fetch_block_omni_txs_with_prev(block_hash, network)?;
+        Ok(txs)
+    }
+
+    /// Fetch block `block_hash` at verbosity 3 and return `(previousblockhash, txs)` so
+    /// callers can verify strict parent-hash continuity before connecting the block.
+    pub fn fetch_block_omni_txs_with_prev(
+        &self,
+        block_hash: &str,
+        network: Network,
+    ) -> Result<(Option<String>, Vec<ParsedOmniTx>), String> {
         let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
-        parse_getblock_v3_omni_txs(&resp, network)
+        let prev = extract_top_level_json_raw(&resp, "result")
+            .and_then(|res| extract_top_level_json_str(res, "previousblockhash"));
+        let txs = parse_getblock_v3_omni_txs(&resp, network)?;
+        Ok((prev, txs))
     }
 
     /// Query `omnicored`'s `omni_getbalance(address, property_id)` for differential verification.
@@ -312,7 +383,7 @@ fn parse_json_str_prefix(rest: &str) -> Option<String> {
 /// Extract the value slice for `key` ONLY at the top level (depth 1) of a JSON object `{...}`,
 /// avoiding accidental matches against nested fields with the same key (e.g. `vin[].scriptSig.hex`
 /// vs top-level `tx.hex`).
-fn extract_top_level_json_raw<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn extract_top_level_json_raw<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     let mut depth: usize = 0;
     let mut in_str = false;
     let mut escape = false;
@@ -365,12 +436,12 @@ fn extract_top_level_json_raw<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn extract_top_level_json_str(obj: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_top_level_json_str(obj: &str, key: &str) -> Option<String> {
     let rest = extract_top_level_json_raw(obj, key)?;
     parse_json_str_prefix(rest)
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
@@ -393,16 +464,19 @@ pub fn decode_chunked_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if after.len() < size + 2 || &after[size..size + 2] != b"\r\n" {
+        let Some(need) = size.checked_add(2) else {
+            return Err("chunked size overflow".to_string());
+        };
+        if after.len() < need || &after[size..need] != b"\r\n" {
             return Err("truncated or malformed chunked response".to_string());
         }
         out.extend_from_slice(&after[..size]);
-        rest = &after[size + 2..];
+        rest = &after[need..];
     }
     Ok(out)
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
     for chunk in input.chunks(3) {

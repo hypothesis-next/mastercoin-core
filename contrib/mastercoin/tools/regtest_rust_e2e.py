@@ -238,6 +238,7 @@ def main() -> int:
     node_proc = None
     proxy_proc = None
     sponsor_proc = None
+    indexer_proc = None
     log_handles = []
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(
@@ -1370,15 +1371,109 @@ def main() -> int:
         assert snap_resume_res["txs_seen"] == idx_res["txs_seen"], (snap_resume_res, idx_res)
         assert snap_resume_res["txs_valid"] == idx_res["txs_valid"], (snap_resume_res, idx_res)
 
+        # 13. Step 15 standalone Rust L1 indexer JSON-RPC server (`mastercoin-indexer serve`)
+        indexer_port = pick_free_port()
         print(
-            f"PASS: All 12 live regtest e2e stages passed "
+            f"[13/13] Verifying mastercoin-indexer serve JSON-RPC & L1 passthrough on 127.0.0.1:{indexer_port}"
+        )
+        idx_log_path = tmpdir / "indexer.stderr.log"
+        idx_log_fh = open(idx_log_path, "wb")
+        log_handles.append(idx_log_fh)
+        idx_user = "idxrpc"
+        idx_pass = "idxpass_regtest_only"
+        idx_headers = {
+            "Authorization": "Basic "
+            + base64.b64encode(f"{idx_user}:{idx_pass}".encode()).decode()
+        }
+        indexer_proc = subprocess.Popen(
+            [
+                str(indexer_bin),
+                "serve",
+                "--listen",
+                f"127.0.0.1:{indexer_port}",
+                "--rpc",
+                f"127.0.0.1:{rpc_port}",
+                "--rpc-user",
+                rpc_user,
+                "--rpc-pass",
+                rpc_pass,
+                "--network",
+                "regtest",
+                "--load-snapshot",
+                str(snap_path),
+                "--poll-ms",
+                "200",
+                "--serve-user",
+                idx_user,
+                "--serve-pass",
+                idx_pass,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=idx_log_fh,
+        )
+        wait_for_http_200(
+            f"http://127.0.0.1:{indexer_port}/healthz",
+            proc=indexer_proc,
+            log_path=idx_log_path,
+        )
+        idx_srv_url = f"http://127.0.0.1:{indexer_port}/"
+
+        # Unauthenticated JSON-RPC POST must be rejected with 401
+        st_unauth, _ = rpc_call(idx_srv_url, "omni_getinfo", [], headers={})
+        assert st_unauth == 401, f"expected 401 for unauthenticated indexer RPC, got {st_unauth}"
+
+        # Verify /healthz & omni_getinfo & omni_getstatehash match synced state_hash
+        hz_st, hz_text = http_request(f"http://127.0.0.1:{indexer_port}/healthz")
+        hz_json = json.loads(hz_text)
+        assert hz_st == 200 and hz_json["state_hash"] == idx_res["state_hash"], hz_json
+
+        st_i, info_res = rpc_call(idx_srv_url, "omni_getinfo", [], headers=idx_headers)
+        assert st_i == 200 and info_res["result"]["mastercoin_indexer"] is True, info_res
+        assert info_res["result"]["block"] == idx_res["tip_height"], info_res
+
+        # Verify omni_getbalance on Taproot bcrt1p address matches omnicored
+        st_b, bal_res = rpc_call(
+            idx_srv_url, "omni_getbalance", [user_p2tr, prop_id], headers=idx_headers
+        )
+        assert st_b == 200 and bal_res["result"]["balance"] == "0.12000000", bal_res
+
+        # Verify omni_getproperty & omni_listproperties & omni_getallbalancesforid & omni_getallbalancesforaddress
+        st_p, prop_res = rpc_call(idx_srv_url, "omni_getproperty", [prop_id], headers=idx_headers)
+        assert st_p == 200 and prop_res["result"]["name"] == "RegtestUSD", prop_res
+
+        st_lp, list_res = rpc_call(idx_srv_url, "omni_listproperties", [], headers=idx_headers)
+        assert st_lp == 200 and len(list_res["result"]) >= 3, list_res
+
+        st_ab, all_id_res = rpc_call(
+            idx_srv_url, "omni_getallbalancesforid", [prop_id], headers=idx_headers
+        )
+        assert st_ab == 200 and len(all_id_res["result"]) >= 6, all_id_res
+
+        st_aa, all_addr_res = rpc_call(
+            idx_srv_url, "omni_getallbalancesforaddress", [user_p2tr], headers=idx_headers
+        )
+        assert st_aa == 200 and all_addr_res["result"][0]["balance"] == "0.12000000", all_addr_res
+
+        # Verify allowlisted Bitcoin L1 RPC passthrough (getblockcount) works transparently
+        st_bc, bc_res = rpc_call(idx_srv_url, "getblockcount", [], headers=idx_headers)
+        assert st_bc == 200 and bc_res["result"] == idx_res["tip_height"], bc_res
+
+        print(
+            f"PASS: All 13 live regtest e2e stages passed "
             f"(mastercoin-indexer verified {idx_res['verified_balances']} balances across "
             f"Legacy, bcrt1q, and bcrt1p with 100% willet-for-willet parity vs omnicored + "
-            f"snapshot checkpoint resume; state_hash={idx_res['state_hash'][:16]}...)."
+            f"snapshot checkpoint resume + live JSON-RPC server; state_hash={idx_res['state_hash'][:16]}...)."
         )
         return 0
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
+        if indexer_proc is not None:
+            indexer_proc.terminate()
+            try:
+                indexer_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                indexer_proc.kill()
+                indexer_proc.wait(timeout=5)
         if sponsor_proc is not None:
             sponsor_proc.terminate()
             try:
