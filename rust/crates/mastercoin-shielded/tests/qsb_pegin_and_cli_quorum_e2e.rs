@@ -72,26 +72,29 @@ fn test_cli_pool_with_3_operators_and_2of3_quorum_failover() {
     let admin_tok = hex::encode(&sha256(b"cli-quorum-admin"));
 
     // Negative CLI validation checks
-    let bad_quorum_no_ops = Command::new(pool_bin)
-        .args(["--admin-token-hex", &admin_tok, "--quorum", "2"])
-        .output()
-        .unwrap();
-    assert!(!bad_quorum_no_ops.status.success());
+    for bad_args in [
+        vec!["--admin-token-hex", &admin_tok, "--quorum", "2"],
+        vec!["--admin-token-hex", &admin_tok, "--operator", "op1,127.0.0.1:9999,deadbeef"],
+        vec!["--admin-token-hex", &admin_tok, "--quorun", "2"],
+        vec!["--admin-token-hex", &admin_tok, "--quorum"],
+        vec!["--admin-token-hex", &admin_tok, "--quorum", "2", "--quorum", "3"],
+    ] {
+        let out = Command::new(pool_bin).args(&bad_args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for args: {bad_args:?}");
+    }
 
-    let bad_spec = Command::new(pool_bin)
-        .args([
-            "--admin-token-hex",
-            &admin_tok,
-            "--operator",
-            "op1,127.0.0.1:9999,deadbeef",
-        ])
+    // Point-at-infinity pubkey (33 zero bytes) MUST be rejected!
+    let inf_spec = format!("op_inf,127.0.0.1:19999,{},{}", "00".repeat(33), admin_tok);
+    let inf_out = Command::new(pool_bin)
+        .args(["--admin-token-hex", &admin_tok, "--operator", &inf_spec])
         .output()
         .unwrap();
-    assert!(!bad_spec.status.success());
+    assert!(!inf_out.status.success(), "point-at-infinity pubkey must be rejected");
 
     // Launch 3 real `mastercoin-shielded-operator` processes
     let mut guard = ChildGuard(Vec::new());
     let mut op_specs = Vec::new();
+    let mut op_pks = Vec::new();
     for i in 1u8..=3 {
         let port = pick_free_port();
         let addr = format!("127.0.0.1:{port}");
@@ -113,6 +116,7 @@ fn test_cli_pool_with_3_operators_and_2of3_quorum_failover() {
         let health = wait_http_200(&addr, "/health", Duration::from_secs(10));
         let pk_hex = extract_str(&health, "pubkey");
         assert_eq!(pk_hex.len(), 66);
+        op_pks.push(pk_hex.clone());
         op_specs.push(format!("op{i},{addr},{pk_hex},{tok}"));
     }
 
@@ -129,6 +133,26 @@ fn test_cli_pool_with_3_operators_and_2of3_quorum_failover() {
         .output()
         .unwrap();
     assert!(!dup_out.status.success());
+
+    // Duplicate operator PUBKEY across distinct IDs must be rejected (prevents 1-key 2-of-3 bypass)
+    let dup_pk_spec = format!("op_clone,127.0.0.1:19998,{},{}", op_pks[0], admin_tok);
+    let dup_pk_out = Command::new(pool_bin)
+        .args([
+            "--admin-token-hex",
+            &admin_tok,
+            "--operator",
+            &op_specs[0],
+            "--operator",
+            &dup_pk_spec,
+            "--quorum",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !dup_pk_out.status.success(),
+        "duplicate pubkey across distinct operator IDs must be rejected"
+    );
 
     // Launch real `mastercoin-shielded-pool` wired to all 3 operators with --quorum 2
     let pool_port = pick_free_port();
@@ -176,19 +200,20 @@ fn test_cli_pool_with_3_operators_and_2of3_quorum_failover() {
     let (tag, ep, _root) = decode_checkpoint_opreturn(&opret_bytes).unwrap();
     assert!(tag.is_some() && ep == 1);
 
-    // Kill op2 (index 1) -> only 1-of-3 left -> flush MUST FAIL (503 quorum not reached)!
+    // Kill op2 (index 1) -> only 1-of-3 left -> flush MUST FAIL with HTTP 503 quorum error!
     let _ = guard.0[1].kill();
     let _ = guard.0[1].wait();
-    let flush2 = http_request(
+    let flush2_err = http_request(
         &pool_addr,
         "POST",
         "/v2/epoch/flush",
         Some(&admin_tok),
         Some("{}"),
-    );
+    )
+    .expect_err("1-of-3 flush must fail with HTTP 503");
     assert!(
-        flush2.is_err() || flush2.as_deref().unwrap_or("").contains(r#""error""#),
-        "1-of-3 flush must fail quorum check, got: {flush2:?}"
+        flush2_err.contains("503") && flush2_err.contains("quorum 1/2 not reached"),
+        "expected HTTP 503 quorum 1/2 not reached, got: {flush2_err}"
     );
 }
 

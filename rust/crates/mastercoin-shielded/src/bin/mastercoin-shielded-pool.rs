@@ -25,49 +25,146 @@ USAGE:\n\
   mastercoin-shielded-pool --help\n"
 }
 
-fn flag_val(args: &[String], name: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+struct ParsedArgs {
+    bind: Option<String>,
+    admin_token_hex: Option<String>,
+    pool_id_hex: Option<String>,
+    assets: Option<String>,
+    ring_size: Option<String>,
+    wal: Option<String>,
+    quorum: Option<String>,
+    operators: Vec<String>,
 }
 
-fn flag_vals(args: &[String], name: &str) -> Vec<String> {
-    let mut out = Vec::new();
+fn set_once(slot: &mut Option<String>, flag: &str, val: String) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag '{flag}'"));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut out = ParsedArgs {
+        bind: None,
+        admin_token_hex: None,
+        pool_id_hex: None,
+        assets: None,
+        ring_size: None,
+        wal: None,
+        quorum: None,
+        operators: Vec::new(),
+    };
     let mut i = 1;
-    while i + 1 < args.len() {
-        if args[i] == name {
-            out.push(args[i + 1].clone());
-            i += 2;
-        } else {
-            i += 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            if *idx + 1 >= args.len() {
+                return Err(format!("missing value for flag '{name}'"));
+            }
+            let v = args[*idx + 1].clone();
+            *idx += 2;
+            Ok(v)
+        };
+        match flag {
+            "--bind" => {
+                let v = next_val(&mut i, "--bind")?;
+                set_once(&mut out.bind, "--bind", v)?;
+            }
+            "--admin-token-hex" => {
+                let v = next_val(&mut i, "--admin-token-hex")?;
+                set_once(&mut out.admin_token_hex, "--admin-token-hex", v)?;
+            }
+            "--pool-id-hex" => {
+                let v = next_val(&mut i, "--pool-id-hex")?;
+                set_once(&mut out.pool_id_hex, "--pool-id-hex", v)?;
+            }
+            "--assets" => {
+                let v = next_val(&mut i, "--assets")?;
+                set_once(&mut out.assets, "--assets", v)?;
+            }
+            "--ring-size" => {
+                let v = next_val(&mut i, "--ring-size")?;
+                set_once(&mut out.ring_size, "--ring-size", v)?;
+            }
+            "--wal" => {
+                let v = next_val(&mut i, "--wal")?;
+                set_once(&mut out.wal, "--wal", v)?;
+            }
+            "--quorum" => {
+                let v = next_val(&mut i, "--quorum")?;
+                set_once(&mut out.quorum, "--quorum", v)?;
+            }
+            "--operator" => {
+                let v = next_val(&mut i, "--operator")?;
+                out.operators.push(v);
+            }
+            other => return Err(format!("unknown flag '{other}'")),
         }
     }
-    out
+    Ok(out)
+}
+
+fn validate_host_port(addr: &str) -> Result<(), String> {
+    if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("invalid operator addr '{addr}': contains whitespace or control chars"));
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return Err(format!("invalid operator addr '{addr}': expected host:port"));
+    };
+    if host.is_empty() {
+        return Err(format!("invalid operator addr '{addr}': empty host"));
+    }
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']') && host.len() > 2) {
+        return Err(format!(
+            "invalid operator addr '{addr}': IPv6 host must be bracketed as [addr]:port"
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port in operator addr '{addr}'"))?;
+    if port == 0 {
+        return Err(format!("invalid operator addr '{addr}': port must be > 0"));
+    }
+    Ok(())
 }
 
 fn parse_operator_spec(spec: &str) -> Result<OperatorEndpoint, String> {
     let parts: Vec<&str> = spec.split(',').collect();
     if parts.len() != 4 {
-        return Err(format!(
-            "invalid --operator '{spec}': expected '<id>,<host:port>,<66hex_pubkey>,<64hex_token>'"
-        ));
+        return Err(
+            "invalid --operator format: expected '<id>,<host:port>,<66hex_pubkey>,<64hex_token>'"
+                .to_string(),
+        );
     }
     let operator_id = parts[0].trim().to_string();
     let addr = parts[1].trim().to_string();
     let pubkey_hex = parts[2].trim();
     let token_hex = parts[3].trim();
 
-    if operator_id.is_empty() {
-        return Err("operator_id must not be empty".to_string());
+    if operator_id.is_empty()
+        || !operator_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "invalid operator_id '{operator_id}': must be non-empty ASCII [A-Za-z0-9._-]"
+        ));
     }
-    if addr.is_empty() || !addr.contains(':') {
-        return Err(format!("invalid operator addr '{addr}': expected host:port"));
-    }
+    validate_host_port(&addr)?;
+
     let pk_vec = hex::decode(pubkey_hex)
         .map_err(|e| format!("invalid operator pubkey hex for '{operator_id}': {e}"))?;
     let pubkey_bytes: [u8; 33] = pk_vec.try_into().map_err(|_| {
         format!("operator pubkey for '{operator_id}' must be 33 bytes (66 hex chars)")
     })?;
-    AffinePoint::from_bytes(&pubkey_bytes)
+    let pt = AffinePoint::from_bytes(&pubkey_bytes)
         .map_err(|e| format!("operator pubkey for '{operator_id}' is not a valid secp256k1 point: {e}"))?;
+    if pt.infinity || !pt.is_on_curve() {
+        return Err(format!(
+            "operator pubkey for '{operator_id}' must be a non-infinity on-curve secp256k1 point"
+        ));
+    }
 
     let tok_vec = hex::decode(token_hex)
         .map_err(|e| format!("invalid operator bearer token hex for '{operator_id}': {e}"))?;
@@ -92,8 +189,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let bind = flag_val(&args, "--bind").unwrap_or_else(|| "127.0.0.1:18700".to_string());
-    let Some(tok_hex) = flag_val(&args, "--admin-token-hex") else {
+    let parsed = match parse_args(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let bind = parsed.bind.unwrap_or_else(|| "127.0.0.1:18700".to_string());
+    let Some(tok_hex) = parsed.admin_token_hex else {
         eprintln!("error: missing --admin-token-hex <64hex>");
         return ExitCode::FAILURE;
     };
@@ -107,7 +212,7 @@ fn main() -> ExitCode {
     }
     let admin_token: [u8; 32] = tok_v.try_into().unwrap();
 
-    let pool_id: [u8; 32] = match flag_val(&args, "--pool-id-hex") {
+    let pool_id: [u8; 32] = match parsed.pool_id_hex {
         Some(h) => match hex::decode(&h).ok().and_then(|v| v.try_into().ok()) {
             Some(arr) => arr,
             None => {
@@ -118,7 +223,7 @@ fn main() -> ExitCode {
         None => sha256(b"mastercoin-shielded-pool:signet:v2"),
     };
 
-    let assets: Vec<u32> = match flag_val(&args, "--assets") {
+    let assets: Vec<u32> = match parsed.assets {
         Some(raw) => {
             let mut out = Vec::new();
             for part in raw.split(',') {
@@ -139,7 +244,7 @@ fn main() -> ExitCode {
         None => vec![1, 31],
     };
 
-    let ring_size: usize = match flag_val(&args, "--ring-size") {
+    let ring_size: usize = match parsed.ring_size {
         Some(s) => match s.parse::<usize>() {
             Ok(v) if v >= 2 && v.is_power_of_two() => v,
             _ => {
@@ -151,22 +256,28 @@ fn main() -> ExitCode {
     };
 
     // Parse optional repeatable --operator specs & --quorum threshold
-    let op_specs = flag_vals(&args, "--operator");
-    let quorum_flag = flag_val(&args, "--quorum");
-    let coordinator = if op_specs.is_empty() {
-        if quorum_flag.is_some() {
+    let coordinator = if parsed.operators.is_empty() {
+        if parsed.quorum.is_some() {
             eprintln!("error: --quorum requires at least one --operator");
             return ExitCode::FAILURE;
         }
         None
     } else {
-        let mut endpoints = Vec::with_capacity(op_specs.len());
+        let mut endpoints = Vec::with_capacity(parsed.operators.len());
         let mut seen_ids = BTreeSet::new();
-        for spec in &op_specs {
+        let mut seen_pubkeys = BTreeSet::new();
+        for spec in &parsed.operators {
             match parse_operator_spec(spec) {
                 Ok(ep) => {
                     if !seen_ids.insert(ep.operator_id.clone()) {
                         eprintln!("error: duplicate --operator id '{}'", ep.operator_id);
+                        return ExitCode::FAILURE;
+                    }
+                    if !seen_pubkeys.insert(ep.pubkey_bytes) {
+                        eprintln!(
+                            "error: duplicate --operator pubkey for '{}' (every operator must have a distinct key)",
+                            ep.operator_id
+                        );
                         return ExitCode::FAILURE;
                     }
                     endpoints.push(ep);
@@ -177,7 +288,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        let quorum: usize = match quorum_flag {
+        let quorum: usize = match parsed.quorum {
             Some(q_str) => match q_str.parse::<usize>() {
                 Ok(q) => q,
                 Err(_) => {
@@ -185,7 +296,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            None => endpoints.len().min(2),
+            None => (endpoints.len() / 2) + 1,
         };
         if quorum == 0 || quorum > endpoints.len() {
             eprintln!(
@@ -197,7 +308,7 @@ fn main() -> ExitCode {
         Some(QuorumCoordinator::new(endpoints, quorum))
     };
 
-    let wal_path = flag_val(&args, "--wal").map(PathBuf::from);
+    let wal_path = parsed.wal.map(PathBuf::from);
     let state = if let Some(ref p) = wal_path {
         if p.exists() {
             match ShieldedPoolState::replay_from_wal(pool_id, assets, ring_size, p) {
