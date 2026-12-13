@@ -428,6 +428,52 @@ fn tool_definitions() -> Vec<Json> {
                 vec!["mode"],
             ),
         ),
+        tool_def(
+            "commerce_sponsor_status",
+            "Query the local mastercoin-sponsor relay status, live indexer tip height & state hash, gasless UTXO pool, and the relay operator's opt-in MSC (#1) bond.",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "commerce_verify_operator_bond",
+            "Verify an arbitrator, sponsor, or operator's live opt-in on-chain MSC (#1) bond and recommended max trade capacity via mastercoin-sponsor (0 MSC operators remain fully operational; Omni consensus does not slash bonds).",
+            schema_obj(
+                vec![
+                    ("address", prop_str("Operator Bitcoin address (P2PKH, P2SH, Bech32, or Bech32m)")),
+                    ("capacity_bps", prop_num("Recommended max single-trade ratio in basis points (0..=10000, default: 2500 = 25%)")),
+                ],
+                vec!["address"],
+            ),
+        ),
+        tool_def(
+            "commerce_get_balance",
+            "Query confirmed on-chain Omni token balance for any Bitcoin address and property ID via the local mastercoin-sponsor relay & indexer.",
+            schema_obj(
+                vec![
+                    ("address", prop_str("Bitcoin address to inspect")),
+                    ("property_id", prop_num("Omni property ID (1..=4294967295, default: 1 = MSC/OMNI)")),
+                ],
+                vec!["address"],
+            ),
+        ),
+        tool_def(
+            "omni_get_peg_status",
+            "Query live consensus-pegged currency reserve ratio, bond collateral, oracle median, and epoch settlement status (omni_getpegstatus).",
+            schema_obj(
+                vec![("property_id", prop_num("Pegged currency Omni property ID (1..=4294967295)"))],
+                vec!["property_id"],
+            ),
+        ),
+        tool_def(
+            "omni_get_nfts",
+            "Query confirmed non-fungible tokens (NFTs) owned by a Bitcoin address via omni_getnonfungibletokens.",
+            schema_obj(
+                vec![
+                    ("address", prop_str("Bitcoin address to inspect")),
+                    ("property_id", prop_num("Optional NFT collection property ID filter (1..=4294967295)")),
+                ],
+                vec!["address"],
+            ),
+        ),
     ]
 }
 
@@ -446,6 +492,11 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "shielded_sync_pool" => tool_shielded_sync_pool(cfg),
         "shielded_send_private" => tool_shielded_send_private(args, cfg),
         "estimate_security_and_cost" => tool_estimate(args),
+        "commerce_sponsor_status" => tool_commerce_sponsor_status(cfg),
+        "commerce_verify_operator_bond" => tool_commerce_verify_operator_bond(args, cfg),
+        "commerce_get_balance" => tool_commerce_get_balance(args, cfg),
+        "omni_get_peg_status" => tool_omni_get_peg_status(args, cfg),
+        "omni_get_nfts" => tool_omni_get_nfts(args, cfg),
         other => (true, format!("Unknown MCP tool '{}'", other)),
     }
 }
@@ -1037,6 +1088,124 @@ fn tool_estimate(args: &Json) -> (bool, String) {
     )
 }
 
+fn validate_bitcoin_address_param(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 {
+        return Err("address must be 1..=100 ASCII alphanumeric characters".to_string());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("address contains invalid characters (expected Base58Check/Bech32/Bech32m)".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_strict_u32(val: &Json, min: u32, max: u32, field: &str) -> Result<u32, String> {
+    match val {
+        Json::Number(n)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= (min as f64)
+                && *n <= (max as f64) =>
+        {
+            Ok(*n as u32)
+        }
+        _ => Err(format!("{} must be an integer in {}..={}", field, min, max)),
+    }
+}
+
+fn sponsor_get(cfg: &McpConfig, path: &str) -> (bool, String) {
+    match http_request(cfg.sponsor_addr, "GET", path, &[], None) {
+        Ok((status, body)) if (200..=299).contains(&status) => (false, body),
+        Ok((status, body)) => (true, format!("sponsor HTTP {}: {}", status, body)),
+        Err(e) => (true, format!("sponsor request failed: {}", e)),
+    }
+}
+
+fn tool_commerce_sponsor_status(cfg: &McpConfig) -> (bool, String) {
+    sponsor_get(cfg, "/api/v1/status")
+}
+
+fn tool_commerce_verify_operator_bond(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(raw_addr) = args.get("address").and_then(Json::as_str) else {
+        return (true, "missing required parameter 'address'".to_string());
+    };
+    let addr = match validate_bitcoin_address_param(raw_addr) {
+        Ok(a) => a,
+        Err(e) => return (true, e),
+    };
+    let capacity_bps = match args.get("capacity_bps") {
+        None | Some(Json::Null) => 2500u32,
+        Some(v) => match parse_strict_u32(v, 0, 10_000, "capacity_bps") {
+            Ok(n) => n,
+            Err(e) => return (true, e),
+        },
+    };
+    let path = format!(
+        "/api/v1/operator/bond?address={}&capacity_bps={}",
+        addr, capacity_bps
+    );
+    sponsor_get(cfg, &path)
+}
+
+fn tool_commerce_get_balance(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(raw_addr) = args.get("address").and_then(Json::as_str) else {
+        return (true, "missing required parameter 'address'".to_string());
+    };
+    let addr = match validate_bitcoin_address_param(raw_addr) {
+        Ok(a) => a,
+        Err(e) => return (true, e),
+    };
+    let property_id = match args.get("property_id") {
+        None | Some(Json::Null) => 1u32,
+        Some(v) => match parse_strict_u32(v, 1, u32::MAX, "property_id") {
+            Ok(n) => n,
+            Err(e) => return (true, e),
+        },
+    };
+    let path = format!("/api/v1/balance?address={}&property={}", addr, property_id);
+    sponsor_get(cfg, &path)
+}
+
+fn tool_omni_get_peg_status(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(v) = args.get("property_id") else {
+        return (true, "missing required parameter 'property_id'".to_string());
+    };
+    let property_id = match parse_strict_u32(v, 1, u32::MAX, "property_id") {
+        Ok(n) => n,
+        Err(e) => return (true, e),
+    };
+    let params = Json::Array(vec![Json::Number(property_id as f64)]).to_json_string();
+    match rpc_call(cfg, "omni_getpegstatus", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_getpegstatus failed: {}", e)),
+    }
+}
+
+fn tool_omni_get_nfts(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(raw_addr) = args.get("address").and_then(Json::as_str) else {
+        return (true, "missing required parameter 'address'".to_string());
+    };
+    let addr = match validate_bitcoin_address_param(raw_addr) {
+        Ok(a) => a,
+        Err(e) => return (true, e),
+    };
+    let mut param_items = vec![Json::Str(addr)];
+    if let Some(v) = args.get("property_id") {
+        if !matches!(v, Json::Null) {
+            let property_id = match parse_strict_u32(v, 1, u32::MAX, "property_id") {
+                Ok(n) => n,
+                Err(e) => return (true, e),
+            };
+            param_items.push(Json::Number(property_id as f64));
+        }
+    }
+    let params = Json::Array(param_items).to_json_string();
+    match rpc_call(cfg, "omni_getnonfungibletokens", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_getnonfungibletokens failed: {}", e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1248,5 +1417,170 @@ mod tests {
         .to_json_string();
         let resp3 = handle_mcp_line(&req3, &cfg).unwrap();
         assert!(resp3.contains("\"isError\":true"));
+    }
+
+    #[test]
+    fn commerce_and_phase3_tools_verify_requests_and_reject_bad_inputs() {
+        let sponsor_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sponsor_addr = sponsor_listener.local_addr().unwrap();
+        let sponsor_thread = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut s, _)) = sponsor_listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status_line, body) = if first_line == "GET /api/v1/status HTTP/1.1" {
+                        ("HTTP/1.1 200 OK", r#"{"ok":true,"sponsor_msc_bonded":true,"live_block_height":115}"#)
+                    } else if first_line
+                        == "GET /api/v1/operator/bond?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&capacity_bps=3000 HTTP/1.1"
+                    {
+                        ("HTTP/1.1 200 OK", r#"{"ok":true,"bonded":true,"tier":"bonded","available_msc":"10.00000000"}"#)
+                    } else if first_line
+                        == "GET /api/v1/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property=3 HTTP/1.1"
+                    {
+                        ("HTTP/1.1 200 OK", r#"{"ok":true,"property_id":3,"balance":"5.00000000"}"#)
+                    } else {
+                        ("HTTP/1.1 503 Service Unavailable", r#"{"error":"upstream offline"}"#)
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+        let rpc_thread = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = rpc_listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains(r#""method":"omni_getpegstatus""#)
+                        && req.contains(r#""params":[7]"#)
+                    {
+                        r#"{"result":{"propertyid":7,"bonded":true,"coverage_bps":15000},"error":null,"id":1}"#
+                    } else if req.contains(r#""method":"omni_getnonfungibletokens""#)
+                        && req.contains(r#""params":["1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",42]"#)
+                    {
+                        r#"{"result":[{"propertyid":42,"index":1}],"error":null,"id":1}"#
+                    } else if req.contains(r#""method":"omni_getnonfungibletokens""#)
+                        && req.contains(r#""params":["1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"]"#)
+                    {
+                        r#"{"result":[{"propertyid":42,"index":1}],"error":null,"id":1}"#
+                    } else {
+                        r#"{"result":null,"error":{"code":-32602,"message":"unexpected params"},"id":1}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = McpConfig::default();
+        cfg.sponsor_addr = sponsor_addr;
+        cfg.rpc_addr = rpc_addr;
+
+        // tools/list advertises all 5 new tools
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        for name in [
+            "commerce_sponsor_status",
+            "commerce_verify_operator_bond",
+            "commerce_get_balance",
+            "omni_get_peg_status",
+            "omni_get_nfts",
+        ] {
+            assert!(list_resp.contains(name), "missing tool {name} in tools/list");
+        }
+
+        // 1. commerce_sponsor_status
+        let r_st = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"commerce_sponsor_status","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_st.contains("\"isError\":false"), "got: {r_st}");
+        assert!(r_st.contains("sponsor_msc_bonded"), "got: {r_st}");
+
+        // 2. commerce_verify_operator_bond
+        let r_bond = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"commerce_verify_operator_bond","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","capacity_bps":3000}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_bond.contains("\"isError\":false"), "got: {r_bond}");
+        assert!(r_bond.contains("10.00000000"), "got: {r_bond}");
+
+        // 3. commerce_get_balance (must send &property=3)
+        let r_bal = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"commerce_get_balance","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","property_id":3}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_bal.contains("\"isError\":false"), "got: {r_bal}");
+        assert!(r_bal.contains("5.00000000"), "got: {r_bal}");
+
+        // 4. Non-2xx from sponsor surfaces isError:true
+        let r_503 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"commerce_get_balance","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","property_id":99}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_503.contains("\"isError\":true"), "got: {r_503}");
+        assert!(r_503.contains("503"), "got: {r_503}");
+
+        // 5. omni_get_peg_status
+        let r_peg = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"omni_get_peg_status","arguments":{"property_id":7}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_peg.contains("\"isError\":false"), "got: {r_peg}");
+        assert!(r_peg.contains("15000"), "got: {r_peg}");
+
+        // 6. omni_get_nfts (with and without property_id)
+        let r_nft1 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"omni_get_nfts","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_nft1.contains("\"isError\":false"), "got: {r_nft1}");
+        assert!(r_nft1.contains("42"), "got: {r_nft1}");
+
+        let r_nft2 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"omni_get_nfts","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","property_id":42}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_nft2.contains("\"isError\":false"), "got: {r_nft2}");
+        assert!(r_nft2.contains("42"), "got: {r_nft2}");
+
+        // 7. Adversarial input rejections (CRLF/query injection, fractional, out-of-range)
+        for bad_call in [
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"commerce_verify_operator_bond","arguments":{"address":"1EXo\r\nInjected: 1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"commerce_verify_operator_bond","arguments":{"address":"1EXo&capacity_bps=0"}}}"#,
+            r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"commerce_verify_operator_bond","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","capacity_bps":10001}}}"#,
+            r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"commerce_verify_operator_bond","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","capacity_bps":12.5}}}"#,
+            r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"commerce_get_balance","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","property_id":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"omni_get_peg_status","arguments":{"property_id":-1}}}"#,
+            r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"omni_get_nfts","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","property_id":1.5}}}"#,
+        ] {
+            let resp = handle_mcp_line(bad_call, &cfg).unwrap();
+            assert!(resp.contains("\"isError\":true"), "expected error for {bad_call}, got: {resp}");
+        }
+
+        let _ = sponsor_thread.join();
+        let _ = rpc_thread.join();
     }
 }
