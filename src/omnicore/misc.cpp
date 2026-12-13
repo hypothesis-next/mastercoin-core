@@ -740,10 +740,14 @@ static UniValue omni_encodeaddress(const JSONRPCRequest& request)
     if (!IsValidDestination(dest)) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address is not valid");
     }
-    if (dest.index() < 3) {
+    if (std::holds_alternative<QSBHash>(dest)) {
+        throw JSONRPCError(RPC_MISC_ERROR, "QSB addresses cannot be re-encoded as Omni witness addresses");
+    }
+    std::string encoded = EncodeOmniDestination(dest);
+    if (encoded.empty()) {
         throw JSONRPCError(RPC_MISC_ERROR, "Address needs to be bech32");
     }
-    return EncodeOmniDestination(dest);
+    return encoded;
 }
 
 static UniValue omni_decodeaddress(const JSONRPCRequest& request)

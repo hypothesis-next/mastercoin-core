@@ -816,7 +816,13 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
 
     // coin control: send change to custom address
     if (!std::get_if<CNoDestination>(&coin_control.destChange)) {
+        if (std::holds_alternative<QSBHash>(coin_control.destChange)) {
+            return util::Error{_("Change address cannot be a QSB address")};
+        }
         scriptChange = GetScriptForDestination(coin_control.destChange);
+        if (scriptChange.empty()) {
+            return util::Error{_("Change address cannot produce an empty script")};
+        }
     } else { // no coin control: send change to newly generated address
         // Note: We use a new key here to keep it from being obvious which side is the change.
         //  The drawback is that by not reusing a previous key, the change may be lost if a
