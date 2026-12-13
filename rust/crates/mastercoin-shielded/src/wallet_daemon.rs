@@ -247,10 +247,8 @@ pub struct OwnedNote {
 }
 
 fn read_urandom_32() -> [u8; 32] {
-    use std::fs::File;
-    let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
     let mut buf = [0u8; 32];
-    f.read_exact(&mut buf).expect("read /dev/urandom");
+    crate::secp256k1::fill_os_random(&mut buf);
     buf
 }
 

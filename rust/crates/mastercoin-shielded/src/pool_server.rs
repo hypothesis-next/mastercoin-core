@@ -234,7 +234,8 @@ impl ShieldedPoolState {
         Ok(digest)
     }
 
-    /// Shuffle and commit any queued epoch transfers (Fisher-Yates seeded from `/dev/urandom`),
+    /// Shuffle and commit any queued epoch transfers (Fisher-Yates seeded from the OS CSPRNG:
+    /// `BCryptGenRandom` on Windows, `/dev/urandom` on Unix),
     /// advance the epoch, collect M-of-N operator signatures if a coordinator is attached,
     /// and return `(QuorumCheckpoint, 48-byte MSC1 OP_RETURN payload)`.
     pub fn flush_epoch(
@@ -245,15 +246,11 @@ impl ShieldedPoolState {
         self.pending_nullifiers.clear();
         if batch.len() > 1 {
             // Cryptographic Fisher-Yates shuffle to break submission-time <-> output-index correlation
-            use std::fs::File;
-            if let Ok(mut f) = File::open("/dev/urandom") {
-                let mut rbuf = [0u8; 8];
-                for i in (1..batch.len()).rev() {
-                    if f.read_exact(&mut rbuf).is_ok() {
-                        let j = (u64::from_le_bytes(rbuf) as usize) % (i + 1);
-                        batch.swap(i, j);
-                    }
-                }
+            let mut rbuf = [0u8; 8];
+            for i in (1..batch.len()).rev() {
+                crate::secp256k1::fill_os_random(&mut rbuf);
+                let j = (u64::from_le_bytes(rbuf) as usize) % (i + 1);
+                batch.swap(i, j);
             }
         }
         for tx_bytes in batch {

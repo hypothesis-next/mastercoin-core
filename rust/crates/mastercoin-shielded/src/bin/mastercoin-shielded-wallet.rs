@@ -2,13 +2,12 @@
 //! with encrypted on-disk seed persistence (`MCW1`) and optional SOCKS5/Tor pool routing.
 
 use std::env;
-use std::fs::File;
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use mastercoin_shielded::secp256k1::fill_os_random;
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
@@ -27,10 +26,9 @@ fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
-fn read_urandom_32() -> [u8; 32] {
-    let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
+fn read_os_random_32() -> [u8; 32] {
     let mut b = [0u8; 32];
-    f.read_exact(&mut b).expect("read /dev/urandom");
+    fill_os_random(&mut b);
     b
 }
 
@@ -72,7 +70,7 @@ fn main() -> ExitCode {
                 }
             }
         } else {
-            let seed = read_urandom_32();
+            let seed = read_os_random_32();
             if let Err(e) = save_encrypted_wallet(&path, &seed, &pool, &pass, DEFAULT_KDF_ROUNDS) {
                 eprintln!("error saving encrypted wallet: {e}");
                 return ExitCode::FAILURE;

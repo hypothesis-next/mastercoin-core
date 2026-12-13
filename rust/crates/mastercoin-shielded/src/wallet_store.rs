@@ -12,10 +12,11 @@
 //! - All derived keys and plaintext seed buffers are scrubbed with volatile `zeroize_bytes`.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use crate::keccak::{sha3_256, shake256};
+use crate::secp256k1::fill_os_random;
 use crate::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
 
 pub const WALLET_FILE_MAGIC: [u8; 4] = *b"MCW1";
@@ -28,11 +29,9 @@ pub struct StoredWalletSeed {
     pub pool_addr: String,
 }
 
-fn read_urandom_16() -> [u8; 16] {
-    use std::fs::File;
-    let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
+fn read_os_random_16() -> [u8; 16] {
     let mut buf = [0u8; 16];
-    f.read_exact(&mut buf).expect("read /dev/urandom");
+    fill_os_random(&mut buf);
     buf
 }
 
@@ -103,7 +102,7 @@ pub fn save_encrypted_wallet(
         return Err("pool_addr too long".to_string());
     }
 
-    let salt = read_urandom_16();
+    let salt = read_os_random_16();
     let (mut enc_key, mut mac_key) = derive_keys(passphrase.as_bytes(), &salt, kdf_rounds);
 
     let mut pt = Vec::with_capacity(32 + 2 + addr_bytes.len());
