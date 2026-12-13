@@ -56,11 +56,33 @@ hidden, protected against harvest-now-decrypt-later by hybrid
 post-quantum ML-KEM-768 + X25519 envelopes — while issuers and
 treasurers can export read-only view keys to an auditor and anchor
 solvency and bonded-redemption reserves on Bitcoin L1; and hold OMNI,
-whose demand in this design comes from supply-side sinks, not from a tax
-on anyone's trades: it is the eligible bond collateral for consensus
-pegs (`doc/mastercoin/PEG-DESIGN.md` §4.2), it is burned by the live
-mainnet Send-To-Owners v0 distribution mechanism, and it is the bond
-federation operators and escrow agents post. An earlier draft of this
+whose demand in this design comes from three supply-side sinks, not
+from a tax on anyone's trades:
+
+1. **Bond collateral for consensus pegs.** An issuer of a pegged asset
+   must lock eligible fixed-supply collateral
+   (`doc/mastercoin/PEG-DESIGN.md` §4.2), and OMNI is that collateral:
+   an issuer cannot print its own bond and dilute the guarantee, so
+   every live peg is structural demand to hold OMNI for the peg's
+   lifetime.
+2. **The Send-To-Owners burn.** Send-To-Owners distributions burn
+   OMNI: one transaction that pays every holder of a property their
+   pro-rata share, charging the sender 0.00000001 OMNI per recipient
+   (priced per recipient, because that one transaction makes the
+   network update that many balances), a fee the live v0 rules credit
+   to no one, so the supply shrinks a little with every payout. Of the
+   three sinks, this is the one already live on mainnet.
+3. **Operator and escrow-agent bonds.** The federation operators of
+   the Phase 4 shielded pool and the escrow agents of the commerce
+   layer post OMNI bonds. The escrow design caps the trade size an
+   agent may intermediate at a fraction of their bond, so commerce
+   growth requires more bonded OMNI.
+
+OMNI's fixed supply is the non-dilution guarantee behind the first
+sink, not a value source by itself. The status is stated plainly: the
+first and third sinks switch on with the peg feature and the Phase 4
+pool respectively — both built, both gated — while the burn runs
+today. An earlier draft of this
 section promised that protocol fees distribute to OMNI holders pro rata;
 that was wrong twice over — `FEATURE_FEES` was never activated on
 mainnet, and it is permanently retired on mainnet by principle: the
