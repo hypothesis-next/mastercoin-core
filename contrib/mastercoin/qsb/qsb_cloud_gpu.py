@@ -78,7 +78,11 @@ def _walk_keys(obj: Any, prefix: str = "") -> List[str]:
     return keys
 
 
-ALLOWED_PUBLIC_PREIMAGE_KEYS = frozenset({"txin0_preimage_hex", "contains_preimages"})
+ALLOWED_PUBLIC_PREIMAGE_KEYS = frozenset({
+    "txin0_preimage_hex",
+    "helpers_preimage_hex",
+    "contains_preimages",
+})
 
 
 def audit_public_bundle(bundle: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -91,10 +95,9 @@ def audit_public_bundle(bundle: Dict[str, Any]) -> Tuple[bool, List[str]]:
         errors.append("REFUSED: bundle marks contains_preimages != false")
 
     for key_path in _walk_keys(bundle):
-        leaf = key_path.rsplit(".", 1)[-1].lower()
-        if leaf in ALLOWED_PUBLIC_PREIMAGE_KEYS:
-            continue
         lower = key_path.lower()
+        if lower in ALLOWED_PUBLIC_PREIMAGE_KEYS:
+            continue
         for bad in FORBIDDEN_SECRET_SUBSTRINGS:
             if bad in lower:
                 errors.append(f"REFUSED: forbidden secret-like field '{key_path}' detected")

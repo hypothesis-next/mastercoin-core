@@ -290,16 +290,27 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert len(grind_msc1["helpers_preimage_hex"]) > len(grind_msc1["txin0_preimage_hex"])
         assert len(grind_msc1["serialized_outputs_hex"]) > len(grind_msc1["serialized_output_hex"])
 
-        # Cross-verify contrib/mastercoin/qsb/qsb_signet_grind.py sighash parity against C++ exportqsbgrind!
+        # Cross-verify contrib/mastercoin/qsb/qsb_signet_grind.py AND qsb_cloud_gpu.py
+        # against the live C++ exportqsbgrind bundles (2-input plain & 3-input Shielded MSC1)!
         import importlib.util
         from pathlib import Path
-        grind_script_path = Path(__file__).resolve().parents[2] / "contrib" / "mastercoin" / "qsb" / "qsb_signet_grind.py"
-        spec = importlib.util.spec_from_file_location("qsb_signet_grind", str(grind_script_path))
+        qsb_dir = Path(__file__).resolve().parents[2] / "contrib" / "mastercoin" / "qsb"
+        spec = importlib.util.spec_from_file_location("qsb_signet_grind", str(qsb_dir / "qsb_signet_grind.py"))
         qsb_grind = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(qsb_grind)
 
-        # Verify SIGHASH_ALL pinning sighash matches pin_prefix_hex for BOTH 2-input and 3-input bundles
+        spec_cg = importlib.util.spec_from_file_location("qsb_cloud_gpu", str(qsb_dir / "qsb_cloud_gpu.py"))
+        qsb_cloud = importlib.util.module_from_spec(spec_cg)
+        spec_cg.loader.exec_module(qsb_cloud)
+
+        # Verify SIGHASH_ALL pinning sighash + Cloud GPU audit pass for BOTH 2-input and 3-input bundles
         for b in (grind, grind_msc1):
+            ok_audit, audit_errs = qsb_cloud.audit_public_bundle(b)
+            assert ok_audit, f"qsb_cloud_gpu rejected live exportqsbgrind bundle: {audit_errs}"
+            tok = qsb_cloud.encode_bundle_token(b)
+            assert tok.startswith("QSB1:")
+            assert_equal(qsb_cloud.decode_bundle_token(tok)["funding_txid"], b["funding_txid"])
+
             full_sc = bytes.fromhex(b["full_script_hex"])
             pin_sc = qsb_grind.find_and_delete(full_sc, bytes.fromhex(b["pin_sig"]))
             sh_via_func = qsb_grind.compute_legacy_sighash(

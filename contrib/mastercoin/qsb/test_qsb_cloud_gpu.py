@@ -30,6 +30,7 @@ SAMPLE_PUBLIC_BUNDLE = {
     "sig_r1": "300602010102010101",
     "sig_r2": "300602010102010101",
     "txin0_preimage_hex": "00" * 40,
+    "helpers_preimage_hex": "00" * 40,
     "contains_preimages": False,
 }
 
@@ -96,6 +97,7 @@ class TestQsbCloudGpu(unittest.TestCase):
         self.assertGreaterEqual(len(nb.get("cells", [])), 4)
         joined = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
         self.assertIn("SECURITY STOP", joined)
+        self.assertIn("helpers_preimage_hex", joined)
         self.assertIn("QSB1:", joined)
         self.assertIn("ENABLE_DRIVE_CHECKPOINT", joined)
         self.assertIn("qsb-grind-checkpoint-v1", joined)
