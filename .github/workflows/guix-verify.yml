@@ -30,7 +30,7 @@ on:
           - arm-linux-gnueabihf
           - riscv64-linux-gnu
       expected_sha256_file:
-        description: 'Optional path in workflow ref to reference SHA256SUMS.part for MATCH/MISMATCH diff (leave empty to skip diff)'
+        description: 'Optional path in workflow ref to reference SHA256SUMS (.part or multi-target) for MATCH/MISMATCH diff (leave empty to skip diff)'
         required: false
         default: 'doc/mastercoin/guix-3403aa290631-SHA256SUMS.part'
         type: string
@@ -142,16 +142,41 @@ jobs:
           guix gc --list-failures
           guix --version
 
-      - name: Pull Guix channel from Codeberg mirror
+      - name: Pull Guix channel from Codeberg mirror (with retry + mirror fallback)
         env:
           SUBS: ${{ steps.validate.outputs.subs }}
         run: |
-          set -euo pipefail
+          set -eo pipefail
           JOBS="$(nproc)"
-          guix pull \
-            --url=https://codeberg.org/guix/guix.git \
-            --substitute-urls="${SUBS}" \
-            --cores="${JOBS}"
+          ALT_SUBS="https://ci.guix.gnu.org"
+          if [ "${SUBS}" = "${ALT_SUBS}" ]; then
+            ALT_SUBS="https://bordeaux.guix.gnu.org"
+          fi
+          attempt=1
+          pulled=false
+          while [ "${attempt}" -le 3 ]; do
+            ATTEMPT_SUBS="${SUBS}"
+            if [ "${attempt}" -eq 2 ]; then
+              ATTEMPT_SUBS="${ALT_SUBS}"
+            fi
+            echo "=== guix pull attempt ${attempt}/3 (substitute-urls=${ATTEMPT_SUBS}) at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+            if guix pull \
+              --url=https://codeberg.org/guix/guix.git \
+              --substitute-urls="${ATTEMPT_SUBS}" \
+              --fallback \
+              --cores="${JOBS}" 2>&1 | tee "${RUNNER_TEMP}/guix-pull-attempt-${attempt}.log"; then
+              pulled=true
+              echo "=== guix pull succeeded on attempt ${attempt} ==="
+              break
+            fi
+            echo "=== guix pull attempt ${attempt} failed; retrying (cached ~/.cache/guix checkout will be reused) ==="
+            attempt=$((attempt + 1))
+            sleep 10
+          done
+          if [ "${pulled}" != "true" ]; then
+            echo "::error::guix pull failed after 3 attempts"
+            exit 1
+          fi
           echo "$HOME/.config/guix/current/bin" >> "$GITHUB_PATH"
           "$HOME/.config/guix/current/bin/guix" --version
           "$HOME/.config/guix/current/bin/guix" describe | tee "${RUNNER_TEMP}/guix-describe.txt"
@@ -173,7 +198,7 @@ jobs:
           echo "short12=${SHORT12}" >> "$GITHUB_OUTPUT"
           echo "Checked out ${FULL_SHA} (short12=${SHORT12})"
 
-      - name: Run Guix build (with 1 retry on transient substitute socket drop)
+      - name: Run Guix build (with retry + mirror fallback)
         env:
           TARGET_HOST: ${{ steps.validate.outputs.host }}
           SHORT12: ${{ steps.target.outputs.short12 }}
@@ -183,24 +208,32 @@ jobs:
           mkdir -p "$HOME/guix-depends-sources"
           cd "${RUNNER_TEMP}/guix-src"
           JOBS="$(nproc)"
+          ALT_SUBS="https://ci.guix.gnu.org"
+          if [ "${SUBS}" = "${ALT_SUBS}" ]; then
+            ALT_SUBS="https://bordeaux.guix.gnu.org"
+          fi
           attempt=1
-          while [ "$attempt" -le 2 ]; do
-            echo "=== Guix build attempt ${attempt} for HOST=${TARGET_HOST} at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+          while [ "${attempt}" -le 3 ]; do
+            ATTEMPT_SUBS="${SUBS}"
+            if [ "${attempt}" -eq 2 ]; then
+              ATTEMPT_SUBS="${ALT_SUBS}"
+            fi
+            echo "=== Guix build attempt ${attempt}/3 for HOST=${TARGET_HOST} (substitute-urls=${ATTEMPT_SUBS}) at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
             rm -rf "guix-build-${SHORT12}/distsrc-${SHORT12}-${TARGET_HOST}"
             if env HOSTS="${TARGET_HOST}" \
                    JOBS="${JOBS}" \
                    SOURCES_PATH="$HOME/guix-depends-sources" \
-                   SUBSTITUTE_URLS="${SUBS}" \
+                   SUBSTITUTE_URLS="${ATTEMPT_SUBS}" \
                    ADDITIONAL_GUIX_TIMEMACHINE_FLAGS="--url=https://codeberg.org/guix/guix.git" \
                    ./contrib/guix/guix-build 2>&1 | tee "${RUNNER_TEMP}/guix-build-attempt-${attempt}.log"; then
               echo "=== Guix build succeeded on attempt ${attempt} ==="
               exit 0
             fi
-            echo "=== Attempt ${attempt} failed; retrying once (cached /gnu/store derivations will be reused) ==="
+            echo "=== Attempt ${attempt} failed; retrying (cached /gnu/store derivations will be reused) ==="
             attempt=$((attempt + 1))
-            sleep 5
+            sleep 10
           done
-          echo "::error::Guix build failed after 2 attempts"
+          echo "::error::Guix build failed after 3 attempts"
           exit 1
 
       - name: Compare SHA256SUMS and write step summary
@@ -223,7 +256,11 @@ jobs:
           VERDICT="UNCOMPARED"
           DIFF_OUT=""
           if [ "${HAS_EXPECTED}" = "true" ]; then
-            if DIFF_OUT="$(diff -u <(sort -k2 "${RUNNER_TEMP}/expected-SHA256SUMS.part") <(sort -k2 "${RUNNER_TEMP}/produced-SHA256SUMS.part"))"; then
+            grep -E "^[0-9a-fA-F]{64}  (dist-archive|${TARGET_HOST})/" "${RUNNER_TEMP}/expected-SHA256SUMS.part" | sort -k2 > "${RUNNER_TEMP}/expected-filtered.part" || true
+            if [ ! -s "${RUNNER_TEMP}/expected-filtered.part" ]; then
+              VERDICT="MISMATCH"
+              DIFF_OUT="Reference file ${EXPECTED_FILE} contains no entries matching dist-archive/ or ${TARGET_HOST}/"
+            elif DIFF_OUT="$(diff -u "${RUNNER_TEMP}/expected-filtered.part" <(sort -k2 "${RUNNER_TEMP}/produced-SHA256SUMS.part"))"; then
               VERDICT="MATCH"
             else
               VERDICT="MISMATCH"
@@ -272,6 +309,7 @@ jobs:
           path: |
             ${{ runner.temp }}/produced-SHA256SUMS.part
             ${{ runner.temp }}/guix-describe.txt
+            ${{ runner.temp }}/guix-pull-attempt-*.log
             ${{ runner.temp }}/guix-build-attempt-*.log
           if-no-files-found: warn
           retention-days: 90
