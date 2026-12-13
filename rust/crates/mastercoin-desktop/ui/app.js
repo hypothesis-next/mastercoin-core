@@ -3,6 +3,10 @@
 
   const $ = (id) => document.getElementById(id);
 
+  let currentMode = "shielded_pq";
+  let cachedContacts = [];
+  let lastEstimate = null;
+
   function pretty(data) {
     if (typeof data === "string") return data;
     try {
@@ -27,18 +31,22 @@
     }
   }
 
-  // Sidebar navigation
-  document.querySelectorAll(".nav-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.getAttribute("data-view");
-      document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
-      btn.classList.add("active");
-      const view = $("view-" + target);
-      if (view) view.classList.add("active");
+  function switchView(target) {
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-view") === target);
     });
-  });
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === "view-" + target);
+    });
+  }
 
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.getAttribute("data-view")));
+  });
+  $("btn-jump-send").addEventListener("click", () => switchView("send"));
+  $("btn-jump-contacts").addEventListener("click", () => switchView("contacts"));
+
+  // Health
   async function refreshHealth() {
     const res = await api("GET", "/api/v1/health");
     if (!res.ok || !res.data || !res.data.services) {
@@ -59,6 +67,277 @@
     pill.textContent = up + "/3 local daemons online";
     pill.className = "pill " + (up === 3 ? "ok" : "warn");
   }
+
+  // Unified Send Studio — Live Security & Cost Receipt
+  function applySelectedContactAddress() {
+    const selId = $("send-contact-select").value;
+    if (!selId) return;
+    const c = cachedContacts.find((x) => x.id === selId);
+    if (!c) return;
+    if (currentMode === "shielded_pq") {
+      $("send-dest").value = c.shielded_json || "";
+    } else if (currentMode === "qsb_l1") {
+      $("send-dest").value = c.qsb_address || "";
+    } else {
+      $("send-dest").value = c.l1_address || "";
+    }
+  }
+
+  async function refreshEstimate() {
+    const payload = {
+      mode: currentMode,
+      fee_rate_sat_vb: parseInt($("send-fee-rate").value, 10) || 5,
+      require_quantum_safe: $("opt-require-pq").checked,
+      source_is_shielded: $("opt-source-shielded").checked,
+      escrow_2of3: $("opt-escrow").checked,
+      auditor_label: $("opt-auditor").value.trim(),
+    };
+    const res = await api("POST", "/api/v1/estimate", payload);
+    if (!res.ok || !res.data || !res.data.ok) return;
+    const e = res.data;
+    lastEstimate = e;
+
+    const pBadge = $("rcpt-privacy-badge");
+    pBadge.textContent = e.privacy_badge;
+    pBadge.className = "badge " + (e.mode === "shielded_pq" ? "emerald" : "amber");
+
+    const qBadge = $("rcpt-quantum-badge");
+    qBadge.textContent = e.quantum_badge;
+    qBadge.className = "badge " + (e.quantum_safe ? "cyan" : "danger");
+
+    $("rcpt-privacy-detail").textContent = e.privacy_detail;
+    $("rcpt-vbytes").textContent = e.vbytes_est + " vB";
+    $("rcpt-miner-fee").textContent = e.user_miner_fee_sats + " sat";
+    $("rcpt-dust").textContent = e.user_dust_sats + " sat";
+    $("rcpt-grind").textContent = "$" + e.qsb_grind_est_usd;
+    $("rcpt-total").textContent = e.user_total_l1_sats + " sat";
+    $("rcpt-compliance").textContent = e.compliance_summary;
+    $("rcpt-crypto-stack").textContent = e.crypto_stack;
+
+    const warnBox = $("rcpt-warnings");
+    while (warnBox.firstChild) warnBox.removeChild(warnBox.firstChild);
+    (e.warnings || []).forEach((msg) => {
+      const div = document.createElement("div");
+      div.className = "warn-item";
+      div.textContent = msg;
+      warnBox.appendChild(div);
+    });
+
+    const sendBtn = $("btn-studio-send");
+    sendBtn.disabled = Boolean(e.blocked_by_quantum_guard);
+    if (e.blocked_by_quantum_guard) {
+      sendBtn.textContent = "Blocked by Quantum-Safe Guard";
+    } else if (e.mode === "shielded_pq") {
+      sendBtn.textContent = "Prove & Send Privately (0 vB)";
+    } else if (e.mode === "qsb_l1") {
+      sendBtn.textContent = "Prepare Quantum-Safe L1 Spend";
+    } else if (e.mode === "gasless_l1") {
+      sendBtn.textContent = "Prepare Gasless Sponsored Send";
+    } else {
+      sendBtn.textContent = "Prepare Public L1 Send";
+    }
+  }
+
+  document.querySelectorAll(".rail-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      currentMode = card.getAttribute("data-mode");
+      document.querySelectorAll(".rail-card").forEach((c) => {
+        c.classList.toggle("active", c === card);
+      });
+      applySelectedContactAddress();
+      refreshEstimate();
+    });
+  });
+
+  ["send-fee-rate", "opt-require-pq", "opt-source-shielded", "opt-escrow", "opt-auditor"].forEach((id) => {
+    $(id).addEventListener("input", refreshEstimate);
+    $(id).addEventListener("change", refreshEstimate);
+  });
+  $("send-contact-select").addEventListener("change", applySelectedContactAddress);
+
+  $("btn-studio-send").addEventListener("click", async () => {
+    if (lastEstimate && lastEstimate.blocked_by_quantum_guard) {
+      $("out-studio-send").textContent = "Blocked by Require Quantum-Safe guardrail.";
+      return;
+    }
+    const dest = $("send-dest").value.trim();
+    const assetId = parseInt($("send-asset").value, 10) || 1;
+    const amount = parseInt($("send-amount").value, 10) || 0;
+    if (!dest || amount <= 0) {
+      $("out-studio-send").textContent = "Enter a destination and positive amount first.";
+      return;
+    }
+    if (currentMode === "shielded_pq") {
+      let recip;
+      try {
+        recip = JSON.parse(dest);
+      } catch (_) {
+        $("out-studio-send").textContent = "Shielded rail requires a valid recipient address JSON (spend_pk, x25519_pk, mlkem768_ek).";
+        return;
+      }
+      $("out-studio-send").textContent = "Generating 64-bit Bulletproof + Triptych proof and submitting to shielded pool…";
+      const res = await api("POST", "/api/v1/shielded/send", {
+        spend_pk: recip.spend_pk || "",
+        x25519_pk: recip.x25519_pk || "",
+        mlkem768_ek: recip.mlkem768_ek || "",
+        asset_id: assetId,
+        amount,
+        memo: $("send-memo").value || "",
+      });
+      $("out-studio-send").textContent = pretty(res.data);
+    } else if (currentMode === "qsb_l1") {
+      $("out-studio-send").textContent = pretty({
+        rail: "qsb_l1",
+        destination: dest,
+        asset_id: assetId,
+        amount,
+        next_step: "Use Mastercoin-Qt Quantum (QSB) tab (Alt+0) or `createqsbspend` with your Signet QSB funding UTXO and GPU grind result.",
+      });
+    } else {
+      $("out-studio-send").textContent = pretty({
+        rail: currentMode,
+        destination: dest,
+        asset_id: assetId,
+        amount,
+        receipt: lastEstimate,
+        next_step: "Sign offline with `mastercoin-tx` (or Mastercoin-Qt Send tab) and broadcast via `mastercoin-proxy` or `mastercoin-sponsor`.",
+      });
+    }
+  });
+
+  // Unified Contact Book
+  function renderContacts() {
+    const sel = $("send-contact-select");
+    const prev = sel.value;
+    while (sel.options.length > 1) sel.remove(1);
+    cachedContacts.forEach((c) => {
+      const opt = document.createElement("option");
+      opt.value = c.id;
+      const rails = [c.l1_address ? "L1" : "", c.shielded_json ? "PQ" : "", c.qsb_address ? "QSB" : ""].filter(Boolean).join("/");
+      opt.textContent = c.name + (rails ? " [" + rails + "]" : "");
+      sel.appendChild(opt);
+    });
+    sel.value = prev;
+
+    const list = $("contacts-list");
+    while (list.firstChild) list.removeChild(list.firstChild);
+    if (cachedContacts.length === 0) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = "No contacts yet — add one on the left to unlock 1-click multi-rail sending.";
+      list.appendChild(p);
+      return;
+    }
+
+    cachedContacts.forEach((c) => {
+      const item = document.createElement("div");
+      item.className = "contact-item";
+
+      const head = document.createElement("div");
+      head.className = "contact-head";
+      const title = document.createElement("strong");
+      title.textContent = c.name;
+      head.appendChild(title);
+
+      const badges = document.createElement("div");
+      badges.className = "row";
+      if (c.shielded_json) {
+        const b = document.createElement("span");
+        b.className = "badge emerald";
+        b.textContent = "PQ Shielded";
+        badges.appendChild(b);
+      }
+      if (c.qsb_address) {
+        const b = document.createElement("span");
+        b.className = "badge cyan";
+        b.textContent = "QSB L1";
+        badges.appendChild(b);
+      }
+      if (c.l1_address) {
+        const b = document.createElement("span");
+        b.className = "badge amber";
+        b.textContent = "Public L1";
+        badges.appendChild(b);
+      }
+      head.appendChild(badges);
+      item.appendChild(head);
+
+      if (c.notes) {
+        const note = document.createElement("div");
+        note.className = "muted";
+        note.textContent = c.notes;
+        item.appendChild(note);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const sendBtn = document.createElement("button");
+      sendBtn.className = "btn";
+      sendBtn.type = "button";
+      sendBtn.textContent = "Send to " + c.name;
+      sendBtn.addEventListener("click", () => {
+        $("send-contact-select").value = c.id;
+        applySelectedContactAddress();
+        switchView("send");
+      });
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn secondary";
+      delBtn.type = "button";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        const res = await api("POST", "/api/v1/contacts/delete", { id: c.id });
+        if (res.ok && res.data && res.data.contacts) {
+          cachedContacts = res.data.contacts;
+          renderContacts();
+        }
+      });
+      actions.appendChild(sendBtn);
+      actions.appendChild(delBtn);
+      item.appendChild(actions);
+      list.appendChild(item);
+    });
+  }
+
+  async function refreshContacts() {
+    const res = await api("GET", "/api/v1/contacts");
+    if (res.ok && res.data && Array.isArray(res.data.contacts)) {
+      cachedContacts = res.data.contacts;
+      renderContacts();
+    }
+  }
+
+  $("btn-ct-save").addEventListener("click", async () => {
+    const payload = {
+      name: $("ct-name").value.trim(),
+      l1_address: $("ct-l1").value.trim(),
+      shielded_json: $("ct-shielded").value.trim(),
+      qsb_address: $("ct-qsb").value.trim(),
+      notes: $("ct-notes").value.trim(),
+    };
+    const res = await api("POST", "/api/v1/contacts", payload);
+    if (!res.ok) {
+      $("out-ct-msg").textContent = pretty(res.data);
+      return;
+    }
+    cachedContacts = res.data.contacts || [];
+    renderContacts();
+    $("out-ct-msg").textContent = "Saved contact '" + payload.name + "' cleanly.";
+  });
+
+  $("btn-ct-export").addEventListener("click", async () => {
+    const card = pretty({
+      schema: "mastercoin-contact-v1",
+      name: $("ct-name").value.trim(),
+      l1_address: $("ct-l1").value.trim(),
+      shielded_json: $("ct-shielded").value.trim(),
+      qsb_address: $("ct-qsb").value.trim(),
+      notes: $("ct-notes").value.trim(),
+    });
+    $("out-ct-msg").textContent = card;
+    if (navigator.clipboard) {
+      try { await navigator.clipboard.writeText(card); } catch (_) {}
+    }
+  });
 
   // L1 Mastercoin
   $("btn-l1-info").addEventListener("click", async () => {
@@ -101,13 +380,11 @@
   }
 
   $("btn-sh-refresh").addEventListener("click", refreshShielded);
-
   $("btn-sh-sync").addEventListener("click", async () => {
     $("out-sh-state").textContent = "Syncing shielded pool…";
     const res = await api("POST", "/api/v1/shielded/sync", {});
     $("out-sh-state").textContent = pretty(res.data);
   });
-
   $("btn-sh-audit").addEventListener("click", async () => {
     if (!window.confirm("Export read-only incoming auditor view key? It grants visibility of incoming notes/memos without spend authority.")) {
       return;
@@ -115,7 +392,6 @@
     const res = await api("GET", "/api/v1/shielded/audit-key");
     $("out-sh-state").textContent = pretty(res.data);
   });
-
   $("btn-sh-send").addEventListener("click", async () => {
     let recip;
     try {
@@ -143,7 +419,6 @@
     const res = await api("GET", "/api/v1/commerce/status");
     $("out-cm-status").textContent = pretty(res.data);
   });
-
   $("btn-cm-quote").addEventListener("click", async () => {
     const sp = parseInt($("cm-sell-prop").value, 10) || 3;
     const bp = parseInt($("cm-buy-prop").value, 10) || 1;
@@ -158,4 +433,6 @@
 
   $("btn-refresh-all").addEventListener("click", refreshHealth);
   refreshHealth();
+  refreshContacts();
+  refreshEstimate();
 })();
