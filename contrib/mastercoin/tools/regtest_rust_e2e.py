@@ -1319,11 +1319,62 @@ def main() -> int:
         assert idx_res["verified_balances"] >= 7, idx_res
         assert idx_res["txs_seen"] >= 15 and idx_res["txs_seen"] == idx_res["txs_valid"], idx_res
 
+        # Verify binary snapshot checkpointing: sync to (tip - 2) with --save-snapshot,
+        # then resume with --load-snapshot to live tip and assert identical state_hash & parity.
+        snap_path = tmpdir / "indexer.snap"
+        mid_height = idx_res["tip_height"] - 2
+        snap_save_res = run_cli(
+            [
+                str(indexer_bin),
+                "sync",
+                "--rpc",
+                f"127.0.0.1:{rpc_port}",
+                "--rpc-user",
+                rpc_user,
+                "--rpc-pass",
+                rpc_pass,
+                "--network",
+                "regtest",
+                "--to-height",
+                str(mid_height),
+                "--save-snapshot",
+                str(snap_path),
+            ]
+        )
+        assert snap_save_res["ok"] is True and snap_save_res["tip_height"] == mid_height, snap_save_res
+        assert snap_path.is_file() and snap_path.stat().st_size > 40
+
+        snap_resume_res = run_cli(
+            [
+                str(indexer_bin),
+                "sync",
+                "--rpc",
+                f"127.0.0.1:{rpc_port}",
+                "--rpc-user",
+                rpc_user,
+                "--rpc-pass",
+                rpc_pass,
+                "--network",
+                "regtest",
+                "--load-snapshot",
+                str(snap_path),
+                "--verify-omnicored",
+            ]
+        )
+        assert snap_resume_res["ok"] is True, snap_resume_res
+        assert snap_resume_res["state_hash"] == idx_res["state_hash"], (snap_resume_res, idx_res)
+        assert snap_resume_res["verified_balances"] == idx_res["verified_balances"], (
+            snap_resume_res,
+            idx_res,
+        )
+        assert snap_resume_res["txs_seen"] == idx_res["txs_seen"], (snap_resume_res, idx_res)
+        assert snap_resume_res["txs_valid"] == idx_res["txs_valid"], (snap_resume_res, idx_res)
+
         print(
             f"PASS: All 12 live regtest e2e stages passed "
             f"(mastercoin-indexer verified {idx_res['verified_balances']} balances across "
-            f"Legacy, bcrt1q, and bcrt1p with 100% willet-for-willet parity vs omnicored; "
-            f"state_hash={idx_res['state_hash'][:16]}...)."
+            f"Legacy, bcrt1q, and bcrt1p with 100% willet-for-willet parity vs omnicored + "
+            f"snapshot checkpoint resume; state_hash={idx_res['state_hash'][:16]}...)."
         )
         return 0
     finally:

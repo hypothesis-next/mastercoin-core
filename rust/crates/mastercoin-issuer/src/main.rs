@@ -6,12 +6,13 @@ use std::process::ExitCode;
 
 use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::{
-    add_delegate, batch_send_to_many, burn_revoke, enable_freezing, fetch_compliance_report,
-    freeze_address, issue_managed_property, mint_grant, remove_delegate, unfreeze_address,
-    IssuerFunding, ProxyRpcClient,
+    add_delegate, attest_price, batch_send_to_many, burn_revoke, deposit_bond, enable_freezing,
+    fetch_compliance_report, freeze_address, issue_against_bond, issue_managed_property,
+    issue_pegged_property, mint_grant, redeem_request, remove_delegate, unfreeze_address,
+    update_oracle_set, withdraw_bond, IssuerFunding, ProxyRpcClient,
 };
 use mastercoin_tx::{BuiltTransaction, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput};
-use mastercoin_wire::{hex, Address, OutPoint};
+use mastercoin_wire::{hex, Address, BondWithdrawAction, OutPoint, PegConfig, PegMode};
 
 fn usage() {
     eprintln!(
@@ -28,9 +29,16 @@ Usage:
   mastercoin-issuer add-delegate --property <id> --delegate <addr> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer remove-delegate --property <id> --delegate <addr> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer batch-pay --property <id> --pay <addr:willets> [--pay <addr:willets> ...] [--allow-large-op-return] <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer issue-pegged --name <name> --peg-mode <phase-a|phase-b> --bond-property <id> [--ratio-num <n> --ratio-den <d>] [--coverage-bps <bps>] --epoch-blocks <n> --min-redeem <willets> --withdraw-delay <n> [--oracle-threshold <t> --oracle <addr> ...] <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer deposit-bond --property <id> --amount <willets> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer issue-against-bond --property <id> --amount <willets> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer redeem-request --property <id> --amount <willets> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer withdraw-bond --property <id> --amount <willets> --action <request|execute|cancel> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer attest-price --property <id> --price <1e8> --backed-supply <willets> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer update-oracles --property <id> --oracle-threshold <t> --oracle <addr> [--oracle <addr> ...] <funding-flags> [<broadcast-flags>]
 
 Funding flags:
-  --utxo <txid:vout:sats:kind[:wif]>       Issuer UTXO (repeatable; kind: p2wpkh|p2sh-p2wpkh|p2pkh)
+  --utxo <txid:vout:sats:kind[:wif]>       Issuer UTXO (repeatable; kind: p2tr|p2wpkh|p2sh-p2wpkh|p2pkh)
   --fee-utxo <txid:vout:sats:kind[:wif]>   Optional fee-sponsor UTXO (repeatable)
   --change <address>                       Change address
   --rate <sat/vB>                          Target fee rate (default: 10)
@@ -123,6 +131,19 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
     let mut target_addr: Option<String> = None;
     let mut batch_recipients: Vec<SendToManyRecipient> = Vec::new();
     let mut allow_large_op_return = false;
+    let mut peg_mode: Option<PegMode> = None;
+    let mut bond_property: Option<u32> = None;
+    let mut ratio_num: u64 = 0;
+    let mut ratio_den: u64 = 0;
+    let mut coverage_bps: u16 = 0;
+    let mut epoch_blocks: Option<u16> = None;
+    let mut min_redeem: Option<u64> = None;
+    let mut withdraw_delay: Option<u16> = None;
+    let mut oracle_threshold: u8 = 0;
+    let mut oracles: Vec<String> = Vec::new();
+    let mut withdraw_action: Option<BondWithdrawAction> = None;
+    let mut price_1e8: Option<u64> = None;
+    let mut backed_supply: Option<u64> = None;
     let mut memo = String::new();
     let mut name = String::new();
     let mut category = String::new();
@@ -193,6 +214,135 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
                 });
             }
             "--allow-large-op-return" => allow_large_op_return = true,
+            "--peg-mode" => {
+                i += 1;
+                peg_mode = Some(match args
+                    .get(i)
+                    .ok_or("missing --peg-mode")?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "phase-a" | "phase_a" | "a" | "1" => PegMode::PhaseA,
+                    "phase-b" | "phase_b" | "b" | "2" => PegMode::PhaseB,
+                    other => {
+                        return Err(format!(
+                            "invalid --peg-mode '{}' (use phase-a or phase-b)",
+                            other
+                        ))
+                    }
+                });
+            }
+            "--bond-property" => {
+                i += 1;
+                bond_property = Some(
+                    args.get(i)
+                        .ok_or("missing --bond-property")?
+                        .parse()
+                        .map_err(|_| "invalid --bond-property")?,
+                );
+            }
+            "--ratio-num" => {
+                i += 1;
+                ratio_num = args
+                    .get(i)
+                    .ok_or("missing --ratio-num")?
+                    .parse()
+                    .map_err(|_| "invalid --ratio-num")?;
+            }
+            "--ratio-den" => {
+                i += 1;
+                ratio_den = args
+                    .get(i)
+                    .ok_or("missing --ratio-den")?
+                    .parse()
+                    .map_err(|_| "invalid --ratio-den")?;
+            }
+            "--coverage-bps" => {
+                i += 1;
+                coverage_bps = args
+                    .get(i)
+                    .ok_or("missing --coverage-bps")?
+                    .parse()
+                    .map_err(|_| "invalid --coverage-bps")?;
+            }
+            "--epoch-blocks" => {
+                i += 1;
+                epoch_blocks = Some(
+                    args.get(i)
+                        .ok_or("missing --epoch-blocks")?
+                        .parse()
+                        .map_err(|_| "invalid --epoch-blocks")?,
+                );
+            }
+            "--min-redeem" => {
+                i += 1;
+                min_redeem = Some(
+                    args.get(i)
+                        .ok_or("missing --min-redeem")?
+                        .parse()
+                        .map_err(|_| "invalid --min-redeem")?,
+                );
+            }
+            "--withdraw-delay" => {
+                i += 1;
+                withdraw_delay = Some(
+                    args.get(i)
+                        .ok_or("missing --withdraw-delay")?
+                        .parse()
+                        .map_err(|_| "invalid --withdraw-delay")?,
+                );
+            }
+            "--oracle-threshold" => {
+                i += 1;
+                oracle_threshold = args
+                    .get(i)
+                    .ok_or("missing --oracle-threshold")?
+                    .parse()
+                    .map_err(|_| "invalid --oracle-threshold")?;
+            }
+            "--oracle" => {
+                i += 1;
+                let addr = args.get(i).ok_or("missing --oracle")?;
+                Address::parse(addr).map_err(|e| format!("invalid --oracle '{}': {}", addr, e))?;
+                oracles.push(addr.clone());
+            }
+            "--action" => {
+                i += 1;
+                withdraw_action = Some(match args
+                    .get(i)
+                    .ok_or("missing --action")?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "request" | "0" => BondWithdrawAction::Request,
+                    "execute" | "1" => BondWithdrawAction::Execute,
+                    "cancel" | "2" => BondWithdrawAction::Cancel,
+                    other => {
+                        return Err(format!(
+                            "invalid --action '{}' (use request, execute, or cancel)",
+                            other
+                        ))
+                    }
+                });
+            }
+            "--price" => {
+                i += 1;
+                price_1e8 = Some(
+                    args.get(i)
+                        .ok_or("missing --price")?
+                        .parse()
+                        .map_err(|_| "invalid --price")?,
+                );
+            }
+            "--backed-supply" => {
+                i += 1;
+                backed_supply = Some(
+                    args.get(i)
+                        .ok_or("missing --backed-supply")?
+                        .parse()
+                        .map_err(|_| "invalid --backed-supply")?,
+                );
+            }
             "--target" => {
                 i += 1;
                 target_addr = Some(args.get(i).ok_or("missing --target")?.clone());
@@ -346,6 +496,64 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
             property_id.ok_or("--property is required")?,
             batch_recipients,
             allow_large_op_return,
+            &common.funding,
+        )?,
+        "issue-pegged" => {
+            let peg = PegConfig {
+                mode: peg_mode.ok_or("--peg-mode is required")?,
+                bond_property: bond_property.ok_or("--bond-property is required")?,
+                ratio_num,
+                ratio_den,
+                coverage_buffer_bps: coverage_bps,
+                epoch_blocks: epoch_blocks.ok_or("--epoch-blocks is required")?,
+                min_redeem: min_redeem.ok_or("--min-redeem is required")?,
+                withdraw_delay_blocks: withdraw_delay.ok_or("--withdraw-delay is required")?,
+                oracle_threshold,
+                oracles,
+            };
+            issue_pegged_property(
+                ecosystem,
+                property_type,
+                &category,
+                &subcategory,
+                &name,
+                &url,
+                &data,
+                peg,
+                &common.funding,
+            )?
+        }
+        "deposit-bond" => deposit_bond(
+            property_id.ok_or("--property is required")?,
+            amount.ok_or("--amount is required")?,
+            &common.funding,
+        )?,
+        "issue-against-bond" => issue_against_bond(
+            property_id.ok_or("--property is required")?,
+            amount.ok_or("--amount is required")?,
+            &common.funding,
+        )?,
+        "redeem-request" => redeem_request(
+            property_id.ok_or("--property is required")?,
+            amount.ok_or("--amount is required")?,
+            &common.funding,
+        )?,
+        "withdraw-bond" => withdraw_bond(
+            property_id.ok_or("--property is required")?,
+            amount.ok_or("--amount is required")?,
+            withdraw_action.ok_or("--action is required")?,
+            &common.funding,
+        )?,
+        "attest-price" => attest_price(
+            property_id.ok_or("--property is required")?,
+            price_1e8.ok_or("--price is required")?,
+            backed_supply.ok_or("--backed-supply is required")?,
+            &common.funding,
+        )?,
+        "update-oracles" => update_oracle_set(
+            property_id.ok_or("--property is required")?,
+            oracle_threshold,
+            oracles,
             &common.funding,
         )?,
         other => return Err(format!("unknown subcommand '{}'", other)),
