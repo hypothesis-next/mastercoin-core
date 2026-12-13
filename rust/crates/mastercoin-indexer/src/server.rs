@@ -1810,8 +1810,8 @@ mod history_rpc_tests {
         assert_eq!(st, 200, "got: {body}");
         assert!(body.contains("\"result\":[]"), "got: {body}");
 
-        // Close proposal at block 203 -> PASSED
-        idx.connect_block(203, "h203".into(), &[]);
+        // Close proposal at block 202 (tip_height == close_height) -> immediately PASSED!
+        idx.connect_block(202, "h202".into(), &[]);
 
         // omni_getproposal with uppercase hex normalized cleanly
         let (st, body) = dispatch_omni_method(

@@ -122,12 +122,12 @@ pub struct VotingState {
     pub min_indexed_height: u32,
     /// Block height at which each property was created (`1` and `2` exist at height `0`).
     pub property_created_height: BTreeMap<u32, u32>,
-    /// Height-versioned available balance checkpoints `(block_height, willets)` per `(addr, pid)`.
-    pub balance_history: BTreeMap<(String, u32), Vec<(u32, u64)>>,
-    /// Height-versioned reserved balance checkpoints `(block_height, willets)` per `(addr, pid)`.
-    pub reserved_history: BTreeMap<(String, u32), Vec<(u32, u64)>>,
-    /// Height-versioned frozen flag checkpoints `(block_height, is_frozen)` per `(addr, pid)`.
-    pub frozen_history: BTreeMap<(String, u32), Vec<(u32, bool)>>,
+    /// Property-scoped height-versioned available balance checkpoints `pid -> addr -> [(height, willets)]`.
+    pub balance_history: BTreeMap<u32, BTreeMap<String, Vec<(u32, u64)>>>,
+    /// Property-scoped height-versioned reserved balance checkpoints `pid -> addr -> [(height, willets)]`.
+    pub reserved_history: BTreeMap<u32, BTreeMap<String, Vec<(u32, u64)>>>,
+    /// Property-scoped height-versioned frozen flag checkpoints `pid -> addr -> [(height, is_frozen)]`.
+    pub frozen_history: BTreeMap<u32, BTreeMap<String, Vec<(u32, bool)>>>,
     /// Indexed valid Tier 1 proposals keyed by lowercase 64-hex `proposal_id`.
     pub proposals: BTreeMap<String, IndexedProposal>,
 }
@@ -160,29 +160,42 @@ impl VotingState {
         for &pid in properties.keys() {
             s.property_created_height.entry(pid).or_insert(tip_height);
         }
-        for (k, &v) in balances {
+        for ((addr, pid), &v) in balances {
             if v > 0 {
-                s.balance_history.insert(k.clone(), vec![(tip_height, v)]);
+                s.balance_history
+                    .entry(*pid)
+                    .or_default()
+                    .insert(addr.clone(), vec![(tip_height, v)]);
             }
         }
-        for (k, &v) in reserved {
+        for ((addr, pid), &v) in reserved {
             if v > 0 {
-                s.reserved_history.insert(k.clone(), vec![(tip_height, v)]);
+                s.reserved_history
+                    .entry(*pid)
+                    .or_default()
+                    .insert(addr.clone(), vec![(tip_height, v)]);
             }
         }
-        for k in frozen {
-            s.frozen_history.insert(k.clone(), vec![(tip_height, true)]);
+        for (addr, pid) in frozen {
+            s.frozen_history
+                .entry(*pid)
+                .or_default()
+                .insert(addr.clone(), vec![(tip_height, true)]);
         }
         s
     }
 
     fn push_u64_checkpoint(
-        map: &mut BTreeMap<(String, u32), Vec<(u32, u64)>>,
+        map: &mut BTreeMap<u32, BTreeMap<String, Vec<(u32, u64)>>>,
         key: &(String, u32),
         height: u32,
         value: u64,
     ) {
-        let hist = map.entry(key.clone()).or_default();
+        let hist = map
+            .entry(key.1)
+            .or_default()
+            .entry(key.0.clone())
+            .or_default();
         if let Some(last) = hist.last_mut() {
             if last.0 == height {
                 last.1 = value;
@@ -196,12 +209,16 @@ impl VotingState {
     }
 
     fn push_bool_checkpoint(
-        map: &mut BTreeMap<(String, u32), Vec<(u32, bool)>>,
+        map: &mut BTreeMap<u32, BTreeMap<String, Vec<(u32, bool)>>>,
         key: &(String, u32),
         height: u32,
         value: bool,
     ) {
-        let hist = map.entry(key.clone()).or_default();
+        let hist = map
+            .entry(key.1)
+            .or_default()
+            .entry(key.0.clone())
+            .or_default();
         if let Some(last) = hist.last_mut() {
             if last.0 == height {
                 last.1 = value;
@@ -376,7 +393,11 @@ impl VotingState {
 
     /// Look up `(address, property_id)` available balance at `height` (end-of-block).
     pub fn balance_at(&self, address: &str, property_id: u32, height: u32) -> u64 {
-        let Some(hist) = self.balance_history.get(&(address.to_string(), property_id)) else {
+        let Some(hist) = self
+            .balance_history
+            .get(&property_id)
+            .and_then(|m| m.get(address))
+        else {
             return 0;
         };
         let idx = hist.partition_point(|&(h, _)| h <= height);
@@ -389,7 +410,11 @@ impl VotingState {
 
     /// Look up `(address, property_id)` reserved balance at `height` (end-of-block).
     pub fn reserved_at(&self, address: &str, property_id: u32, height: u32) -> u64 {
-        let Some(hist) = self.reserved_history.get(&(address.to_string(), property_id)) else {
+        let Some(hist) = self
+            .reserved_history
+            .get(&property_id)
+            .and_then(|m| m.get(address))
+        else {
             return 0;
         };
         let idx = hist.partition_point(|&(h, _)| h <= height);
@@ -402,7 +427,11 @@ impl VotingState {
 
     /// Look up whether `(address, property_id)` was frozen at `height` (end-of-block).
     pub fn is_frozen_at(&self, address: &str, property_id: u32, height: u32) -> bool {
-        let Some(hist) = self.frozen_history.get(&(address.to_string(), property_id)) else {
+        let Some(hist) = self
+            .frozen_history
+            .get(&property_id)
+            .and_then(|m| m.get(address))
+        else {
             return false;
         };
         let idx = hist.partition_point(|&(h, _)| h <= height);
@@ -439,16 +468,16 @@ impl VotingState {
         let key = proposal_id.to_ascii_lowercase();
         let proposal = self.proposals.get(&key)?;
 
-        // Collect all candidate addresses that ever held available (or reserved) balance of property_id.
+        // Collect only candidate addresses that ever held available (or reserved) balance of this property.
         let mut candidates: BTreeSet<&str> = BTreeSet::new();
-        for (addr, pid) in self.balance_history.keys() {
-            if *pid == proposal.property_id {
+        if let Some(holders) = self.balance_history.get(&proposal.property_id) {
+            for addr in holders.keys() {
                 candidates.insert(addr.as_str());
             }
         }
         if proposal.include_reserves() {
-            for (addr, pid) in self.reserved_history.keys() {
-                if *pid == proposal.property_id {
+            if let Some(holders) = self.reserved_history.get(&proposal.property_id) {
+                for addr in holders.keys() {
                     candidates.insert(addr.as_str());
                 }
             }
@@ -500,7 +529,9 @@ impl VotingState {
             None
         };
 
-        let status = if current_height <= proposal.close_height {
+        // Once tip_height reaches close_height, block `close_height` is finalized and no
+        // further in-window transactions can confirm (`DAC-VOTING-DESIGN.md` §3.3 "At close_height").
+        let status = if current_height < proposal.close_height {
             ProposalStatus::Active
         } else if !quorum_met {
             ProposalStatus::RejectedQuorum
@@ -731,10 +762,12 @@ mod tests {
         assert!(tally105.quorum_met);
         assert_eq!(tally105.winning_choice, Some(1)); // 700/1000 = 70% >= 66.67%
 
-        // Block 106 (close_height): Bob switches to choice=1; still accepted on close_height.
+        // Block 106 (close_height): Bob switches to choice=1; accepted inside block close_height,
+        // and once block 106 is finalized (tip_height == close_height), the proposal resolves to PASSED!
         idx.connect_block(106, "h106".into(), &[mk_tx(0xb5, &bob, None, vote_c1)]);
         let (_, tally106) = idx.state.voting.compute_tally(&prop_id_hex, 106).unwrap();
-        assert_eq!(tally106.status, ProposalStatus::Active);
+        assert_eq!(tally106.status, ProposalStatus::Passed);
+        assert_eq!(tally106.winning_choice, Some(1));
         assert_eq!(tally106.option_weights, vec![0, 1000_0000_0000, 0]);
 
         // Block 107 (after close_height): Alice attempts late vote choice=2 -> MUST be ignored!
@@ -1163,9 +1196,10 @@ mod tests {
         let c = pkh_addr(0x13);
         // Combined eligible_supply = 1.5 * u64::MAX (> u64::MAX) to exercise exact u128 math!
         let big: u64 = u64::MAX / 2;
-        vs.balance_history.insert((a.clone(), 9), vec![(1, big)]);
-        vs.balance_history.insert((b.clone(), 9), vec![(1, big)]);
-        vs.balance_history.insert((c.clone(), 9), vec![(1, big)]);
+        let holders = vs.balance_history.entry(9).or_default();
+        holders.insert(a.clone(), vec![(1, big)]);
+        holders.insert(b.clone(), vec![(1, big)]);
+        holders.insert(c.clone(), vec![(1, big)]);
 
         let pid_abstain = [0x51; 32];
         let pid_big = [0x52; 32];

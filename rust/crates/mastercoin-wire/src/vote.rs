@@ -209,7 +209,8 @@ impl ProposalCreate {
 /// Tier 1 `PROPOSAL_VOTE` message (`AnyData` Type 200, opcode `0x02`, 39 bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalVote {
-    /// 32-byte raw txid of the target `PROPOSAL_CREATE` transaction.
+    /// 32-byte display-order (big-endian) txid of the target `PROPOSAL_CREATE` transaction
+    /// (matching `proposal_id_from_hex(&tx.txid_hex())`, NOT internal little-endian `tx.txid_bytes()`).
     pub proposal_id: [u8; 32],
     /// Ballot choice index (`0 = Abstain`, `1..=options_count`).
     pub choice: u8,
@@ -338,7 +339,8 @@ impl McvtMessage {
     }
 }
 
-/// Convert a 64-character hex txid string into 32 proposal ID bytes.
+/// Convert a 64-character hex txid string (Bitcoin display / big-endian order, e.g. `tx.txid_hex()`)
+/// into 32 display-order proposal ID bytes.
 pub fn proposal_id_from_hex(s: &str) -> Result<[u8; 32], WireError> {
     let bytes = hex::decode(s)?;
     if bytes.len() != 32 {
