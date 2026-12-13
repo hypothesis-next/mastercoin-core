@@ -540,10 +540,46 @@ pub fn mlkem768_keygen(seed_d: &[u8; 32], seed_z: &[u8; 32]) -> (Vec<u8>, Vec<u8
     (ek_pke, dk)
 }
 
-pub fn mlkem768_encaps(ek: &[u8], msg: &[u8; 32]) -> Result<([u8; 32], Vec<u8>), String> {
+/// FIPS 203 §7.2 modulus check on an ML-KEM-768 encapsulation key: every 12-bit
+/// coefficient in `ek[..384 * K]` must be `< Q` (3329).
+pub fn validate_mlkem768_ek(ek: &[u8]) -> Result<(), String> {
     if ek.len() != MLKEM768_EK_BYTES {
         return Err(format!("invalid ML-KEM-768 ek length: {}", ek.len()));
     }
+    for chunk in ek[..384 * K].chunks_exact(3) {
+        let b0 = chunk[0] as i32;
+        let b1 = chunk[1] as i32;
+        let b2 = chunk[2] as i32;
+        let d1 = b0 + 256 * (b1 & 0x0f);
+        let d2 = (b1 >> 4) + 16 * b2;
+        if d1 >= Q || d2 >= Q {
+            return Err("FIPS 203 §7.2 ML-KEM-768 ek modulus check failed (coeff >= 3329)".into());
+        }
+    }
+    Ok(())
+}
+
+fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn ct_is_zero_32(b: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for &x in b {
+        acc |= x;
+    }
+    std::hint::black_box(acc) == 0
+}
+
+pub fn mlkem768_encaps(ek: &[u8], msg: &[u8; 32]) -> Result<([u8; 32], Vec<u8>), String> {
+    validate_mlkem768_ek(ek)?;
     let h_ek = sha3_256(ek);
     let mut kr_in = [0u8; 64];
     kr_in[..32].copy_from_slice(msg);
@@ -569,6 +605,13 @@ pub fn mlkem768_decaps(dk: &[u8], ct: &[u8]) -> Result<[u8; 32], String> {
     let h_ek = &dk[768 * K + 32..768 * K + 64];
     let z = &dk[768 * K + 64..768 * K + 96];
 
+    // FIPS 203 §7.3 decapsulation key input validation: check embedded ek modulus and H(ek)
+    validate_mlkem768_ek(ek_pke)?;
+    let expected_h_ek = sha3_256(ek_pke);
+    if !ct_eq_slice(&expected_h_ek, h_ek) {
+        return Err("FIPS 203 §7.3 ML-KEM-768 dk hash check H(ek) failed".to_string());
+    }
+
     let m_prime = kpke_decrypt(dk_pke, ct);
     let mut kr_in = [0u8; 64];
     kr_in[..32].copy_from_slice(&m_prime);
@@ -585,12 +628,13 @@ pub fn mlkem768_decaps(dk: &[u8], ct: &[u8]) -> Result<[u8; 32], String> {
     let k_bar_vec = shake256(&kbar_in, 32);
 
     let ct_prime = kpke_encrypt(ek_pke, &m_prime, &r_prime);
-    // Constant-time compare ct == ct_prime
+    // Branchless constant-time implicit-rejection selection:
+    // diff == 0 -> (0u16.wrapping_sub(1)) >> 8 == 0xff; diff != 0 -> 0x00
     let mut diff: u8 = 0;
     for i in 0..MLKEM768_CT_BYTES {
         diff |= ct[i] ^ ct_prime[i];
     }
-    let mask = if diff == 0 { 0xffu8 } else { 0x00u8 };
+    let mask = (((std::hint::black_box(diff) as u16).wrapping_sub(1)) >> 8) as u8;
     let mut out = [0u8; 32];
     for i in 0..32 {
         out[i] = (k_prime[i] & mask) | (k_bar_vec[i] & !mask);
@@ -608,6 +652,19 @@ pub struct HybridPQKeypair {
     pub x25519_pk: [u8; 32],
     pub mlkem768_ek: Vec<u8>,
     pub mlkem768_dk: Vec<u8>,
+}
+
+impl Drop for HybridPQKeypair {
+    fn drop(&mut self) {
+        for b in &mut self.x25519_sk {
+            // SAFETY: `&mut self.x25519_sk` elements are valid and aligned `u8`s.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        for b in &mut self.mlkem768_dk {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub fn derive_hybrid_pq_keypair(seed: &[u8]) -> HybridPQKeypair {
@@ -658,6 +715,10 @@ pub fn hybrid_encaps_deterministic(
 ) -> Result<([u8; 32], [u8; 32], Vec<u8>), String> {
     let eph_pk = x25519_base(eph_x25519_sk);
     let ss_x25519 = x25519(eph_x25519_sk, recipient_x25519_pk);
+    // RFC 7748 §6.1: reject low-order / all-zero X25519 shared secret
+    if ct_is_zero_32(&ss_x25519) {
+        return Err("RFC 7748 X25519 low-order public key produced all-zero shared secret".into());
+    }
     let (ss_mlkem, mlkem_ct) = mlkem768_encaps(recipient_mlkem_ek, mlkem_msg)?;
     let ss_hybrid = combine_hybrid_secret(
         &ss_mlkem,
@@ -675,6 +736,9 @@ pub fn hybrid_decaps(
     mlkem_ct: &[u8],
 ) -> Result<[u8; 32], String> {
     let ss_x25519 = x25519(&kp.x25519_sk, eph_x25519_pk);
+    if ct_is_zero_32(&ss_x25519) {
+        return Err("RFC 7748 X25519 low-order ephemeral public key rejected".into());
+    }
     let ss_mlkem = mlkem768_decaps(&kp.mlkem768_dk, mlkem_ct)?;
     Ok(combine_hybrid_secret(
         &ss_mlkem,
@@ -728,5 +792,22 @@ mod tests {
         ct[0] ^= 0x01;
         let ss_bad = hybrid_decaps(&kp, &eph_pk, &ct).unwrap();
         assert_ne!(ss_enc, ss_bad);
+
+        // FIPS 203 §7.2: ek with out-of-range 12-bit coefficient 0xfff (>= 3329) MUST fail encaps
+        let mut bad_ek = kp.mlkem768_ek.clone();
+        bad_ek[0] = 0xff;
+        bad_ek[1] |= 0x0f;
+        assert!(mlkem768_encaps(&bad_ek, &msg).is_err());
+        assert!(hybrid_encaps_deterministic(&kp.x25519_pk, &bad_ek, &eph_sk, &msg).is_err());
+
+        // RFC 7748 §6.1: all-zero low-order X25519 public key MUST be rejected
+        let zero_pk = [0u8; 32];
+        assert!(hybrid_encaps_deterministic(&zero_pk, &kp.mlkem768_ek, &eph_sk, &msg).is_err());
+        assert!(hybrid_decaps(&kp, &zero_pk, &ct).is_err());
+
+        // FIPS 203 §7.3: corrupted H(ek) inside dk MUST fail decaps
+        let mut bad_dk = kp.mlkem768_dk.clone();
+        bad_dk[768 * K + 32] ^= 0x01;
+        assert!(mlkem768_decaps(&bad_dk, &ct).is_err());
     }
 }

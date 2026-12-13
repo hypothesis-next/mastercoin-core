@@ -73,6 +73,7 @@ pub struct PegConfig {
 impl PegConfig {
     /// Validate structural invariants from `PEG-DESIGN.md` §3.
     pub fn validate(&self) -> Result<(), WireError> {
+        const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
         if self.bond_property == 0 {
             return Err(WireError::InvalidPayload(
                 "bond_property must be > 0".into(),
@@ -81,8 +82,10 @@ impl PegConfig {
         if self.epoch_blocks == 0 {
             return Err(WireError::InvalidPayload("epoch_blocks must be > 0".into()));
         }
-        if self.min_redeem == 0 {
-            return Err(WireError::InvalidPayload("min_redeem must be > 0".into()));
+        if self.min_redeem == 0 || self.min_redeem > MAX_INT_8_BYTES {
+            return Err(WireError::InvalidPayload(
+                "min_redeem must be in 1..=MAX_INT_8_BYTES".into(),
+            ));
         }
         if self.withdraw_delay_blocks == 0 {
             return Err(WireError::InvalidPayload(
@@ -91,9 +94,13 @@ impl PegConfig {
         }
         match self.mode {
             PegMode::PhaseA => {
-                if self.ratio_num == 0 || self.ratio_den == 0 {
+                if self.ratio_num == 0
+                    || self.ratio_den == 0
+                    || self.ratio_num > MAX_INT_8_BYTES
+                    || self.ratio_den > MAX_INT_8_BYTES
+                {
                     return Err(WireError::InvalidPayload(
-                        "Phase A requires ratio_num > 0 and ratio_den > 0".into(),
+                        "Phase A requires ratio_num and ratio_den in 1..=MAX_INT_8_BYTES".into(),
                     ));
                 }
                 if self.coverage_buffer_bps != 0 {
@@ -131,11 +138,18 @@ impl PegConfig {
                         self.oracle_threshold, n
                     )));
                 }
-                for addr in &self.oracles {
+                for (i, addr) in self.oracles.iter().enumerate() {
                     if addr.is_empty() || addr.as_bytes().contains(&0) {
                         return Err(WireError::InvalidPayload(
                             "oracle address must be non-empty and contain no NUL".into(),
                         ));
+                    }
+                    for prev in &self.oracles[..i] {
+                        if prev == addr {
+                            return Err(WireError::InvalidPayload(
+                                "duplicate oracle address in PegConfig".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -155,9 +169,11 @@ impl PegConfig {
         out.extend_from_slice(&self.min_redeem.to_be_bytes());
         out.extend_from_slice(&self.withdraw_delay_blocks.to_be_bytes());
         out.push(self.oracle_threshold);
-        out.push(self.oracles.len() as u8);
-        for addr in &self.oracles {
-            out.extend_from_slice(addr.as_bytes());
+        let count = self.oracles.len().min(MAX_PEG_ORACLES);
+        out.push(count as u8);
+        for addr in &self.oracles[..count] {
+            let clean = addr.split('\0').next().unwrap_or("");
+            out.extend_from_slice(clean.as_bytes());
             out.push(0x00);
         }
     }

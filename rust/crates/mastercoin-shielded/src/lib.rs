@@ -14,6 +14,7 @@
 
 pub mod bulletproofs;
 pub mod keccak;
+pub mod l1_bridge;
 pub mod merkle;
 pub mod operator;
 pub mod pool_server;
@@ -27,4 +28,5 @@ pub mod surjection;
 pub mod triptych;
 pub mod wal;
 pub mod wallet_daemon;
+pub mod wallet_store;
 pub mod zeroize;

@@ -5,10 +5,48 @@
 //! `--fee-utxo` sponsorship, and 3x Omni dust discipline.
 
 use mastercoin_tx::{
-    build_checkpoint_tx, build_class_c_tx, BuildClassCRequest, BuiltTransaction, UtxoInput,
+    build_checkpoint_tx_funded, build_class_c_tx, BuildClassCRequest, BuiltTransaction, UtxoInput,
 };
 use mastercoin_wire::dust::DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
-use mastercoin_wire::{Address, OmniPayload};
+use mastercoin_wire::{Address, OmniPayload, MAX_PEG_ORACLES};
+
+const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
+
+fn validate_no_nul(field: &str, value: &str) -> Result<(), String> {
+    if value.contains('\0') {
+        return Err(format!("{} must not contain NUL bytes", field));
+    }
+    Ok(())
+}
+
+fn validate_issuance_meta(
+    ecosystem: u8,
+    property_type: u16,
+    category: &str,
+    subcategory: &str,
+    name: &str,
+    url: &str,
+    data: &str,
+) -> Result<(), String> {
+    if ecosystem != 1 && ecosystem != 2 {
+        return Err(format!("ecosystem must be 1 (main) or 2 (test), got {}", ecosystem));
+    }
+    if property_type != 1 && property_type != 2 {
+        return Err(format!(
+            "property_type must be 1 (indivisible) or 2 (divisible), got {}",
+            property_type
+        ));
+    }
+    if name.trim().is_empty() {
+        return Err("managed property name must not be empty".to_string());
+    }
+    validate_no_nul("category", category)?;
+    validate_no_nul("subcategory", subcategory)?;
+    validate_no_nul("name", name)?;
+    validate_no_nul("url", url)?;
+    validate_no_nul("data", data)?;
+    Ok(())
+}
 
 /// Common funding & fee parameters for an issuer operation.
 #[derive(Debug, Clone)]
@@ -69,9 +107,15 @@ pub fn issue_managed_property(
     data: &str,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    if name.trim().is_empty() {
-        return Err("managed property name must not be empty".to_string());
-    }
+    validate_issuance_meta(
+        ecosystem,
+        property_type,
+        category,
+        subcategory,
+        name,
+        url,
+        data,
+    )?;
     build_with_funding(
         OmniPayload::IssuanceManaged {
             ecosystem,
@@ -93,6 +137,9 @@ pub fn enable_freezing(
     property_id: u32,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
     build_with_funding(OmniPayload::EnableFreezing { property_id }, None, funding)
 }
 
@@ -101,6 +148,9 @@ pub fn disable_freezing(
     property_id: u32,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
     build_with_funding(OmniPayload::DisableFreezing { property_id }, None, funding)
 }
 
@@ -112,9 +162,13 @@ pub fn mint_grant(
     recipient: Option<Address>,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    if amount == 0 {
-        return Err("grant amount must be > 0".to_string());
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
     }
+    if amount == 0 || amount > MAX_INT_8_BYTES {
+        return Err("grant amount must be in 1..=MAX_INT_8_BYTES".to_string());
+    }
+    validate_no_nul("memo", memo)?;
     build_with_funding(
         OmniPayload::Grant {
             property_id,
@@ -133,9 +187,13 @@ pub fn burn_revoke(
     memo: &str,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    if amount == 0 {
-        return Err("revoke amount must be > 0".to_string());
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
     }
+    if amount == 0 || amount > MAX_INT_8_BYTES {
+        return Err("revoke amount must be in 1..=MAX_INT_8_BYTES".to_string());
+    }
+    validate_no_nul("memo", memo)?;
     build_with_funding(
         OmniPayload::Revoke {
             property_id,
@@ -153,6 +211,9 @@ pub fn freeze_address(
     target_address: &str,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
     let payload = OmniPayload::freeze_tokens_for_address(property_id, 0, target_address)
         .map_err(|e| e.to_string())?;
     build_with_funding(payload, None, funding)
@@ -164,6 +225,9 @@ pub fn unfreeze_address(
     target_address: &str,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
     let payload = OmniPayload::unfreeze_tokens_for_address(property_id, 0, target_address)
         .map_err(|e| e.to_string())?;
     build_with_funding(payload, None, funding)
@@ -175,6 +239,9 @@ pub fn change_issuer(
     new_issuer: Address,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
     build_with_funding(
         OmniPayload::ChangeIssuer { property_id },
         Some(new_issuer),
@@ -188,6 +255,9 @@ pub fn add_delegate(
     delegate: Address,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
     build_with_funding(
         OmniPayload::AddDelegate { property_id },
         Some(delegate),
@@ -201,6 +271,9 @@ pub fn remove_delegate(
     delegate: Address,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
     build_with_funding(
         OmniPayload::RemoveDelegate { property_id },
         Some(delegate),
@@ -208,16 +281,18 @@ pub fn remove_delegate(
     )
 }
 
-/// Anchor a 40-byte `MSC1` shielded-pool state-root checkpoint on Bitcoin L1.
+/// Anchor a 40-byte `MSC1` shielded-pool state-root checkpoint on Bitcoin L1
+/// (forwarding optional `funding.fee_inputs` sponsor UTXOs).
 pub fn anchor_shielded_checkpoint(
     epoch: u32,
     state_root: &[u8; 32],
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    build_checkpoint_tx(
+    build_checkpoint_tx_funded(
         epoch,
         state_root,
         &funding.issuer_inputs,
+        &funding.fee_inputs,
         &funding.change_address,
         funding.fee_rate_sat_vb,
         funding.min_relay_fee_sat_kvb,
@@ -237,6 +312,15 @@ pub fn issue_pegged_property(
     peg: mastercoin_wire::PegConfig,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    validate_issuance_meta(
+        ecosystem,
+        property_type,
+        category,
+        subcategory,
+        name,
+        url,
+        data,
+    )?;
     peg.validate().map_err(|e| e.to_string())?;
     build_with_funding(
         OmniPayload::IssuanceManagedPegged {
@@ -261,8 +345,11 @@ pub fn deposit_bond(
     amount: u64,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    if amount == 0 {
-        return Err("bond deposit amount must be > 0".to_string());
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
+    if amount == 0 || amount > MAX_INT_8_BYTES {
+        return Err("bond deposit amount must be in 1..=MAX_INT_8_BYTES".to_string());
     }
     build_with_funding(OmniPayload::BondDeposit { property_id, amount }, None, funding)
 }
@@ -273,8 +360,11 @@ pub fn issue_against_bond(
     amount: u64,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    if amount == 0 {
-        return Err("issue_against_bond amount must be > 0".to_string());
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
+    if amount == 0 || amount > MAX_INT_8_BYTES {
+        return Err("issue_against_bond amount must be in 1..=MAX_INT_8_BYTES".to_string());
     }
     build_with_funding(
         OmniPayload::IssueAgainstBond { property_id, amount },
@@ -289,6 +379,12 @@ pub fn redeem_request(
     amount: u64,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
+    if amount > MAX_INT_8_BYTES {
+        return Err("redeem_request amount exceeds MAX_INT_8_BYTES".to_string());
+    }
     build_with_funding(
         OmniPayload::RedeemRequest { property_id, amount },
         None,
@@ -303,6 +399,12 @@ pub fn withdraw_bond(
     action: mastercoin_wire::BondWithdrawAction,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
+    if amount > MAX_INT_8_BYTES {
+        return Err("withdraw_bond amount exceeds MAX_INT_8_BYTES".to_string());
+    }
     build_with_funding(
         OmniPayload::BondWithdraw {
             property_id,
@@ -321,8 +423,14 @@ pub fn attest_price(
     backed_supply: u64,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    if price_1e8 == 0 {
-        return Err("price_1e8 must be > 0".to_string());
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
+    if price_1e8 == 0 || price_1e8 > MAX_INT_8_BYTES || backed_supply > MAX_INT_8_BYTES {
+        return Err(
+            "price_1e8 must be in 1..=MAX_INT_8_BYTES and backed_supply <= MAX_INT_8_BYTES"
+                .to_string(),
+        );
     }
     build_with_funding(
         OmniPayload::PriceAttestation {
@@ -342,6 +450,27 @@ pub fn update_oracle_set(
     oracles: Vec<String>,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
+    let n = oracles.len();
+    if n == 0 || n > MAX_PEG_ORACLES {
+        return Err(format!("oracle count {} must be in 1..={}", n, MAX_PEG_ORACLES));
+    }
+    if oracle_threshold == 0 || (oracle_threshold as usize) > n {
+        return Err(format!(
+            "oracle_threshold {} must be in 1..={}",
+            oracle_threshold, n
+        ));
+    }
+    for (i, addr) in oracles.iter().enumerate() {
+        if addr.trim().is_empty() || addr.contains('\0') {
+            return Err("oracle address must be non-empty and contain no NUL".to_string());
+        }
+        if oracles[..i].iter().any(|prev| prev == addr) {
+            return Err("duplicate oracle address in update_oracle_set".to_string());
+        }
+    }
     build_with_funding(
         OmniPayload::OracleSetUpdate {
             property_id,

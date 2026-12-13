@@ -339,14 +339,84 @@ impl Point {
         out[1..33].copy_from_slice(&x.to_be_bytes());
         Some(out)
     }
+
+    fn to_uncompressed(&self) -> Option<[u8; 65]> {
+        let (x, y) = self.to_affine()?;
+        let mut out = [0u8; 65];
+        out[0] = 0x04;
+        out[1..33].copy_from_slice(&x.to_be_bytes());
+        out[33..65].copy_from_slice(&y.to_be_bytes());
+        Some(out)
+    }
+
+    fn from_sec1(bytes: &[u8]) -> Result<Self, String> {
+        match bytes.len() {
+            33 => {
+                let mut arr = [0u8; 33];
+                arr.copy_from_slice(bytes);
+                Self::from_compressed(&arr)
+            }
+            65 if bytes[0] == 0x04 => {
+                let mut xb = [0u8; 32];
+                let mut yb = [0u8; 32];
+                xb.copy_from_slice(&bytes[1..33]);
+                yb.copy_from_slice(&bytes[33..65]);
+                let x = U256::from_be_bytes(&xb);
+                let y = U256::from_be_bytes(&yb);
+                if x.cmp_u256(&P) != std::cmp::Ordering::Less
+                    || y.cmp_u256(&P) != std::cmp::Ordering::Less
+                {
+                    return Err("uncompressed pubkey coordinate >= p".to_string());
+                }
+                let x2 = U256::mul_mod(x, x, P);
+                let x3 = U256::mul_mod(x2, x, P);
+                let rhs = U256::add_mod(x3, U256([7, 0, 0, 0]), P);
+                if U256::mul_mod(y, y, P) != rhs {
+                    return Err("uncompressed point not on secp256k1 curve".to_string());
+                }
+                Ok(Point {
+                    x,
+                    y,
+                    z: U256::ONE,
+                    infinity: false,
+                })
+            }
+            _ => Err("invalid SEC1 public key encoding".to_string()),
+        }
+    }
 }
 
-/// Decoded Bitcoin private key.
-#[derive(Clone, Debug)]
+/// Validate that a 33-byte SEC1 compressed public key lies on the secp256k1 curve.
+pub fn validate_compressed_pubkey(pubkey: &[u8; 33]) -> Result<(), String> {
+    Point::from_compressed(pubkey).map(|_| ())
+}
+
+/// Decoded Bitcoin private key (redacted `Debug`, zeroized on `Drop`).
+#[derive(Clone)]
 pub struct SecretKey {
     bytes: [u8; 32],
     pub compressed: bool,
     pub network: Network,
+}
+
+impl std::fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretKey")
+            .field("bytes", &"<redacted>")
+            .field("compressed", &self.compressed)
+            .field("network", &self.network)
+            .finish()
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        for b in &mut self.bytes {
+            // SAFETY: `&mut self.bytes` is valid and aligned for `u8`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl SecretKey {
@@ -392,7 +462,12 @@ impl SecretKey {
         if self.compressed {
             buf.push(0x01);
         }
-        base58::encode_check(&buf)
+        let wif = base58::encode_check(&buf);
+        for b in &mut buf {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        wif
     }
 
     pub fn compressed_pubkey(&self) -> [u8; 33] {
@@ -403,66 +478,78 @@ impl SecretKey {
             .expect("valid secret key produces valid pubkey")
     }
 
+    pub fn uncompressed_pubkey(&self) -> [u8; 65] {
+        let sk = U256::from_be_bytes(&self.bytes);
+        Point::generator()
+            .mul_scalar(sk)
+            .to_uncompressed()
+            .expect("valid secret key produces valid pubkey")
+    }
+
+    /// Return the SEC1 public key bytes matching `self.compressed` (33 bytes or 65 bytes).
+    pub fn sec1_pubkey_bytes(&self) -> Vec<u8> {
+        if self.compressed {
+            self.compressed_pubkey().to_vec()
+        } else {
+            self.uncompressed_pubkey().to_vec()
+        }
+    }
+
     /// Deterministic RFC 6979 ECDSA signing with BIP 62 low-S normalization, returning DER bytes.
     pub fn sign_ecdsa_der(&self, msg_hash: &[u8; 32]) -> Vec<u8> {
         let d = U256::from_be_bytes(&self.bytes);
         let z = U256::reduce_mod(U256::from_be_bytes(msg_hash), N);
-        let k = rfc6979_k(&self.bytes, &z.to_be_bytes());
+        let h1 = z.to_be_bytes();
 
-        let (rx, _) = Point::generator()
-            .mul_scalar(k)
-            .to_affine()
-            .expect("valid nonce");
-        let r = U256::reduce_mod(rx, N);
-        assert!(!r.is_zero(), "degenerate r");
+        let mut v = [0x01u8; 32];
+        let mut k_mac = [0x00u8; 32];
 
-        let k_inv = U256::inv_mod(k, N);
-        let rd = U256::mul_mod(r, d, N);
-        let z_plus_rd = U256::add_mod(z, rd, N);
-        let mut s = U256::mul_mod(k_inv, z_plus_rd, N);
-        assert!(!s.is_zero(), "degenerate s");
+        let mut msg = Vec::with_capacity(32 + 1 + 32 + 32);
+        msg.extend_from_slice(&v);
+        msg.push(0x00);
+        msg.extend_from_slice(&self.bytes);
+        msg.extend_from_slice(&h1);
+        k_mac = hmac_sha256(&k_mac, &msg);
+        v = hmac_sha256(&k_mac, &v);
 
-        // BIP 62 low-S canonicalization
-        if s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater {
-            s = U256::sub_raw(N, s).0;
+        msg.clear();
+        msg.extend_from_slice(&v);
+        msg.push(0x01);
+        msg.extend_from_slice(&self.bytes);
+        msg.extend_from_slice(&h1);
+        k_mac = hmac_sha256(&k_mac, &msg);
+        v = hmac_sha256(&k_mac, &v);
+        for b in &mut msg {
+            unsafe { std::ptr::write_volatile(b, 0) };
         }
 
-        encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes())
-    }
-}
-
-/// RFC 6979 deterministic nonce generation using HMAC-SHA256.
-fn rfc6979_k(privkey: &[u8; 32], h1: &[u8; 32]) -> U256 {
-    let mut v = [0x01u8; 32];
-    let mut k = [0x00u8; 32];
-
-    let mut msg = Vec::with_capacity(32 + 1 + 32 + 32);
-    msg.extend_from_slice(&v);
-    msg.push(0x00);
-    msg.extend_from_slice(privkey);
-    msg.extend_from_slice(h1);
-    k = hmac_sha256(&k, &msg);
-    v = hmac_sha256(&k, &v);
-
-    msg.clear();
-    msg.extend_from_slice(&v);
-    msg.push(0x01);
-    msg.extend_from_slice(privkey);
-    msg.extend_from_slice(h1);
-    k = hmac_sha256(&k, &msg);
-    v = hmac_sha256(&k, &v);
-
-    loop {
-        v = hmac_sha256(&k, &v);
-        let cand = U256::from_be_bytes(&v);
-        if !cand.is_zero() && cand.cmp_u256(&N) == std::cmp::Ordering::Less {
-            return cand;
+        loop {
+            v = hmac_sha256(&k_mac, &v);
+            let k = U256::from_be_bytes(&v);
+            if !k.is_zero() && k.cmp_u256(&N) == std::cmp::Ordering::Less {
+                if let Some((rx, _)) = Point::generator().mul_scalar(k).to_affine() {
+                    let r = U256::reduce_mod(rx, N);
+                    if !r.is_zero() {
+                        let k_inv = U256::inv_mod(k, N);
+                        let rd = U256::mul_mod(r, d, N);
+                        let z_plus_rd = U256::add_mod(z, rd, N);
+                        let mut s = U256::mul_mod(k_inv, z_plus_rd, N);
+                        if !s.is_zero() {
+                            // BIP 62 low-S canonicalization
+                            if s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater {
+                                s = U256::sub_raw(N, s).0;
+                            }
+                            return encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes());
+                        }
+                    }
+                }
+            }
+            let mut retry = [0u8; 33];
+            retry[..32].copy_from_slice(&v);
+            retry[32] = 0x00;
+            k_mac = hmac_sha256(&k_mac, &retry);
+            v = hmac_sha256(&k_mac, &v);
         }
-        let mut retry = [0u8; 33];
-        retry[..32].copy_from_slice(&v);
-        retry[32] = 0x00;
-        k = hmac_sha256(&k, &retry);
-        v = hmac_sha256(&k, &v);
     }
 }
 
@@ -495,8 +582,9 @@ pub fn encode_der_sig(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
 }
 
 fn decode_der_sig(der: &[u8]) -> Result<(U256, U256), String> {
-    if der.len() < 8 || der[0] != 0x30 || (der[1] as usize) + 2 != der.len() {
-        return Err("malformed DER sequence".to_string());
+    // Strict BIP-66 DER validation
+    if der.len() < 8 || der.len() > 72 || der[0] != 0x30 || (der[1] as usize) + 2 != der.len() {
+        return Err("malformed BIP66 DER sequence".to_string());
     }
     let mut pos = 2;
     let read_int = |pos: &mut usize| -> Result<U256, String> {
@@ -510,11 +598,13 @@ fn decode_der_sig(der: &[u8]) -> Result<(U256, U256), String> {
         }
         let slice = &der[*pos..*pos + len];
         *pos += len;
-        let trimmed = if slice.len() > 1 && slice[0] == 0x00 {
-            &slice[1..]
-        } else {
-            slice
-        };
+        if (slice[0] & 0x80) != 0 {
+            return Err("negative DER integer is invalid under BIP66".to_string());
+        }
+        if slice[0] == 0x00 && (slice.len() == 1 || (slice[1] & 0x80) == 0) {
+            return Err("non-minimal leading zero in BIP66 DER integer".to_string());
+        }
+        let trimmed = if slice[0] == 0x00 { &slice[1..] } else { slice };
         if trimmed.len() > 32 {
             return Err("DER integer > 32 bytes".to_string());
         }
@@ -530,17 +620,21 @@ fn decode_der_sig(der: &[u8]) -> Result<(U256, U256), String> {
     Ok((r, s))
 }
 
-/// Verify a DER-encoded secp256k1 ECDSA signature against a compressed pubkey and 32-byte digest.
-pub fn verify_ecdsa_der(pubkey: &[u8; 33], msg_hash: &[u8; 32], der: &[u8]) -> Result<bool, String> {
+/// Verify a strict BIP-66 + BIP-62/146 low-S DER ECDSA signature against a SEC1 pubkey (33 or 65 bytes).
+pub fn verify_ecdsa_der_sec1(
+    pubkey: &[u8],
+    msg_hash: &[u8; 32],
+    der: &[u8],
+) -> Result<bool, String> {
     let (r, s) = decode_der_sig(der)?;
     if r.is_zero()
         || s.is_zero()
         || r.cmp_u256(&N) != std::cmp::Ordering::Less
-        || s.cmp_u256(&N) != std::cmp::Ordering::Less
+        || s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater
     {
         return Ok(false);
     }
-    let q = Point::from_compressed(pubkey)?;
+    let q = Point::from_sec1(pubkey)?;
     let z = U256::reduce_mod(U256::from_be_bytes(msg_hash), N);
     let w = U256::inv_mod(s, N);
     let u1 = U256::mul_mod(z, w, N);
@@ -550,6 +644,11 @@ pub fn verify_ecdsa_der(pubkey: &[u8; 33], msg_hash: &[u8; 32], der: &[u8]) -> R
         Some((x, _)) => Ok(U256::reduce_mod(x, N) == r),
         None => Ok(false),
     }
+}
+
+/// Verify a strict BIP-66 + BIP-62/146 low-S DER-encoded secp256k1 ECDSA signature against a compressed pubkey.
+pub fn verify_ecdsa_der(pubkey: &[u8; 33], msg_hash: &[u8; 32], der: &[u8]) -> Result<bool, String> {
+    verify_ecdsa_der_sec1(pubkey, msg_hash, der)
 }
 
 #[cfg(test)]
@@ -581,5 +680,24 @@ mod tests {
         let mut bad_digest = digest;
         bad_digest[0] ^= 0x01;
         assert!(!verify_ecdsa_der(&pk, &bad_digest, &sig).unwrap());
+
+        // Debug format must never leak private key bytes
+        let dbg = format!("{:?}", sk);
+        assert!(dbg.contains("<redacted>"));
+
+        // High-S malleable twin (N - s) must be rejected under BIP-62/146
+        let (r, s) = decode_der_sig(&sig).unwrap();
+        let high_s = U256::sub_raw(N, s).0;
+        let malleable_der = encode_der_sig(&r.to_be_bytes(), &high_s.to_be_bytes());
+        assert!(!verify_ecdsa_der(&pk, &digest, &malleable_der).unwrap());
+
+        // Non-minimal leading zero in DER integer must fail BIP-66 check
+        let bad_der = [0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01];
+        assert!(verify_ecdsa_der(&pk, &digest, &bad_der).is_err());
+
+        // Off-curve compressed pubkey must fail validate_compressed_pubkey
+        let mut bad_pk = [0u8; 33];
+        bad_pk[0] = 0x02; // x = 0: y^2 = 7 has no root mod secp256k1 P
+        assert!(validate_compressed_pubkey(&bad_pk).is_err());
     }
 }

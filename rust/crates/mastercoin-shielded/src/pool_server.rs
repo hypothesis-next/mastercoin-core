@@ -49,6 +49,9 @@ pub struct ShieldedPoolState {
     pub epoch: u32,
     pub latest_checkpoint: Option<QuorumCheckpoint>,
     pub wal_path: Option<PathBuf>,
+    /// Queued M2 transfers awaiting Fisher-Yates shuffled batch commit on `flush_epoch`.
+    pub pending_epoch_txs: Vec<Vec<u8>>,
+    pending_nullifiers: BTreeSet<[u8; 33]>,
 }
 
 impl ShieldedPoolState {
@@ -77,6 +80,8 @@ impl ShieldedPoolState {
             epoch: 0,
             latest_checkpoint: None,
             wal_path,
+            pending_epoch_txs: Vec::new(),
+            pending_nullifiers: BTreeSet::new(),
         })
     }
 
@@ -148,9 +153,38 @@ impl ShieldedPoolState {
         Ok(idx)
     }
 
-    /// Verify and commit a single-nullifier Triptych M2 shielded transfer.
+    /// Verify and commit a single-nullifier Triptych M2 shielded transfer immediately.
     pub fn submit_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
         self.apply_transfer_m2_inner(tx_bytes, true)
+    }
+
+    /// Queue a verified M2 shielded transfer into the pending epoch batch (not visible in
+    /// `/v2/notes` until `flush_epoch` shuffles and commits the batch, breaking timing correlation).
+    pub fn queue_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
+        let tx = ShieldedTransferM2::deserialize(tx_bytes)?;
+        for (i, inp) in tx.inputs.iter().enumerate() {
+            if inp.ring_indices.len() != self.decoy_ring_size {
+                return Err(format!(
+                    "input {} decoy ring size {} != pool decoy_ring_size {}",
+                    i,
+                    inp.ring_indices.len(),
+                    self.decoy_ring_size
+                ));
+            }
+            if self.nullifiers.contains(&inp.nullifier)
+                || self.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return Err(format!("input {} nullifier already spent or queued", i));
+            }
+        }
+        let ring_pts = self.ring_points()?;
+        verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
+        let digest = tx.digest(&ring_pts)?;
+        for inp in &tx.inputs {
+            self.pending_nullifiers.insert(inp.nullifier);
+        }
+        self.pending_epoch_txs.push(tx_bytes.to_vec());
+        Ok(digest)
     }
 
     fn apply_transfer_m2_inner(
@@ -184,7 +218,7 @@ impl ShieldedPoolState {
             }
         }
 
-        let digest = tx.digest();
+        let digest = tx.digest(&ring_pts)?;
         for inp in &tx.inputs {
             self.nullifiers.insert(inp.nullifier);
         }
@@ -200,12 +234,32 @@ impl ShieldedPoolState {
         Ok(digest)
     }
 
-    /// Advance the epoch, collect M-of-N operator signatures if a coordinator is attached,
+    /// Shuffle and commit any queued epoch transfers (Fisher-Yates seeded from `/dev/urandom`),
+    /// advance the epoch, collect M-of-N operator signatures if a coordinator is attached,
     /// and return `(QuorumCheckpoint, 48-byte MSC1 OP_RETURN payload)`.
     pub fn flush_epoch(
         &mut self,
         coordinator: Option<&QuorumCoordinator>,
     ) -> Result<(QuorumCheckpoint, [u8; 48]), String> {
+        let mut batch = std::mem::take(&mut self.pending_epoch_txs);
+        self.pending_nullifiers.clear();
+        if batch.len() > 1 {
+            // Cryptographic Fisher-Yates shuffle to break submission-time <-> output-index correlation
+            use std::fs::File;
+            if let Ok(mut f) = File::open("/dev/urandom") {
+                let mut rbuf = [0u8; 8];
+                for i in (1..batch.len()).rev() {
+                    if f.read_exact(&mut rbuf).is_ok() {
+                        let j = (u64::from_le_bytes(rbuf) as usize) % (i + 1);
+                        batch.swap(i, j);
+                    }
+                }
+            }
+        }
+        for tx_bytes in batch {
+            self.apply_transfer_m2_inner(&tx_bytes, true)?;
+        }
+
         let next_epoch = self.epoch.saturating_add(1);
         let root = self.state_root();
         let cp = match coordinator {
@@ -539,6 +593,30 @@ fn handle_pool_http(
                     hex::encode(&digest),
                     st.notes.len(),
                     hex::encode(&st.state_root())
+                );
+                write_json(stream, "200 OK", &resp);
+            }
+            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /v2/epoch/submit ") {
+        let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
+            write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
+            return;
+        };
+        let Ok(tx_bytes) = hex::decode(&tx_hex) else {
+            write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
+            return;
+        };
+        let mut st = state.lock().unwrap();
+        match st.queue_transfer_m2(&tx_bytes) {
+            Ok(digest) => {
+                let resp = format!(
+                    r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
+                    hex::encode(&digest),
+                    st.pending_epoch_txs.len()
                 );
                 write_json(stream, "200 OK", &resp);
             }

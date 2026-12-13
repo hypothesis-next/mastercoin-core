@@ -259,6 +259,8 @@ pub struct ShieldedWallet {
     pub spend_pk: [u8; 33],
     pq_kp: HybridPQKeypair,
     pub pool_addr: String,
+    /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
+    pub socks5_proxy: Option<String>,
     pub owned_notes: Vec<OwnedNote>,
 }
 
@@ -284,8 +286,14 @@ impl ShieldedWallet {
             spend_pk,
             pq_kp,
             pool_addr: pool_addr.into(),
+            socks5_proxy: None,
             owned_notes: Vec::new(),
         }
+    }
+
+    pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.socks5_proxy = Some(proxy.into());
+        self
     }
 
     pub fn address(&self) -> HybridShieldedAddress {
@@ -366,15 +374,22 @@ impl ShieldedWallet {
         newly_found
     }
 
-    /// Sync notes and spent nullifiers from the configured `ShieldedPoolServer` over HTTP/1.1.
+    /// Sync notes and spent nullifiers from the configured `ShieldedPoolServer` (optionally via SOCKS5/Tor).
     pub fn sync_from_pool(&mut self) -> Result<usize, String> {
-        let body = http_request(&self.pool_addr, "GET", "/v2/notes", None, None)?;
+        let body = http_request_via(
+            &self.pool_addr,
+            self.socks5_proxy.as_deref(),
+            "GET",
+            "/v2/notes",
+            None,
+            None,
+        )?;
         let (notes, nfs) = parse_pool_notes_json(&body)?;
         Ok(self.scan_notes(&notes, &nfs))
     }
 
     /// Build, prove (single-nullifier M2 Triptych + 64-bit Bulletproofs + Asset Surjection),
-    /// and submit a private shielded transfer to `ShieldedPoolServer`.
+    /// and submit a private shielded transfer immediately to `POST /v2/transfer`.
     pub fn send_private(
         &mut self,
         recipient: &HybridShieldedAddress,
@@ -382,11 +397,41 @@ impl ShieldedWallet {
         amount: u64,
         memo: &[u8],
     ) -> Result<String, String> {
+        self.send_private_to_path(recipient, asset_id, amount, memo, "/v2/transfer")
+    }
+
+    /// Build, prove, and queue a private shielded transfer into the pool's shuffled epoch batch
+    /// (`POST /v2/epoch/submit`), breaking submission-time <-> output-index metadata correlation.
+    pub fn send_private_batched(
+        &mut self,
+        recipient: &HybridShieldedAddress,
+        asset_id: u32,
+        amount: u64,
+        memo: &[u8],
+    ) -> Result<String, String> {
+        self.send_private_to_path(recipient, asset_id, amount, memo, "/v2/epoch/submit")
+    }
+
+    fn send_private_to_path(
+        &mut self,
+        recipient: &HybridShieldedAddress,
+        asset_id: u32,
+        amount: u64,
+        memo: &[u8],
+        submit_path: &str,
+    ) -> Result<String, String> {
         if amount == 0 {
             return Err("amount must be > 0".to_string());
         }
-        // Fetch live pool status & notes
-        let status_body = http_request(&self.pool_addr, "GET", "/v2/status", None, None)?;
+        // Fetch live pool status & notes (optionally via SOCKS5/Tor)
+        let status_body = http_request_via(
+            &self.pool_addr,
+            self.socks5_proxy.as_deref(),
+            "GET",
+            "/v2/status",
+            None,
+            None,
+        )?;
         let pool_id_hex = extract_json_str(&status_body, "pool_id")
             .ok_or_else(|| "missing pool_id in /v2/status".to_string())?;
         let pool_id: [u8; 32] = hex::decode(&pool_id_hex)
@@ -398,7 +443,14 @@ impl ShieldedWallet {
             as usize;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
 
-        let notes_body = http_request(&self.pool_addr, "GET", "/v2/notes", None, None)?;
+        let notes_body = http_request_via(
+            &self.pool_addr,
+            self.socks5_proxy.as_deref(),
+            "GET",
+            "/v2/notes",
+            None,
+            None,
+        )?;
         let (pool_notes, spent_nfs) = parse_pool_notes_json(&notes_body)?;
         self.scan_notes(&pool_notes, &spent_nfs);
 
@@ -487,10 +539,11 @@ impl ShieldedWallet {
         let tx_hex = hex::encode(&tx.serialize());
 
         let submit_body = format!(r#"{{"tx_hex":"{tx_hex}"}}"#);
-        let resp = http_request(
+        let resp = http_request_via(
             &self.pool_addr,
+            self.socks5_proxy.as_deref(),
             "POST",
-            "/v2/transfer",
+            submit_path,
             None,
             Some(&submit_body),
         )?;
@@ -749,18 +802,106 @@ fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
-/// Minimal zero-dependency HTTP/1.1 client used by `ShieldedWallet` to talk to `ShieldedPoolServer`.
-pub fn http_request(
+/// Connect directly or through an RFC 1928 SOCKS5 proxy (e.g. Tor `127.0.0.1:9050` for `.onion`).
+pub fn connect_tcp_or_socks5(
+    target: &str,
+    socks5_proxy: Option<&str>,
+    timeout_secs: u64,
+) -> Result<TcpStream, String> {
+    let timeout = Duration::from_secs(timeout_secs);
+    let Some(proxy_addr) = socks5_proxy else {
+        let stream = TcpStream::connect(target).map_err(|e| format!("connect {target}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        return Ok(stream);
+    };
+
+    let (host, port_str) = target
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid host:port '{target}'"))?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port in '{target}'"))?;
+
+    let mut stream =
+        TcpStream::connect(proxy_addr).map_err(|e| format!("connect SOCKS5 {proxy_addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .map_err(|e| format!("SOCKS5 greeting write: {e}"))?;
+    let mut greet = [0u8; 2];
+    stream
+        .read_exact(&mut greet)
+        .map_err(|e| format!("SOCKS5 greeting read: {e}"))?;
+    if greet != [0x05, 0x00] {
+        return Err(format!("SOCKS5 auth failed: {greet:?}"));
+    }
+
+    let mut req = vec![0x05, 0x01, 0x00];
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&ip.octets());
+    } else {
+        let hb = host.as_bytes();
+        if hb.len() > 255 {
+            return Err("SOCKS5 hostname too long".to_string());
+        }
+        req.push(0x03);
+        req.push(hb.len() as u8);
+        req.extend_from_slice(hb);
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .map_err(|e| format!("SOCKS5 connect write: {e}"))?;
+
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("SOCKS5 connect read: {e}"))?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(format!("SOCKS5 CONNECT rejected (rep=0x{:02x})", hdr[1]));
+    }
+    match hdr[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream
+                .read_exact(&mut skip)
+                .map_err(|e| format!("SOCKS5 ipv4 tail: {e}"))?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .map_err(|e| format!("SOCKS5 domain len: {e}"))?;
+            let mut skip = vec![0u8; (len[0] as usize) + 2];
+            stream
+                .read_exact(&mut skip)
+                .map_err(|e| format!("SOCKS5 domain tail: {e}"))?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream
+                .read_exact(&mut skip)
+                .map_err(|e| format!("SOCKS5 ipv6 tail: {e}"))?;
+        }
+        other => return Err(format!("SOCKS5 unknown atyp 0x{other:02x}")),
+    }
+    Ok(stream)
+}
+
+/// Minimal zero-dependency HTTP/1.1 client (optionally routed through a SOCKS5/Tor proxy).
+pub fn http_request_via(
     addr: &str,
+    socks5_proxy: Option<&str>,
     method: &str,
     path: &str,
     bearer_hex: Option<&str>,
     body: Option<&str>,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    let timeout = Duration::from_secs(60);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut stream = connect_tcp_or_socks5(addr, socks5_proxy, 60)?;
     let payload = body.unwrap_or("");
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -788,6 +929,17 @@ pub fn http_request(
         return Err(format!("HTTP {status}: {resp_body}"));
     }
     Ok(resp_body.to_string())
+}
+
+/// Direct HTTP/1.1 client convenience wrapper.
+pub fn http_request(
+    addr: &str,
+    method: &str,
+    path: &str,
+    bearer_hex: Option<&str>,
+    body: Option<&str>,
+) -> Result<String, String> {
+    http_request_via(addr, None, method, path, bearer_hex, body)
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
