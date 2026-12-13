@@ -1,0 +1,901 @@
+//! Production Rust Shielded Wallet Engine & Localhost HTTP Daemon (`ShieldedWallet` +
+//! `ShieldedWalletServer`) retiring CPython (`poc/qt_proxy.py`) from live secret paths.
+//!
+//! - Holds user spend + Hybrid PQ (`ML-KEM-768 + X25519`) view keys in `Drop`-zeroized
+//!   memory (`SecretScalar` / `SecretBytes` / volatile `zeroize_bytes` on `mlkem768_dk`).
+//! - Encrypts/decrypts block-padded Hybrid PQ note envelopes (`env_version = 2`) with
+//!   FIPS 203 ML-KEM-768 + X25519 KEM, SHAKE-256 stream cipher, and constant-time SHA3-256 MAC.
+//! - Exports read-only PQ auditor view keys (`AuditorViewKey`) without exposing `spend_sk`.
+//! - Syncs with `ShieldedPoolServer`, selects power-of-two Triptych decoy rings, proves
+//!   M2 transfers natively in Rust, and serves a localhost Bearer-authenticated JSON API
+//!   for Mastercoin-Qt and web/CLI wallets.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+use std::time::Duration;
+
+use mastercoin_wire::hex;
+
+use crate::keccak::{sha3_256, shake256};
+use crate::pool_server::PoolNoteRecord;
+use crate::pq_kem::{
+    derive_hybrid_pq_keypair, hybrid_decaps, hybrid_encaps_deterministic, HybridPQKeypair,
+    MLKEM768_CT_BYTES,
+};
+use crate::secp256k1::{
+    asset_generator, hash_scalar, mul_g_ct, pedersen_commit_asset, point_add,
+    random_scalar_from_urandom, AffinePoint, Scalar,
+};
+use crate::shielded_m2::{
+    prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
+};
+use crate::triptych::compute_triptych_nullifier;
+use crate::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes, SecretScalar};
+
+pub const ENV_VERSION_HYBRID_PQ: u8 = 2;
+const ENVELOPE_BLOCK_SIZE: usize = 80;
+
+/// Public Hybrid PQ shielded receiving address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridShieldedAddress {
+    pub spend_pk: [u8; 33],
+    pub x25519_pk: [u8; 32],
+    pub mlkem768_ek: Vec<u8>,
+}
+
+/// Read-only Hybrid PQ auditor view key (can decrypt incoming notes & memos, CANNOT spend).
+pub struct AuditorViewKey {
+    pub spend_pk: [u8; 33],
+    pq_kp: HybridPQKeypair,
+}
+
+impl Drop for AuditorViewKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.pq_kp.x25519_sk);
+        zeroize_bytes(&mut self.pq_kp.mlkem768_dk);
+    }
+}
+
+impl AuditorViewKey {
+    pub fn x25519_sk_bytes(&self) -> &[u8; 32] {
+        &self.pq_kp.x25519_sk
+    }
+
+    pub fn mlkem768_dk_bytes(&self) -> &[u8] {
+        &self.pq_kp.mlkem768_dk
+    }
+
+    /// Decrypt an incoming Hybrid PQ envelope (`env_version = 2`), returning
+    /// `(asset_id, amount, total_blinding, memo, stealth_tweak)` if addressed to this wallet.
+    pub fn try_decrypt_note(
+        &self,
+        expected_note_pk: &[u8; 33],
+        envelope: &[u8],
+    ) -> Option<DecryptedNote> {
+        let (note, _tweak) = decrypt_hybrid_envelope_inner(&self.spend_pk, &self.pq_kp, expected_note_pk, envelope)?;
+        Some(note)
+    }
+}
+
+/// Decrypted incoming note payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecryptedNote {
+    pub asset_id: u32,
+    pub amount: u64,
+    pub total_blinding: [u8; 32],
+    pub memo: Vec<u8>,
+}
+
+/// Owned note tracked by [`ShieldedWallet`] (includes derived one-time stealth `note_sk`).
+pub struct OwnedNote {
+    pub pool_index: usize,
+    pub asset_id: u32,
+    pub amount: u64,
+    pub total_blinding: SecretScalar,
+    pub note_sk: SecretScalar,
+    pub nullifier: [u8; 33],
+    pub spent: bool,
+    pub memo: Vec<u8>,
+}
+
+fn read_urandom_32() -> [u8; 32] {
+    use std::fs::File;
+    let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
+    let mut buf = [0u8; 32];
+    f.read_exact(&mut buf).expect("read /dev/urandom");
+    buf
+}
+
+fn envelope_mac(key: &[u8; 32], eph_pk: &[u8; 32], mlkem_ct: &[u8], ct: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(32 + 32 + 32 + mlkem_ct.len() + ct.len());
+    buf.extend_from_slice(b"Mastercoin:HybridEnvMAC:v2");
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(eph_pk);
+    buf.extend_from_slice(mlkem_ct);
+    buf.extend_from_slice(ct);
+    sha3_256(&buf)
+}
+
+/// Encrypt a shielded note `(asset_id, amount, total_blinding, memo)` to `recipient`
+/// using Hybrid ML-KEM-768 + X25519, returning `(one_time_note_pk, envelope_bytes)`.
+pub fn encrypt_hybrid_note_envelope(
+    recipient: &HybridShieldedAddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+) -> Result<([u8; 33], Vec<u8>), String> {
+    if memo.len() > 65_000 {
+        return Err("memo exceeds max length".to_string());
+    }
+    let eph_sk = read_urandom_32();
+    let mlkem_msg = read_urandom_32();
+    let (mut ss_hybrid, eph_pk, mlkem_ct) = hybrid_encaps_deterministic(
+        &recipient.x25519_pk,
+        &recipient.mlkem768_ek,
+        &eph_sk,
+        &mlkem_msg,
+    )?;
+
+    let tweak = hash_scalar(b"Mastercoin:StealthTweak:v2", &[&ss_hybrid]);
+    let spend_pt = AffinePoint::from_bytes(&recipient.spend_pk).map_err(|e| e.to_string())?;
+    let note_pk = point_add(spend_pt, mul_g_ct(tweak)).to_bytes();
+
+    // Plaintext: asset_id(4) || amount(8) || total_blinding(32) || memo_len(2) || memo || zero-pad to 80B multiple
+    let raw_len = 4 + 8 + 32 + 2 + memo.len();
+    let padded_len = raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE;
+    let mut pt = vec![0u8; padded_len];
+    pt[0..4].copy_from_slice(&asset_id.to_be_bytes());
+    pt[4..12].copy_from_slice(&amount.to_be_bytes());
+    pt[12..44].copy_from_slice(&total_blinding.to_be_bytes());
+    pt[44..46].copy_from_slice(&(memo.len() as u16).to_be_bytes());
+    pt[46..46 + memo.len()].copy_from_slice(memo);
+
+    // Derive stream key and MAC key from ss_hybrid
+    let mut enc_in = b"Mastercoin:HybridEnvEnc:v2".to_vec();
+    enc_in.extend_from_slice(&ss_hybrid);
+    let keystream = shake256(&enc_in, padded_len);
+    let mut ct = vec![0u8; padded_len];
+    for i in 0..padded_len {
+        ct[i] = pt[i] ^ keystream[i];
+    }
+    let mut mac_in = b"Mastercoin:HybridEnvMacKey:v2".to_vec();
+    mac_in.extend_from_slice(&ss_hybrid);
+    let mut mac_key = sha3_256(&mac_in);
+    let mac = envelope_mac(&mac_key, &eph_pk, &mlkem_ct, &ct);
+
+    zeroize_bytes(&mut ss_hybrid);
+    zeroize_bytes(&mut mac_key);
+    zeroize_bytes(&mut pt);
+
+    // Wire: version(1) || eph_pk(32) || mlkem_ct(1088) || mac(32) || ct(padded_len)
+    let mut env = Vec::with_capacity(1 + 32 + MLKEM768_CT_BYTES + 32 + ct.len());
+    env.push(ENV_VERSION_HYBRID_PQ);
+    env.extend_from_slice(&eph_pk);
+    env.extend_from_slice(&mlkem_ct);
+    env.extend_from_slice(&mac);
+    env.extend_from_slice(&ct);
+    Ok((note_pk, env))
+}
+
+fn decrypt_hybrid_envelope_inner(
+    spend_pk: &[u8; 33],
+    pq_kp: &HybridPQKeypair,
+    expected_note_pk: &[u8; 33],
+    envelope: &[u8],
+) -> Option<(DecryptedNote, Scalar)> {
+    let min_len = 1 + 32 + MLKEM768_CT_BYTES + 32 + ENVELOPE_BLOCK_SIZE;
+    if envelope.len() < min_len || envelope[0] != ENV_VERSION_HYBRID_PQ {
+        return None;
+    }
+    let eph_pk: [u8; 32] = envelope[1..33].try_into().ok()?;
+    let mlkem_ct = &envelope[33..33 + MLKEM768_CT_BYTES];
+    let mac_stored = &envelope[33 + MLKEM768_CT_BYTES..33 + MLKEM768_CT_BYTES + 32];
+    let ct = &envelope[33 + MLKEM768_CT_BYTES + 32..];
+    if ct.len() % ENVELOPE_BLOCK_SIZE != 0 {
+        return None;
+    }
+
+    let mut ss_hybrid = hybrid_decaps(pq_kp, &eph_pk, mlkem_ct).ok()?;
+    let mut mac_in = b"Mastercoin:HybridEnvMacKey:v2".to_vec();
+    mac_in.extend_from_slice(&ss_hybrid);
+    let mut mac_key = sha3_256(&mac_in);
+    let mac_expected = envelope_mac(&mac_key, &eph_pk, mlkem_ct, ct);
+    let mac_ok = ct_eq_bytes(mac_stored, &mac_expected);
+    zeroize_bytes(&mut mac_key);
+    if !mac_ok {
+        zeroize_bytes(&mut ss_hybrid);
+        return None;
+    }
+
+    let tweak = hash_scalar(b"Mastercoin:StealthTweak:v2", &[&ss_hybrid]);
+    let spend_pt = AffinePoint::from_bytes(spend_pk).ok()?;
+    let derived_note_pk = point_add(spend_pt, mul_g_ct(tweak)).to_bytes();
+    if !ct_eq_bytes(&derived_note_pk, expected_note_pk) {
+        zeroize_bytes(&mut ss_hybrid);
+        return None;
+    }
+
+    let mut enc_in = b"Mastercoin:HybridEnvEnc:v2".to_vec();
+    enc_in.extend_from_slice(&ss_hybrid);
+    let keystream = shake256(&enc_in, ct.len());
+    zeroize_bytes(&mut ss_hybrid);
+
+    let mut pt = vec![0u8; ct.len()];
+    for i in 0..ct.len() {
+        pt[i] = ct[i] ^ keystream[i];
+    }
+    let asset_id = u32::from_be_bytes(pt[0..4].try_into().ok()?);
+    let amount = u64::from_be_bytes(pt[4..12].try_into().ok()?);
+    let total_blinding: [u8; 32] = pt[12..44].try_into().ok()?;
+    let memo_len = u16::from_be_bytes(pt[44..46].try_into().ok()?) as usize;
+    if 46 + memo_len > pt.len() {
+        zeroize_bytes(&mut pt);
+        return None;
+    }
+    let memo = pt[46..46 + memo_len].to_vec();
+    zeroize_bytes(&mut pt);
+
+    Some((
+        DecryptedNote {
+            asset_id,
+            amount,
+            total_blinding,
+            memo,
+        },
+        tweak,
+    ))
+}
+
+/// Production Rust shielded wallet holding spend & Hybrid PQ keys in zeroized memory.
+pub struct ShieldedWallet {
+    spend_sk: SecretScalar,
+    pub spend_pk: [u8; 33],
+    pq_kp: HybridPQKeypair,
+    pub pool_addr: String,
+    pub owned_notes: Vec<OwnedNote>,
+}
+
+impl Drop for ShieldedWallet {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.pq_kp.x25519_sk);
+        zeroize_bytes(&mut self.pq_kp.mlkem768_dk);
+    }
+}
+
+impl ShieldedWallet {
+    pub fn generate(pool_addr: impl Into<String>) -> Self {
+        let seed = read_urandom_32();
+        Self::from_seed(&seed, pool_addr)
+    }
+
+    pub fn from_seed(seed: &[u8; 32], pool_addr: impl Into<String>) -> Self {
+        let spend_sk = hash_scalar(b"Mastercoin:WalletSpend:v2", &[seed]);
+        let spend_pk = mul_g_ct(spend_sk).to_bytes();
+        let pq_kp = derive_hybrid_pq_keypair(seed);
+        Self {
+            spend_sk: SecretScalar::new(spend_sk),
+            spend_pk,
+            pq_kp,
+            pool_addr: pool_addr.into(),
+            owned_notes: Vec::new(),
+        }
+    }
+
+    pub fn address(&self) -> HybridShieldedAddress {
+        HybridShieldedAddress {
+            spend_pk: self.spend_pk,
+            x25519_pk: self.pq_kp.x25519_pk,
+            mlkem768_ek: self.pq_kp.mlkem768_ek.clone(),
+        }
+    }
+
+    /// Export a read-only Hybrid PQ auditor view key (never exposes `spend_sk`).
+    pub fn export_auditor_view_key(&self) -> AuditorViewKey {
+        AuditorViewKey {
+            spend_pk: self.spend_pk,
+            pq_kp: self.pq_kp.clone(),
+        }
+    }
+
+    /// Return unspent balances grouped by `asset_id`.
+    pub fn balances(&self) -> BTreeMap<u32, u64> {
+        let mut out = BTreeMap::new();
+        for n in &self.owned_notes {
+            if !n.spent {
+                *out.entry(n.asset_id).or_insert(0) += n.amount;
+            }
+        }
+        out
+    }
+
+    /// Scan `pool_notes` and mark any spent nullifiers. Returns number of newly discovered notes.
+    pub fn scan_notes(
+        &mut self,
+        pool_notes: &[PoolNoteRecord],
+        spent_nullifiers: &BTreeSet<[u8; 33]>,
+    ) -> usize {
+        let mut known_indices: BTreeSet<usize> =
+            self.owned_notes.iter().map(|n| n.pool_index).collect();
+        let mut newly_found = 0usize;
+
+        for (idx, rec) in pool_notes.iter().enumerate() {
+            if known_indices.contains(&idx) {
+                continue;
+            }
+            if let Some((dec, tweak)) = decrypt_hybrid_envelope_inner(
+                &self.spend_pk,
+                &self.pq_kp,
+                &rec.note_pk,
+                &rec.envelope_bytes,
+            ) {
+                if let Some(bl) = Scalar::from_be_bytes_exact(&dec.total_blinding) {
+                    // Verify commitment matches decrypted (asset_id, amount, total_blinding)
+                    let expected_c = pedersen_commit_asset(dec.amount, bl, dec.asset_id).to_bytes();
+                    if expected_c == rec.commitment {
+                        let note_sk = self.spend_sk.expose().add(tweak);
+                        let nf = compute_triptych_nullifier(note_sk).to_bytes();
+                        self.owned_notes.push(OwnedNote {
+                            pool_index: idx,
+                            asset_id: dec.asset_id,
+                            amount: dec.amount,
+                            total_blinding: SecretScalar::new(bl),
+                            note_sk: SecretScalar::new(note_sk),
+                            nullifier: nf,
+                            spent: spent_nullifiers.contains(&nf),
+                            memo: dec.memo,
+                        });
+                        known_indices.insert(idx);
+                        newly_found += 1;
+                    }
+                }
+            }
+        }
+
+        for n in &mut self.owned_notes {
+            if spent_nullifiers.contains(&n.nullifier) {
+                n.spent = true;
+            }
+        }
+        newly_found
+    }
+
+    /// Sync notes and spent nullifiers from the configured `ShieldedPoolServer` over HTTP/1.1.
+    pub fn sync_from_pool(&mut self) -> Result<usize, String> {
+        let body = http_request(&self.pool_addr, "GET", "/v2/notes", None, None)?;
+        let (notes, nfs) = parse_pool_notes_json(&body)?;
+        Ok(self.scan_notes(&notes, &nfs))
+    }
+
+    /// Build, prove (single-nullifier M2 Triptych + 64-bit Bulletproofs + Asset Surjection),
+    /// and submit a private shielded transfer to `ShieldedPoolServer`.
+    pub fn send_private(
+        &mut self,
+        recipient: &HybridShieldedAddress,
+        asset_id: u32,
+        amount: u64,
+        memo: &[u8],
+    ) -> Result<String, String> {
+        if amount == 0 {
+            return Err("amount must be > 0".to_string());
+        }
+        // Fetch live pool status & notes
+        let status_body = http_request(&self.pool_addr, "GET", "/v2/status", None, None)?;
+        let pool_id_hex = extract_json_str(&status_body, "pool_id")
+            .ok_or_else(|| "missing pool_id in /v2/status".to_string())?;
+        let pool_id: [u8; 32] = hex::decode(&pool_id_hex)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "pool_id not 32 bytes")?;
+        let decoy_ring_size = extract_json_u64(&status_body, "decoy_ring_size")
+            .ok_or_else(|| "missing decoy_ring_size".to_string())?
+            as usize;
+        let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+
+        let notes_body = http_request(&self.pool_addr, "GET", "/v2/notes", None, None)?;
+        let (pool_notes, spent_nfs) = parse_pool_notes_json(&notes_body)?;
+        self.scan_notes(&pool_notes, &spent_nfs);
+
+        if pool_notes.len() < decoy_ring_size {
+            return Err(format!(
+                "pool has {} notes, need at least {} for decoy ring",
+                pool_notes.len(),
+                decoy_ring_size
+            ));
+        }
+
+        // Select an unspent note of `asset_id` with balance >= amount
+        let note_pos = self
+            .owned_notes
+            .iter()
+            .position(|n| !n.spent && n.asset_id == asset_id && n.amount >= amount)
+            .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
+
+        let real_idx = self.owned_notes[note_pos].pool_index;
+        let in_amount = self.owned_notes[note_pos].amount;
+        let in_blinding = self.owned_notes[note_pos].total_blinding.expose();
+        let in_sk = self.owned_notes[note_pos].note_sk.expose();
+
+        // Build strictly ascending decoy ring of size `decoy_ring_size` containing `real_idx`
+        let mut ring_indices = Vec::with_capacity(decoy_ring_size);
+        ring_indices.push(real_idx as u32);
+        for i in 0..pool_notes.len() {
+            if ring_indices.len() == decoy_ring_size {
+                break;
+            }
+            if i != real_idx {
+                ring_indices.push(i as u32);
+            }
+        }
+        ring_indices.sort_unstable();
+        let secret_pos_in_ring = ring_indices
+            .iter()
+            .position(|&x| x == real_idx as u32)
+            .unwrap();
+
+        let mut ring_pts = Vec::with_capacity(pool_notes.len());
+        for n in &pool_notes {
+            let c = AffinePoint::from_bytes(&n.commitment).map_err(|e| e.to_string())?;
+            let p = AffinePoint::from_bytes(&n.note_pk).map_err(|e| e.to_string())?;
+            ring_pts.push((c, p));
+        }
+
+        // Prepare recipient output (and optional change output) with pre-chosen (r_a, r_v)
+        let mut out_specs = Vec::new();
+        let build_out = |addr: &HybridShieldedAddress,
+                         val: u64,
+                         m: &[u8]|
+         -> Result<BlindedOutputSpecM2, String> {
+            let r_a = random_scalar_from_urandom();
+            let r_v = random_scalar_from_urandom();
+            let total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
+            let (note_pk, env) = encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)?;
+            Ok(BlindedOutputSpecM2 {
+                amount: val,
+                asset_id,
+                note_pk,
+                envelope_bytes: env,
+                r_a: Some(r_a),
+                r_v: Some(r_v),
+            })
+        };
+
+        out_specs.push(build_out(recipient, amount, memo)?);
+        let change = in_amount - amount;
+        if change > 0 {
+            let self_addr = self.address();
+            out_specs.push(build_out(&self_addr, change, b"change")?);
+        }
+
+        let witness = DecoyInputWitnessM2 {
+            ring_indices,
+            secret_pos_in_ring,
+            amount: in_amount,
+            asset_id,
+            blinding: in_blinding,
+            note_sk: in_sk,
+        };
+
+        let (tx, _out_blindings) =
+            prove_transfer_m2(&ring_pts, pool_id, &allowed_assets, &[witness], &out_specs, &[])?;
+        let tx_hex = hex::encode(&tx.serialize());
+
+        let submit_body = format!(r#"{{"tx_hex":"{tx_hex}"}}"#);
+        let resp = http_request(
+            &self.pool_addr,
+            "POST",
+            "/v2/transfer",
+            None,
+            Some(&submit_body),
+        )?;
+        let digest = extract_json_str(&resp, "tx_digest")
+            .ok_or_else(|| format!("pool rejected transfer: {resp}"))?;
+        self.owned_notes[note_pos].spent = true;
+        Ok(digest)
+    }
+}
+
+/// Running localhost Bearer-authenticated Rust Shielded Wallet HTTP Daemon.
+pub struct ShieldedWalletServer {
+    pub bind_addr: String,
+    pub wallet: Arc<Mutex<ShieldedWallet>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ShieldedWalletServer {
+    pub fn start(
+        bind_addr: &str,
+        wallet: ShieldedWallet,
+        auth_token: [u8; 32],
+    ) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
+        let actual_addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .to_string();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking: {e}"))?;
+
+        let shared_wallet = Arc::new(Mutex::new(wallet));
+        let bg_wallet = shared_wallet.clone();
+        let token = Arc::new(SecretBytes::new(auth_token));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                        handle_wallet_http(&mut stream, &bg_wallet, &token);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            bind_addr: actual_addr,
+            wallet: shared_wallet,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ShieldedWalletServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn handle_wallet_http(
+    stream: &mut TcpStream,
+    wallet: &Arc<Mutex<ShieldedWallet>>,
+    auth_token: &SecretBytes<32>,
+) {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end;
+    loop {
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+        if raw.len() > 65_536 {
+            return;
+        }
+    }
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let content_len = headers
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("content-length:") {
+                l.split_once(':')?.1.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while raw.len() - body_start < content_len {
+        let Ok(n) = stream.read(&mut chunk) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
+        .to_string();
+
+    // Constant-time Bearer auth required on ALL wallet endpoints
+    let presented = headers.lines().find_map(|line| {
+        if line.to_ascii_lowercase().starts_with("authorization:") {
+            let val = line.split_once(':')?.1.trim();
+            val.strip_prefix("Bearer ").map(|t| t.trim().to_string())
+        } else {
+            None
+        }
+    });
+    let auth_ok = presented
+        .and_then(|h| hex::decode(&h).ok())
+        .map(|b| ct_eq_bytes(&b, auth_token.as_bytes()))
+        .unwrap_or(false);
+    if !auth_ok {
+        write_wallet_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+        return;
+    }
+
+    let req_line = headers.lines().next().unwrap_or("");
+    if req_line.starts_with("GET /wallet/address ") {
+        let w = wallet.lock().unwrap();
+        let addr = w.address();
+        let resp = format!(
+            r#"{{"spend_pk":"{}","x25519_pk":"{}","mlkem768_ek":"{}"}}"#,
+            hex::encode(&addr.spend_pk),
+            hex::encode(&addr.x25519_pk),
+            hex::encode(&addr.mlkem768_ek)
+        );
+        write_wallet_json(stream, "200 OK", &resp);
+        return;
+    }
+
+    if req_line.starts_with("GET /wallet/audit-key ") {
+        let w = wallet.lock().unwrap();
+        let ak = w.export_auditor_view_key();
+        let resp = format!(
+            r#"{{"spend_pk":"{}","x25519_sk":"{}","mlkem768_dk":"{}"}}"#,
+            hex::encode(&ak.spend_pk),
+            hex::encode(ak.x25519_sk_bytes()),
+            hex::encode(ak.mlkem768_dk_bytes())
+        );
+        write_wallet_json(stream, "200 OK", &resp);
+        return;
+    }
+
+    if req_line.starts_with("GET /wallet/balance ") {
+        let w = wallet.lock().unwrap();
+        let bals = w.balances();
+        let entries: Vec<String> = bals
+            .iter()
+            .map(|(aid, amt)| format!(r#""{}":{}"#, aid, amt))
+            .collect();
+        let resp = format!(
+            r#"{{"balances":{{{}}},"owned_note_count":{}}}"#,
+            entries.join(","),
+            w.owned_notes.len()
+        );
+        write_wallet_json(stream, "200 OK", &resp);
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/sync ") {
+        let mut w = wallet.lock().unwrap();
+        match w.sync_from_pool() {
+            Ok(new_cnt) => {
+                let bals = w.balances();
+                let entries: Vec<String> = bals
+                    .iter()
+                    .map(|(aid, amt)| format!(r#""{}":{}"#, aid, amt))
+                    .collect();
+                let resp = format!(
+                    r#"{{"ok":true,"new_notes":{},"balances":{{{}}}}}"#,
+                    new_cnt,
+                    entries.join(",")
+                );
+                write_wallet_json(stream, "200 OK", &resp);
+            }
+            Err(e) => write_wallet_json(stream, "502 Bad Gateway", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/send ") {
+        let (Some(sp_hex), Some(xp_hex), Some(ek_hex), Some(aid), Some(amt)) = (
+            extract_json_str(&body, "spend_pk"),
+            extract_json_str(&body, "x25519_pk"),
+            extract_json_str(&body, "mlkem768_ek"),
+            extract_json_u64(&body, "asset_id"),
+            extract_json_u64(&body, "amount"),
+        ) else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing send fields"}"#);
+            return;
+        };
+        let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
+        let (Ok(sp_v), Ok(xp_v), Ok(ek_v)) =
+            (hex::decode(&sp_hex), hex::decode(&xp_hex), hex::decode(&ek_hex))
+        else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient hex"}"#);
+            return;
+        };
+        if sp_v.len() != 33 || xp_v.len() != 32 {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient key lengths"}"#);
+            return;
+        }
+        let recipient = HybridShieldedAddress {
+            spend_pk: sp_v.try_into().unwrap(),
+            x25519_pk: xp_v.try_into().unwrap(),
+            mlkem768_ek: ek_v,
+        };
+        let mut w = wallet.lock().unwrap();
+        match w.send_private(&recipient, aid as u32, amt, memo_str.as_bytes()) {
+            Ok(digest) => write_wallet_json(
+                stream,
+                "200 OK",
+                &format!(r#"{{"ok":true,"tx_digest":"{digest}"}}"#),
+            ),
+            Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    write_wallet_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+}
+
+fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+/// Minimal zero-dependency HTTP/1.1 client used by `ShieldedWallet` to talk to `ShieldedPoolServer`.
+pub fn http_request(
+    addr: &str,
+    method: &str,
+    path: &str,
+    bearer_hex: Option<&str>,
+    body: Option<&str>,
+) -> Result<String, String> {
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let timeout = Duration::from_secs(60);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let payload = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(tok) = bearer_hex {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(payload);
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+
+    let mut resp = Vec::new();
+    stream
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("read: {e}"))?;
+    let resp_str = String::from_utf8(resp).map_err(|e| format!("utf8: {e}"))?;
+    let (headers, resp_body) = resp_str
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed http response".to_string())?;
+    let status = headers.lines().next().unwrap_or("");
+    if !status.contains(" 200 ") {
+        return Err(format!("HTTP {status}: {resp_body}"));
+    }
+    Ok(resp_body.to_string())
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn extract_json_u32_array(json: &str, key: &str) -> Vec<u32> {
+    let needle = format!(r#""{key}""#);
+    let Some(idx) = json.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &json[idx + needle.len()..];
+    let Some(lb) = rest.find('[') else {
+        return Vec::new();
+    };
+    let after = &rest[lb + 1..];
+    let Some(rb) = after.find(']') else {
+        return Vec::new();
+    };
+    after[..rb]
+        .split(',')
+        .filter_map(|s| s.trim().parse::<u32>().ok())
+        .collect()
+}
+
+fn parse_pool_notes_json(json: &str) -> Result<(Vec<PoolNoteRecord>, BTreeSet<[u8; 33]>), String> {
+    let mut notes = Vec::new();
+    let mut search = json;
+    while let Some(pos) = search.find(r#""commitment""#) {
+        let prefix = &search[..pos];
+        let start = prefix.rfind('{').unwrap_or(0);
+        let slice = &search[start..];
+        let Some(end_rel) = slice.find('}') else {
+            break;
+        };
+        let obj = &slice[..end_rel + 1];
+        if let (Some(c_hex), Some(p_hex), Some(e_hex)) = (
+            extract_json_str(obj, "commitment"),
+            extract_json_str(obj, "note_pk"),
+            extract_json_str(obj, "envelope_hex"),
+        ) {
+            let c: [u8; 33] = hex::decode(&c_hex)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "bad commitment len")?;
+            let p: [u8; 33] = hex::decode(&p_hex)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "bad note_pk len")?;
+            let env = hex::decode(&e_hex).map_err(|e| e.to_string())?;
+            notes.push(PoolNoteRecord {
+                commitment: c,
+                note_pk: p,
+                envelope_bytes: env,
+            });
+        }
+        search = &slice[end_rel + 1..];
+    }
+
+    let mut nfs = BTreeSet::new();
+    if let Some(pos) = json.find(r#""nullifiers""#) {
+        let rest = &json[pos..];
+        if let (Some(lb), Some(rb)) = (rest.find('['), rest.find(']')) {
+            for tok in rest[lb + 1..rb].split(',') {
+                let t = tok.trim().trim_matches('"');
+                if t.len() == 66 {
+                    if let Ok(v) = hex::decode(t) {
+                        if let Ok(arr) = <[u8; 33]>::try_from(v) {
+                            nfs.insert(arr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((notes, nfs))
+}
+
+/// Helper to build a valid peg-in `(commitment, note_pk, envelope_bytes)` for a recipient.
+pub fn build_hybrid_pegin_note(
+    recipient: &HybridShieldedAddress,
+    asset_id: u32,
+    amount: u64,
+    memo: &[u8],
+) -> Result<([u8; 33], [u8; 33], Vec<u8>), String> {
+    let bl = random_scalar_from_urandom();
+    let commitment = pedersen_commit_asset(amount, bl, asset_id).to_bytes();
+    let (note_pk, env) = encrypt_hybrid_note_envelope(recipient, asset_id, amount, bl, memo)?;
+    let _ = asset_generator(asset_id);
+    Ok((commitment, note_pk, env))
+}
