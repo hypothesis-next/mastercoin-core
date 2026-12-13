@@ -176,6 +176,79 @@
   });
   $("send-contact-select").addEventListener("change", applySelectedContactAddress);
 
+  function isShieldedAddr(s) {
+    const t = (s || "").trim();
+    return (
+      t.startsWith("mscs1") ||
+      t.startsWith("MSCS1") ||
+      t.startsWith("msc1:") ||
+      t.startsWith("MSC1:")
+    );
+  }
+
+  function buildShieldedSendPayload(destText, assetId, amount, memo, batched) {
+    const trimmed = (destText || "").trim();
+    if (!trimmed) return { error: "Enter a recipient mscs1... Shielded address (zero JSON)." };
+    if (trimmed.startsWith("mscs1") || trimmed.startsWith("MSCS1")) {
+      return {
+        payload: {
+          address: trimmed,
+          asset_id: assetId,
+          amount,
+          memo: memo || "",
+          batched: !!batched,
+        },
+      };
+    }
+    if (trimmed.startsWith("msc1:") || trimmed.startsWith("MSC1:")) {
+      return {
+        payload: {
+          recipient: trimmed,
+          asset_id: assetId,
+          amount,
+          memo: memo || "",
+          batched: !!batched,
+        },
+      };
+    }
+    try {
+      const recip = JSON.parse(trimmed);
+      if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
+        return { error: "Recipient must be a single-string mscs1... Shielded address (or legacy JSON)." };
+      }
+      return {
+        payload: {
+          spend_pk: recip.spend_pk || "",
+          x25519_pk: recip.x25519_pk || "",
+          mlkem768_ek: recip.mlkem768_ek || "",
+          asset_id: assetId,
+          amount,
+          memo: memo || "",
+          batched: !!batched,
+        },
+      };
+    } catch (_) {
+      return { error: "Shielded rail requires a single-string mscs1... address (or legacy msc1:/JSON)." };
+    }
+  }
+
+  let autoShieldTargetMscs1 = "";
+  function updateQsbAutoShieldBanner() {
+    const dest = $("qsb-live-dest") ? $("qsb-live-dest").value.trim() : "";
+    const box = $("qsb-auto-shield-box");
+    if (!box) return;
+    if (isShieldedAddr(dest)) {
+      autoShieldTargetMscs1 = dest;
+      box.style.display = "block";
+    } else {
+      box.style.display = "none";
+    }
+  }
+  if ($("qsb-live-dest")) {
+    $("qsb-live-dest").addEventListener("input", updateQsbAutoShieldBanner);
+    $("qsb-live-dest").addEventListener("change", updateQsbAutoShieldBanner);
+  }
+
   $("btn-studio-send").addEventListener("click", async () => {
     if (lastEstimate && lastEstimate.blocked_by_quantum_guard) {
       $("out-studio-send").textContent = "Blocked by Require Quantum-Safe guardrail.";
@@ -189,34 +262,26 @@
       return;
     }
     if (currentMode === "shielded_pq") {
-      let recip;
-      try {
-        recip = JSON.parse(dest);
-      } catch (_) {
-        $("out-studio-send").textContent = "Shielded rail requires a valid recipient address JSON (spend_pk, x25519_pk, mlkem768_ek).";
-        return;
-      }
-      if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
-        $("out-studio-send").textContent = "Shielded rail requires a JSON object with spend_pk, x25519_pk, and mlkem768_ek.";
-        return;
-      }
       const batched = $("opt-batched").checked;
+      const built = buildShieldedSendPayload(dest, assetId, amount, $("send-memo").value || "", batched);
+      if (built.error) {
+        $("out-studio-send").textContent = built.error;
+        return;
+      }
       $("out-studio-send").textContent = batched
         ? "Generating 64-bit Bulletproof + Triptych proof and queueing in shuffled epoch batch…"
         : "Generating 64-bit Bulletproof + Triptych proof and submitting to shielded pool…";
-      const res = await api("POST", "/api/v1/shielded/send", {
-        spend_pk: recip.spend_pk || "",
-        x25519_pk: recip.x25519_pk || "",
-        mlkem768_ek: recip.mlkem768_ek || "",
-        asset_id: assetId,
-        amount,
-        memo: $("send-memo").value || "",
-        batched,
-      });
+      const res = await api("POST", "/api/v1/shielded/send", built.payload);
       $("out-studio-send").textContent = pretty(res.data);
     } else if (currentMode === "qsb_l1") {
+      if ($("qsb-live-dest") && dest) {
+        $("qsb-live-dest").value = dest;
+        updateQsbAutoShieldBanner();
+      }
       switchView("quantum-wizard");
-      $("out-studio-send").textContent = "Opened the 4-Step Quantum-Safe Spend Wizard.";
+      $("out-studio-send").textContent = isShieldedAddr(dest)
+        ? "Detected mscs1... Shielded recipient — opened 2-Hop Private QSB Auto-Shield Bridge in Quantum Spend Wizard."
+        : "Opened the 1-Click Quantum-Safe Spend Wizard.";
     } else {
       $("out-studio-send").textContent = pretty({
         rail: currentMode,
@@ -228,6 +293,132 @@
       });
     }
   });
+
+  // Live 1-Click QSB Wallet RPC Controls
+  if ($("btn-qsb-pool")) {
+    $("btn-qsb-pool").addEventListener("click", async () => {
+      $("out-qsb-live").textContent = "Checking local QSB pre-generation pool…";
+      const res = await api("GET", "/api/v1/qsb/status");
+      $("out-qsb-live").textContent = pretty(res.data);
+    });
+  }
+  if ($("btn-qsb-create")) {
+    $("btn-qsb-create").addEventListener("click", async () => {
+      $("out-qsb-live").textContent = "Creating fresh Quantum-Safe QSB address…";
+      const res = await api("POST", "/api/v1/qsb/create", {});
+      $("out-qsb-live").textContent = pretty(res.data);
+      const addr = res.data && res.data.result && res.data.result.address;
+      if (addr && $("qsb-live-addr")) $("qsb-live-addr").value = addr;
+    });
+  }
+  if ($("btn-qsb-fund")) {
+    $("btn-qsb-fund").addEventListener("click", async () => {
+      const qsbId = $("qsb-live-addr").value.trim();
+      const amountBtc = parseFloat($("qsb-live-amt").value);
+      if (!qsbId || !(amountBtc >= 0.0003)) {
+        $("out-qsb-live").textContent = "Enter a valid QSB address and amount >= 0.0003 BTC.";
+        return;
+      }
+      if (!window.confirm("Fund QSB address " + qsbId + " with " + amountBtc + " BTC?")) return;
+      $("out-qsb-live").textContent = "Funding QSB address via local wallet…";
+      const res = await api("POST", "/api/v1/qsb/fund", {
+        qsb_id: qsbId,
+        amount_btc: amountBtc,
+        confirm: true,
+      });
+      $("out-qsb-live").textContent = pretty(res.data);
+      if (res.data && res.data.result && res.data.result.txid) {
+        $("qsb-live-txid").value = res.data.result.txid;
+        $("qsb-live-vout").value = String(res.data.result.vout || 0);
+      }
+    });
+  }
+  async function exportQsbBundleForDest(destination) {
+    const txid = $("qsb-live-txid").value.trim();
+    const vout = parseInt($("qsb-live-vout").value, 10) || 0;
+    if (txid.length !== 64 || !destination) {
+      $("out-qsb-live").textContent = "Enter a 64-hex funded QSB txid and destination address first.";
+      return;
+    }
+    if (isShieldedAddr(destination)) {
+      updateQsbAutoShieldBanner();
+      $("out-qsb-live").textContent =
+        "Shielded mscs1... recipient detected! Enter your Signet Shielded Bridge deposit address in the Auto-Shield panel above and click 'Hop 1: Export QSB -> Bridge Bundle'.";
+      return;
+    }
+    $("out-qsb-live").textContent = "Exporting & zero-secret auditing public GPU grind bundle…";
+    const res = await api("POST", "/api/v1/qsb/export-grind", {
+      txid,
+      vout,
+      destination,
+      provider: wizProvider,
+    });
+    $("out-qsb-live").textContent = pretty(res.data);
+    if (res.ok && res.data && res.data.bundle) {
+      $("wiz-bundle").value = JSON.stringify(res.data.bundle, null, 2);
+      $("btn-wiz-audit").click();
+    }
+  }
+  if ($("btn-qsb-export")) {
+    $("btn-qsb-export").addEventListener("click", () => {
+      exportQsbBundleForDest($("qsb-live-dest").value.trim());
+    });
+  }
+  if ($("btn-qsb-hop1-export")) {
+    $("btn-qsb-hop1-export").addEventListener("click", () => {
+      const bridgeDest = $("qsb-bridge-deposit").value.trim();
+      if (!bridgeDest || isShieldedAddr(bridgeDest)) {
+        $("out-qsb-live").textContent = "Enter a Bitcoin L1 Signet Shielded Bridge deposit address (tb1q... or qsbt1...) for Hop 1.";
+        return;
+      }
+      exportQsbBundleForDest(bridgeDest);
+    });
+  }
+  if ($("btn-qsb-hop2-shielded")) {
+    $("btn-qsb-hop2-shielded").addEventListener("click", () => {
+      const target = autoShieldTargetMscs1 || $("qsb-live-dest").value.trim();
+      if (!isShieldedAddr(target)) {
+        $("out-qsb-live").textContent = "Paste the recipient's mscs1... Shielded address first.";
+        return;
+      }
+      currentMode = "shielded_pq";
+      document.querySelectorAll("#rail-grid .rail-card").forEach((c) => {
+        c.classList.toggle("active", c.getAttribute("data-mode") === "shielded_pq");
+      });
+      $("send-dest").value = target;
+      switchView("send-studio");
+      refreshEstimate();
+      $("out-studio-send").textContent =
+        "Hop 2 ready: sync your Shielded pool once the Bridge credits your deposit, then click 'Prove & Send Privately' to pay " + target.slice(0, 24) + "…";
+    });
+  }
+  if ($("btn-qsb-sign-spend")) {
+    $("btn-qsb-sign-spend").addEventListener("click", async () => {
+      const txid = $("qsb-live-txid").value.trim();
+      const vout = parseInt($("qsb-live-vout").value, 10) || 0;
+      const rawDest = $("qsb-live-dest").value.trim();
+      const destination = isShieldedAddr(rawDest) && $("qsb-bridge-deposit")
+        ? $("qsb-bridge-deposit").value.trim()
+        : rawDest;
+      const locktime = parseInt($("wiz-locktime").value, 10);
+      const r1 = $("wiz-r1").value.trim();
+      const r2 = $("wiz-r2").value.trim();
+      if (txid.length !== 64 || !destination || !Number.isInteger(locktime)) {
+        $("out-wiz-assemble").textContent = "Fill Funded QSB txid, L1/Bridge destination (top panel), solved nLockTime, and Round 1/2 HORS indices first.";
+        return;
+      }
+      $("out-wiz-assemble").textContent = "Signing Quantum-Safe spend inside local wallet (private HORS preimages stay local)…";
+      const res = await api("POST", "/api/v1/qsb/spend", {
+        txid,
+        vout,
+        destination,
+        locktime,
+        round1_indices: r1,
+        round2_indices: r2,
+      });
+      $("out-wiz-assemble").textContent = pretty(res.data);
+    });
+  }
 
   // 4-Step Guided Quantum Spend Wizard
   let wizProvider = "morpheus";
@@ -493,16 +684,49 @@
   });
 
   // Shielded Layer
+  let lastMsc1Address = "";
+  function pickUnifiedShieldedAddr(data) {
+    if (!data || typeof data !== "object") return "";
+    if (typeof data.unified_address === "string" && data.unified_address) return data.unified_address;
+    if (typeof data.address === "string" && data.address) return data.address;
+    if (typeof data.msc1_address === "string" && data.msc1_address) return data.msc1_address;
+    return "";
+  }
   async function refreshShielded() {
     $("out-sh-state").textContent = "Loading shielded address and balances…";
     const [addr, bal] = await Promise.all([
       api("GET", "/api/v1/shielded/address"),
       api("GET", "/api/v1/shielded/balance"),
     ]);
+    const picked = pickUnifiedShieldedAddr(addr.data);
+    if (picked) {
+      lastMsc1Address = picked;
+    }
     $("out-sh-state").textContent = pretty({ address: addr.data, balance: bal.data });
   }
 
   $("btn-sh-refresh").addEventListener("click", refreshShielded);
+  if ($("btn-sh-copy-msc1")) {
+    $("btn-sh-copy-msc1").addEventListener("click", async () => {
+      if (!lastMsc1Address) {
+        const addr = await api("GET", "/api/v1/shielded/address");
+        const picked = pickUnifiedShieldedAddr(addr.data);
+        if (picked) {
+          lastMsc1Address = picked;
+        }
+      }
+      if (!lastMsc1Address) {
+        $("out-sh-state").textContent = "Connect mastercoin-shielded to copy your mscs1... address.";
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(lastMsc1Address);
+        $("out-sh-state").textContent = "Copied single-string Shielded address (interoperable with Mastercoin-Qt):\n" + lastMsc1Address;
+      } catch (_) {
+        $("out-sh-state").textContent = "Your single-string Shielded address (copy manually):\n" + lastMsc1Address;
+      }
+    });
+  }
   $("btn-sh-sync").addEventListener("click", async () => {
     $("out-sh-state").textContent = "Syncing shielded pool…";
     const res = await api("POST", "/api/v1/shielded/sync", {});
@@ -522,71 +746,53 @@
     $("out-sh-state").textContent = pretty(res.data);
   });
   $("btn-sh-send").addEventListener("click", async () => {
-    let recip;
-    try {
-      recip = JSON.parse($("sh-recipient").value.trim());
-    } catch (_) {
-      $("out-sh-send").textContent = "Invalid recipient address JSON.";
-      return;
-    }
-    if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
-      $("out-sh-send").textContent = "Recipient must be a JSON object with spend_pk, x25519_pk, and mlkem768_ek.";
-      return;
-    }
     const amount = parseInt($("sh-amount").value, 10) || 0;
     if (amount <= 0) {
       $("out-sh-send").textContent = "Enter a positive transfer amount.";
       return;
     }
     const batched = $("sh-batched").checked;
-    const payload = {
-      spend_pk: recip.spend_pk || "",
-      x25519_pk: recip.x25519_pk || "",
-      mlkem768_ek: recip.mlkem768_ek || "",
-      asset_id: parseInt($("sh-asset").value, 10) || 1,
+    const built = buildShieldedSendPayload(
+      $("sh-recipient").value,
+      parseInt($("sh-asset").value, 10) || 1,
       amount,
-      memo: $("sh-memo").value || "",
-      batched,
-    };
+      $("sh-memo").value || "",
+      batched
+    );
+    if (built.error) {
+      $("out-sh-send").textContent = built.error;
+      return;
+    }
     $("out-sh-send").textContent = batched
       ? "Proving 64-bit Bulletproof + Triptych transfer for shuffled epoch batch…"
       : "Proving 64-bit Bulletproof + Triptych transfer…";
-    const res = await api("POST", "/api/v1/shielded/send", payload);
+    const res = await api("POST", "/api/v1/shielded/send", built.payload);
     $("out-sh-send").textContent = pretty(res.data);
   });
 
   // Private Commerce & Settlement (Default)
   $("btn-cm-priv-pay").addEventListener("click", async () => {
-    let recip;
-    try {
-      recip = JSON.parse($("cm-priv-recipient").value.trim());
-    } catch (_) {
-      $("out-cm-priv-pay").textContent = "Enter a valid merchant Shielded Address JSON (spend_pk, x25519_pk, mlkem768_ek).";
-      return;
-    }
-    if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
-      $("out-cm-priv-pay").textContent = "Merchant address must be a JSON object (spend_pk, x25519_pk, mlkem768_ek).";
-      return;
-    }
     const amount = parseInt($("cm-priv-amount").value, 10) || 0;
     if (amount <= 0) {
       $("out-cm-priv-pay").textContent = "Enter a positive payment amount.";
       return;
     }
     const batched = $("cm-priv-batched").checked;
-    const payload = {
-      spend_pk: recip.spend_pk || "",
-      x25519_pk: recip.x25519_pk || "",
-      mlkem768_ek: recip.mlkem768_ek || "",
-      asset_id: parseInt($("cm-priv-asset").value, 10) || 1,
+    const built = buildShieldedSendPayload(
+      $("cm-priv-recipient").value,
+      parseInt($("cm-priv-asset").value, 10) || 1,
       amount,
-      memo: $("cm-priv-memo").value || "",
-      batched,
-    };
+      $("cm-priv-memo").value || "",
+      batched
+    );
+    if (built.error) {
+      $("out-cm-priv-pay").textContent = built.error;
+      return;
+    }
     $("out-cm-priv-pay").textContent = batched
       ? "Proving private checkout payment & queueing in shuffled epoch batch…"
       : "Proving private checkout payment…";
-    const res = await api("POST", "/api/v1/shielded/send", payload);
+    const res = await api("POST", "/api/v1/shielded/send", built.payload);
     $("out-cm-priv-pay").textContent = pretty(res.data);
   });
 

@@ -10,7 +10,23 @@
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-mark">M</div>
+        <svg class="brand-svg" viewBox="0 0 600 600" width="38" height="38" aria-label="Mastercoin">
+          <defs>
+            <linearGradient id="mscDeskBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#016fa2"/>
+              <stop offset="52%" stop-color="#045c95"/>
+              <stop offset="100%" stop-color="#084987"/>
+            </linearGradient>
+            <mask id="mscDeskCut">
+              <rect x="0" y="0" width="600" height="600" fill="#ffffff"/>
+              <circle cx="300" cy="331.5" r="95" fill="#000000"/>
+            </mask>
+          </defs>
+          <circle cx="300" cy="300" r="270" fill="url(#mscDeskBlue)"/>
+          <circle cx="300" cy="300" r="232.5" fill="none" stroke="#ffffff" stroke-width="11"/>
+          <polygon points="130,389 247,164 300,278 353,164 470,389 300,352" fill="#ffffff" mask="url(#mscDeskCut)"/>
+          <circle cx="300" cy="331.5" r="65.5" fill="#ffffff"/>
+        </svg>
         <div>
           <div class="brand-title">Mastercoin Desktop</div>
           <div class="brand-sub">Sovereign · Private · PQ</div>
@@ -131,8 +147,8 @@
               </label>
             </div>
             <label class="field">
-              <span>Destination Address / Shielded JSON</span>
-              <textarea id="send-dest" rows="2" placeholder="Paste contact address or Shielded JSON..."></textarea>
+              <span>Destination Address (<code>mscs1...</code> Shielded, <code>qsbt1...</code> QSB, or L1)</span>
+              <textarea id="send-dest" rows="2" placeholder="Paste mscs1... unified Shielded address, qsbt1... QSB payment code, or Bitcoin/Mastercoin L1 address..."></textarea>
             </label>
             <div class="row">
               <label class="field grow">
@@ -215,8 +231,56 @@
       <section class="view" id="view-quantum-wizard">
         <header class="view-header">
           <h1>Quantum-Safe Spend Wizard (QSB)</h1>
-          <p>Step-by-step handholding for spending a Quantum-Safe Bitcoin (QSB Config A) UTXO. <strong>Your private keys never leave your computer</strong> — cloud GPUs only search for a public <code>nLockTime</code> nonce.</p>
+          <p>Full 1-click Quantum-Safe Bitcoin (QSB Config A) lifecycle — create, fund, export a zero-secret GPU bundle, and sign locally. <strong>Your private HORS preimages never leave your computer.</strong></p>
         </header>
+
+        <article class="card" style="margin-bottom: 16px;">
+          <div class="card-kicker">1-Click Live QSB Wallet (requires --qsb-rpc-addr 127.0.0.1:38332)</div>
+          <h3>Create, Fund &amp; Export QSB Directly From Mastercoin Desktop</h3>
+          <div class="row">
+            <button class="btn secondary" id="btn-qsb-pool" type="button">Check QSB Pool</button>
+            <button class="btn" id="btn-qsb-create" type="button">Create qst1… Address</button>
+          </div>
+          <div class="row" style="margin-top: 8px;">
+            <label class="field grow">
+              <span>QSB Address to Fund (<code>qst1...</code> / <code>qs1...</code>)</span>
+              <input id="qsb-live-addr" type="text" placeholder="Click Create qst1… Address or paste existing" />
+            </label>
+            <label class="field">
+              <span>Amount (BTC ≥ 0.0003)</span>
+              <input id="qsb-live-amt" type="number" step="0.0001" min="0.0003" value="0.001" />
+            </label>
+            <button class="btn" id="btn-qsb-fund" type="button" style="align-self: flex-end;">Fund QSB UTXO</button>
+          </div>
+          <div class="row" style="margin-top: 8px;">
+            <label class="field grow">
+              <span>Funded QSB txid (64-hex)</span>
+              <input id="qsb-live-txid" type="text" placeholder="Auto-filled after Fund QSB UTXO" />
+            </label>
+            <label class="field">
+              <span>vout</span>
+              <input id="qsb-live-vout" type="number" min="0" value="0" />
+            </label>
+            <label class="field grow">
+              <span>Recipient Destination (<code>tb1q...</code> / <code>qsbt1...</code> — or paste <code>mscs1...</code> for Auto-Shield Bridge)</span>
+              <input id="qsb-live-dest" type="text" placeholder="Antony's tb1q…, qsbt1…, or mscs1… Shielded address" />
+            </label>
+            <button class="btn" id="btn-qsb-export" type="button" style="align-self: flex-end;">Export &amp; Audit GPU Bundle</button>
+          </div>
+          <div id="qsb-auto-shield-box" class="guard-bar" style="display:none;">
+            <strong>Private QSB Auto-Shield Route Detected (<code>mscs1...</code> recipient):</strong>
+            <p class="muted" style="margin:6px 0 8px;">Bitcoin L1 QSB transactions cannot pay a Shielded <code>mscs1...</code> address directly. Route in 2 safe hops: <strong>Hop 1</strong> sends your QSB UTXO to your Signet Shielded Bridge deposit address, then <strong>Hop 2</strong> sends privately inside the Shielded Pool to the recipient's <code>mscs1...</code> address.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Hop 1 · Signet Shielded Bridge Deposit Address (<code>tb1q...</code> / <code>qsbt1...</code>)</span>
+                <input id="qsb-bridge-deposit" type="text" placeholder="Paste Signet Shielded Bridge deposit address" />
+              </label>
+              <button class="btn" id="btn-qsb-hop1-export" type="button" style="align-self: flex-end;">Hop 1: Export QSB → Bridge Bundle</button>
+              <button class="btn secondary" id="btn-qsb-hop2-shielded" type="button" style="align-self: flex-end;">Hop 2: Open Private Send to <code>mscs1...</code></button>
+            </div>
+          </div>
+          <pre class="out" id="out-qsb-live">Start with --qsb-rpc-addr 127.0.0.1:38332 --qsb-rpc-wallet qsb_signet for 1-click QSB wallet actions.</pre>
+        </article>
 
         <div class="grid-2">
           <!-- STEP 1 & 2 -->
@@ -246,9 +310,9 @@
             <hr class="sep" />
             <div class="card-kicker">Step 2 of 4 · Audit &amp; Export Public-Only Job</div>
             <h3>Verify Zero Private Keys Before Touching Any GPU</h3>
-            <p class="muted">First, export your public bundle locally with <code>qsb_signet_grind.py prepare</code>, then paste <code>grind_bundle.json</code> below:</p>
+            <p class="muted">Click <strong>Export &amp; Audit GPU Bundle</strong> above (or paste <code>grind_bundle.json</code> below):</p>
             <label class="field">
-              <span>Paste grind_bundle.json (public-only)</span>
+              <span>grind_bundle.json (public-only)</span>
               <textarea id="wiz-bundle" rows="4" placeholder='{"funding_txid":"...","dest_address":"qst1...","pin_sig":"...","sig_r1":"...","sig_r2":"..."}'></textarea>
             </label>
             <div class="row">
@@ -285,13 +349,14 @@
 
             <hr class="sep" />
             <div class="card-kicker">Step 4 of 4 · Verify &amp; Sign Locally</div>
-            <h3>Assemble &amp; Broadcast Inside Your Own Wallet</h3>
-            <p class="muted">Run this verified local command (or paste the 4 values into <strong>Mastercoin-Qt → Quantum tab <code>Alt+0</code></strong>). Private HORS preimages never leave your computer.</p>
+            <h3>Sign Directly via Wallet RPC or Export Local CLI Command</h3>
+            <p class="muted">Sign in 1 click inside your local wallet (or copy the verified CLI command). Private HORS preimages never leave your computer.</p>
             <div class="row">
-              <button class="btn" id="btn-wiz-build-cmd" type="button">Generate Local Verify &amp; Sign Command</button>
+              <button class="btn" id="btn-qsb-sign-spend" type="button">1-Click Sign QSB Spend (Local Wallet)</button>
+              <button class="btn secondary" id="btn-wiz-build-cmd" type="button">Generate CLI Command</button>
               <button class="btn secondary" id="btn-wiz-copy-cmd" type="button">Copy Command</button>
             </div>
-            <pre class="out" id="out-wiz-assemble">Complete Step 3 and click "Generate Local Verify &amp; Sign Command"…</pre>
+            <pre class="out" id="out-wiz-assemble">Complete Step 3 and click "1-Click Sign QSB Spend" or "Generate CLI Command"…</pre>
           </article>
         </div>
       </section>
@@ -315,12 +380,12 @@
               <input id="ct-l1" type="text" placeholder="1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P" />
             </label>
             <label class="field">
-              <span>Shielded Hybrid-PQ Address JSON</span>
-              <textarea id="ct-shielded" rows="2" placeholder='{"spend_pk":"...","x25519_pk":"...","mlkem768_ek":"..."}'></textarea>
+              <span>Shielded Hybrid-PQ Address (<code>mscs1...</code> unified address)</span>
+              <textarea id="ct-shielded" rows="2" placeholder='mscs1... (single copy-paste string — interoperable with Mastercoin-Qt)'></textarea>
             </label>
             <label class="field">
-              <span>Quantum-Safe L1 Address (qs1... / qst1...)</span>
-              <input id="ct-qsb" type="text" placeholder="qst1..." />
+              <span>Quantum-Safe L1 Address (qs1... / qsbt1...)</span>
+              <input id="ct-qsb" type="text" placeholder="qsbt1..." />
             </label>
             <label class="field">
               <span>Notes</span>
@@ -389,6 +454,7 @@
             <div class="row">
               <button class="btn" id="btn-sh-sync" type="button">Sync Pool</button>
               <button class="btn secondary" id="btn-sh-refresh" type="button">Refresh</button>
+              <button class="btn secondary" id="btn-sh-copy-msc1" type="button">Copy <code>mscs1...</code> Address</button>
               <button class="btn secondary" id="btn-sh-cover" type="button">Send Cover Traffic</button>
               <button class="btn secondary" id="btn-sh-audit" type="button">Export Auditor View Key</button>
             </div>
@@ -398,8 +464,8 @@
           <article class="card">
             <h3>Direct Shielded Send (0 vB on L1)</h3>
             <label class="field">
-              <span>Recipient Address JSON</span>
-              <textarea id="sh-recipient" rows="3" placeholder='{"spend_pk":"...","x25519_pk":"...","mlkem768_ek":"..."}'></textarea>
+              <span>Recipient Shielded Address (<code>mscs1...</code> — zero JSON)</span>
+              <textarea id="sh-recipient" rows="3" placeholder='mscs1... (single copy-paste unified address — or legacy msc1:/JSON)'></textarea>
             </label>
             <div class="row">
               <label class="field grow">
@@ -445,8 +511,8 @@
             <h3>Private Merchant Checkout (0 vB L1)</h3>
             <p class="muted">Hides buyer, merchant, amount, asset, invoice memo, and submission timing. Encrypted inside ML-KEM-768 + X25519 stealth notes.</p>
             <label class="field">
-              <span>Merchant Shielded Address JSON</span>
-              <textarea id="cm-priv-recipient" rows="3" placeholder='{"spend_pk":"...","x25519_pk":"...","mlkem768_ek":"..."}'></textarea>
+              <span>Merchant Shielded Address (<code>mscs1...</code> — zero JSON)</span>
+              <textarea id="cm-priv-recipient" rows="3" placeholder='mscs1... (single copy-paste unified address — or legacy msc1:/JSON)'></textarea>
             </label>
             <div class="row">
               <label class="field grow">

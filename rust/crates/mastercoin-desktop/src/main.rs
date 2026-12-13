@@ -23,6 +23,10 @@ fn usage() {
            --socks5 <127.0.0.1:port>         Optional local Tor SOCKS5 proxy for .onion pool routing\n\
            --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
            --wot-store <path>                Optional persistent Private Web-of-Trust JSON store file\n\
+           --qsb-rpc-addr <127.0.0.1:port>   Optional local mastercoind/Qt RPC for 1-click QSB create/fund/export/spend\n\
+           --qsb-rpc-wallet <name>           Optional wallet name on QSB RPC node (e.g. qsb_signet)\n\
+           --qsb-rpc-user <user>             RPC username (or env MASTERCOIN_RPC_USER; kept server-side)\n\
+           --qsb-rpc-pass <pass>             RPC password (or env MASTERCOIN_RPC_PASS; kept server-side)\n\
            --managed                         Auto-start local sibling daemons with an auto-generated loopback token\n\
            --open                            Open the desktop UI in the default browser\n\
            -h, --help                        Show this help message"
@@ -40,6 +44,8 @@ fn open_browser(url: &str) {
 
 fn main() {
     let mut cfg = DesktopConfig::default();
+    cfg.qsb_rpc_user = std::env::var("MASTERCOIN_RPC_USER").ok();
+    cfg.qsb_rpc_pass = std::env::var("MASTERCOIN_RPC_PASS").ok();
     let mut pool_addr = "127.0.0.1:18700".to_string();
     let mut managed = false;
     let mut should_open = false;
@@ -128,6 +134,34 @@ fn main() {
                 });
                 cfg.wot_store_path = Some(std::path::PathBuf::from(v));
             }
+            "--qsb-rpc-addr" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --qsb-rpc-addr");
+                    std::process::exit(2);
+                });
+                cfg.qsb_rpc_addr = Some(v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --qsb-rpc-addr '{}': {}", v, e);
+                    std::process::exit(2);
+                }));
+            }
+            "--qsb-rpc-wallet" => {
+                cfg.qsb_rpc_wallet = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --qsb-rpc-wallet");
+                    std::process::exit(2);
+                }));
+            }
+            "--qsb-rpc-user" => {
+                cfg.qsb_rpc_user = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --qsb-rpc-user");
+                    std::process::exit(2);
+                }));
+            }
+            "--qsb-rpc-pass" => {
+                cfg.qsb_rpc_pass = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --qsb-rpc-pass");
+                    std::process::exit(2);
+                }));
+            }
             other => {
                 eprintln!("unknown option: {}", other);
                 usage();
@@ -169,6 +203,13 @@ fn main() {
         }
     );
     println!("  Sponsor Relay:   http://{}", cfg.sponsor_addr);
+    if let Some(qsb) = cfg.qsb_rpc_addr {
+        println!(
+            "  QSB Wallet RPC:  http://{} (wallet: {})",
+            qsb,
+            cfg.qsb_rpc_wallet.as_deref().unwrap_or("default")
+        );
+    }
     if let Some(socks5) = cfg.socks5_proxy {
         println!("  Tor SOCKS5:      socks5h://{}", socks5);
     }
