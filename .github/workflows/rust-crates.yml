@@ -2,22 +2,34 @@ name: Rust Crates CI
 
 on:
   push:
-    branches: [maintained, 'feat/**', 'port/**']
+    branches: [main, maintained]
     paths:
       - 'rust/**'
       - 'contrib/mastercoin/poc-rs/**'
       - '.github/workflows/rust-crates.yml'
   pull_request:
-    branches: [maintained]
+    branches: [main, maintained]
     paths:
       - 'rust/**'
       - 'contrib/mastercoin/poc-rs/**'
       - '.github/workflows/rust-crates.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/maintained' && github.ref != 'refs/heads/main' }}
 
 jobs:
   rust-workspace:
-    name: Workspace (wire, tx, proxy)
-    runs-on: ubuntu-latest
+    name: Workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust stable
@@ -28,8 +40,12 @@ jobs:
         run: cargo build --release --manifest-path rust/Cargo.toml
 
   rust-shielded-poc:
-    name: Shielded Layer (poc-rs)
-    runs-on: ubuntu-latest
+    name: Shielded Layer poc-rs (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust stable
