@@ -1,12 +1,8 @@
-# Mastercoin Whitepaper Audit — promised features vs the maintained tree
+# Mastercoin Whitepaper Audit — promised features vs `main`
 
-**Job:** 20261211-1310-muse-mastercoin-whitepaper-audit (REVIVAL-ROADMAP.md Phase 3, item 8)
-**Tree audited:** voantony/mastercoin-core, branch `maintained` @ **abb7cace4157515efb04b1caf79eb47680225e73**
-(one docs commit past ef52afb226, the head named in the roadmap; the added commit touches only the README, no code)
-**Date:** 2026-12-11
-**Method:** source audit of `src/omnicore/` (transaction interpreters in `tx.cpp`, type registry in
-`omnicore.h`, consensus activation table in `rules.cpp`), the RPC surface in `rpctx.cpp`, and the
-functional tests in `test/functional/omni_*.py`. No code was modified.
+- **Baseline L1 audit:** `2026-12-11` (`20261211-1310-muse-mastercoin-whitepaper-audit`, [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) Phase 3) against `src/omnicore/` @ `abb7cace4157515efb04b1caf79eb47680225e73` (line-number citations in the baseline findings below refer to that snapshot).
+- **Updated against `main`:** `2026-12-13` — cross-referenced with the canonical v2 specification ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §4) and all Phase 2/3 implementations and design specs merged on `main`.
+- **Method:** source audit of `src/omnicore/` (`tx.cpp`, `omnicore.h`, `rules.{h,cpp}`, `rpctx.cpp`), `test/functional/omni_*.py`, the 11-crate `std`-only Rust workspace under `rust/crates/`, and the normative protocol specifications in `doc/mastercoin/`.
 
 ## Sources for the promised feature list
 
@@ -21,65 +17,88 @@ functional tests in `test/functional/omni_*.py`. No code was modified.
 
 ## Summary
 
-| # | Promised feature | Status | Activation | Evidence |
-|---|---|---|---|---|
-| 1 | Distributed exchange (DEx + MetaDEx) | **EXISTS** | Mainnet | rules.cpp:251,255; tx.cpp:410,445,465 |
-| 2 | Savings / reversible sends | **MISSING** | Never implemented | omnicore.h:60-61 (enum only) |
-| 3 | Rate-limited addresses | **MISSING** | Never implemented | omnicore.h (type 12 enum only) |
-| 4 | User currencies | **EXISTS** | Mainnet | rules.cpp:252,253; tx.cpp:567,691 |
-| 5 | Pegged currencies | **MISSING** | Never implemented | no `pegged` code anywhere in src/omnicore |
-| 6 | Smart property & crowdsales | **EXISTS** | Mainnet | rules.cpp:252; tx.cpp:615,675 |
-| 7 | Bets / CFDs & prediction markets | **MISSING** | Never-activated (all networks) | rules.cpp:80,257; omnicore.h:71 |
-| 8 | Data feeds / oracles | **PARTIAL** | AnyData mainnet; feed semantics absent | tx.cpp:998; rules.cpp:259 |
-| 9 | Distributed e-commerce | **MISSING** | Never implemented | spec types 60–63 have no enum entries |
-| 10 | DAC / voting shares | **PARTIAL** | STO mainnet; no voting | tx.cpp:291; rules.cpp:254 |
+| # | Promised feature | L1 Baseline (`v0.12.0.1`) | Layer Placement | Current Status on `main` (13 Dec 2026) | Implementation / Normative Spec |
+|---|---|---|---|---|---|
+| 1 | Distributed exchange (DEx + MetaDEx) | **EXISTS** (Mainnet) | Dual (L1 + L2) | **LIVE (L1) + BUILT (L2)** | `src/omnicore/{dex,mdex}.cpp`; gasless swaps in `mastercoin-sponsor`; cross-chain/blinded swaps in `mastercoin-swap` & `mastercoin-shielded` |
+| 2 | Savings / reversible sends | **MISSING** (enum only) | Dual (L1 + L2) | **SPECIFIED (L1) + PoC BUILT (L2)** | L1 `FEATURE_SAVINGS = 23`, Types `10/11`, `0 v1` ([design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)); L2 [`vault.py`](../../contrib/mastercoin/poc/vault.py) |
+| 3 | Rate-limited addresses | **MISSING** (type 12 enum) | Dual (L1 + L2) | **SPECIFIED (L1) + PoC BUILT (L2)** | L1 `FEATURE_RATELIMIT = 24`, Types `12/14` ([design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)); L2 [`vault.py`](../../contrib/mastercoin/poc/vault.py) |
+| 4 | User currencies | **EXISTS** (Mainnet) | L1 (+ L2 circulation) | **LIVE (L1) + BUILT (`mastercoin-issuer`)** | L1 Types `50`, `54–56`, `70–74`, `185–186`; CLI & compliance desk in `mastercoin-issuer` |
+| 5 | Pegged currencies | **MISSING** | L1 (+ L2 circulation) | **SPECIFIED** (Draft PR #79) | `FEATURE_PEGGED = 22`, Types `57–62` bonded redemption fund ([PEG-DESIGN.md](PEG-DESIGN.md), [PEG-REDTEAM.md](PEG-REDTEAM.md)) |
+| 6 | Smart property & crowdsales | **EXISTS** (Mainnet) | L1 | **LIVE** (Mainnet) | L1 Types `51`, `53` (`MSC_SP_BLOCK = 297110`) + Type `3` STO dividends (`342650`) |
+| 7 | Bets / CFDs & prediction markets | **MISSING** (stub) | **L2 Only** (L1 retired) | **SPECIFIED on L2** | L1 Type `40` permanently retired ([FEATURE-GATES.md](FEATURE-GATES.md)); L2 DLCs & shielded settlement ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)) |
+| 8 | Data feeds / oracles | **PARTIAL** (`AnyData` only) | Dual (L1 + L2) | **LIVE (`AnyData`) + SPECIFIED (Quorums)** | L1 Type `200` + Peg Types `61/62` ([PEG-DESIGN.md](PEG-DESIGN.md) §8) + L2 Schnorr DLC oracles ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) §3.1, §5) |
+| 9 | Distributed e-commerce | **MISSING** | **L2 Only** | **BUILT & E2E-VERIFIED** | Non-custodial 2-of-3 escrow, `nLockTime` refunds, Private WoT & `MSC` bonds (`mastercoin-escrow`, [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md)) |
+| 10 | DAC / voting shares | **PARTIAL** (STO only) | Dual (L1 + L2) | **LIVE (STO) + SPECIFIED (Voting)** | Tier 1 `AnyData` (`MCVT`) + gasless/L2 ZK ballots; optional Tier 2 `FEATURE_VOTING = 25`, Types `80–82` ([DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
 
-**Counts (the ten rows above): EXISTS 3, PARTIAL 2, MISSING 5.**
-Antony's prior is largely right for the trading/issuance core: the exchange, currency creation and
-crowdsale machinery the whitepaper promised was built and ran on mainnet for years. The entire
-"wallet safety + markets" half of the paper — savings, rate limits, bets, feeds, e-commerce — was
-never built beyond registry placeholders.
+- **11 Dec 2026 `v0.12.0.1` L1 Baseline Counts:** `EXISTS 3, PARTIAL 2, MISSING 5` — the trading, currency creation, and crowdsale core ran on mainnet for years, while the wallet-safety, pegged-asset, contract, oracle, e-commerce, and voting half remained unbuilt beyond registry placeholders.
+- **13 Dec 2026 `main` Status (`10/10` Accounted For):** All ten whitepaper capabilities are now **live on mainnet**, **built & regtest-E2E-verified in `rust/`**, or **specified to wire-format precision** across L1 and L2 (see [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) for the complete architecture, including post-whitepaper Hybrid-PQ Shielded Privacy, Quantum-Safe Bitcoin `QSB`, pair-agnostic multi-chain atomic swaps, gasless sponsorship, and 0-Download Light Mode).
 
 ## Per-feature findings
 
-### 1. Distributed exchange (metadex) — EXISTS, mainnet-activated
-Two generations, both live on mainnet. (a) The original DEx: sell offers for BTC (type 20) and
+### 1. Distributed exchange (metadex) — EXISTS (mainnet L1) + BUILT (L2 swaps & gasless relay)
+Two L1 generations, both live on mainnet. (a) The original DEx: sell offers for BTC (type 20) and
 accepts (type 22) — `interpret_TradeOffer` (src/omnicore/tx.cpp:410), `interpret_AcceptOfferBTC`
 (tx.cpp:445), gated by `MSC_DEX_BLOCK = 290630` (src/omnicore/rules.cpp:251); RPC
 `omni_senddexaccept` (src/omnicore/rpctx.cpp:710). (b) MetaDEx: token-for-token trades (types
 25–28) — `interpret_MetaDExTrade` (tx.cpp:465) plus cancel-by-price/pair/ecosystem (tx.cpp:493,521,545),
 gated by `MSC_METADEX_BLOCK = 400000` (rules.cpp:255); RPC `omni_sendtrade` (rpctx.cpp:1505);
 functional tests `test/functional/omni_metadexphase3.py`, `omni_metadexprices.py`,
-`omni_dexversionsspec.py`, `omni_freedexspec.py`. Note: the "free DEx" fee feature
-(`FREEDEX_FEATURE_BLOCK`, rules.cpp:271) is never-activated on mainnet — the exchange exists, the
-fee variant does not.
+`omni_dexversionsspec.py`, `omni_freedexspec.py`. Note: the "free DEx" feature allowing any token
+on BTC DEx (`FREEDEX_FEATURE_BLOCK`, rules.cpp:271) remains gated at `NEVER_ACTIVATED_BLOCK` on mainnet.
 
-### 2. Savings / reversible sends — MISSING (never implemented)
-The whitepaper's guardian-reversible savings addresses exist only as registry names:
+*(Current status on `main`: Extended on L2 with a live 128-bit MetaDEx quote simulator and 2-phase
+gasless Type 25 swap relay in `mastercoin-sponsor` + `mastercoin-desktop`, pair-agnostic
+cross-chain atomic swaps in `mastercoin-swap` (`SwapLeg`), and blinded shielded swaps in
+`mastercoin-shielded`.)*
+
+### 2. Savings / reversible sends — Baseline MISSING -> SPECIFIED (L1) + PoC BUILT (L2)
+In `v0.12.0.1`, guardian-reversible savings addresses existed only as registry names:
 `MSC_TYPE_SAVINGS_MARK = 10` and `MSC_TYPE_SAVINGS_COMPROMISED = 11` (src/omnicore/omnicore.h:60-61)
-and display strings in tx.cpp:51-52. There is no `interpret_` function, no consensus-rule entry in
-rules.cpp, no logic, and no RPC. A savings-marked transaction would not be interpreted at all.
-Nothing to activate — this is greenfield work if the revival wants it.
+and display strings in tx.cpp:51-52, with no `interpret_` function, consensus row, or RPC.
 
-### 3. Rate-limited addresses — MISSING (never implemented)
-Same pattern: `MSC_TYPE_RATELIMITED_MARK = 12` (omnicore.h) and a display string (tx.cpp:53) only.
-The spec's companion type 14 (Remove Rate Limitation) does not even have an enum entry. No
-interpreter, no consensus entry, no RPC. Never built.
+*(Current status on `main`: Fully specified for L1 in
+[design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md) behind `FEATURE_SAVINGS = 23` at
+`NEVER_ACTIVATED_BLOCK` — covering `SAVINGS_RESERVE` pending buckets, Type 10 mark/tighten/delayed-loosen,
+Type 11 single clawback / full compromised sweep / guardian early-finalize, and Type 0 v1 per-send
+reversible transfers — alongside an L2 Shielded Guardian Vault PoC in
+[`contrib/mastercoin/poc/vault.py`](../../contrib/mastercoin/poc/vault.py).)*
 
-### 4. User currencies — EXISTS, mainnet-activated
+### 3. Rate-limited addresses — Baseline MISSING -> SPECIFIED (L1) + PoC BUILT (L2)
+In `v0.12.0.1`, `MSC_TYPE_RATELIMITED_MARK = 12` (omnicore.h) had only a display string (tx.cpp:53),
+and companion type 14 (Remove Rate Limitation) had no enum entry, interpreter, or RPC.
+
+*(Current status on `main`: Fully specified for L1 in
+[design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md) behind `FEATURE_RATELIMIT = 24`
+at `NEVER_ACTIVATED_BLOCK` — enforcing per-`(address, property)` rolling-window `(H - W, H]` outflow
+caps via Type 12 and delayed removal via Type 14, composable with `FEATURE_SAVINGS` — alongside L2
+shielded spend caps in [`contrib/mastercoin/poc/vault.py`](../../contrib/mastercoin/poc/vault.py).)*
+
+### 4. User currencies — EXISTS (mainnet L1) + BUILT (`mastercoin-issuer` & L2 circulation)
 Anyone-can-issue currencies are the protocol's core: fixed-supply creation (type 50,
 `interpret_CreatePropertyFixed`, tx.cpp:567) and managed creation with grant/revoke (types 54–56,
 `interpret_CreatePropertyManaged`, tx.cpp:691), gated by `MSC_SP_BLOCK = 297110` and
 `MSC_MANUALSP_BLOCK = 323230` (rules.cpp:252-253); RPC `omni_sendissuancefixed` (rpctx.cpp:1137)
 and `omni_sendissuancemanaged`. Issuer tooling around it also exists: change issuer (type 70),
-freezing (types 71/72/185/186), delegates (types 73/74 — but see §11: delegated issuance is
-never-activated on mainnet).
+freezing (types 71/72/185/186), delegates (types 73/74 — delegated issuance remains parked at
+`NEVER_ACTIVATED_BLOCK` on mainnet, planned for Phase 3).
 
-### 5. Pegged currencies — MISSING (as a protocol feature)
-The 2012 paper's currency-stabilization/peg machinery was never implemented: the string `pegged`
-appears nowhere in `src/omnicore/`. In practice pegged assets exist as ordinary managed
-properties whose issuer maintains the peg off-chain (USDT was property #31) — that is an issuer
-convention, not protocol support. Any revival peg design starts from zero.
+*(Current status on `main`: Paired with `mastercoin-issuer` (`rust/crates/mastercoin-issuer`) for
+non-custodial CLI issuance, grant/revoke, freeze/unfreeze, and compliance reporting, plus private
+L2 circulation in `mastercoin-shielded` with auditor view-key disclosure and programmable,
+time-boxed disclosure rules specified in [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4.)*
+
+### 5. Pegged currencies — Baseline MISSING -> SPECIFIED (L1 Bonded Redemption Fund, Draft PR #79)
+In `v0.12.0.1`, the 2012 paper's currency-stabilization/peg machinery was unimplemented: the string
+`pegged` appeared nowhere in `src/omnicore/`, and pegged assets existed only as ordinary off-chain
+managed properties (e.g. USDT, property `#31`).
+
+*(Current status on `main`: Specified in [PEG-DESIGN.md](PEG-DESIGN.md) — red-teamed in
+[PEG-REDTEAM.md](PEG-REDTEAM.md) and surveyed in [PEG-PRIOR-ART.md](PEG-PRIOR-ART.md) — behind
+`FEATURE_PEGGED = 22` (`PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK`) using Types `57–62`
+(bonded redemption fund with pro-rata failure rule: Phase A in-kind backing, Phase B `t`-of-`n`
+oracle-priced backing). C++ implementation is staged in Draft PR #79 (issue #38), and read-only
+`omni_getpegstatus` support is wired into `mastercoin-proxy`, `mastercoin-desktop`, and
+`mastercoin-mcp`.)*
 
 ### 6. Smart property & crowdsales — EXISTS, mainnet-activated
 Variable-supply crowdsale creation (type 51, `interpret_CreatePropertyVariable`, tx.cpp:615) and
@@ -87,80 +106,90 @@ manual close (type 53, `interpret_CloseCrowdsale`, tx.cpp:675), gated by `MSC_SP
 (rules.cpp:252); RPC `omni_sendissuancecrowdsale` (rpctx.cpp:1060). This is the mechanism the
 original Exodus sale pioneered and MaidSafe's 2014 sale ran on.
 
-### 7. Bets / CFDs & prediction markets — MISSING (stub, never-activated)
-`MSC_TYPE_OFFER_ACCEPT_A_BET = 40` (omnicore.h:71) has a consensus-table row (rules.cpp:80) but
-`MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK` on mainnet (rules.cpp:257) — and, unlike most gated
-features, also on testnet and regtest (rules.cpp:307,358), so it cannot even be exercised in
-tests. There is no interpreter, no bet logic and no RPC. The whitepaper's bet/CFD market was
-never built; only the activation plumbing reserves its slot.
+### 7. Bets / CFDs & prediction markets — Baseline MISSING -> L1 RETIRED, SPECIFIED on L2
+`MSC_TYPE_OFFER_ACCEPT_A_BET = 40` (omnicore.h:71) has a consensus-table row (rules.cpp:80) with
+`MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK` across mainnet, testnet, and regtest (rules.cpp:257,307,357)
+and no interpreter, bet logic, or RPC.
 
-*(Follow-up design spec: L1 `FEATURE_BETTING` / Type 40 is permanently retired on L1; non-custodial
-hedging, parametric insurance, and conditional contracts are instead specified on L2 via
-adaptor-signature DLCs and shielded oracle settlement in
-[L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md).)*
+*(Current status on `main`: L1 `FEATURE_BETTING` / Type 40 is permanently retired in
+[FEATURE-GATES.md](FEATURE-GATES.md) to keep global oracle and margin-liquidation state out of
+Bitcoin L1 consensus. Non-custodial hedging, parametric insurance, and conditional contracts are
+specified on **L2 Only** via oracle-blind Adaptor-Signature Discreet Log Contracts (`P2SH-P2WSH`
+ECDSA on mainnet `v0.12.0.1` today; `P2TR` BIP-340 Schnorr post-Taproot) and `mastercoin-shielded`
+conditional settlement in [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md).)*
 
-### 8. Data feeds / oracles — PARTIAL
-The spec's data-stream types (30 Register a Data Stream, 31 Publish Data) were never implemented;
-type 31 was repurposed as `MSC_TYPE_NOTIFICATION` (omnicore.h). What exists is generic data
-publishing: AnyData (type 200, `interpret_AnyData`, tx.cpp:998), mainnet-activated from block 0
-(`MSC_ANYDATA_BLOCK = 0`, rules.cpp:259), plus NonFungibleData (type 201, regtest-only). AnyData
-can carry feed payloads, but there are no feed semantics — no stream registration, no publisher
-identity rules, no consumption by bets/contracts (which themselves don't exist, §7). Data
-publishing: exists. Oracle/feed system: missing.
+### 8. Data feeds / oracles — Baseline PARTIAL -> LIVE (`AnyData`) + SPECIFIED (L1 & L2 Quorums)
+The old v0.5 data-stream types (30 Register a Data Stream, 31 Publish Data) were never implemented;
+type 31 was repurposed as `MSC_TYPE_NOTIFICATION` (omnicore.h). Generic data publishing is live on
+mainnet from block 0 via `AnyData` (type 200, `interpret_AnyData`, `MSC_ANYDATA_BLOCK = 0`), plus
+`NonFungibleData` (type 201, regtest-only), without built-in feed or oracle quorum semantics.
 
-### 9. Distributed e-commerce — MISSING (never implemented)
-Spec types 60–63 (List Something for Sale, Initiate a Purchase, Respond to a Buyer Offer,
-Release Funds and Leave Feedback) have no enum entries in omnicore.h, no interpreters, no
-consensus rows, no RPC. Nothing was ever built.
+*(Current status on `main`: Oracle semantics are now specified across both layers without a single
+centralized feed registry: on **L1**, `FEATURE_PEGGED` Types `61` (price attestation heartbeat) and
+`62` (timelocked oracle-set rotation) specify `t`-of-`n` quorum pricing for Phase B pegs in
+[PEG-DESIGN.md](PEG-DESIGN.md) §8; on **L2**, [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)
+§3.1 & §5 specify `t`-of-`n` Schnorr oracle announcements with cryptographic private-key extraction
+on equivocation and opt-in verifiable `MSC` (`#1`) oracle bonds.)*
 
-### 10. DAC / voting shares — PARTIAL
-There is no voting or governance mechanism anywhere in src/omnicore. What exists is the
-distribution half of the DAC idea: Send To Owners (type 3, `interpret_SendToOwners`, tx.cpp:291),
-mainnet-activated at `MSC_STO_BLOCK = 342650` (rules.cpp:254), pays a property's holders pro-rata
-— dividend-style distribution to shareholders works. Governance (proposals, votes, tallying) does
-not exist; the STO v1 variant is additionally never-activated on mainnet (`MSC_STOV1_BLOCK`,
-rules.cpp:258), though enabled on regtest.
+### 9. Distributed e-commerce — Baseline MISSING -> BUILT & E2E-VERIFIED on L2
+Legacy spec types 60–63 (List Something for Sale, Initiate a Purchase, Respond to a Buyer Offer,
+Release Funds and Leave Feedback) have no enum entries, interpreters, consensus rows, or RPCs in
+`src/omnicore/`.
 
-*(Follow-up design spec: [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md) specifies both zero-consensus
-Tier 1 snapshot voting via `AnyData` Type 200 + gasless off-chain ballots and optional Tier 2
-binding L1 execution behind `FEATURE_VOTING = 25` at `NEVER_ACTIVATED_BLOCK`.)*
+*(Current status on `main`: Deliberately placed on **L2 Only** so product listings and customer
+invoices never bloat Bitcoin L1 or expose merchant/buyer graphs. Built in `std`-only Rust and
+covered by workspace integration tests (`cargo test`, incl. `wot_cli_e2e.rs`), Qt GUI tests, and
+live regtest E2E (`contrib/mastercoin/tools/regtest_rust_e2e.py`):
+`mastercoin-escrow` (2-of-3 / 3-of-5 BIP-67 multisig escrow, partial-split dispute rulings,
+pre-signed `nLockTime` buyer refunds, encrypted sessions, Private Web-of-Trust `wot.rs` & passport
+bundles, and live `MSC` `#1` arbitrator bond verification), `mastercoin-sponsor` (gasless token
+payments & live operator bond attestation), `mastercoin-desktop`, and the **Mastercoin-Qt Commerce**
+tab (`Alt+9`). Specified in [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md).)*
 
-## Bonus: implemented but never mainnet-activated (the revival's low-hanging fruit)
+### 10. DAC / voting shares — Baseline PARTIAL -> LIVE (STO) + SPECIFIED (Tier 1 & Tier 2 Voting)
+On mainnet today, the dividend half of the DAC vision works via `Send To Owners` (type 3,
+`interpret_SendToOwners`, `MSC_STO_BLOCK = 342650`), paying a property's holders pro-rata (with
+cross-property STO v1 gated by `MSC_STOV1_BLOCK = NEVER_ACTIVATED_BLOCK` on mainnet). Native voting
+was absent in `v0.12.0.1`.
 
-These are fully coded in the maintained tree and blocked only by a `NEVER_ACTIVATED_BLOCK`
-(`std::numeric_limits<int>::max()`, rules.cpp:222) mainnet entry — they run on regtest today:
+*(Current status on `main`: [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md) specifies both **Tier 1**
+zero-consensus snapshot voting — mainnet-usable immediately via `AnyData` Type 200 (`MCVT` v1)
+proposals/ballots tallied by `mastercoin-indexer`, gasless length-prefixed off-chain signed ballots,
+and an L2 shielded ZK-nullifier ballot path — and optional **Tier 2** binding L1 property-governance
+execution behind `FEATURE_VOTING = 25` (`NEVER_ACTIVATED_BLOCK`) using Types `80–82`.)*
+
+## Bonus: implemented in `src/omnicore/` and parked at `NEVER_ACTIVATED_BLOCK` on mainnet
+
+These L1 features are already coded in `src/omnicore/` and active on regtest today, awaiting Phase 3
+mainnet activation heights ([REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) §10, [FEATURE-GATES.md](FEATURE-GATES.md)):
 
 | Feature | Evidence | Mainnet gate |
 |---|---|---|
-| Send To Many (type 7) | `interpret_SendToMany` tx.cpp:363; functional test exists on the policy-adoptions line | rules.cpp:262 |
-| Non-fungible tokens (types 5, 201) | `interpret_SendNonFungible` tx.cpp:341; test/functional/omni_nonfungibletokens.py | rules.cpp:260 |
-| Delegated issuance (types 73, 74) | `interpret_AddDelegate` tx.cpp:966; test/functional/omni_delegation.py | rules.cpp:261 |
+| Send To Many (type 7) | `interpret_SendToMany` in `src/omnicore/tx.cpp`; [`test/functional/omni_sendtomany_limit.py`](../../test/functional/omni_sendtomany_limit.py) merged on `main` | `MSC_SEND_TO_MANY_BLOCK` (sequenced behind `AUTHORITY_ROTATION_BLOCK` & `FEATURE_AMOUNTBOUNDS`) |
+| Non-fungible tokens (types 5, 201) | `interpret_SendNonFungible` in `src/omnicore/tx.cpp`; [`test/functional/omni_nonfungibletokens.py`](../../test/functional/omni_nonfungibletokens.py); read-only RPCs wired in `mastercoin-proxy` / `mastercoin-desktop` / `mastercoin-mcp` | `MSC_NONFUNGIBLE_BLOCK`, `NONFUNGIBLETOKEN_ISSUER_DATA`, `MSC_NFT_BLOCK` |
+| Delegated issuance (types 73, 74) | `interpret_AddDelegate` in `src/omnicore/tx.cpp`; [`test/functional/omni_delegation.py`](../../test/functional/omni_delegation.py) | `MSC_DELEGATED_ISSUANCE_BLOCK` |
 
 Also fully implemented and mainnet-live beyond the whitepaper list: Simple Send (type 0,
-block 249498), Send All (type 4, block 395000), property freezing, and the alert/activation
-system itself (types 65533–65535).
+block 249498), Send All (type 4, block 395000), property freezing (types 71/72/185/186), and the
+alert/activation system itself (types 65533–65535).
 
-Registry-only placeholders (enum + display name, nothing else): Restricted Send (type 2,
-omnicore.h; tx.cpp:46), Automatic Dispensary (type 15; tx.cpp:54). Spec-promised with not even a
-placeholder: address lists (types 32/33), child currencies (type 100).
+Registry-only historical placeholders (enum + display name, no active spec): Restricted Send (type 2),
+Automatic Dispensary (type 15), Notification (type 31), Promote Property (type 52). Spec v0.5 items
+never assigned enum entries: address lists (types 32/33), child currencies (type 100).
 
-## The three features closest to shippable
+## Execution summary against the baseline
 
-1. **Send To Many** — complete interpreter and consensus row; only the mainnet activation block
-   stands between the tree and shipping. (Its RPC limit bug is separately owned by job
-   20261211-1045 on the policy-adoptions line.)
-2. **Non-fungible tokens** — complete implementation with a functional test suite; mainnet
-   activation is the only gate.
-3. **Delegated issuance** — complete implementation with functional tests (`omni_delegation.py`);
-   mainnet activation is the only gate.
-
-Everything in the MISSING rows (savings, rate limits, pegs, bets, feeds-as-a-system, e-commerce,
-voting) is design-and-build work, not activation work — budget accordingly in the roadmap.
-
-## What was not verified
-
-No build or test run was performed for this audit (docs-only job): statuses rest on the presence
-of interpreters, consensus rows and RPC handlers in the tree at the audited head, plus the
-functional-test files' presence — not on executing them. Activation heights are quoted from the
-mainnet parameter block of rules.cpp (lines 249–271); testnet/regtest values differ and are cited
-only where they change the verdict (bets, §7).
+1. **Ready for Phase 3 L1 activation (already implemented & tested in `src/omnicore/`):**
+   - **Send To Many (Type 7)** — Class C size-limit fix (PR #28), `omni_sendtomany_limit.py`, and
+     `FEATURE_AMOUNTBOUNDS` (`21`) are all merged on `main`; sequenced behind authority rotation and
+     `FEATURE_AMOUNTBOUNDS`.
+   - **Non-fungible tokens (Types 5, 201)** and **Delegated issuance (Types 73, 74)** — complete
+     interpreters and functional tests on `main`; mainnet activation height is the remaining gate.
+2. **Shipped on L2 without L1 consensus bloat:**
+   - **Distributed e-commerce (§9)** is built and E2E-tested in `mastercoin-escrow` +
+     `mastercoin-sponsor` + `mastercoin-desktop` + `Mastercoin-Qt`.
+3. **Specified and ready for staged implementation:**
+   - **Pegged currencies (§5, Draft PR #79)**, **Savings / reversible sends (§2)**, **Rate-limited
+     addresses (§3)**, **L2 conditional contracts / DLCs (§7)**, **L1/L2 oracle quorums (§8)**, and
+     **DAC voting (§10)** all have complete specifications in `doc/mastercoin/` and are indexed in
+     [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md).
