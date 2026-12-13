@@ -194,6 +194,87 @@ impl TriptychProof {
     }
 }
 
+/// Deterministic nothing-up-my-sleeve padding of a non-empty ring slice up to the
+/// next power of two >= 2 (`N = 2^depth`, `1 <= depth <= MAX_DEPTH`).
+///
+/// When `sub_ring.len()` is already a power of two >= 2, no padding entries are added.
+/// Padding slots use independent hash-to-curve points whose discrete logarithms w.r.t.
+/// `G` are unknown, so no prover can spend a padding slot.
+pub fn padded_triptych_ring(
+    sub_ring: &[(AffinePoint, AffinePoint)],
+) -> Result<(Vec<(AffinePoint, AffinePoint)>, usize), String> {
+    if sub_ring.is_empty() {
+        return Err("triptych ring must be non-empty".to_string());
+    }
+    let target_len = sub_ring.len().max(2).next_power_of_two();
+    let depth = target_len.trailing_zeros() as usize;
+    if depth == 0 || depth > MAX_DEPTH {
+        return Err(format!(
+            "triptych padded ring size {} exceeds MAX_DEPTH {}",
+            target_len, MAX_DEPTH
+        ));
+    }
+    let mut padded = Vec::with_capacity(target_len);
+    for &(c_i, p_i) in sub_ring {
+        if !c_i.is_on_curve() || !p_i.is_on_curve() {
+            return Err("triptych ring contains off-curve point".to_string());
+        }
+        padded.push((c_i, p_i));
+    }
+    for i in sub_ring.len()..target_len {
+        let idx_bytes = (i as u32).to_be_bytes();
+        let c_pad = hash_to_curve(b"Mastercoin:Triptych:PadC:v1", &idx_bytes);
+        let p_pad = hash_to_curve(b"Mastercoin:Triptych:PadP:v1", &idx_bytes);
+        padded.push((c_pad, p_pad));
+    }
+    Ok((padded, depth))
+}
+
+/// Strong Fiat-Shamir challenge transcript for Triptych: binds the message, depth,
+/// EVERY ring point `(C_i, P_i)` in order, `c_in_blinded`, `nullifier_j`, and all
+/// first-round commitments `(A, B, C, D, X_k, Y_k, W_k)`.
+#[allow(clippy::too_many_arguments)]
+fn triptych_challenge(
+    ring: &[(AffinePoint, AffinePoint)],
+    depth: usize,
+    c_in_blinded: AffinePoint,
+    nullifier_j: AffinePoint,
+    message: &[u8],
+    a_pt: &[u8; 33],
+    b_pt: &[u8; 33],
+    c_pt: &[u8; 33],
+    d_pt: &[u8; 33],
+    x_pts: &[[u8; 33]],
+    y_pts: &[[u8; 33]],
+    w_pts: &[[u8; 33]],
+) -> Scalar {
+    let mut ring_bytes = Vec::with_capacity(ring.len() * 66);
+    for &(c_i, p_i) in ring {
+        ring_bytes.extend_from_slice(&c_i.to_bytes());
+        ring_bytes.extend_from_slice(&p_i.to_bytes());
+    }
+    let depth_byte = [depth as u8];
+    let c_in_bytes = c_in_blinded.to_bytes();
+    let j_bytes = nullifier_j.to_bytes();
+
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(9 + 3 * depth);
+    parts.push(message);
+    parts.push(&depth_byte);
+    parts.push(&ring_bytes);
+    parts.push(&c_in_bytes);
+    parts.push(&j_bytes);
+    parts.push(a_pt);
+    parts.push(b_pt);
+    parts.push(c_pt);
+    parts.push(d_pt);
+    for k in 0..depth {
+        parts.push(&x_pts[k]);
+        parts.push(&y_pts[k]);
+        parts.push(&w_pts[k]);
+    }
+    hash_scalar(b"Mastercoin:Triptych:x:v2", &parts)
+}
+
 pub fn prove_triptych(
     ring: &[(AffinePoint, AffinePoint)], // len must be 2^depth
     depth: usize,
@@ -207,6 +288,14 @@ pub fn prove_triptych(
     let n = 1usize << depth;
     if depth == 0 || depth > MAX_DEPTH || ring.len() != n || secret_index >= n {
         return Err("invalid depth, ring size, or secret_index".to_string());
+    }
+    if !c_in_blinded.is_on_curve() || !nullifier_j.is_on_curve() {
+        return Err("c_in_blinded or nullifier_j not on curve".to_string());
+    }
+    for &(c_i, p_i) in ring {
+        if !c_i.is_on_curve() || !p_i.is_on_curve() {
+            return Err("ring point not on curve".to_string());
+        }
     }
     let gens = &bit_generators()[..depth];
 
@@ -283,23 +372,21 @@ pub fn prove_triptych(
         w_pts.push(wk);
     }
 
-    // 4. Fiat-Shamir challenge x
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(7 + 3 * depth);
-    parts.push(message);
-    let c_in_bytes = c_in_blinded.to_bytes();
-    let j_bytes = nullifier_j.to_bytes();
-    parts.push(&c_in_bytes);
-    parts.push(&j_bytes);
-    parts.push(&a_pt);
-    parts.push(&b_pt);
-    parts.push(&c_pt);
-    parts.push(&d_pt);
-    for k in 0..depth {
-        parts.push(&x_pts[k]);
-        parts.push(&y_pts[k]);
-        parts.push(&w_pts[k]);
-    }
-    let x = hash_scalar(b"Mastercoin:Triptych:x:v1", &parts);
+    // 4. Strong Fiat-Shamir challenge x (binds full ring points (C_i, P_i))
+    let x = triptych_challenge(
+        ring,
+        depth,
+        c_in_blinded,
+        nullifier_j,
+        message,
+        &a_pt,
+        &b_pt,
+        &c_pt,
+        &d_pt,
+        &x_pts,
+        &y_pts,
+        &w_pts,
+    );
 
     // 5. Responses
     let mut f_scalars = Vec::with_capacity(depth);
@@ -359,6 +446,11 @@ pub fn verify_triptych(
     if !c_in_blinded.is_on_curve() || !nullifier_j.is_on_curve() {
         return false;
     }
+    for &(c_i, p_i) in ring {
+        if !c_i.is_on_curve() || !p_i.is_on_curve() {
+            return false;
+        }
+    }
 
     let a_pt = match AffinePoint::from_bytes(&proof.a_pt) {
         Ok(p) if p.is_on_curve() => p,
@@ -395,23 +487,21 @@ pub fn verify_triptych(
         }
     }
 
-    // Recompute Fiat-Shamir challenge x
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(7 + 3 * depth);
-    parts.push(message);
-    let c_in_bytes = c_in_blinded.to_bytes();
-    let j_bytes = nullifier_j.to_bytes();
-    parts.push(&c_in_bytes);
-    parts.push(&j_bytes);
-    parts.push(&proof.a_pt);
-    parts.push(&proof.b_pt);
-    parts.push(&proof.c_pt);
-    parts.push(&proof.d_pt);
-    for k in 0..depth {
-        parts.push(&proof.x_pts[k]);
-        parts.push(&proof.y_pts[k]);
-        parts.push(&proof.w_pts[k]);
-    }
-    let x = hash_scalar(b"Mastercoin:Triptych:x:v1", &parts);
+    // Recompute strong Fiat-Shamir challenge x (binds full ring points (C_i, P_i))
+    let x = triptych_challenge(
+        ring,
+        depth,
+        c_in_blinded,
+        nullifier_j,
+        message,
+        &proof.a_pt,
+        &proof.b_pt,
+        &proof.c_pt,
+        &proof.d_pt,
+        &proof.x_pts,
+        &proof.y_pts,
+        &proof.w_pts,
+    );
 
     // Check 1 & 2: Bit-commitment checks (proves every l_j in {0, 1})
     // x*B + A == z_a*G + sum(f_j * H_bit[j])

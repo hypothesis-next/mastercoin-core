@@ -9,26 +9,26 @@
 //!   - Confidential Asset generators `H_asset = HashToCurve("Mastercoin:AssetGen:v1", asset_id)`
 //!     enabling multi-asset pools and Atomic Shielded DEX Swaps in a single transfer.
 //!   - Explicit `pool_id: [u8; 32]` domain binding preventing cross-pool replay.
-//!   - Per-input membership/spend proofs (`InputProofV2`): **Triptych**
-//!     (Groth–Kohlweiss, O(log N)) whenever the input's anonymity set is a
-//!     power of two >= 2 — the nullifier is then the Triptych linking tag
-//!     `J = sk^-1 * U` — with the v1 linear ring proof (nullifier
-//!     `I = sk * H_p(P)`) retained for non-power-of-two ring sizes. The proof
-//!     blob on the wire is length-prefixed and kind-tagged (0 = linear,
-//!     1 = Triptych), so parsers that skip proofs by length are unaffected.
+//!   - Per-input membership/spend proofs (`InputProofV2`): **Triptych-only**
+//!     (Groth–Kohlweiss, O(log N)) with deterministic nothing-up-my-sleeve padding
+//!     up to the next power of two >= 2 for non-power-of-two prefix rings.
+//!     Every v2 note therefore has a single canonical nullifier — the Triptych
+//!     linking tag `J = sk^-1 * U` (`P4-F7`). `InputProofV2::Linear` is retired
+//!     and unconditionally rejected by `verify_transfer_v2`.
 
 use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, compute_nullifier, mul_g, mul_g_ct, pedersen_commit_asset, point_add,
-    point_sub, random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
+    asset_generator, mul_g, mul_g_ct, pedersen_commit_asset, point_add, point_sub,
+    random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
-use crate::shielded::{
-    prove_ring_spend, prove_schnorr, verify_ring_spend, verify_schnorr, RingProof, SchnorrProof,
+use crate::shielded::{prove_schnorr, verify_schnorr, RingProof, SchnorrProof};
+use crate::triptych::{
+    compute_triptych_nullifier, padded_triptych_ring, prove_triptych, verify_triptych,
+    TriptychProof,
 };
-use crate::triptych::{compute_triptych_nullifier, prove_triptych, verify_triptych, TriptychProof};
 use std::collections::BTreeSet;
 
 pub const WIRE_VERSION_V2: u8 = 2;
@@ -37,10 +37,13 @@ pub const WIRE_VERSION_V2: u8 = 2;
 pub const INPUT_PROOF_KIND_LINEAR: u8 = 0;
 pub const INPUT_PROOF_KIND_TRIPTYCH: u8 = 1;
 
-/// Per-input membership + spend-authorization proof. Triptych is used
-/// whenever the anonymity set is a power of two >= 2; its nullifier is the
-/// Triptych linking tag `J = sk^-1 * U`. The linear v1 ring proof (and its
-/// `I = sk * H_p(P)` nullifier) is retained for other ring sizes.
+/// Per-input membership + spend-authorization proof.
+///
+/// Both `verify_transfer_v2` and `verify_transfer_m2` unconditionally require
+/// `InputProofV2::Triptych` (canonical linking-tag nullifier `J = sk^-1 * U`)
+/// and reject `InputProofV2::Linear` (`P4-F7`). The `Linear` variant remains
+/// deserializable only so wire decoders and adversarial tests can explicitly
+/// reject legacy linear proofs rather than mis-framing them.
 #[derive(Clone, Debug)]
 pub enum InputProofV2 {
     Linear(RingProof),
@@ -277,14 +280,28 @@ impl ShieldedOutputV2 {
 }
 
 impl ShieldedTransferV2 {
-    pub fn digest(&self) -> [u8; 32] {
+    /// Canonical transaction digest binding pool_id, every input's prefix ring
+    /// note commitments & pubkeys `(C_i, P_i)`, input commitments & nullifiers,
+    /// outputs, and exits.
+    pub fn digest(&self, ring: &[(AffinePoint, AffinePoint)]) -> Result<[u8; 32], String> {
         let mut h = Sha256::new();
-        h.update(b"Mastercoin:ShieldedTx:v2");
+        h.update(b"Mastercoin:ShieldedTx:v2:r2");
         h.update(&[self.version]);
         h.update(&self.pool_id);
         h.update(&(self.inputs.len() as u16).to_be_bytes());
         for inp in &self.inputs {
+            let rlen = inp.ring_size as usize;
+            if rlen == 0 || rlen > ring.len() {
+                return Err(format!("v2 digest: invalid ring_size {}", inp.ring_size));
+            }
             h.update(&inp.ring_size.to_be_bytes());
+            for (idx, &(c_i, p_i)) in ring[..rlen].iter().enumerate() {
+                if !c_i.is_on_curve() || !p_i.is_on_curve() {
+                    return Err(format!("v2 digest: ring note {} off-curve", idx));
+                }
+                h.update(&c_i.to_bytes());
+                h.update(&p_i.to_bytes());
+            }
             h.update(&inp.c_in_blinded);
             h.update(&inp.nullifier);
         }
@@ -304,7 +321,7 @@ impl ShieldedTransferV2 {
             h.update(&(ab.len() as u16).to_be_bytes());
             h.update(ab);
         }
-        h.finalize()
+        Ok(h.finalize())
     }
 
     pub fn serialize(&self) -> Vec<u8> {
@@ -466,15 +483,13 @@ pub fn prove_transfer_v2(
         if w.ring_size == 0 || w.ring_size > ring.len() || w.secret_index >= w.ring_size {
             return Err("invalid input ring_size or secret_index".to_string());
         }
-        let (c_k, p_k) = ring[w.secret_index];
+        let (c_k, _p_k) = ring[w.secret_index];
         let delta = random_scalar_from_urandom();
         let c_in_blinded = point_add(c_k, mul_g_ct(delta));
-        // Triptych anonymity sets carry the Triptych linking tag as the
-        // nullifier; other ring sizes keep the v1 ring nullifier.
-        let nullifier = match triptych_depth(w.ring_size) {
-            Some(_) => compute_triptych_nullifier(w.note_sk),
-            None => compute_nullifier(w.note_sk, p_k),
-        };
+        // P4-F7: v2 unconditionally enforces a single canonical nullifier
+        // (Triptych linking tag J = sk^-1 * U) across all ring sizes, eliminating
+        // cross-ring-size Linear vs Triptych dual-nullifier double-spends.
+        let nullifier = compute_triptych_nullifier(w.note_sk);
 
         sum_in_blinding = sum_in_blinding.add(w.blinding).add(delta);
         deltas.push(delta);
@@ -528,35 +543,26 @@ pub fn prove_transfer_v2(
             s: Scalar::ZERO,
         },
     };
-    let msg = tx.digest();
+    let msg = tx.digest(ring)?;
 
     // 4. Prove 1-of-N membership/spend for each input, bound to `msg || input_index`:
-    //    Triptych (O(log N)) for power-of-two anonymity sets, linear ring proof otherwise.
+    //    Triptych-only (O(log N)), using deterministic NUMS padding up to the next
+    //    power of two >= 2 when `w.ring_size` is not already a power of two >= 2.
     for (i, w) in input_witnesses.iter().enumerate() {
         let mut inp_msg = Vec::with_capacity(34);
         inp_msg.extend_from_slice(&msg);
         inp_msg.extend_from_slice(&(i as u16).to_be_bytes());
-        tx.inputs[i].proof = match triptych_depth(w.ring_size) {
-            Some(depth) => InputProofV2::Triptych(prove_triptych(
-                &ring[..w.ring_size],
-                depth,
-                w.secret_index,
-                deltas[i],
-                w.note_sk,
-                c_in_pts[i],
-                nf_pts[i],
-                &inp_msg,
-            )?),
-            None => InputProofV2::Linear(prove_ring_spend(
-                &ring[..w.ring_size],
-                w.secret_index,
-                deltas[i],
-                w.note_sk,
-                c_in_pts[i],
-                nf_pts[i],
-                &inp_msg,
-            )),
-        };
+        let (padded_ring, depth) = padded_triptych_ring(&ring[..w.ring_size])?;
+        tx.inputs[i].proof = InputProofV2::Triptych(prove_triptych(
+            &padded_ring,
+            depth,
+            w.secret_index,
+            deltas[i],
+            w.note_sk,
+            c_in_pts[i],
+            nf_pts[i],
+            &inp_msg,
+        )?);
     }
 
     // 5. Aggregated Schnorr balance proof: sum(C_in') - sum(C_out) - sum(exit*H_a) = dr * G
@@ -589,16 +595,19 @@ pub fn verify_transfer_v2(
         .map(|&id| asset_generator(id).to_bytes())
         .collect();
 
-    let msg = tx.digest();
-
-    // 1. Verify each input's ring spend proof and pairwise-distinct nullifiers
-    let mut seen_nullifiers: BTreeSet<[u8; 33]> = BTreeSet::new();
-    let mut sum_in = AffinePoint::INFINITY;
-
     for (i, inp) in tx.inputs.iter().enumerate() {
         if inp.ring_size == 0 || (inp.ring_size as usize) > ring.len() {
             return Err(format!("input {} invalid ring_size", i));
         }
+    }
+
+    let msg = tx.digest(ring)?;
+
+    // 1. Verify each input's Triptych spend proof and pairwise-distinct nullifiers
+    let mut seen_nullifiers: BTreeSet<[u8; 33]> = BTreeSet::new();
+    let mut sum_in = AffinePoint::INFINITY;
+
+    for (i, inp) in tx.inputs.iter().enumerate() {
         if !seen_nullifiers.insert(inp.nullifier) {
             return Err(format!("input {} duplicates nullifier within transfer", i));
         }
@@ -615,17 +624,19 @@ pub fn verify_transfer_v2(
 
         let sub_ring = &ring[..(inp.ring_size as usize)];
         let proof_ok = match &inp.proof {
-            InputProofV2::Linear(rp) => {
-                // P4-F3: reject Linear proofs on power-of-two rings so a prover cannot
-                // submit both a Triptych nullifier (J) and a Linear nullifier (I) for
-                // the same ring size.
-                triptych_depth(sub_ring.len()).is_none()
-                    && verify_ring_spend(sub_ring, c_in, nf, &inp_msg, rp)
+            InputProofV2::Linear(_) => {
+                // P4-F7: Linear input proofs are unconditionally retired on v2 so every
+                // note has a single canonical nullifier (Triptych linking tag J = sk^-1 * U)
+                // across both power-of-two and non-power-of-two ring sizes.
+                false
             }
-            InputProofV2::Triptych(tp) => {
-                (inp.ring_size as usize) == (1usize << tp.depth)
-                    && verify_triptych(sub_ring, c_in, nf, &inp_msg, tp)
-            }
+            InputProofV2::Triptych(tp) => match padded_triptych_ring(sub_ring) {
+                Ok((padded_ring, expected_depth)) => {
+                    (tp.depth as usize) == expected_depth
+                        && verify_triptych(&padded_ring, c_in, nf, &inp_msg, tp)
+                }
+                Err(_) => false,
+            },
         };
         if !proof_ok {
             return Err(format!("input {} membership/spend proof invalid", i));

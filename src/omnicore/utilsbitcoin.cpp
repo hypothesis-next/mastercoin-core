@@ -114,6 +114,11 @@ bool TestNet()
     return Params().NetworkIDString() == "test";
 }
 
+bool SigNet()
+{
+    return Params().NetworkIDString() == "signet";
+}
+
 bool RegTest()
 {
     return Params().NetworkIDString() == "regtest";

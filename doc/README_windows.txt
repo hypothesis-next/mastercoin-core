@@ -1,23 +1,23 @@
-Bitcoin Core
-=============
+Mastercoin Core
+===============
 
 Intro
 -----
-Bitcoin is a free open source peer-to-peer electronic cash system that is
-completely decentralized, without the need for a central server or trusted
-parties.  Users hold the crypto keys to their own money and transact directly
-with each other, with the help of a P2P network to check for double-spending.
+Mastercoin Core is the maintained fork of Omni Core — the Omni Layer /
+Mastercoin protocol running on Bitcoin. Users hold their own keys and
+transact directly peer-to-peer, with the full Bitcoin + Omni consensus
+engine verifying transactions locally.
 
 
 Setup
 -----
-Unpack the files into a directory and run bitcoin-qt.exe.
+Unpack the files into a directory and run omnicore-qt.exe (or use the
+Windows installer, which places Mastercoin Core in your Start Menu).
 
-Bitcoin Core is the original Bitcoin client and it builds the backbone of the network.
-However, it downloads and stores the entire history of Bitcoin transactions;
-depending on the speed of your computer and network connection, the synchronization
-process can take anywhere from a few hours to a day or more.
+Mastercoin Core downloads and verifies the Bitcoin blockchain and Omni
+Layer state. Depending on your computer and network connection, initial
+synchronization can take several hours to a day or more.
 
-See the bitcoin wiki at:
-  https://en.bitcoin.it/wiki/Main_Page
-for more help and information.
+See the Mastercoin Core repository for documentation and support:
+  https://github.com/mastercoin-MSC/mastercoin-core
+

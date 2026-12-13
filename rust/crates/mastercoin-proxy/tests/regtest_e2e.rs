@@ -366,53 +366,72 @@ fn test_phase2_class_c_offline_tx_and_proxy_live_regtest_e2e() {
     assert_eq!(st, 200);
     assert!(err_body.contains("-32601"), "{}", err_body);
 
-    // 4. Create regtest wallet and mine 101 blocks to unlock coinbase
-    node.admin_rpc("/", "createwallet", r#"["regtest"]"#);
-    let miner_resp = node.admin_rpc("/wallet/regtest", "getnewaddress", r#"["","legacy"]"#);
-    let miner_addr = json_extract_str(&miner_resp, "result").expect("miner address");
-    node.admin_rpc(
-        "/wallet/regtest",
-        "generatetoaddress",
-        &format!(r#"[101,"{}"]"#, miner_addr),
-    );
-
-    // 5. Generate offline keys:
+    // 4. Generate offline keys and fund directly via coinbase generatetoaddress
+    //    (works on hardened --disable-wallet non-custodial omnicored builds too):
     //    - sender: P2SH-P2WPKH (`2...` on regtest, `3...` on mainnet)
     //    - fee_payer: P2PKH (`m.../n...` on regtest, `1...` on mainnet)
     //    - recipient: P2SH-P2WPKH
     let sender_sk = regtest_key(1);
     let fee_sk = regtest_key(2);
     let recipient_sk = regtest_key(3);
+    let miner_sk = regtest_key(99);
 
     let sender_addr = Address::p2sh_p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
     let fee_addr = Address::p2pkh_from_pubkey(&fee_sk.compressed_pubkey(), Network::Regtest);
     let recipient_addr =
         Address::p2sh_p2wpkh_from_pubkey(&recipient_sk.compressed_pubkey(), Network::Regtest);
+    let miner_addr =
+        Address::p2pkh_from_pubkey(&miner_sk.compressed_pubkey(), Network::Regtest).to_base58();
 
     let sender_b58 = sender_addr.to_base58();
     let fee_b58 = fee_addr.to_base58();
     let recipient_b58 = recipient_addr.to_base58();
 
-    // Fund sender (0.01 BTC = 1,000,000 sats) and fee_payer (0.01 BTC)
-    let fund_sender_resp = node.admin_rpc(
-        "/wallet/regtest",
-        "sendtoaddress",
-        &format!(r#"["{}",0.01]"#, sender_b58),
-    );
-    let fund_sender_txid = json_extract_str(&fund_sender_resp, "result").unwrap();
+    // If `omnicored` was built WITH wallet support (default `maintained` build), `omni_gettransaction`
+    // requires a loaded wallet unless `-disablewallet` is active (otherwise returning RPC -18).
+    // If `omnicored` was built with `--disable-wallet`, `createwallet` returns -32601 (Method not found)
+    // and `omni_gettransaction` works without a wallet. Support both build configurations seamlessly:
+    if let Ok((cw_status, cw_body)) = post_rpc_basic(
+        node.rpc_addr,
+        "/",
+        r#"{"jsonrpc":"1.0","id":"cw","method":"createwallet","params":["regtest"]}"#,
+    ) {
+        if !cw_body.contains("-32601") {
+            assert_eq!(
+                cw_status, 200,
+                "createwallet failed on wallet-enabled omnicored: {}",
+                cw_body
+            );
+        }
+    }
 
-    let fund_fee_resp = node.admin_rpc(
-        "/wallet/regtest",
-        "sendtoaddress",
-        &format!(r#"["{}",0.01]"#, fee_b58),
-    );
-    let fund_fee_txid = json_extract_str(&fund_fee_resp, "result").unwrap();
-
+    // Block 1 coinbase (50 BTC) -> sender_b58; Block 2 coinbase (50 BTC) -> fee_b58;
+    // plus 100 blocks to miner_addr so both coinbase UTXOs reach 100-block maturity.
     node.admin_rpc(
-        "/wallet/regtest",
+        "/",
         "generatetoaddress",
-        &format!(r#"[1,"{}"]"#, miner_addr),
+        &format!(r#"[1,"{}"]"#, sender_b58),
     );
+    node.admin_rpc(
+        "/",
+        "generatetoaddress",
+        &format!(r#"[1,"{}"]"#, fee_b58),
+    );
+    node.admin_rpc(
+        "/",
+        "generatetoaddress",
+        &format!(r#"[100,"{}"]"#, miner_addr),
+    );
+
+    let extract_coinbase_txid = |height: u32| -> String {
+        let h_resp = node.admin_rpc("/", "getblockhash", &format!("[{}]", height));
+        let bhash = json_extract_str(&h_resp, "result").expect("blockhash");
+        let blk_resp = node.admin_rpc("/", "getblock", &format!(r#"["{}",1]"#, bhash));
+        let idx = blk_resp.find("\"tx\":[\"").expect("getblock tx array") + 7;
+        blk_resp[idx..idx + 64].to_string()
+    };
+    let fund_sender_txid = extract_coinbase_txid(1);
+    let fund_fee_txid = extract_coinbase_txid(2);
 
     // Locate exact vouts via mastercoin-proxy getrawtransaction
     let (st, raw_sender_json) = post_rpc_proxy(
@@ -455,7 +474,7 @@ fn test_phase2_class_c_offline_tx_and_proxy_live_regtest_e2e() {
         recipient: None,
         sender_inputs: vec![UtxoInput {
             outpoint: OutPoint::from_display_hex(&fund_sender_txid, sender_vout).unwrap(),
-            value_sats: 1_000_000,
+            value_sats: 5_000_000_000,
             kind: SpendingKind::P2shP2wpkh,
             secret_key: Some(sender_sk.clone()),
         }],
@@ -484,7 +503,7 @@ fn test_phase2_class_c_offline_tx_and_proxy_live_regtest_e2e() {
 
     // Mine 1 block and verify Omni parsed the issuance as valid: true
     node.admin_rpc(
-        "/wallet/regtest",
+        "/",
         "generatetoaddress",
         &format!(r#"[1,"{}"]"#, miner_addr),
     );
@@ -560,7 +579,7 @@ fn test_phase2_class_c_offline_tx_and_proxy_live_regtest_e2e() {
         .unwrap_or_else(|| panic!("no txid in simple send broadcast: {}", bcast_send));
 
     node.admin_rpc(
-        "/wallet/regtest",
+        "/",
         "generatetoaddress",
         &format!(r#"[1,"{}"]"#, miner_addr),
     );
@@ -607,7 +626,7 @@ fn test_phase2_class_c_offline_tx_and_proxy_live_regtest_e2e() {
         }],
         fee_inputs: vec![UtxoInput {
             outpoint: OutPoint::from_display_hex(&fund_fee_txid, fee_vout).unwrap(),
-            value_sats: 1_000_000,
+            value_sats: 5_000_000_000,
             kind: SpendingKind::P2pkh,
             secret_key: Some(fee_sk.clone()),
         }],
@@ -633,7 +652,7 @@ fn test_phase2_class_c_offline_tx_and_proxy_live_regtest_e2e() {
         .unwrap_or_else(|| panic!("no txid in funded-send broadcast: {}", bcast_funded));
 
     node.admin_rpc(
-        "/wallet/regtest",
+        "/",
         "generatetoaddress",
         &format!(r#"[1,"{}"]"#, miner_addr),
     );

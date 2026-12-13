@@ -12,6 +12,16 @@ on:
       - main
       - maintained
       - 'ci/**'
+  pull_request:
+    branches:
+      - maintained
+    paths:
+      - 'src/**'
+      - 'test/**'
+      - 'configure.ac'
+      - 'Makefile.am'
+      - 'build-aux/**'
+      - '.github/workflows/linux-ci.yml'
   workflow_dispatch:
     inputs:
       ref:
