@@ -658,6 +658,22 @@ fn handle_wallet_http(
     let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
         .to_string();
 
+    let req_line = headers.lines().next().unwrap_or("");
+
+    // Handle browser CORS preflight before Bearer auth check (browsers omit Authorization on OPTIONS)
+    if req_line.starts_with("OPTIONS ") {
+        let resp = concat!(
+            "HTTP/1.1 204 No Content\r\n",
+            "Access-Control-Allow-Origin: *\r\n",
+            "Access-Control-Allow-Headers: Authorization, Content-Type\r\n",
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
     // Constant-time Bearer auth required on ALL wallet endpoints
     let presented = headers.lines().find_map(|line| {
         if line.to_ascii_lowercase().starts_with("authorization:") {
@@ -676,7 +692,6 @@ fn handle_wallet_http(
         return;
     }
 
-    let req_line = headers.lines().next().unwrap_or("");
     if req_line.starts_with("GET /wallet/address ") {
         let w = wallet.lock().unwrap();
         let addr = w.address();
@@ -752,6 +767,8 @@ fn handle_wallet_http(
             return;
         };
         let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
+        let batched =
+            body.contains(r#""batched":true"#) || body.contains(r#""batched": true"#);
         let (Ok(sp_v), Ok(xp_v), Ok(ek_v)) =
             (hex::decode(&sp_hex), hex::decode(&xp_hex), hex::decode(&ek_hex))
         else {
@@ -768,12 +785,45 @@ fn handle_wallet_http(
             mlkem768_ek: ek_v,
         };
         let mut w = wallet.lock().unwrap();
-        match w.send_private(&recipient, aid as u32, amt, memo_str.as_bytes()) {
+        let res = if batched {
+            w.send_private_batched(&recipient, aid as u32, amt, memo_str.as_bytes())
+        } else {
+            w.send_private(&recipient, aid as u32, amt, memo_str.as_bytes())
+        };
+        match res {
             Ok(digest) => write_wallet_json(
                 stream,
                 "200 OK",
-                &format!(r#"{{"ok":true,"tx_digest":"{digest}"}}"#),
+                &format!(r#"{{"ok":true,"tx_digest":"{digest}","batched":{batched}}}"#),
             ),
+            Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/pegin-payload ") {
+        let (Some(aid), Some(amt)) = (
+            extract_json_u64(&body, "asset_id"),
+            extract_json_u64(&body, "amount"),
+        ) else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing asset_id or amount"}"#);
+            return;
+        };
+        let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
+        let w = wallet.lock().unwrap();
+        let addr = w.address();
+        let bl = random_scalar_from_urandom();
+        match encrypt_hybrid_note_envelope(&addr, aid as u32, amt, bl, memo_str.as_bytes()) {
+            Ok((note_pk, env)) => {
+                let commit = pedersen_commit_asset(amt, bl, aid as u32);
+                let resp = format!(
+                    r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                    hex::encode(&commit.to_bytes()),
+                    hex::encode(&note_pk),
+                    hex::encode(&env)
+                );
+                write_wallet_json(stream, "200 OK", &resp);
+            }
             Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
         }
         return;
@@ -784,7 +834,7 @@ fn handle_wallet_http(
 
 fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
