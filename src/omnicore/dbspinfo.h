@@ -13,6 +13,7 @@
 
 #include <map>
 #include <string>
+#include <type_traits>
 
 /** LevelDB based storage for currencies, smart properties and tokens.
  *
@@ -153,7 +154,21 @@ public:
             READWRITE(obj.historicalData);
             READWRITE(obj.historicalIssuers);
             READWRITE(obj.historicalDelegates);
-            READWRITE(obj.peg_flag);
+            if constexpr (std::is_same_v<Operation, CSerActionUnserialize>) {
+                // Legacy MP_spinfo records written prior to FEATURE_PEGGED end after
+                // historicalDelegates. Guard peg_flag deserialization so existing DBs
+                // deserialize cleanly without EOF when upgraded.
+                if (!s.empty()) {
+                    READWRITE(obj.peg_flag);
+                } else {
+                    obj.peg_flag = false;
+                }
+                if (!obj.peg_flag) {
+                    obj.resetPegFields();
+                }
+            } else {
+                READWRITE(obj.peg_flag);
+            }
             if (obj.peg_flag) {
                 READWRITE(obj.peg_creation_block);
                 READWRITE(obj.peg_mode);
@@ -184,6 +199,7 @@ public:
             }
         }
 
+        void resetPegFields();
         bool isDivisible() const;
         void print() const;
 

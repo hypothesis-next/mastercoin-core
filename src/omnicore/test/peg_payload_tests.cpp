@@ -3,7 +3,11 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <omnicore/createpayload.h>
+#include <omnicore/dbbase.h>
+#include <omnicore/dbspinfo.h>
 #include <omnicore/omnicore.h>
+#include <omnicore/parsing.h>
+#include <omnicore/peg.h>
 #include <omnicore/rules.h>
 #include <omnicore/tally.h>
 #include <omnicore/tx.h>
@@ -14,6 +18,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -128,6 +133,188 @@ BOOST_AUTO_TEST_CASE(peg_types_57_to_62_roundtrip_and_strict_length)
     BOOST_CHECK(mptx.getPegOracles() == oracles);
     p62.push_back(0x00);
     BOOST_CHECK(!ParsePayloadHelper(p62, mptx));
+}
+
+BOOST_AUTO_TEST_CASE(type54_trailing_zero_padding_before_activation)
+{
+    // Historical mainnet Class B Type 54 transactions (including USDT #31) carry
+    // 30-byte multisig zero-padding after the 5th NUL-terminated string. Before
+    // FEATURE_PEGGED activates, trailing bytes MUST be ignored so mainnet replay succeeds.
+    auto payload = CreatePayload_IssuanceManaged(
+        OMNI_PROPERTY_MSC,
+        MSC_PROPERTY_TYPE_DIVISIBLE,
+        0,
+        "Companies",
+        "Bitcoin Mining",
+        "TetherUS",
+        "https://tether.to",
+        "");
+    payload.insert(payload.end(), 30, 0x00);
+
+    uint256 txid;
+    txid.SetNull();
+    CMPTransaction mptx;
+    mptx.Set("3MbYQMMmSkC3AgWkj9FMo5LsPTW1zBTwXL", "", 0, txid, 324140, 0,
+        payload.data(), static_cast<unsigned int>(payload.size()), OMNI_CLASS_B, 0);
+
+    BOOST_REQUIRE(!IsFeatureActivated(FEATURE_PEGGED, 324140));
+    BOOST_CHECK(mptx.interpret_Transaction());
+    BOOST_CHECK_EQUAL(mptx.getType(), MSC_TYPE_CREATE_PROPERTY_MANUAL);
+    BOOST_CHECK(!mptx.isPegFlagged());
+    BOOST_CHECK_EQUAL(mptx.getSPName(), "TetherUS");
+
+    // Once FEATURE_PEGGED is activated, the same 30-byte zero-padded trailing bytes
+    // are rejected, whereas a well-formed Phase A trailing peg block parses cleanly.
+    const int oldPegBlock = ConsensusParams().PEGGED_FEATURE_BLOCK;
+    struct RestorePegBlock {
+        int oldVal;
+        ~RestorePegBlock() { MutableConsensusParams().PEGGED_FEATURE_BLOCK = oldVal; }
+    } restore{oldPegBlock};
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 100;
+
+    CMPTransaction mptxActiveBad;
+    mptxActiveBad.Set("3MbYQMMmSkC3AgWkj9FMo5LsPTW1zBTwXL", "", 0, txid, 200, 0,
+        payload.data(), static_cast<unsigned int>(payload.size()), OMNI_CLASS_B, 0);
+    BOOST_CHECK(!mptxActiveBad.interpret_Transaction());
+
+    // Build valid 38-byte Phase A trailing peg block
+    auto pegPayload = CreatePayload_IssuanceManaged(
+        OMNI_PROPERTY_MSC,
+        MSC_PROPERTY_TYPE_DIVISIBLE,
+        0,
+        "Finance",
+        "Pegged",
+        "TestPegA",
+        "https://example.org",
+        "Phase A test");
+    auto appendBE16 = [&](uint16_t v) {
+        pegPayload.push_back(static_cast<unsigned char>((v >> 8) & 0xFF));
+        pegPayload.push_back(static_cast<unsigned char>(v & 0xFF));
+    };
+    auto appendBE32 = [&](uint32_t v) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            pegPayload.push_back(static_cast<unsigned char>((v >> shift) & 0xFF));
+        }
+    };
+    auto appendBE64 = [&](uint64_t v) {
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            pegPayload.push_back(static_cast<unsigned char>((v >> shift) & 0xFF));
+        }
+    };
+    pegPayload.push_back(1);                 // peg_flag = 1
+    pegPayload.push_back(PEG_MODE_PHASE_A);  // peg_mode = Phase A
+    appendBE32(1);                           // bond_property = 1 (OMN)
+    appendBE64(1);                           // ratio_num = 1
+    appendBE64(1);                           // ratio_den = 1
+    appendBE16(0);                           // coverage_buffer_bps = 0 (Phase A)
+    appendBE16(6);                           // epoch_blocks = 6
+    appendBE64(100);                         // min_redeem = 100
+    appendBE16(144);                         // withdraw_delay_blocks = 144
+    pegPayload.push_back(0);                 // oracle_threshold = 0
+    pegPayload.push_back(0);                 // oracle_count = 0
+
+    CMPTransaction mptxActiveGood;
+    mptxActiveGood.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 200, 0,
+        pegPayload.data(), static_cast<unsigned int>(pegPayload.size()), OMNI_CLASS_C, 0);
+    BOOST_CHECK(mptxActiveGood.interpret_Transaction());
+    BOOST_CHECK(mptxActiveGood.isPegFlagged());
+    BOOST_CHECK_EQUAL(mptxActiveGood.getPegMode(), PEG_MODE_PHASE_A);
+    BOOST_CHECK_EQUAL(mptxActiveGood.getPegBondProperty(), 1u);
+    BOOST_CHECK_EQUAL(mptxActiveGood.getPegRatioNum(), 1u);
+    BOOST_CHECK_EQUAL(mptxActiveGood.getPegRatioDen(), 1u);
+    BOOST_CHECK_EQUAL(mptxActiveGood.getPegEpochBlocks(), 6u);
+    BOOST_CHECK_EQUAL(mptxActiveGood.getPegMinRedeem(), 100u);
+    BOOST_CHECK_EQUAL(mptxActiveGood.getPegWithdrawDelayBlocks(), 144u);
+}
+
+BOOST_AUTO_TEST_CASE(dbspinfo_legacy_entry_deserializes_without_peg_flag)
+{
+    BOOST_CHECK_GE(DB_VERSION, 10);
+
+    CMPSPInfo::Entry legacy;
+    legacy.issuer = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+    legacy.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    legacy.category = "Companies";
+    legacy.subcategory = "Stablecoin";
+    legacy.name = "TetherUS";
+    legacy.url = "https://tether.to";
+    legacy.data = "Legacy DB entry";
+    legacy.num_tokens = 123456789;
+    legacy.manual = true;
+    legacy.peg_flag = false;
+
+    // Serialize and strip the trailing 1-byte peg_flag to reproduce an exact
+    // pre-FEATURE_PEGGED MP_spinfo LevelDB record.
+    std::string raw = ValueToString(legacy);
+    BOOST_REQUIRE(!raw.empty());
+    BOOST_REQUIRE_EQUAL(raw.back(), '\0');
+    raw.pop_back();
+
+    // Deserialize into a pre-dirtied Entry to verify both EOF-free loading and
+    // clean reset of peg fields when peg_flag is absent.
+    CMPSPInfo::Entry loaded;
+    loaded.peg_flag = true;
+    loaded.peg_mode = PEG_MODE_PHASE_B;
+    loaded.bond_property = 99;
+    loaded.bond_total = 777777;
+    loaded.oracles = {"1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh"};
+
+    BOOST_CHECK(StringToValue(raw, loaded));
+    BOOST_CHECK(!loaded.peg_flag);
+    BOOST_CHECK_EQUAL(loaded.peg_mode, 0u);
+    BOOST_CHECK_EQUAL(loaded.bond_property, 0u);
+    BOOST_CHECK_EQUAL(loaded.bond_total, 0);
+    BOOST_CHECK(loaded.oracles.empty());
+    BOOST_CHECK_EQUAL(loaded.issuer, legacy.issuer);
+    BOOST_CHECK_EQUAL(loaded.name, legacy.name);
+    BOOST_CHECK_EQUAL(loaded.category, legacy.category);
+    BOOST_CHECK_EQUAL(loaded.num_tokens, legacy.num_tokens);
+    BOOST_CHECK(loaded.manual);
+
+    // Verify full round-trip for a peg_flag=true Entry as well.
+    CMPSPInfo::Entry pegged;
+    pegged.issuer = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+    pegged.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    pegged.name = "PegUSD";
+    pegged.manual = true;
+    pegged.peg_flag = true;
+    pegged.peg_creation_block = 500;
+    pegged.peg_mode = PEG_MODE_PHASE_B;
+    pegged.bond_property = 1;
+    pegged.coverage_buffer_bps = 12000;
+    pegged.epoch_blocks = 6;
+    pegged.min_redeem = 1000;
+    pegged.withdraw_delay_blocks = 144;
+    pegged.bond_total = 500000000;
+    pegged.last_price = 6500000000000ULL;
+    pegged.oracle_threshold = 2;
+    pegged.oracles = {"1oracleA", "1oracleB", "1oracleC"};
+
+    CMPSPInfo::Entry peggedOut;
+    BOOST_CHECK(StringToValue(ValueToString(pegged), peggedOut));
+    BOOST_CHECK(peggedOut.peg_flag);
+    BOOST_CHECK_EQUAL(peggedOut.peg_creation_block, 500);
+    BOOST_CHECK_EQUAL(peggedOut.peg_mode, PEG_MODE_PHASE_B);
+    BOOST_CHECK_EQUAL(peggedOut.bond_property, 1u);
+    BOOST_CHECK_EQUAL(peggedOut.bond_total, 500000000);
+    BOOST_CHECK_EQUAL(peggedOut.last_price, 6500000000000ULL);
+    BOOST_CHECK_EQUAL(peggedOut.oracle_threshold, 2u);
+    BOOST_CHECK(peggedOut.oracles == pegged.oracles);
+}
+
+BOOST_AUTO_TEST_CASE(peg_feature_inactive_on_signet_and_derived_params)
+{
+    constexpr int kNever = std::numeric_limits<int>::max();
+    BOOST_CHECK_EQUAL(ConsensusParams("main").PEGGED_FEATURE_BLOCK, kNever);
+    BOOST_CHECK_EQUAL(ConsensusParams("test").PEGGED_FEATURE_BLOCK, kNever);
+    BOOST_CHECK_EQUAL(ConsensusParams("signet").PEGGED_FEATURE_BLOCK, kNever);
+    BOOST_CHECK_EQUAL(ConsensusParams("regtest").PEGGED_FEATURE_BLOCK, kNever);
+
+    // Derived CConsensusParams classes that do not explicitly assign PEGGED_FEATURE_BLOCK
+    // (such as CSigNetConsensusParams in PR #89) MUST inherit NEVER_ACTIVATED_BLOCK, not 0.
+    struct MockDerivedConsensusParams : public CConsensusParams {};
+    MockDerivedConsensusParams derived;
+    BOOST_CHECK_EQUAL(derived.PEGGED_FEATURE_BLOCK, kNever);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

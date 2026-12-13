@@ -168,11 +168,17 @@ struct PegOracleRound {
     std::map<std::string, std::pair<uint64_t, uint64_t>> attestations;
 };
 
-//! Global derived peg runtime state (cleared on reorg/reindex per §6.2)
+//! Global derived peg runtime state (cleared on reorg/reindex per §6.2 and persisted via pegstate)
+//! Per-peg depositor bond tranches: (pegged_property_id, depositor_address) -> bonded collateral amount.
+//! Strictly isolates collateral bonded to each pegged property even when multiple pegs share
+//! the same underlying bond_property. Sum across all pegs sharing bond_property B for address A
+//! equals mp_tally_map[A].getMoney(B, BOND_RESERVE).
+extern std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_bond_tranches;
 extern std::map<PegRedeemKey, int64_t> g_peg_redeem_queue;
 extern std::map<std::pair<uint32_t, std::string>, PegWithdrawRequest> g_peg_withdraw_queue;
 extern std::map<uint32_t, PegOracleRound> g_peg_oracle_rounds;
 
+int64_t GetPegBondTranche(uint32_t peggedPropertyId, const std::string& address);
 void ClearPegRuntimeState();
 
 /**

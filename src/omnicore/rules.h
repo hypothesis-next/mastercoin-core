@@ -5,6 +5,7 @@
 #include <uint256.h>
 
 #include <stdint.h>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -186,8 +187,10 @@ public:
     int NONFUNGIBLETOKEN_ISSUER_DATA;
     //! Block to reject token amounts above the signed 64-bit range in DEx sell offers and send-to-many transactions
     int AMOUNTBOUNDS_FEATURE_BLOCK;
-    //! Block to enable protocol-level pegged currencies (types 57-62 & type 54 peg flag)
-    int PEGGED_FEATURE_BLOCK;
+    //! Block to enable protocol-level pegged currencies (types 57-62 & type 54 peg flag).
+    //! Default-initialized to NEVER_ACTIVATED_BLOCK (INT_MAX) so derived consensus params
+    //! (including CSigNetConsensusParams) stay inert unless explicitly activated.
+    int PEGGED_FEATURE_BLOCK{std::numeric_limits<int>::max()};
 
     //! Block at which the authorized sender sets for feature activation,
     //! deactivation and alerts rotate from the legacy (Omni Foundation) sets

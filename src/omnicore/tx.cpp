@@ -785,77 +785,82 @@ bool CMPTransaction::interpret_CreatePropertyManaged()
         return false;
     }
 
-    // Optional trailing peg block (PEG-DESIGN.md §3): present iff bytes remain after the 5th string
-    const size_t offset = static_cast<size_t>(p - reinterpret_cast<const char*>(&pkt[0]));
-    if (offset < static_cast<size_t>(pkt_size)) {
-        // Minimum trailing block is 38 bytes: flag(1)+mode(1)+bond(4)+rnum(8)+rden(8)+buf(2)+epoch(2)+min_redeem(8)+delay(2)+t(1)+n(1)
-        if (static_cast<size_t>(pkt_size) - offset < 38) {
-            return false;
-        }
-        size_t pos = offset;
-        const uint8_t flag = pkt[pos++];
-        if (flag != 1) {
-            return false;
-        }
-        peg_flag = true;
-        peg_mode = pkt[pos++];
-        if (peg_mode != PEG_MODE_PHASE_A && peg_mode != PEG_MODE_PHASE_B) {
-            return false;
-        }
-        memcpy(&peg_bond_property, &pkt[pos], 4);
-        SwapByteOrder32(peg_bond_property);
-        pos += 4;
-        memcpy(&peg_ratio_num, &pkt[pos], 8);
-        SwapByteOrder64(peg_ratio_num);
-        pos += 8;
-        memcpy(&peg_ratio_den, &pkt[pos], 8);
-        SwapByteOrder64(peg_ratio_den);
-        pos += 8;
-        memcpy(&peg_coverage_buffer_bps, &pkt[pos], 2);
-        SwapByteOrder16(peg_coverage_buffer_bps);
-        pos += 2;
-        memcpy(&peg_epoch_blocks, &pkt[pos], 2);
-        SwapByteOrder16(peg_epoch_blocks);
-        pos += 2;
-        memcpy(&peg_min_redeem, &pkt[pos], 8);
-        SwapByteOrder64(peg_min_redeem);
-        pos += 8;
-        memcpy(&peg_withdraw_delay_blocks, &pkt[pos], 2);
-        SwapByteOrder16(peg_withdraw_delay_blocks);
-        pos += 2;
-        peg_oracle_threshold = pkt[pos++];
-        const uint8_t oracle_count = pkt[pos++];
-
-        if (peg_epoch_blocks == 0 || peg_min_redeem == 0 || peg_withdraw_delay_blocks == 0) {
-            return false;
-        }
-        if (peg_min_redeem > static_cast<uint64_t>(MAX_INT_8_BYTES)) {
-            return false;
-        }
-        if (peg_mode == PEG_MODE_PHASE_A) {
-            if (peg_ratio_num == 0 || peg_ratio_den == 0) return false;
-            if (peg_coverage_buffer_bps != 0 || peg_oracle_threshold != 0 || oracle_count != 0) return false;
-        } else {
-            if (peg_ratio_num != 0 || peg_ratio_den != 0) return false;
-            if (peg_coverage_buffer_bps < PEG_MIN_COVERAGE_BUFFER_BPS) return false;
-            if (peg_oracle_threshold == 0 || oracle_count < peg_oracle_threshold || oracle_count > PEG_MAX_ORACLES) {
+    // Optional trailing peg block (PEG-DESIGN.md §3): present iff bytes remain after the 5th string.
+    // Historical mainnet Class B Type 54 transactions (including USDT #31) carry 30-byte multisig
+    // zero-padding after the 5th NUL string, so trailing bytes MUST be ignored until FEATURE_PEGGED
+    // is activated at `block`.
+    if (IsFeatureActivated(FEATURE_PEGGED, block)) {
+        const size_t offset = static_cast<size_t>(p - reinterpret_cast<const char*>(&pkt[0]));
+        if (offset < static_cast<size_t>(pkt_size)) {
+            // Minimum trailing block is 38 bytes: flag(1)+mode(1)+bond(4)+rnum(8)+rden(8)+buf(2)+epoch(2)+min_redeem(8)+delay(2)+t(1)+n(1)
+            if (static_cast<size_t>(pkt_size) - offset < 38) {
                 return false;
             }
-        }
+            size_t pos = offset;
+            const uint8_t flag = pkt[pos++];
+            if (flag != 1) {
+                return false;
+            }
+            peg_flag = true;
+            peg_mode = pkt[pos++];
+            if (peg_mode != PEG_MODE_PHASE_A && peg_mode != PEG_MODE_PHASE_B) {
+                return false;
+            }
+            memcpy(&peg_bond_property, &pkt[pos], 4);
+            SwapByteOrder32(peg_bond_property);
+            pos += 4;
+            memcpy(&peg_ratio_num, &pkt[pos], 8);
+            SwapByteOrder64(peg_ratio_num);
+            pos += 8;
+            memcpy(&peg_ratio_den, &pkt[pos], 8);
+            SwapByteOrder64(peg_ratio_den);
+            pos += 8;
+            memcpy(&peg_coverage_buffer_bps, &pkt[pos], 2);
+            SwapByteOrder16(peg_coverage_buffer_bps);
+            pos += 2;
+            memcpy(&peg_epoch_blocks, &pkt[pos], 2);
+            SwapByteOrder16(peg_epoch_blocks);
+            pos += 2;
+            memcpy(&peg_min_redeem, &pkt[pos], 8);
+            SwapByteOrder64(peg_min_redeem);
+            pos += 8;
+            memcpy(&peg_withdraw_delay_blocks, &pkt[pos], 2);
+            SwapByteOrder16(peg_withdraw_delay_blocks);
+            pos += 2;
+            peg_oracle_threshold = pkt[pos++];
+            const uint8_t oracle_count = pkt[pos++];
 
-        peg_oracles.clear();
-        for (uint8_t oi = 0; oi < oracle_count; ++oi) {
-            if (pos >= static_cast<size_t>(pkt_size)) return false;
-            const char* start = reinterpret_cast<const char*>(&pkt[pos]);
-            const char* end = reinterpret_cast<const char*>(&pkt[pkt_size]);
-            const char* nul = static_cast<const char*>(memchr(start, '\0', static_cast<size_t>(end - start)));
-            if (nul == nullptr || nul == start) return false;
-            peg_oracles.emplace_back(start, static_cast<size_t>(nul - start));
-            pos = static_cast<size_t>(nul - reinterpret_cast<const char*>(&pkt[0])) + 1;
-        }
-        // Strict: no trailing garbage beyond the oracle list
-        if (pos != static_cast<size_t>(pkt_size)) {
-            return false;
+            if (peg_epoch_blocks == 0 || peg_min_redeem == 0 || peg_withdraw_delay_blocks == 0) {
+                return false;
+            }
+            if (peg_min_redeem > static_cast<uint64_t>(MAX_INT_8_BYTES)) {
+                return false;
+            }
+            if (peg_mode == PEG_MODE_PHASE_A) {
+                if (peg_ratio_num == 0 || peg_ratio_den == 0) return false;
+                if (peg_coverage_buffer_bps != 0 || peg_oracle_threshold != 0 || oracle_count != 0) return false;
+            } else {
+                if (peg_ratio_num != 0 || peg_ratio_den != 0) return false;
+                if (peg_coverage_buffer_bps < PEG_MIN_COVERAGE_BUFFER_BPS) return false;
+                if (peg_oracle_threshold == 0 || oracle_count < peg_oracle_threshold || oracle_count > PEG_MAX_ORACLES) {
+                    return false;
+                }
+            }
+
+            peg_oracles.clear();
+            for (uint8_t oi = 0; oi < oracle_count; ++oi) {
+                if (pos >= static_cast<size_t>(pkt_size)) return false;
+                const char* start = reinterpret_cast<const char*>(&pkt[pos]);
+                const char* end = reinterpret_cast<const char*>(&pkt[pkt_size]);
+                const char* nul = static_cast<const char*>(memchr(start, '\0', static_cast<size_t>(end - start)));
+                if (nul == nullptr || nul == start) return false;
+                peg_oracles.emplace_back(start, static_cast<size_t>(nul - start));
+                pos = static_cast<size_t>(nul - reinterpret_cast<const char*>(&pkt[0])) + 1;
+            }
+            // Strict: no trailing garbage beyond the oracle list
+            if (pos != static_cast<size_t>(pkt_size)) {
+                return false;
+            }
         }
     }
 
@@ -3590,6 +3595,7 @@ int CMPTransaction::logicMath_BondDeposit()
 
     assert(update_tally_map(sender, sp.bond_property, -amount, BALANCE));
     assert(update_tally_map(sender, sp.bond_property, amount, BOND_RESERVE));
+    g_peg_bond_tranches[std::make_pair(property, sender)] += amount;
     sp.bond_total += amount;
     sp.update_block = pindex->GetBlockHash();
     assert(pDbSpInfo->updateSP(property, sp, block));
@@ -3726,7 +3732,7 @@ int CMPTransaction::logicMath_BondWithdraw()
         // Request (replaces and re-timelocks any existing request)
         const int64_t amount = static_cast<int64_t>(nValue);
         if (amount <= 0) return (PKT_ERROR_TOKENS - 23);
-        if (GetTokenBalance(sender, sp.bond_property, BOND_RESERVE) < amount) return (PKT_ERROR_TOKENS - 25);
+        if (GetPegBondTranche(property, sender) < amount) return (PKT_ERROR_TOKENS - 25);
         g_peg_withdraw_queue[key] = PegWithdrawRequest{amount, block + static_cast<int32_t>(sp.withdraw_delay_blocks)};
         return 0;
     }
@@ -3778,11 +3784,17 @@ int CMPTransaction::logicMath_BondWithdraw()
         }
 
         const int64_t excess = (sp.bond_total > requiredBond) ? (sp.bond_total - requiredBond) : 0;
-        const int64_t senderReserve = GetTokenBalance(sender, sp.bond_property, BOND_RESERVE);
+        const int64_t senderReserve = GetPegBondTranche(property, sender);
         const int64_t payout = std::min({it->second.amount, excess, senderReserve});
         g_peg_withdraw_queue.erase(it);
         if (payout <= 0) return (PKT_ERROR_TOKENS - 48);
 
+        auto trancheIt = g_peg_bond_tranches.find(std::make_pair(property, sender));
+        assert(trancheIt != g_peg_bond_tranches.end() && trancheIt->second >= payout);
+        trancheIt->second -= payout;
+        if (trancheIt->second == 0) {
+            g_peg_bond_tranches.erase(trancheIt);
+        }
         assert(update_tally_map(sender, sp.bond_property, -payout, BOND_RESERVE));
         assert(update_tally_map(sender, sp.bond_property, payout, BALANCE));
         sp.bond_total -= payout;
@@ -3854,7 +3866,7 @@ int CMPTransaction::logicMath_PriceAttestation()
         sp.pending_block = block;
         sp.update_block = pindex->GetBlockHash();
         assert(pDbSpInfo->updateSP(property, sp, block));
-        round.attestations.clear();
+        g_peg_oracle_rounds.erase(property);
     }
     return 0;
 }

@@ -35,6 +35,37 @@ CMPSPInfo::Entry::Entry()
     breaker_candidate_price(0), oracle_threshold(0), pending_oracle_threshold(0),
     pending_oracle_effective_block(0) {}
 
+void CMPSPInfo::Entry::resetPegFields()
+{
+    peg_flag = false;
+    peg_creation_block = 0;
+    peg_mode = 0;
+    bond_property = 0;
+    ratio_num = 0;
+    ratio_den = 0;
+    coverage_buffer_bps = 0;
+    epoch_blocks = 0;
+    min_redeem = 0;
+    withdraw_delay_blocks = 0;
+    bond_total = 0;
+    bond_supply_at_deposit = 0;
+    bond_dilution_block = 0;
+    rounding_dust_bound = 0;
+    last_price = 0;
+    last_attestation_block = 0;
+    pending_price = 0;
+    pending_block = 0;
+    active_backed_supply = 0;
+    is_bridge_bond = false;
+    issuance_breaker_active = false;
+    breaker_candidate_price = 0;
+    oracle_threshold = 0;
+    oracles.clear();
+    pending_oracle_threshold = 0;
+    pending_oracles.clear();
+    pending_oracle_effective_block = 0;
+}
+
 bool CMPSPInfo::Entry::isDivisible() const
 {
     switch (prop_type) {

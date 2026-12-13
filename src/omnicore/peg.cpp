@@ -13,12 +13,20 @@
 namespace mastercore
 {
 
+std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_bond_tranches;
 std::map<PegRedeemKey, int64_t> g_peg_redeem_queue;
 std::map<std::pair<uint32_t, std::string>, PegWithdrawRequest> g_peg_withdraw_queue;
 std::map<uint32_t, PegOracleRound> g_peg_oracle_rounds;
 
+int64_t GetPegBondTranche(uint32_t peggedPropertyId, const std::string& address)
+{
+    auto it = g_peg_bond_tranches.find(std::make_pair(peggedPropertyId, address));
+    return (it != g_peg_bond_tranches.end()) ? it->second : 0;
+}
+
 void ClearPegRuntimeState()
 {
+    g_peg_bond_tranches.clear();
     g_peg_redeem_queue.clear();
     g_peg_withdraw_queue.clear();
     g_peg_oracle_rounds.clear();
@@ -336,11 +344,16 @@ void ProcessPegEpochSettlement(int nBlock)
                         const int64_t supply = getTotalTokens(propId);
                         const int64_t bondBefore = sp.bond_total;
 
-                        // Collect deterministic sorted list of depositors holding BOND_RESERVE
+                        // Collect deterministic sorted list of depositors holding bond tranches
+                        // specifically for this pegged property (propId), strictly isolated from
+                        // any other pegged property sharing the same underlying bond_property.
                         std::map<std::string, int64_t> bondHolders;
-                        for (const auto& kv : mp_tally_map) {
-                            int64_t br = kv.second.getMoney(sp.bond_property, BOND_RESERVE);
-                            if (br > 0) bondHolders[kv.first] = br;
+                        int64_t trancheTotal = 0;
+                        for (const auto& kv : g_peg_bond_tranches) {
+                            if (kv.first.first == propId && kv.second > 0) {
+                                bondHolders[kv.first.second] = kv.second;
+                                trancheTotal += kv.second;
+                            }
                         }
 
                         int64_t totalPaid = 0;
@@ -364,9 +377,13 @@ void ProcessPegEpochSettlement(int nBlock)
                             if (!PegProRataPayout(bondBefore, reqAmt, supply, par, pay)) {
                                 pay = 0;
                             }
-                            // Clamp defensively against remaining bond pool
-                            if (pay > sp.bond_total - totalPaid) {
-                                pay = sp.bond_total - totalPaid;
+                            // Clamp defensively against remaining bond pool and isolated tranches
+                            const int64_t maxPay = std::min(sp.bond_total, trancheTotal) - totalPaid;
+                            if (pay > maxPay) {
+                                pay = maxPay;
+                            }
+                            if (pay < 0) {
+                                pay = 0;
                             }
 
                             // Burn queued flagged units from REDEEM_RESERVE
@@ -380,10 +397,17 @@ void ProcessPegEpochSettlement(int nBlock)
                                     if (rem <= 0) break;
                                     if (bh.second <= 0) continue;
                                     int64_t take = std::min(bh.second, rem);
+                                    auto trancheIt = g_peg_bond_tranches.find(std::make_pair(propId, bh.first));
+                                    assert(trancheIt != g_peg_bond_tranches.end() && trancheIt->second >= take);
+                                    trancheIt->second -= take;
+                                    if (trancheIt->second == 0) {
+                                        g_peg_bond_tranches.erase(trancheIt);
+                                    }
                                     assert(update_tally_map(bh.first, sp.bond_property, -take, BOND_RESERVE));
                                     bh.second -= take;
                                     rem -= take;
                                 }
+                                assert(rem == 0);
                                 assert(update_tally_map(key.address, sp.bond_property, pay, BALANCE));
                                 totalPaid += pay;
                             }

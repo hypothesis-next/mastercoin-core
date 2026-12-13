@@ -10,6 +10,7 @@
 #include <omnicore/dex.h>
 #include <omnicore/log.h>
 #include <omnicore/mdex.h>
+#include <omnicore/peg.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
@@ -43,16 +44,6 @@ extern std::atomic<int64_t> exodus_prev;
 //! Path for file based persistence
 extern fs::path pathStateFiles;
 
-enum FILETYPES {
-  FILETYPE_BALANCES = 0,
-  FILETYPE_OFFERS,
-  FILETYPE_ACCEPTS,
-  FILETYPE_GLOBALS,
-  FILETYPE_CROWDSALES,
-  FILETYPE_MDEXORDERS,
-  NUM_FILETYPES
-};
-
 static char const * const statePrefix[NUM_FILETYPES] = {
     "balances",
     "offers",
@@ -60,6 +51,7 @@ static char const * const statePrefix[NUM_FILETYPES] = {
     "globals",
     "crowdsales",
     "mdexorders",
+    "pegstate",
 };
 
 static bool is_state_prefix(std::string const &str)
@@ -89,21 +81,26 @@ static int write_msc_balances(std::ofstream& file, CHash256& hasher)
             int64_t sellReserved = (*iter).second.getMoney(propertyId, SELLOFFER_RESERVE);
             int64_t acceptReserved = (*iter).second.getMoney(propertyId, ACCEPT_RESERVE);
             int64_t metadexReserved = (*iter).second.getMoney(propertyId, METADEX_RESERVE);
+            int64_t bondReserved = (*iter).second.getMoney(propertyId, BOND_RESERVE);
+            int64_t redeemReserved = (*iter).second.getMoney(propertyId, REDEEM_RESERVE);
 
             // we don't allow 0 balances to read in, so if we don't write them
             // it makes things match up better between persisted state and processed state
-            if (0 == balance && 0 == sellReserved && 0 == acceptReserved && 0 == metadexReserved) {
+            if (0 == balance && 0 == sellReserved && 0 == acceptReserved && 0 == metadexReserved &&
+                0 == bondReserved && 0 == redeemReserved) {
                 continue;
             }
 
             emptyWallet = false;
 
-            lineOut.append(strprintf("%d:%d,%d,%d,%d;",
+            lineOut.append(strprintf("%d:%d,%d,%d,%d,%d,%d;",
                     propertyId,
                     balance,
                     sellReserved,
                     acceptReserved,
-                    metadexReserved));
+                    metadexReserved,
+                    bondReserved,
+                    redeemReserved));
         }
 
         if (false == emptyWallet) {
@@ -191,6 +188,47 @@ static int write_mp_metadex(std::ofstream &file, CHash256& hasher)
     return 0;
 }
 
+static int write_peg_state(std::ofstream& file, CHash256& hasher)
+{
+    for (const auto& kv : g_peg_bond_tranches) {
+        if (kv.second <= 0) continue;
+        std::string lineOut = strprintf("B,%u,%s,%d", kv.first.first, kv.first.second, kv.second);
+        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        file << lineOut << std::endl;
+    }
+
+    for (const auto& kv : g_peg_redeem_queue) {
+        if (kv.second <= 0) continue;
+        std::string lineOut = strprintf("R,%u,%u,%s,%d", kv.first.property_id, kv.first.epoch, kv.first.address, kv.second);
+        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        file << lineOut << std::endl;
+    }
+
+    for (const auto& kv : g_peg_withdraw_queue) {
+        if (kv.second.amount <= 0) continue;
+        std::string lineOut = strprintf("W,%u,%s,%d,%d", kv.first.first, kv.first.second, kv.second.amount, kv.second.executable_block);
+        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+        file << lineOut << std::endl;
+    }
+
+    for (const auto& kv : g_peg_oracle_rounds) {
+        const PegOracleRound& round = kv.second;
+        if (round.attestations.empty()) continue;
+        for (const auto& att : round.attestations) {
+            std::string lineOut = strprintf("O,%u,%d,%s,%u,%u",
+                    kv.first,
+                    round.first_block,
+                    att.first,
+                    att.second.first,
+                    att.second.second);
+            hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
+            file << lineOut << std::endl;
+        }
+    }
+
+    return 0;
+}
+
 static int input_msc_balances_string(const std::string& s)
 {
     // "address=propertybalancedata"
@@ -215,10 +253,11 @@ static int input_msc_balances_string(const std::string& s)
         boost::split(curProperty, *iter, boost::is_any_of(":"), boost::token_compress_on);
         if (curProperty.size() != 2) return -1;
 
-        // "balance,sellreserved,acceptreserved,metadexreserved"
+        // "balance,sellreserved,acceptreserved,metadexreserved[,bondreserved,redeemreserved]"
+        // Accept legacy 4-column records (defaulting bond/redeem reserves to 0) as well as 6-column records.
         std::vector<std::string> curBalance;
         boost::split(curBalance, curProperty[1], boost::is_any_of(","), boost::token_compress_on);
-        if (curBalance.size() != 4) return -1;
+        if (curBalance.size() != 4 && curBalance.size() != 6) return -1;
 
         uint32_t propertyId = boost::lexical_cast<uint32_t>(curProperty[0]);
 
@@ -226,11 +265,15 @@ static int input_msc_balances_string(const std::string& s)
         int64_t sellReserved = boost::lexical_cast<int64_t>(curBalance[1]);
         int64_t acceptReserved = boost::lexical_cast<int64_t>(curBalance[2]);
         int64_t metadexReserved = boost::lexical_cast<int64_t>(curBalance[3]);
+        int64_t bondReserved = (curBalance.size() == 6) ? boost::lexical_cast<int64_t>(curBalance[4]) : 0;
+        int64_t redeemReserved = (curBalance.size() == 6) ? boost::lexical_cast<int64_t>(curBalance[5]) : 0;
 
         if (balance) update_tally_map(strAddress, propertyId, balance, BALANCE);
         if (sellReserved) update_tally_map(strAddress, propertyId, sellReserved, SELLOFFER_RESERVE);
         if (acceptReserved) update_tally_map(strAddress, propertyId, acceptReserved, ACCEPT_RESERVE);
         if (metadexReserved) update_tally_map(strAddress, propertyId, metadexReserved, METADEX_RESERVE);
+        if (bondReserved) update_tally_map(strAddress, propertyId, bondReserved, BOND_RESERVE);
+        if (redeemReserved) update_tally_map(strAddress, propertyId, redeemReserved, REDEEM_RESERVE);
     }
 
     return 0;
@@ -399,6 +442,68 @@ static int input_mp_mdexorder_string(const std::string& s)
     return 0;
 }
 
+static int input_peg_state_string(const std::string& s)
+{
+    std::vector<std::string> vstr;
+    boost::split(vstr, s, boost::is_any_of(","), boost::token_compress_off);
+    if (vstr.empty()) return -1;
+
+    try {
+        if (vstr[0] == "B") {
+            if (vstr.size() != 4 || vstr[2].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const std::string& address = vstr[2];
+            const int64_t amount = boost::lexical_cast<int64_t>(vstr[3]);
+            if (amount <= 0) return -1;
+            if (!g_peg_bond_tranches.emplace(std::make_pair(propertyId, address), amount).second) return -1;
+            return 0;
+        }
+        if (vstr[0] == "R") {
+            if (vstr.size() != 5 || vstr[3].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const uint64_t epoch = boost::lexical_cast<uint64_t>(vstr[2]);
+            const std::string& address = vstr[3];
+            const int64_t amount = boost::lexical_cast<int64_t>(vstr[4]);
+            if (amount <= 0) return -1;
+            if (!g_peg_redeem_queue.emplace(PegRedeemKey{propertyId, epoch, address}, amount).second) return -1;
+            return 0;
+        }
+        if (vstr[0] == "W") {
+            if (vstr.size() != 5 || vstr[2].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const std::string& address = vstr[2];
+            const int64_t amount = boost::lexical_cast<int64_t>(vstr[3]);
+            const int32_t execBlock = boost::lexical_cast<int32_t>(vstr[4]);
+            if (amount <= 0) return -1;
+            if (!g_peg_withdraw_queue.emplace(std::make_pair(propertyId, address), PegWithdrawRequest{amount, execBlock}).second) return -1;
+            return 0;
+        }
+        if (vstr[0] == "O") {
+            if (vstr.size() != 6 || vstr[3].empty()) return -1;
+            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
+            const int32_t firstBlock = boost::lexical_cast<int32_t>(vstr[2]);
+            const std::string& oracleAddr = vstr[3];
+            const uint64_t price = boost::lexical_cast<uint64_t>(vstr[4]);
+            const uint64_t backedSupply = boost::lexical_cast<uint64_t>(vstr[5]);
+            auto it = g_peg_oracle_rounds.find(propertyId);
+            if (it == g_peg_oracle_rounds.end()) {
+                PegOracleRound round;
+                round.first_block = firstBlock;
+                round.attestations.emplace(oracleAddr, std::make_pair(price, backedSupply));
+                g_peg_oracle_rounds.emplace(propertyId, std::move(round));
+            } else {
+                if (it->second.first_block != firstBlock) return -1;
+                if (!it->second.attestations.emplace(oracleAddr, std::make_pair(price, backedSupply)).second) return -1;
+            }
+            return 0;
+        }
+    } catch (const boost::bad_lexical_cast&) {
+        return -1;
+    }
+
+    return -1;
+}
+
 static int write_state_file(const CBlockIndex* pBlockIndex, int what)
 {
     auto fileName = strprintf("%s-%s.dat", statePrefix[what], pBlockIndex->GetBlockHash().ToString());
@@ -435,6 +540,10 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
 
         case FILETYPE_MDEXORDERS:
             result = write_mp_metadex(file, hasher);
+            break;
+
+        case FILETYPE_PEGSTATE:
+            result = write_peg_state(file, hasher);
             break;
     }
 
@@ -525,6 +634,7 @@ int PersistInMemoryState(const CBlockIndex* pBlockIndex)
     write_state_file(pBlockIndex, FILETYPE_GLOBALS);
     write_state_file(pBlockIndex, FILETYPE_CROWDSALES);
     write_state_file(pBlockIndex, FILETYPE_MDEXORDERS);
+    write_state_file(pBlockIndex, FILETYPE_PEGSTATE);
 
     // clean-up the directory
     prune_state_files(pBlockIndex);
@@ -576,6 +686,11 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
             // ...
             metadex.clear();
             inputLineFunc = input_mp_mdexorder_string;
+            break;
+
+        case FILETYPE_PEGSTATE:
+            ClearPegRuntimeState();
+            inputLineFunc = input_peg_state_string;
             break;
 
         default:
