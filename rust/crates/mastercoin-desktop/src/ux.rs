@@ -437,7 +437,7 @@ pub fn audit_qsb_wizard_bundle(bundle_json: &str, provider: &str) -> Result<Stri
     // before checking for forbidden secret substrings so real exportqsbgrind JSON passes cleanly.
     let sanitized_lower = lower_raw
         .replace("\"txin0_preimage_hex\"", "\"txin0_sighash_in0_hex\"")
-        .replace("\"contains_preimages\"", "\"has_zero_secrets\"");
+        .replace("\"contains_preimages\"", "\"public_only_bundle\"");
     for bad in FORBIDDEN_QSB_SECRET_KEYS {
         if sanitized_lower.contains(bad) {
             return Err(format!(
