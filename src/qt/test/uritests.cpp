@@ -122,57 +122,112 @@ void URITests::uriTests()
     QVERIFY(find_value(parsedShare, "contains_preimages").isBool());
     QVERIFY(!find_value(parsedShare, "contains_preimages").get_bool());
 
-    // QSB public-only GPU grind bundle validator checks
+    // QSB public-only GPU grind bundle strict schema allowlist checks
+    // (must accept real exportqsbgrind fields including txin0_preimage_hex & helpers_preimage_hex!)
     QString grindErr;
+    UniValue r1Dummies(UniValue::VARR);
+    r1Dummies.push_back("300602010102010201");
+    r1Dummies.push_back("300602010102010301");
+    UniValue r2Dummies(UniValue::VARR);
+    r2Dummies.push_back("300602010102010401");
+    r2Dummies.push_back("300602010102010501");
+
     UniValue validGrind(UniValue::VOBJ);
-    validGrind.pushKV("contains_preimages", false);
+    validGrind.pushKV("funding_txid", std::string(64, 'a'));
+    validGrind.pushKV("funding_vout", 0);
+    validGrind.pushKV("funding_value_sat", 1000000);
+    validGrind.pushKV("helper_txid", std::string(64, 'b'));
+    validGrind.pushKV("helper_vout", 1);
+    validGrind.pushKV("helper_value_sat", 50000);
+    validGrind.pushKV("helper_sequence", 4294967294);
+    validGrind.pushKV("dest_address", "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
+    validGrind.pushKV("dest_is_qsb", false);
+    validGrind.pushKV("dest_script_hex", "00140000000000000000000000000000000000000000");
+    validGrind.pushKV("output_value_sat", 1019000);
+    validGrind.pushKV("fee_sat", 31000);
+    validGrind.pushKV("tx_version", 1);
+    validGrind.pushKV("input_count", 2);
+    validGrind.pushKV("vout_count", 1);
+    validGrind.pushKV("qsb_input_index", 1);
+    validGrind.pushKV("hash_mode", "sha256");
+    validGrind.pushKV("n", 2);
+    validGrind.pushKV("t1_signed", 1);
+    validGrind.pushKV("t1_bonus", 0);
+    validGrind.pushKV("t2_signed", 1);
+    validGrind.pushKV("t2_bonus", 0);
     validGrind.pushKV("full_script_hex", "517551");
     validGrind.pushKV("pin_sig", "300602010102010101");
+    validGrind.pushKV("sig_r1", "300602010102010601");
+    validGrind.pushKV("sig_r2", "300602010102010701");
+    validGrind.pushKV("pin_scriptcode_sha256", std::string(64, 'c'));
+    validGrind.pushKV("round1_dummy_sigs", r1Dummies);
+    validGrind.pushKV("round2_dummy_sigs", r2Dummies);
+    validGrind.pushKV("txin0_preimage_hex", "00000000000000000000000000000000000000000000000000000000000000000000000000feffffff");
+    validGrind.pushKV("helpers_preimage_hex", "00000000000000000000000000000000000000000000000000000000000000000000000000feffffff");
+    validGrind.pushKV("txin1_prefix_hex", "111111111111111111111111111111111111111111111111111111111111111100000000");
+    validGrind.pushKV("qsb_outpoint_prefix_hex", "111111111111111111111111111111111111111111111111111111111111111100000000");
+    validGrind.pushKV("serialized_output_hex", "01000000000000000151");
+    validGrind.pushKV("serialized_outputs_hex", "01000000000000000151");
+    validGrind.pushKV("pin_prefix_hex", "0100000002");
+    validGrind.pushKV("contains_preimages", false);
     QVERIFY(QsbDialog::validatePublicGrindBundle(validGrind, grindErr));
 
-    UniValue unsafeFlag(UniValue::VOBJ);
+    // Rejects contains_preimages == true
+    UniValue unsafeFlag = validGrind;
     unsafeFlag.pushKV("contains_preimages", true);
-    unsafeFlag.pushKV("full_script_hex", "517551");
-    unsafeFlag.pushKV("pin_sig", "300602010102010101");
     QVERIFY(!QsbDialog::validatePublicGrindBundle(unsafeFlag, grindErr));
 
+    // Rejects ANY unexpected key (strict allowlist)
     UniValue leakedSecret = validGrind;
     leakedSecret.pushKV("hors_preimages", "deadbeef");
     QVERIFY(!QsbDialog::validatePublicGrindBundle(leakedSecret, grindErr));
 
-    UniValue nestedLeak = validGrind;
+    UniValue unknownMeta = validGrind;
     UniValue nestedObj(UniValue::VOBJ);
     nestedObj.pushKV("wallet_seed_hex", "001122");
-    nestedLeak.pushKV("meta", nestedObj);
-    QVERIFY(!QsbDialog::validatePublicGrindBundle(nestedLeak, grindErr));
+    unknownMeta.pushKV("meta", nestedObj);
+    QVERIFY(!QsbDialog::validatePublicGrindBundle(unknownMeta, grindErr));
+
+    // Rejects duplicate top-level JSON key (e.g. second contains_preimages)
+    UniValue dupKeyObj;
+    QVERIFY(dupKeyObj.read(
+        "{\"contains_preimages\":false,\"contains_preimages\":true,"
+        "\"full_script_hex\":\"51\",\"pin_sig\":\"01\",\"sig_r1\":\"02\","
+        "\"sig_r2\":\"03\",\"pin_prefix_hex\":\"04\","
+        "\"round1_dummy_sigs\":[\"aa\"],\"round2_dummy_sigs\":[\"bb\"]}"));
+    QVERIFY(!QsbDialog::validatePublicGrindBundle(dupKeyObj, grindErr));
+
+    // Rejects duplicate dummy_sig across Round 1 and Round 2
+    UniValue dupDummy = validGrind;
+    dupDummy.pushKV("round2_dummy_sigs", r1Dummies);
+    QVERIFY(!QsbDialog::validatePublicGrindBundle(dupDummy, grindErr));
 
     UniValue missingFields(UniValue::VOBJ);
     missingFields.pushKV("contains_preimages", false);
     QVERIFY(!QsbDialog::validatePublicGrindBundle(missingFields, grindErr));
 
-    // Omni Class C SimpleSend / Shielded Peg-in payload encoder checks
-    QString encodedOmni, omniErr;
-    QVERIFY(QsbDialog::buildOmniClassCPayloadHex("00000000000000010000000005f5e100", encodedOmni, omniErr));
-    QVERIFY(encodedOmni == QStringLiteral("6f6d6e6900000000000000010000000005f5e100"));
-    // Already-prefixed payload is idempotent
-    QVERIFY(QsbDialog::buildOmniClassCPayloadHex(encodedOmni, encodedOmni, omniErr));
-    QVERIFY(encodedOmni == QStringLiteral("6f6d6e6900000000000000010000000005f5e100"));
-    // Rejects odd-length, non-hex, and >80-byte payloads
-    QVERIFY(!QsbDialog::buildOmniClassCPayloadHex("abc", encodedOmni, omniErr));
-    QVERIFY(!QsbDialog::buildOmniClassCPayloadHex("zzzz", encodedOmni, omniErr));
-    QVERIFY(!QsbDialog::buildOmniClassCPayloadHex(QString(160, 'a'), encodedOmni, omniErr));
+    // Shielded Pool MSC1 checkpoint anchor encoder checks (exact 48 bytes)
+    QString encodedAnchor, anchorErr;
+    QVERIFY(QsbDialog::buildShieldedMsc1AnchorHex(
+        QString(16, '1'), 42U, QString(64, '2'), encodedAnchor, anchorErr));
+    QVERIFY(encodedAnchor == QStringLiteral("4d534331") + QString(16, '1') + QStringLiteral("0000002a") + QString(64, '2'));
+    QVERIFY(encodedAnchor.size() == 96);
+    QVERIFY(!QsbDialog::buildShieldedMsc1AnchorHex("1234", 1U, QString(64, '2'), encodedAnchor, anchorErr));
+    QVERIFY(!QsbDialog::buildShieldedMsc1AnchorHex(QString(16, 'z'), 1U, QString(64, '2'), encodedAnchor, anchorErr));
+    QVERIFY(!QsbDialog::buildShieldedMsc1AnchorHex(QString(16, '1'), 1U, "abcd", encodedAnchor, anchorErr));
 
-    // OP_RETURN payload classifier & bounds validation
+    // OP_RETURN payload classifier & fail-closed Omni Class C rejection
     QString payloadKind, payloadErr;
     QVERIFY(QsbDialog::validateOpReturnPayloadHex("", payloadKind, payloadErr));
-    QVERIFY(QsbDialog::validateOpReturnPayloadHex(encodedOmni, payloadKind, payloadErr));
-    QVERIFY(payloadKind.contains("Omni"));
-    const QString msc1Hex = QStringLiteral("4d534331") + QString(16, '1') + QStringLiteral("00000001") + QString(64, '2');
-    QVERIFY(QsbDialog::validateOpReturnPayloadHex(msc1Hex, payloadKind, payloadErr));
+    // Omni Class C ("omni" / 6f6d6e69) MUST be rejected fail-closed!
+    QVERIFY(!QsbDialog::validateOpReturnPayloadHex(
+        QStringLiteral("6f6d6e6900000000000000010000000005f5e100"), payloadKind, payloadErr));
+    QVERIFY(payloadErr.contains("Omni Class C"));
+    QVERIFY(QsbDialog::validateOpReturnPayloadHex(encodedAnchor, payloadKind, payloadErr));
     QVERIFY(payloadKind.contains("MSC1"));
     QVERIFY(!QsbDialog::validateOpReturnPayloadHex(QString(162, 'a'), payloadKind, payloadErr));
 
-    // GPU solution JSON loader checks
+    // GPU solution JSON loader checks (exception-safe against hostile inputs)
     quint32 solLock = 0, solSeq = 0;
     std::vector<int> solR1, solR2;
     QString solErr;
@@ -189,13 +244,39 @@ void URITests::uriTests()
         solLock, solSeq, solR1, solR2, solErr));
     QVERIFY(solLock == 42U);
     QVERIFY(solSeq == 0xfffffffeU);
-    // Rejects missing fields, negative indices, and out-of-range locktime
+    // Rejects missing fields, negative indices, floats, scientific notation,
+    // overflows, duplicate keys, conflicting aliases, null, and >64 indices
+    // without throwing or clobbering out-parameters.
     QVERIFY(!QsbDialog::parseGpuSolutionJson(QStringLiteral("{}"), solLock, solSeq, solR1, solR2, solErr));
     QVERIFY(!QsbDialog::parseGpuSolutionJson(
         QStringLiteral("{\"locktime\":-1,\"round1_indices\":[0],\"round2_indices\":[1]}"),
         solLock, solSeq, solR1, solR2, solErr));
     QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":1.5,\"round1_indices\":[0],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":1e5,\"round1_indices\":[0],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":99999999999999999999,\"round1_indices\":[0],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":1,\"locktime\":2,\"round1_indices\":[0],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":1,\"nLockTime\":2,\"round1_indices\":[0],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":null,\"nLockTime\":2,\"round1_indices\":[0],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
         QStringLiteral("{\"locktime\":1,\"round1_indices\":[-2],\"round2_indices\":[1]}"),
         solLock, solSeq, solR1, solR2, solErr));
+    QVERIFY(!QsbDialog::parseGpuSolutionJson(
+        QStringLiteral("{\"locktime\":1,\"round1_indices\":[1.25],\"round2_indices\":[1]}"),
+        solLock, solSeq, solR1, solR2, solErr));
+    // Verify out-params were NOT clobbered by any failed parse above
+    QVERIFY(solLock == 42U);
+    QVERIFY(solSeq == 0xfffffffeU);
 #endif
 }

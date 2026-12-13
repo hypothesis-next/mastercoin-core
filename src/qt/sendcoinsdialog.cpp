@@ -257,6 +257,20 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
         SendCoinsEntry *entry = qobject_cast<SendCoinsEntry*>(ui->entries->itemAt(i)->widget());
         if(entry)
         {
+            // Check QSB destination before entry->validate() so dust checks on
+            // empty-script QSBHash destinations never mask the QSB tab guidance.
+            const QString rawAddr = entry->getValue().address.trimmed();
+            if (!rawAddr.isEmpty()) {
+                const CTxDestination dest = DecodeDestination(rawAddr.toStdString());
+                if (std::holds_alternative<QSBHash>(dest)) {
+                    Q_EMIT message(
+                        tr("Quantum-Safe Bitcoin (QSB) Address"),
+                        tr("QSB addresses (%1) require their full bare scriptPubKey and cannot be paid from the standard Send tab. Use the Quantum (QSB) tab (Alt+0) instead.").arg(rawAddr),
+                        CClientUIInterface::MSG_WARNING);
+                    return false;
+                }
+            }
+
             if(entry->validate(model->node()))
             {
                 recipients.append(entry->getValue());
@@ -274,12 +288,12 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
         return false;
     }
 
-    for (const SendCoinsRecipient& rcp : recipients) {
-        const CTxDestination dest = DecodeDestination(rcp.address.toStdString());
-        if (std::holds_alternative<QSBHash>(dest)) {
+    if (ui->checkBoxCoinControlChange->isChecked()) {
+        const QString changeAddr = ui->lineEditCoinControlChange->text().trimmed();
+        if (!changeAddr.isEmpty() && std::holds_alternative<QSBHash>(DecodeDestination(changeAddr.toStdString()))) {
             Q_EMIT message(
-                tr("Quantum-Safe Bitcoin (QSB) Address"),
-                tr("QSB addresses (%1) require their full bare scriptPubKey and cannot be paid from the standard Send tab. Use the Quantum (QSB) tab (Alt+0) instead.").arg(rcp.address),
+                tr("Quantum-Safe Bitcoin (QSB) Change Address"),
+                tr("QSB addresses (%1) cannot be used as a custom change address in the standard Send tab because they require their full bare scriptPubKey. Use the Quantum (QSB) tab (Alt+0) instead.").arg(changeAddr),
                 CClientUIInterface::MSG_WARNING);
             return false;
         }

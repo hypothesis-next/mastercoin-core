@@ -238,7 +238,7 @@ public:
                                 CAmount amount);
 
     /**
-     * Non-destructive read of pending material for a QSB address.
+     * Non-destructive read of pending material for a QSB address (rejects in-flight entries).
      * Requires wallet to be unlocked if encrypted.
      */
     bool PeekPendingMaterial(const uint160& qsbId,
@@ -246,8 +246,9 @@ public:
                              CScript& script) const;
 
     /**
-     * Non-destructive read of the public pending bare scriptPubKey for a QSB
-     * address (safe even while an encrypted wallet is locked).
+     * Public-only read of the assembled bare scriptPubKey for a pending QSB
+     * address (safe even while an encrypted wallet is locked). Rejects in-flight
+     * entries and NEVER copies secret HORS preimages.
      */
     bool PeekPendingScript(const uint160& qsbId, CScript& script) const;
 
@@ -288,11 +289,35 @@ public:
                        CAmount amount);
 
     /**
+     * Look up the stored bare QSB CTxOut (amount + full scriptPubKey) for a
+     * funded outpoint so wallet Taproot/SegWit helper signing always has
+     * complete spent_outputs without touching cs_mempool or LevelDB.
+     */
+    bool GetStoredUTXO(const COutPoint& outpoint, CTxOut& outTxOut) const;
+
+    /**
+     * Commit a reserved in-flight spend as permanently built (spend_built = true)
+     * after wallet helper signing and VerifyScript pass.
+     */
+    void CommitSpendBuilt(const COutPoint& outpoint);
+
+    /**
+     * Release an in-flight spend reservation after a signing or verification
+     * failure so one-time HORS material is never burned on an unbuilt spend.
+     */
+    void ReleaseSpendReservation(const COutPoint& outpoint);
+
+    /**
      * Create a spending transaction for a QSB UTXO.
      *
-     * Enforces HORS one-time spend protection (refusing a second spend of the
-     * same outpoint unless allowReuse is explicitly true) and fails closed on
+     * Atomically reserves the outpoint against concurrent TOCTOU double-spends,
+     * enforces HORS one-time spend protection (refusing a second spend of the
+     * same outpoint unless allowReuse is explicitly true), and fails closed on
      * unsolved EC puzzles unless requireSolvedPuzzles is false.
+     *
+     * When commitImmediately is false (used by createqsbspend RPC), the caller
+     * MUST call CommitSpendBuilt(qsbOutpoint) after helper signing succeeds, or
+     * ReleaseSpendReservation(qsbOutpoint) on error.
      */
     bool CreateQSBSpendTx(interfaces::Wallet* iWallet,
                            const COutPoint& qsbOutpoint,
@@ -308,12 +333,13 @@ public:
                            CAmount feeSat = 0,
                            bool allowReuse = false,
                            bool requireSolvedPuzzles = true,
-                           const std::optional<COutPoint>& helper2Outpoint = std::nullopt);
+                           const std::optional<COutPoint>& helper2Outpoint = std::nullopt,
+                           bool commitImmediately = true);
 
     /**
      * Public-only grind bundle for external GPU search (zero HORS preimages).
      * Matches Avihu Levy's Config A GPU solver input layout byte-for-byte, and
-     * extends cleanly to 3-input / 2-output QSB + Omni/Shielded OP_RETURN spends.
+     * extends cleanly to 3-input / 2-output QSB + Shielded OP_RETURN spends.
      */
     struct QSBGrindBundle {
         COutPoint funding_outpoint;
@@ -372,6 +398,7 @@ public:
         CScript script;
         CAmount amount{0};
         bool spend_built{false};
+        bool spend_in_flight{false};
 #ifdef ENABLE_WALLET
         std::shared_ptr<wallet::WalletQSBRecord> persisted_record;
 #endif

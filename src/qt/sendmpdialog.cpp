@@ -291,11 +291,17 @@ void SendMPDialog::sendMPTransaction()
     }
 
     // obtain the entered recipient address
-    std::string strRefAddress = ui->sendToLineEdit->text().toStdString();
+    std::string strRefAddress = ui->sendToLineEdit->text().trimmed().toStdString();
     // push recipient address into a CTxDestination type and check validity
     CTxDestination refAddress;
     if (!strRefAddress.empty()) {
         refAddress = DecodeDestination(strRefAddress);
+        if (std::holds_alternative<QSBHash>(refAddress)) {
+            QMessageBox::warning(this, tr("Quantum-Safe Bitcoin (QSB) Address"),
+                                 tr("QSB addresses (%1) require their full bare scriptPubKey and cannot be paid from the Send Omni tab. Use the Quantum (QSB) tab (Alt+0) instead.")
+                                     .arg(QString::fromStdString(strRefAddress)));
+            return;
+        }
         if (fOmniSafeAddresses) {
             // taproot/segwit address should be Omni encoded
             if (refAddress.index() > 2) {

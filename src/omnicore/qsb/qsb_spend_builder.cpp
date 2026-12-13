@@ -390,6 +390,21 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
         return fail("QSB: omni_payload exceeds standard 80-byte OP_RETURN relay limit (" +
                     std::to_string(omni_payload.size()) + " bytes)");
     }
+    // Omni Class C consensus (v0.12.0.1, omnicore.cpp) unconditionally attributes
+    // sender to vin[0]. Because QSB's SIGHASH_SINGLE bug requires QSB_INPUT_INDEX
+    // >= tx.vout.size() (>= 2 for [OP_RETURN, dest]), vin[0] is always a classical
+    // helper input. Fail closed on 'omni' (6f6d6e69) payloads to prevent silent
+    // misattribution or accidental spending of classical helper Omni balances.
+    // Non-Omni OP_RETURN payloads (such as 48-byte Shielded Pool MSC1 state-root
+    // anchors) are unaffected and supported with 2 helper inputs.
+    if (omni_payload.size() >= 4 &&
+        omni_payload[0] == 0x6f && omni_payload[1] == 0x6d &&
+        omni_payload[2] == 0x6e && omni_payload[3] == 0x69) {
+        return fail("QSB: Omni Class C ('omni' / 6f6d6e69) OP_RETURN payloads are rejected on maintained "
+                    "because Omni v0.12.0.1 attributes Class C sender strictly to vin[0] (helper0), "
+                    "not the QSB input at vin[2]. Use a non-Omni OP_RETURN payload (e.g., 48-byte "
+                    "Shielded Pool MSC1 anchor 4d534331...) or plain BTC / QSB-to-QSB spend.");
+    }
 
     if (params.helper_outpoint.IsNull()) {
         return fail("helper_outpoint is null: the Config A layout requires a real "
@@ -425,24 +440,6 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
             return fail("QSB: helper2_amount out of valid money range");
         }
         total_in += params.helper2_amount;
-
-        // For Omni Class C payloads ("omni" magic prefix), Omni Core selects the
-        // sender as the address with the highest total input satoshis. Enforce
-        // strict QSB dominance over helper0 + helper1 so Omni transfers are
-        // mathematically guaranteed to be attributed to the QSB address even if
-        // both helper UTXOs belong to the same classical address.
-        const bool is_omni_class_c =
-            omni_payload.size() >= 4 &&
-            omni_payload[0] == 0x6f && omni_payload[1] == 0x6d &&
-            omni_payload[2] == 0x6e && omni_payload[3] == 0x69;
-        if (is_omni_class_c) {
-            const CAmount helpers_total = params.helper_amount + params.helper2_amount;
-            if (params.funding_amount <= helpers_total) {
-                return fail("QSB: Omni Class C spend requires QSB UTXO value (" +
-                            std::to_string(params.funding_amount) + " sat) > helper0+helper1 (" +
-                            std::to_string(helpers_total) + " sat) so the QSB address is strictly the Omni sender");
-            }
-        }
     }
 
     if (fee >= total_in) {

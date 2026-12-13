@@ -18,6 +18,7 @@ MIT licence, adopted into mastercoin-core with attribution.
 import argparse
 import hashlib
 import json
+import shlex
 import struct
 import subprocess
 import sys
@@ -202,50 +203,115 @@ def puzzle_hash(pubkey_bytes: bytes, hash_mode: str) -> bytes:
     raise ValueError(f"Unsupported hash_mode: {hash_mode}")
 
 
-def compute_legacy_sighash_all(bundle: dict, script_code: bytes, qsb_sequence: int, locktime: int) -> bytes:
+def compute_legacy_sighash(bundle: dict, script_code: bytes, qsb_sequence: int, locktime: int, hashtype: int = 1) -> bytes:
+    """Compute Bitcoin legacy SigVersion::BASE SignatureHash matching C++ SignatureHash()."""
+    if not (0 <= qsb_sequence <= 0xFFFFFFFF):
+        raise ValueError(f"qsb_sequence out of uint32 range: {qsb_sequence}")
+    if not (0 <= locktime <= 0xFFFFFFFF):
+        raise ValueError(f"locktime out of uint32 range: {locktime}")
+
     input_count = int(bundle.get("input_count", 2))
     vout_count = int(bundle.get("vout_count", 1))
+    qsb_idx = int(bundle.get("qsb_input_index", input_count - 1))
+    base_type = hashtype & 0x1F
+    anyonecanpay = (hashtype & 0x80) != 0
+
+    # Bitcoin Core SIGHASH_SINGLE bug: if nIn >= vout.size(), hash is uint256::ONE (little-endian 0x01 || 31*0x00)
+    if base_type == 3 and qsb_idx >= vout_count:
+        return b"\x01" + (b"\x00" * 31)
+
     helpers_preimage = bytes.fromhex(
         bundle.get("helpers_preimage_hex", bundle["txin0_preimage_hex"])
     )
+    qsb_outpoint_hex = bundle.get("qsb_outpoint_prefix_hex", bundle["txin1_prefix_hex"])
     outputs_bytes = bytes.fromhex(
         bundle.get("serialized_outputs_hex", bundle["serialized_output_hex"])
     )
+
+    if anyonecanpay:
+        vin_bytes = (
+            encode_varint(1)
+            + bytes.fromhex(qsb_outpoint_hex)
+            + encode_varint(len(script_code))
+            + script_code
+            + struct.pack("<I", qsb_sequence)
+        )
+    else:
+        if base_type in (2, 3):
+            # SIGHASH_NONE / SIGHASH_SINGLE blank other inputs' nSequence to 0
+            blanked = bytearray()
+            for off in range(0, len(helpers_preimage), 41):
+                blanked.extend(helpers_preimage[off : off + 37])
+                blanked.extend(b"\x00\x00\x00\x00")
+            helpers_bytes = bytes(blanked)
+        else:
+            helpers_bytes = helpers_preimage
+        vin_bytes = (
+            encode_varint(input_count)
+            + helpers_bytes
+            + bytes.fromhex(qsb_outpoint_hex)
+            + encode_varint(len(script_code))
+            + script_code
+            + struct.pack("<I", qsb_sequence)
+        )
+
+    if base_type == 2:  # SIGHASH_NONE
+        vout_bytes = encode_varint(0)
+    else:  # SIGHASH_ALL (and any non-standard base type defaults to ALL in Bitcoin Core)
+        vout_bytes = encode_varint(vout_count) + outputs_bytes
+
     preimage = (
-        struct.pack("<I", bundle["tx_version"])
-        + encode_varint(input_count)
-        + helpers_preimage
-        + bytes.fromhex(bundle["txin1_prefix_hex"])
-        + encode_varint(len(script_code))
-        + script_code
-        + struct.pack("<I", qsb_sequence)
-        + encode_varint(vout_count)
-        + outputs_bytes
+        struct.pack("<i", int(bundle["tx_version"]))
+        + vin_bytes
+        + vout_bytes
         + struct.pack("<I", locktime)
-        + struct.pack("<I", 1)  # SIGHASH_ALL
+        + struct.pack("<I", hashtype & 0xFFFFFFFF)
     )
     return dsha256(preimage)
 
 
+def compute_legacy_sighash_all(bundle: dict, script_code: bytes, qsb_sequence: int, locktime: int) -> bytes:
+    return compute_legacy_sighash(bundle, script_code, qsb_sequence, locktime, hashtype=1)
+
+
+def _check_puzzle_recoverable(bundle: dict, full_script: bytes, puzzle_sig: bytes, qsb_sequence: int, locktime: int) -> bool:
+    """Verify both BIP 66 low-S DER and full secp256k1 key_puzzle EC recoverability."""
+    if not is_valid_der_low_s_puzzle(puzzle_sig):
+        return False
+    puzzle_sc = find_and_delete(full_script, puzzle_sig)
+    puzzle_ht = puzzle_sig[-1]
+    puzzle_sh = compute_legacy_sighash(bundle, puzzle_sc, qsb_sequence, locktime, hashtype=puzzle_ht)
+    return len(recover_pubkeys(puzzle_sh, puzzle_sig)) > 0
+
+
 def verify_solution(bundle: dict, qsb_sequence: int, locktime: int, r1_indices, r2_indices):
-    """Independently verify Pinning, Round 1, and Round 2 BIP 66 low-S DER puzzles."""
+    """Independently verify Pinning, Round 1, and Round 2 BIP 66 low-S DER + key_puzzle recovery."""
+    if not (0 <= qsb_sequence <= 0xFFFFFFFF):
+        return False, f"qsb_sequence out of uint32 range: {qsb_sequence}"
+    if not (0 <= locktime <= 0xFFFFFFFF):
+        return False, f"locktime out of uint32 range: {locktime}"
+
+    all_dummies = bundle["round1_dummy_sigs"] + bundle["round2_dummy_sigs"]
+    if len(set(all_dummies)) != len(all_dummies):
+        return False, "Bundle has duplicate dummy_sigs across Round 1 and Round 2 (FindAndDelete collision)"
+
     full_script = bytes.fromhex(bundle["full_script_hex"])
     pin_sig = bytes.fromhex(bundle["pin_sig"])
     sig_r1 = bytes.fromhex(bundle["sig_r1"])
     sig_r2 = bytes.fromhex(bundle["sig_r2"])
     hash_mode = bundle["hash_mode"]
 
-    # 1. Pinning check
+    # 1. Pinning check (nonce recovery + low-S DER + key_puzzle recovery)
     pin_sc = find_and_delete(full_script, pin_sig)
     pin_sh = compute_legacy_sighash_all(bundle, pin_sc, qsb_sequence, locktime)
     pin_hit = None
     for recid, pk in recover_pubkeys(pin_sh, pin_sig):
         ph = puzzle_hash(pk, hash_mode)
-        if is_valid_der_low_s_puzzle(ph):
+        if _check_puzzle_recoverable(bundle, full_script, ph, qsb_sequence, locktime):
             pin_hit = (recid, pk.hex(), ph.hex())
             break
     if pin_hit is None:
-        return False, "Pinning puzzle FAILED: (sequence, locktime) does not yield a BIP 66 low-S DER puzzle hash"
+        return False, "Pinning puzzle FAILED: (sequence, locktime) does not yield a recoverable BIP 66 low-S DER puzzle"
 
     # 2. Round 1 & Round 2 checks
     for r_num, sig_r, dummy_key, indices, expected_len in [
@@ -264,13 +330,13 @@ def verify_solution(bundle: dict, qsb_sequence: int, locktime: int, r1_indices, 
         hit = None
         for recid, pk in recover_pubkeys(sh, sig_r):
             ph = puzzle_hash(pk, hash_mode)
-            if is_valid_der_low_s_puzzle(ph):
+            if _check_puzzle_recoverable(bundle, full_script, ph, qsb_sequence, locktime):
                 hit = (recid, pk.hex(), ph.hex())
                 break
         if hit is None:
-            return False, f"Round {r_num} puzzle FAILED: subset {indices} does not yield a BIP 66 low-S DER puzzle hash"
+            return False, f"Round {r_num} puzzle FAILED: subset {indices} does not yield a recoverable BIP 66 low-S DER puzzle"
 
-    return True, f"ALL 3 PUZZLES VERIFIED (pin recid={pin_hit[0]}, hash_mode={hash_mode})"
+    return True, f"ALL 3 PUZZLES + KEY_PUZZLE RECOVERY VERIFIED (pin recid={pin_hit[0]}, hash_mode={hash_mode})"
 
 
 def run_cli(cli_args, method, *params):
@@ -286,16 +352,12 @@ def run_cli(cli_args, method, *params):
 
 
 def cmd_prepare(args):
-    cli = args.cli.split()
+    cli = shlex.split(args.cli)
     if args.rpcwallet:
         cli.append(f"-rpcwallet={args.rpcwallet}")
-    rpc_params = [args.txid, args.vout, args.destination]
     if args.helper_txid is not None or args.helper_vout is not None:
         if args.helper_txid is None or args.helper_vout is None:
             raise SystemExit("ERROR: --helper-txid and --helper-vout must be passed together")
-        rpc_params += ["", args.helper_txid, args.helper_vout, args.fee_sat]
-    else:
-        rpc_params += ["", "null", "null", args.fee_sat]
 
     # Call exportqsbgrind via -named to avoid positional null ambiguity
     named_cmd = cli + [
@@ -321,6 +383,10 @@ def cmd_prepare(args):
 
     if bundle.get("contains_preimages", True) is not False:
         raise SystemExit("SAFETY ABORT: bundle did not assert contains_preimages=false")
+
+    all_dummies = bundle.get("round1_dummy_sigs", []) + bundle.get("round2_dummy_sigs", [])
+    if len(set(all_dummies)) != len(all_dummies):
+        raise SystemExit("SAFETY ABORT: round1_dummy_sigs and round2_dummy_sigs contain duplicates")
 
     # Compute EC scalar constants for pin_sig, sig_r1, sig_r2 to feed CUDA kernels directly
     gpu_constants = {}
@@ -379,7 +445,7 @@ def cmd_assemble(args):
         raise SystemExit(f"REFUSING TO ASSEMBLE — local verification failed: {msg}")
     print(f"Local check passed: {msg}")
 
-    cli = args.cli.split()
+    cli = shlex.split(args.cli)
     if args.rpcwallet:
         cli.append(f"-rpcwallet={args.rpcwallet}")
     cmd = cli + [
@@ -430,7 +496,7 @@ def main():
     p_prep.add_argument("--txid", required=True, help="Funded QSB UTXO txid")
     p_prep.add_argument("--vout", type=int, required=True, help="Funded QSB UTXO vout")
     p_prep.add_argument("--destination", required=True, help="Destination address (classical or pending QSB qst1...)")
-    p_prep.add_argument("--omni-payload", default="", help="Optional Omni Class C or Shielded MSC1 OP_RETURN payload hex (<=80 bytes)")
+    p_prep.add_argument("--omni-payload", default="", help="Optional non-Omni OP_RETURN payload hex (e.g. 48-byte Shielded MSC1 anchor 4d534331...; <=80 bytes)")
     p_prep.add_argument("--helper-txid", default=None, help="Optional explicit helper UTXO txid")
     p_prep.add_argument("--helper-vout", type=int, default=None, help="Optional explicit helper UTXO vout")
     p_prep.add_argument("--helper2-txid", default=None, help="Optional explicit second helper UTXO txid (for Omni/Shielded OP_RETURN spends)")

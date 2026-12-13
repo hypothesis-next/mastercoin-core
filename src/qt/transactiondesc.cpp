@@ -163,7 +163,7 @@ QString TransactionDesc::toHTML(interfaces::Node& node, interfaces::Wallet& wall
                         strHTML += " (" + addressOwned + ")";
                     strHTML += "<br>";
                 }
-                else if (isQsb)
+                else if (isQsb && (!wtx.value_map.count("to") || wtx.value_map["to"].empty()))
                 {
                     strHTML += "<b>" + tr("To") + ":</b> ";
                     strHTML += GUIUtil::HtmlEscape(rec->address) + " " + tr("(Quantum-Safe QSB)") + "<br>";
@@ -289,8 +289,18 @@ QString TransactionDesc::toHTML(interfaces::Node& node, interfaces::Wallet& wall
         else
         {
             //
-            // Mixed debit transaction
+            // Mixed debit transaction (includes QSB spends where bare QSB inputs
+            // are outside CWallet::IsMine while helper inputs belong to wallet).
             //
+            if (!wtx.value_map.count("to") || wtx.value_map["to"].empty()) {
+                for (const CTxDestination& dest : wtx.txout_address) {
+                    if (std::holds_alternative<QSBHash>(dest)) {
+                        strHTML += "<b>" + tr("To") + ":</b> "
+                                + GUIUtil::HtmlEscape(EncodeDestination(dest)) + " "
+                                + tr("(Quantum-Safe QSB)") + "<br>";
+                    }
+                }
+            }
             auto mine = wtx.txin_is_mine.begin();
             for (const CTxIn& txin : wtx.tx->vin) {
                 if (*(mine++)) {
@@ -322,9 +332,8 @@ QString TransactionDesc::toHTML(interfaces::Node& node, interfaces::Wallet& wall
     strHTML += "<b>" + tr("Output index") + ":</b> " + QString::number(rec->getOutputIndex()) + "<br>";
 
     int qsbOutputCount = 0;
-    for (const CTxOut& txout : wtx.tx->vout) {
-        CTxDestination qsbDest;
-        if (ExtractDestination(txout.scriptPubKey, qsbDest) && std::holds_alternative<QSBHash>(qsbDest)) {
+    for (const CTxDestination& qsbDest : wtx.txout_address) {
+        if (std::holds_alternative<QSBHash>(qsbDest)) {
             ++qsbOutputCount;
         }
     }
@@ -396,7 +405,7 @@ QString TransactionDesc::toHTML(interfaces::Node& node, interfaces::Wallet& wall
                         std::string name;
                         if (wallet.getAddress(address, &name, /* is_mine= */ nullptr, /* purpose= */ nullptr) && !name.empty())
                             strHTML += GUIUtil::HtmlEscape(name) + " ";
-                        strHTML += QString::fromStdString(EncodeDestination(address));
+                        strHTML += GUIUtil::HtmlEscape(EncodeDestination(address));
                         if (std::holds_alternative<QSBHash>(address))
                             strHTML += " " + tr("(Quantum-Safe QSB)");
                     }

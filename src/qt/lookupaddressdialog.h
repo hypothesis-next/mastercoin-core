@@ -63,7 +63,7 @@ public Q_SLOTS:
 
 private:
     Ui::LookupAddressDialog *ui;
-    WalletModel *walletModel;
+    WalletModel *walletModel{nullptr};
 
 Q_SIGNALS:
     // Fired when a message should be reported to the user

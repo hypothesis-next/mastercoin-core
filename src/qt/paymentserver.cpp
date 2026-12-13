@@ -236,9 +236,14 @@ void PaymentServer::handleURIOrFile(const QString& s)
                     }
                     Q_EMIT message(tr("URI handling"), QString::fromStdString(error_msg),
                         CClientUIInterface::MSG_ERROR);
-                }
-                else
+                } else if (std::holds_alternative<QSBHash>(dest)) {
+                    Q_EMIT message(tr("Quantum-Safe Bitcoin (QSB) Address"),
+                        tr("QSB addresses (%1) require their full bare scriptPubKey and cannot be paid via standard payment URIs. Use the Quantum (QSB) tab (Alt+0) instead.")
+                            .arg(recipient.address),
+                        CClientUIInterface::MSG_WARNING);
+                } else {
                     Q_EMIT receivedPaymentRequest(recipient);
+                }
             }
             else
                 Q_EMIT message(tr("URI handling"),

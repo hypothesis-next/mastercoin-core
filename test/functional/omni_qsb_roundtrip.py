@@ -168,7 +168,7 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         # pending QSB address from createqsbaddress IS supported for QSB -> QSB rotation!
         assert_raises_rpc_error(
             -5,
-            "no pending material",
+            "no available pending material",
             wallet.createqsbspend,
             fund_txid,
             fund_vout,
@@ -188,9 +188,22 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(grind["n"], 150)
         assert_equal(len(grind["round1_dummy_sigs"]), 150)
         assert_equal(len(grind["round2_dummy_sigs"]), 150)
+        # CRYPTO CRITICAL-2: All 300 dummy_sigs across Round 1 and Round 2 must be globally unique
+        assert_equal(len(set(grind["round1_dummy_sigs"] + grind["round2_dummy_sigs"])), 300)
+        assert_equal(grind["qsb_outpoint_prefix_hex"], grind["txin1_prefix_hex"])
         assert_equal(grind["full_script_hex"], qsb_script_hex)
         assert_equal(len(grind["pin_scriptcode_sha256"]), 64)
         assert len(grind["pin_prefix_hex"]) > 10000
+
+        # CRYPTO HIGH-4: ExodusAddress destination must be rejected fail-closed
+        assert_raises_rpc_error(
+            -5,
+            "Exodus",
+            wallet.exportqsbgrind,
+            fund_txid,
+            fund_vout,
+            "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv",
+        )
 
         # QSB -> pending QSB rotation: create fresh pending destination qsb_addr3,
         # export its grind bundle, and build a QSB -> QSB spend transaction!
@@ -217,9 +230,7 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             fund_txid,
         )
 
-        # Omni/Shielded OP_RETURN QSB spend (3 inputs: helper0 + helper1 + QSB at vin[2]; 2 outputs: OP_RETURN + dest)
-        # First create two small distinct classical helper UTXOs (10,000 sats each) so QSB UTXO (0.01 BTC = 1,000,000 sats)
-        # strictly dominates helper0 + helper1 (20,000 sats) for Omni Class C sender attribution.
+        # Shielded OP_RETURN QSB spend (3 inputs: helper0 + helper1 + QSB at vin[2]; 2 outputs: OP_RETURN + dest)
         h1_addr = wallet.getnewaddress()
         h2_addr = wallet.getnewaddress()
         h1_txid = wallet.sendtoaddress(h1_addr, 0.0001)
@@ -244,20 +255,23 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             h2_vout,
         )
 
-        # Export public-only grind bundle for QSB + Omni Class C SimpleSend (20 bytes)
+        # CRYPTO CRITICAL-1: Omni Class C ("omni" / 6f6d6e69) payloads MUST be rejected fail-closed
+        # because Omni v0.12.0.1 attributes Class C sender unconditionally to vin[0] (classical helper0).
         omni_payload = "6f6d6e6900000000000000010000000005f5e100"
-        grind_omni = wallet.exportqsbgrind(
-            fund_txid, fund_vout, dest_addr, omni_payload, h1_txid, h1_vout, 31000, h2_txid, h2_vout
+        assert_raises_rpc_error(
+            -1,
+            "Omni Class C",
+            wallet.exportqsbgrind,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            omni_payload,
+            h1_txid,
+            h1_vout,
+            31000,
+            h2_txid,
+            h2_vout,
         )
-        assert_equal(grind_omni["contains_preimages"], False)
-        assert_equal(grind_omni["input_count"], 3)
-        assert_equal(grind_omni["vout_count"], 2)
-        assert_equal(grind_omni["qsb_input_index"], 2)
-        assert_equal(grind_omni["omni_payload_hex"], omni_payload)
-        assert_equal(grind_omni["helper_txid"], h1_txid)
-        assert_equal(grind_omni["helper2_txid"], h2_txid)
-        assert len(grind_omni["helpers_preimage_hex"]) > len(grind_omni["txin0_preimage_hex"])
-        assert len(grind_omni["serialized_outputs_hex"]) > len(grind_omni["serialized_output_hex"])
 
         # Export public-only grind bundle for QSB + 48-byte Shielded Pool MSC1 checkpoint anchor
         msc1_payload = "4d534331" + ("11" * 8) + "00000001" + ("22" * 32)
@@ -270,6 +284,42 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(grind_msc1["vout_count"], 2)
         assert_equal(grind_msc1["qsb_input_index"], 2)
         assert_equal(grind_msc1["omni_payload_hex"], msc1_payload)
+        assert_equal(grind_msc1["helper_txid"], h1_txid)
+        assert_equal(grind_msc1["helper2_txid"], h2_txid)
+        assert_equal(len(set(grind_msc1["round1_dummy_sigs"] + grind_msc1["round2_dummy_sigs"])), 300)
+        assert len(grind_msc1["helpers_preimage_hex"]) > len(grind_msc1["txin0_preimage_hex"])
+        assert len(grind_msc1["serialized_outputs_hex"]) > len(grind_msc1["serialized_output_hex"])
+
+        # Cross-verify contrib/mastercoin/qsb/qsb_signet_grind.py sighash parity against C++ exportqsbgrind!
+        import importlib.util
+        from pathlib import Path
+        grind_script_path = Path(__file__).resolve().parents[2] / "contrib" / "mastercoin" / "qsb" / "qsb_signet_grind.py"
+        spec = importlib.util.spec_from_file_location("qsb_signet_grind", str(grind_script_path))
+        qsb_grind = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qsb_grind)
+
+        # Verify SIGHASH_ALL pinning sighash matches pin_prefix_hex for BOTH 2-input and 3-input bundles
+        for b in (grind, grind_msc1):
+            full_sc = bytes.fromhex(b["full_script_hex"])
+            pin_sc = qsb_grind.find_and_delete(full_sc, bytes.fromhex(b["pin_sig"]))
+            sh_via_func = qsb_grind.compute_legacy_sighash(
+                b, pin_sc, 0xfffffffe, 700000, 1
+            )
+            sh_via_prefix = qsb_grind.dsha256(
+                bytes.fromhex(b["pin_prefix_hex"])
+                + (0xfffffffe).to_bytes(4, "little")
+                + qsb_grind.encode_varint(b["vout_count"])
+                + bytes.fromhex(b["serialized_outputs_hex"])
+                + (700000).to_bytes(4, "little")
+                + (1).to_bytes(4, "little")
+            )
+            assert_equal(sh_via_func, sh_via_prefix)
+            # Verify SIGHASH_SINGLE bug (input_index >= vout_count => sighash == 0x0100...00)
+            r1_sc = qsb_grind.find_and_delete(full_sc, bytes.fromhex(b["round1_dummy_sigs"][0]))
+            sh_single = qsb_grind.compute_legacy_sighash(
+                b, r1_sc, 0xfffffffe, 700000, 3
+            )
+            assert_equal(sh_single, b"\x01" + b"\x00" * 31)
 
         # Default (allow_unsolved_template=False) fails closed when locktime does not solve the DER puzzle
         assert_raises_rpc_error(
@@ -381,8 +431,11 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(decoded_msc1["vout"][1]["scriptPubKey"]["type"], "qsb_bare")
         assert_equal(decoded_msc1["vout"][1]["scriptPubKey"]["address"], qsb_addr3)
 
-        # Build & sign BOTH helper inputs for a 3-input / 2-output QSB + Omni Class C SimpleSend / Shielded Peg-in
-        spend_omni = wallet.createqsbspend(
+        # createqsbspend must ALSO reject Omni Class C ("omni" / 6f6d6e69) fail-closed
+        assert_raises_rpc_error(
+            -1,
+            "Omni Class C",
+            wallet.createqsbspend,
             fund_txid,
             fund_vout,
             dest_addr,
@@ -399,17 +452,16 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             h2_txid,
             h2_vout,
         )
-        assert_equal(spend_omni["helper_signed"], True)
-        assert_equal(spend_omni["qsb_input_index"], 2)
-        decoded_omni = node.decoderawtransaction(spend_omni["rawtx"])
-        assert_equal(len(decoded_omni["vin"]), 3)
-        assert_equal(len(decoded_omni["vout"]), 2)
-        assert_equal(decoded_omni["vout"][0]["scriptPubKey"]["type"], "nulldata")
-        assert_equal(decoded_omni["vout"][1]["scriptPubKey"]["address"], dest_addr)
 
-        # Also test createqsbspend on the registerqsbfunding outpoint with an explicit helper_txid/helper_vout
-        utxos = wallet.listunspent()
-        explicit_helper = next(u for u in utxos if (u["txid"], u["vout"]) != (ext_txid, ext_vout))
+        # CRYPTO HIGH-2: Test Taproot (bech32m) helper signing on a CONFIRMED registerqsbfunding UTXO!
+        # Previously BIP 341 Taproot signing failed when qsbOut wasn't in mempool/wallet mapWallet.
+        tap_addr = wallet.getnewaddress("", "bech32m")
+        tap_txid = wallet.sendtoaddress(tap_addr, 0.001)
+        self.generatetoaddress(node, 1, miner_addr)
+        tap_vout = next(
+            o["n"] for o in wallet.getrawtransaction(tap_txid, True)["vout"]
+            if o["scriptPubKey"].get("address") == tap_addr
+        )
         spend2 = wallet.createqsbspend(
             ext_txid,
             ext_vout,
@@ -418,8 +470,8 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             "",
-            explicit_helper["txid"],
-            explicit_helper["vout"],
+            tap_txid,
+            tap_vout,
             0xfffffffe,
             False,
             True,
@@ -427,8 +479,9 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(spend2["status"], "success")
         assert_equal(spend2["helper_signed"], True)
         decoded_spend2 = node.decoderawtransaction(spend2["rawtx"])
-        assert_equal(decoded_spend2["vin"][0]["txid"], explicit_helper["txid"])
-        assert_equal(decoded_spend2["vin"][0]["vout"], explicit_helper["vout"])
+        assert_equal(decoded_spend2["vin"][0]["txid"], tap_txid)
+        assert_equal(decoded_spend2["vin"][0]["vout"], tap_vout)
+        assert_equal(len(decoded_spend2["vin"][0]["txinwitness"]), 1)  # Schnorr Taproot witness!
         assert_equal(decoded_spend2["vin"][1]["txid"], ext_txid)
         assert_equal(decoded_spend2["vin"][1]["vout"], ext_vout)
         assert_equal(len(decoded_spend2["vout"]), 1)
@@ -442,8 +495,8 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             "",
-            explicit_helper["txid"],
-            explicit_helper["vout"],
+            tap_txid,
+            tap_vout,
             0xfffffffe,
             True,   # allow_reuse (template test on ext_txid)
             True,   # allow_unsolved_template

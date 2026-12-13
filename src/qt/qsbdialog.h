@@ -53,23 +53,27 @@ public:
                                               const QString& config = QStringLiteral("Config_A"));
 
     /**
-     * Verifies an exportqsbgrind JSON object is strictly public-only
-     * (contains_preimages == false, no secret key fields recursively,
-     * non-empty script/pin).
+     * Verifies an exportqsbgrind JSON object conforms to the strict public-only
+     * schema allowlist (contains_preimages == false, zero unknown or duplicate
+     * keys, typed fields, globally unique dummy_sigs across both rounds).
      */
     static bool validatePublicGrindBundle(const UniValue& bundle, QString& errOut);
 
     /**
-     * Prepends the 4-byte Omni Class C magic prefix ("omni" = 6f6d6e69) to a
-     * hex payload from omni_createpayload_simplesend and enforces <= 80 bytes.
+     * Builds a 48-byte Shielded Pool MSC1 state-root checkpoint anchor OP_RETURN
+     * payload: "MSC1" (4B) || poolTag (8B) || epoch_be (4B) || stateRoot (32B).
      */
-    static bool buildOmniClassCPayloadHex(const QString& rawSimpleSendHex,
-                                          QString& classCHexOut,
-                                          QString& errOut);
+    static bool buildShieldedMsc1AnchorHex(const QString& poolTagHex,
+                                           quint32 epoch,
+                                           const QString& stateRootHex,
+                                           QString& anchorHexOut,
+                                           QString& errOut);
 
     /**
      * Validates an optional OP_RETURN payload hex string (even-length hex,
-     * <= 80 bytes) and returns a human-readable classification label.
+     * <= 80 bytes). Fails closed on Omni Class C ("omni" / 6f6d6e69) payloads
+     * because Omni v0.12.0.1 attributes Class C sender to vin[0] (classical
+     * helper), not the QSB input.
      */
     static bool validateOpReturnPayloadHex(const QString& payloadHex,
                                            QString& kindOut,
@@ -78,6 +82,8 @@ public:
     /**
      * Parses a GPU solver result JSON string containing locktime, optional
      * sequence (default 0xfffffffe), round1_indices, and round2_indices.
+     * Exception-safe: rejects duplicate keys, conflicting aliases, floats,
+     * scientific notation, overflows, and oversized index arrays.
      */
     static bool parseGpuSolutionJson(const QString& jsonText,
                                      quint32& locktimeOut,
@@ -96,7 +102,8 @@ private Q_SLOTS:
     void onFundAddressClicked();
     void onInspectTxidClicked();
     void onRegisterFundingClicked();
-    void onEncodeOmniPayloadClicked();
+    void onEncodeShieldedAnchorClicked();
+    void onOpReturnPayloadChanged();
     void onExportGrindClicked();
     void onCopyGrindClicked();
     void onSaveGrindClicked();
@@ -109,6 +116,10 @@ private Q_SLOTS:
 private:
     bool runWalletRpc(const std::string& method, const UniValue& params, UniValue& resultOut, QString& errOut);
     void setStatus(const QString& text, bool isError = false);
+    void clearAllState();
+    void invalidateGrindCache();
+    void invalidateSpendCache();
+    void updateHelper2Enabled();
 
     WalletModel* m_walletModel{nullptr};
 
@@ -146,9 +157,10 @@ private:
     QLineEdit* m_spendTxidEdit{nullptr};
     QSpinBox* m_spendVoutSpin{nullptr};
     QLineEdit* m_spendDestEdit{nullptr};
-    QSpinBox* m_omniPropSpin{nullptr};
-    QLineEdit* m_omniAmountEdit{nullptr};
-    QPushButton* m_encodeOmniBtn{nullptr};
+    QLineEdit* m_shieldedPoolTagEdit{nullptr};
+    QSpinBox* m_shieldedEpochSpin{nullptr};
+    QLineEdit* m_shieldedStateRootEdit{nullptr};
+    QPushButton* m_encodeShieldedAnchorBtn{nullptr};
     QLineEdit* m_omniPayloadEdit{nullptr};
     QLineEdit* m_helperTxidEdit{nullptr};
     QSpinBox* m_helperVoutSpin{nullptr};

@@ -140,7 +140,7 @@ void LookupAddressDialog::setWalletModel(WalletModel *model)
 void LookupAddressDialog::searchAddress()
 {
     // search function to lookup address
-    std::string searchText = ui->searchLineEdit->text().toStdString();
+    std::string searchText = ui->searchLineEdit->text().trimmed().toStdString();
 
     // first let's check if we have a searchText, if not do nothing
     if (searchText.empty()) return;
@@ -151,44 +151,68 @@ void LookupAddressDialog::searchAddress()
     if (IsValidDestination(address)) //do what?
     {
         const bool isQsb = std::holds_alternative<QSBHash>(address);
+        // Canonicalize valid destination (e.g. lowercase Bech32/QSB) for balance lookup.
+        searchText = EncodeDestination(address);
         // update top fields
         QString addressToShow = isQsb
-            ? QString::fromStdString(EncodeDestination(address))
+            ? QString::fromStdString(searchText)
             : QString::fromStdString(TryEncodeOmniAddress(searchText));
         ui->addressLabel->setText(addressToShow);
         if (isQsb) {
             ui->addressTypeLabel->setText(tr("Quantum-Safe Bitcoin (QSB Bare Script)"));
             ui->isMineLabel->setText(tr("Managed in Quantum (QSB) tab"));
         } else {
-            if ((searchText.substr(0,1) == "1") || (searchText.substr(0,1) == "m") || (searchText.substr(0,1) == "n")) ui->addressTypeLabel->setText("Public Key Hash");
-            if ((searchText.substr(0,1) == "2") || (searchText.substr(0,1) == "3")) ui->addressTypeLabel->setText("Pay to Script Hash");
-            if (addressToShow.startsWith(ConsensusParams().GetBech32HRO().c_str())) ui->addressTypeLabel->setText("Pay to Witness Script Hash");
-            if (IsMyAddress(searchText, &walletModel->wallet())) { ui->isMineLabel->setText("Yes"); } else { ui->isMineLabel->setText("No"); }
+            if (std::holds_alternative<PKHash>(address)) {
+                ui->addressTypeLabel->setText(tr("Public Key Hash"));
+            } else if (std::holds_alternative<ScriptHash>(address)) {
+                ui->addressTypeLabel->setText(tr("Pay to Script Hash"));
+            } else if (std::holds_alternative<WitnessV0KeyHash>(address)) {
+                ui->addressTypeLabel->setText(tr("Pay to Witness Public Key Hash"));
+            } else if (std::holds_alternative<WitnessV0ScriptHash>(address)) {
+                ui->addressTypeLabel->setText(tr("Pay to Witness Script Hash"));
+            } else if (std::holds_alternative<WitnessV1Taproot>(address)) {
+                ui->addressTypeLabel->setText(tr("Taproot (Bech32m)"));
+            } else {
+                ui->addressTypeLabel->setText(tr("Other"));
+            }
+            if (!walletModel) {
+                ui->isMineLabel->setText(tr("N/A"));
+            } else if (IsMyAddress(searchText, &walletModel->wallet())) {
+                ui->isMineLabel->setText("Yes");
+            } else {
+                ui->isMineLabel->setText("No");
+            }
         }
         ui->balanceLabel->setText(QString::fromStdString(FormatDivisibleMP(GetAvailableTokenBalance(searchText, 1)) + " OMNI"));
         // QR
         #ifdef USE_QRCODE
-        ui->QRCode->setText("");
-        QRcode *code = QRcode_encodeString(addressToShow.toUtf8().constData(), 0, QR_ECLEVEL_L, QR_MODE_8, 1);
-        if (!code)
-        {
-            ui->QRCode->setText(tr("Error encoding address into QR Code."));
-        }
-        else
-        {
-            QImage myImage = QImage(code->width + 4, code->width + 4, QImage::Format_RGB32);
-            myImage.fill(0xffffff);
-            unsigned char *p = code->data;
-            for (int y = 0; y < code->width; y++)
+        if (isQsb) {
+            ui->QRCode->setPixmap(QPixmap());
+            ui->QRCode->setWordWrap(true);
+            ui->QRCode->setText(tr("QSB addresses require full bare scriptPubKey — export from Quantum (QSB) tab."));
+        } else {
+            ui->QRCode->setText("");
+            QRcode *code = QRcode_encodeString(addressToShow.toUtf8().constData(), 0, QR_ECLEVEL_L, QR_MODE_8, 1);
+            if (!code)
             {
-                for (int x = 0; x < code->width; x++)
-                {
-                    myImage.setPixel(x + 2, y + 2, ((*p & 1) ? 0x0 : 0xffffff));
-                    p++;
-                }
+                ui->QRCode->setText(tr("Error encoding address into QR Code."));
             }
-            QRcode_free(code);
-            ui->QRCode->setPixmap(QPixmap::fromImage(myImage).scaled(96, 96));
+            else
+            {
+                QImage myImage = QImage(code->width + 4, code->width + 4, QImage::Format_RGB32);
+                myImage.fill(0xffffff);
+                unsigned char *p = code->data;
+                for (int y = 0; y < code->width; y++)
+                {
+                    for (int x = 0; x < code->width; x++)
+                    {
+                        myImage.setPixel(x + 2, y + 2, ((*p & 1) ? 0x0 : 0xffffff));
+                        p++;
+                    }
+                }
+                QRcode_free(code);
+                ui->QRCode->setPixmap(QPixmap::fromImage(myImage).scaled(96, 96));
+            }
         }
         #endif
 

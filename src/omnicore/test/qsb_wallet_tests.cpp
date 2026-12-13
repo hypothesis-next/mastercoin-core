@@ -1058,11 +1058,11 @@ BOOST_AUTO_TEST_CASE(spend_builder_rejects_omni_payload_sighash_single_precondit
     params.require_solved_puzzles = false;
 
     CScript dest = CScript() << OP_TRUE;
-    std::vector<unsigned char> omni = {'o','m','n','i'};
+    std::vector<unsigned char> payload = {'M','S','C','1'};
 
     std::string error;
     CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
-        material, config, params, dest, omni, 1000, &error);
+        material, config, params, dest, payload, 1000, &error);
 
     // 2 outputs with QSB at input 1 violates SIGHASH_SINGLE bug precondition (1 < 2)
     BOOST_CHECK(tx.vin.empty());
@@ -1639,8 +1639,8 @@ BOOST_AUTO_TEST_CASE(wallet_spend_with_omni_payload_rejected_by_precondition)
     COutPoint outpoint(uint256S("cafebabe"), 1);
     qsb.StoreMaterial(outpoint, material, config, full_script, 50000);
 
-    // Omni payload: "omni" in hex
-    std::vector<unsigned char> payload = {0x6f, 0x6d, 0x6e, 0x69};
+    // Non-Omni OP_RETURN payload (MSC1) requires 2 helper UTXOs from wallet
+    std::vector<unsigned char> payload = {'M', 'S', 'C', '1'};
     CScript dest = CScript() << OP_TRUE;
     CMutableTransaction tx;
     std::string error;
@@ -1882,45 +1882,36 @@ BOOST_AUTO_TEST_CASE(spend_builder_two_helper_omni_and_shielded_op_return)
     params.require_solved_puzzles = false;
 
     CScript dest = CScript() << OP_TRUE;
-    // Omni Class C SimpleSend ("omni" + 16-byte SimpleSend = 20 bytes)
+    // Omni Class C ("omni" / 6f6d6e69) MUST be rejected fail-closed because
+    // Omni v0.12.0.1 attributes Class C sender to vin[0] (classical helper0).
     std::vector<unsigned char> omni = {
         0x6f, 0x6d, 0x6e, 0x69,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
         0x00, 0x00, 0x00, 0x00, 0x05, 0xf5, 0xe1, 0x00
     };
-
-    // Valid 3-input / 2-output QSB + Omni Class C spend (funding 100k > helpers 45k)
     std::string error;
-    CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
+    CMutableTransaction bad_omni = QSBSpendBuilder::BuildSpendTx(
         material, config, params, dest, omni, 10000, &error);
-    BOOST_REQUIRE_MESSAGE(tx.vin.size() == 3u, "BuildSpendTx failed: " + error);
-    BOOST_CHECK_EQUAL(tx.vout.size(), 2u);
-    BOOST_CHECK(tx.vin[0].prevout == params.helper_outpoint);
-    BOOST_CHECK(tx.vin[1].prevout == *params.helper2_outpoint);
-    BOOST_CHECK(tx.vin[2].prevout == params.funding_outpoint);
-    BOOST_CHECK(!tx.vin[2].scriptSig.empty());
-    BOOST_CHECK_EQUAL(tx.vout[0].nValue, 0);
-    BOOST_CHECK(tx.vout[0].scriptPubKey.IsUnspendable());
-    BOOST_CHECK_EQUAL(tx.vout[1].nValue, 100000 + 20000 + 25000 - 10000);
-    BOOST_CHECK(tx.vout[1].scriptPubKey == dest);
-
-    // Omni sender dominance MUST reject if QSB UTXO <= helper0 + helper1
-    QSBSpendParams dominated = params;
-    dominated.helper2_amount = 80000; // 20k + 80k = 100k == funding_amount
-    error.clear();
-    CMutableTransaction bad_dom = QSBSpendBuilder::BuildSpendTx(
-        material, config, dominated, dest, omni, 10000, &error);
-    BOOST_CHECK(bad_dom.vin.empty());
-    BOOST_CHECK(error.find("strictly the Omni sender") != std::string::npos);
+    BOOST_CHECK(bad_omni.vin.empty());
+    BOOST_CHECK_MESSAGE(error.find("Omni Class C") != std::string::npos,
+        "Expected Omni Class C rejection, got: " + error);
 
     // 48-byte Shielded Pool MSC1 state-root anchor ("MSC1" || pool_tag_8 || epoch_4 || root_32)
     std::vector<unsigned char> msc1(48, 0x42);
     msc1[0] = 'M'; msc1[1] = 'S'; msc1[2] = 'C'; msc1[3] = '1';
     error.clear();
     CMutableTransaction tx_msc1 = QSBSpendBuilder::BuildSpendTx(
-        material, config, dominated, dest, msc1, 10000, &error);
+        material, config, params, dest, msc1, 10000, &error);
     BOOST_REQUIRE_MESSAGE(tx_msc1.vin.size() == 3u, "MSC1 BuildSpendTx failed: " + error);
     BOOST_CHECK_EQUAL(tx_msc1.vout.size(), 2u);
+    BOOST_CHECK(tx_msc1.vin[0].prevout == params.helper_outpoint);
+    BOOST_CHECK(tx_msc1.vin[1].prevout == *params.helper2_outpoint);
+    BOOST_CHECK(tx_msc1.vin[2].prevout == params.funding_outpoint);
+    BOOST_CHECK(!tx_msc1.vin[2].scriptSig.empty());
+    BOOST_CHECK_EQUAL(tx_msc1.vout[0].nValue, 0);
+    BOOST_CHECK(tx_msc1.vout[0].scriptPubKey.IsUnspendable());
+    BOOST_CHECK_EQUAL(tx_msc1.vout[1].nValue, 100000 + 20000 + 25000 - 10000);
+    BOOST_CHECK(tx_msc1.vout[1].scriptPubKey == dest);
 
     // Reject >80-byte OP_RETURN payload
     std::vector<unsigned char> oversized(81, 0xaa);
@@ -1935,9 +1926,83 @@ BOOST_AUTO_TEST_CASE(spend_builder_two_helper_omni_and_shielded_op_return)
     dup.helper2_outpoint = dup.helper_outpoint;
     error.clear();
     CMutableTransaction bad_dup = QSBSpendBuilder::BuildSpendTx(
-        material, config, dup, dest, omni, 10000, &error);
+        material, config, dup, dest, msc1, 10000, &error);
     BOOST_CHECK(bad_dup.vin.empty());
     BOOST_CHECK(error.find("distinct") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(wallet_assemble_qsb_output_has_globally_unique_dummy_sigs)
+{
+    // Regression test for CRYPTO CRITICAL-2: AssembleQSBOutput must keep
+    // all 2*n dummy_sigs globally unique across Round 1 and Round 2 for
+    // FindAndDelete parity with GPU solvers.
+    QSBWallet qsb;
+    qsb.Initialize();
+
+    QSBPoolEntry entry;
+    BOOST_REQUIRE(qsb.AcquireReadyOutputBlocking(entry, 5000));
+
+    CScript script;
+    QSBScriptMaterial material;
+    BOOST_REQUIRE(qsb.AssembleQSBOutput(entry, script, &material));
+
+    const int n = entry.keys.num_keys;
+    BOOST_REQUIRE_GT(n, 0);
+    std::set<std::vector<unsigned char>> all_dummies;
+    for (int r = 0; r < 2; ++r) {
+        BOOST_REQUIRE_EQUAL(static_cast<int>(material.rounds[r].dummy_sigs.size()), n);
+        for (int i = 0; i < n; ++i) {
+            BOOST_CHECK_MESSAGE(
+                all_dummies.insert(material.rounds[r].dummy_sigs[i]).second,
+                "Duplicate dummy_sig at round " + std::to_string(r) + " index " + std::to_string(i));
+        }
+    }
+    BOOST_CHECK_EQUAL(static_cast<int>(all_dummies.size()), 2 * n);
+
+    qsb.Shutdown();
+}
+
+BOOST_AUTO_TEST_CASE(wallet_stored_utxo_and_pending_script_isolation)
+{
+    QSBWallet qsb;
+    qsb.Initialize();
+
+    // Pending script lookup works without copying secret preimages, and
+    // rejects in-flight reserved pending material.
+    uint160 qsbId;
+    CScript pending_script;
+    BOOST_REQUIRE(qsb.CreateQSBAddress(qsbId, pending_script, 5000));
+    CScript peeked;
+    BOOST_CHECK(qsb.PeekPendingScript(qsbId, peeked));
+    BOOST_CHECK(peeked == pending_script);
+
+    QSBScriptMaterial reserved_mat;
+    CScript reserved_script;
+    BOOST_REQUIRE(qsb.ReservePendingMaterial(qsbId, reserved_mat, reserved_script));
+    BOOST_CHECK(!qsb.PeekPendingScript(qsbId, peeked));
+    qsb.ReleasePendingMaterial(qsbId);
+    BOOST_CHECK(qsb.PeekPendingScript(qsbId, peeked));
+
+    // Stored UTXO lookup returns exact CTxOut for confirmed Taproot signing
+    QSBConfig config = QSBConfig::Test();
+    QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
+    CScript full_script = QSBScriptAssembler::Assemble(material, config);
+    COutPoint outpoint(uint256S("d00d"), 2);
+    qsb.StoreMaterial(outpoint, material, config, full_script, 123456);
+    CTxOut stored_out;
+    BOOST_REQUIRE(qsb.GetStoredUTXO(outpoint, stored_out));
+    BOOST_CHECK_EQUAL(stored_out.nValue, 123456);
+    BOOST_CHECK(stored_out.scriptPubKey == full_script);
+
+    // Negative fee must be rejected fail-closed
+    CMutableTransaction tx;
+    std::string error;
+    BOOST_CHECK(!qsb.CreateQSBSpendTx(
+        nullptr, outpoint, CScript() << OP_TRUE, {}, 42, {0, 1}, {0, 1}, tx, error,
+        std::nullopt, 0xfffffffe, /*feeSat=*/-1, /*allowReuse=*/false, /*requireSolvedPuzzles=*/false));
+    BOOST_CHECK_MESSAGE(error.find("negative") != std::string::npos, "Unexpected error: " + error);
+
+    qsb.Shutdown();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
