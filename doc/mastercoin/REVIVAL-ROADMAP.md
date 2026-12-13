@@ -1,5 +1,8 @@
 # Mastercoin Revival Roadmap
 
+**Architecture:** [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) — the v2 protocol
+specification this plan sequences the delivery of.
+
 Sequenced plan adopted 11 Dec 2026 (the maintainers), reassessed 13 Dec 2026
 against the live `main` tree. Each item names its status and its
 gate. The base line is `main` (Bitcoin Core 24.1, v0.12.0.1
