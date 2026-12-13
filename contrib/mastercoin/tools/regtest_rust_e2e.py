@@ -15,9 +15,11 @@ Usage:
 
 import argparse
 import base64
+from decimal import Decimal
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -77,14 +79,18 @@ def rpc_call(
     return status, parsed
 
 
-def run_cli(cmd: list[str]) -> dict:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+def run_cli(cmd: list[str], timeout: float = 30.0) -> dict:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(
             f"command failed ({proc.returncode}): {' '.join(cmd)}\n"
             f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
         )
     return json.loads(proc.stdout.strip())
+
+
+def btc_value_to_sats(value: object) -> int:
+    return int(Decimal(str(value)) * 100_000_000)
 
 
 def find_output_by_value_or_index(
@@ -95,15 +101,33 @@ def find_output_by_value_or_index(
         spk = vout.get("scriptPubKey", {})
         addr = spk.get("address")
         if addr == expected_addr:
-            sats = int(round(vout["value"] * 100_000_000))
+            sats = btc_value_to_sats(vout["value"])
             return vout["n"], sats
     raise RuntimeError(f"no output found for {expected_addr} in tx {raw_tx_decoded.get('txid')}")
 
 
-def wait_for_rpc(url: str, headers: dict[str, str], deadline_s: float = 30.0) -> None:
+def read_log_tail(log_path: Path | None, max_bytes: int = 4096) -> str:
+    if log_path is None or not log_path.is_file():
+        return ""
+    data = log_path.read_bytes()
+    return data[-max_bytes:].decode("utf-8", errors="replace")
+
+
+def wait_for_rpc(
+    url: str,
+    headers: dict[str, str],
+    proc: subprocess.Popen | None = None,
+    log_path: Path | None = None,
+    deadline_s: float = 30.0,
+) -> None:
     end = time.time() + deadline_s
     last_err = None
     while time.time() < end:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"RPC daemon exited early with code {proc.returncode} while waiting for {url}:\n"
+                f"{read_log_tail(log_path)}"
+            )
         try:
             status, body = rpc_call(url, "getblockchaininfo", [], headers=headers)
             if status == 200 and "result" in body and body["result"] is not None:
@@ -112,13 +136,25 @@ def wait_for_rpc(url: str, headers: dict[str, str], deadline_s: float = 30.0) ->
         except Exception as e:
             last_err = str(e)
         time.sleep(0.25)
-    raise RuntimeError(f"RPC at {url} did not become ready: {last_err}")
+    raise RuntimeError(
+        f"RPC at {url} did not become ready: {last_err}\n{read_log_tail(log_path)}"
+    )
 
 
-def wait_for_http_200(url: str, deadline_s: float = 15.0) -> None:
+def wait_for_http_200(
+    url: str,
+    proc: subprocess.Popen | None = None,
+    log_path: Path | None = None,
+    deadline_s: float = 15.0,
+) -> None:
     end = time.time() + deadline_s
     last_err = None
     while time.time() < end:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"HTTP service exited early with code {proc.returncode} while waiting for {url}:\n"
+                f"{read_log_tail(log_path)}"
+            )
         try:
             status, body = http_request(url)
             if status == 200:
@@ -127,7 +163,29 @@ def wait_for_http_200(url: str, deadline_s: float = 15.0) -> None:
         except Exception as e:
             last_err = str(e)
         time.sleep(0.2)
-    raise RuntimeError(f"HTTP endpoint {url} did not return 200: {last_err}")
+    raise RuntimeError(
+        f"HTTP endpoint {url} did not return 200: {last_err}\n{read_log_tail(log_path)}"
+    )
+
+
+def mine_blocks(
+    backend_url: str,
+    backend_headers: dict[str, str],
+    count: int,
+    address: str,
+) -> list[str]:
+    st, gen = rpc_call(
+        backend_url, "generatetoaddress", [count, address], headers=backend_headers
+    )
+    hashes = gen.get("result") or []
+    assert st == 200 and len(hashes) == count, f"generatetoaddress({count}) failed: {st} {gen}"
+    st_sync, res_sync = rpc_call(
+        backend_url, "syncwithvalidationinterfacequeue", [], headers=backend_headers
+    )
+    assert st_sync == 200 and res_sync.get("error") is None, (
+        f"syncwithvalidationinterfacequeue failed: {st_sync} {res_sync}"
+    )
+    return hashes
 
 
 def main() -> int:
@@ -179,9 +237,18 @@ def main() -> int:
     node_proc = None
     proxy_proc = None
     sponsor_proc = None
+    log_handles = []
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(
+        signal.SIGTERM,
+        lambda *_: (_ for _ in ()).throw(KeyboardInterrupt("SIGTERM received")),
+    )
     try:
         # 1. Start non-custodial omnicored -regtest
-        print(f"[1/7] Starting omnicored -regtest on 127.0.0.1:{rpc_port} (datadir={tmpdir})")
+        print(f"[1/9] Starting omnicored -regtest on 127.0.0.1:{rpc_port} (datadir={tmpdir})")
+        node_log_path = tmpdir / "omnicored.stderr.log"
+        node_log_fh = open(node_log_path, "wb")
+        log_handles.append(node_log_fh)
         node_proc = subprocess.Popen(
             [
                 str(omnicored),
@@ -200,9 +267,9 @@ def main() -> int:
                 "-omniactivationallowsender=any",
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=node_log_fh,
         )
-        wait_for_rpc(backend_url, backend_headers)
+        wait_for_rpc(backend_url, backend_headers, proc=node_proc, log_path=node_log_path)
         # Support both --disable-wallet (returns -32601) and default wallet-enabled omnicored builds
         cw_st, cw_res = rpc_call(backend_url, "createwallet", ["regtest"], headers=backend_headers)
         if cw_res.get("error") and cw_res["error"].get("code") != -32601:
@@ -210,16 +277,19 @@ def main() -> int:
 
         # 2. Hash API keys & start mastercoin-proxy
         rw_hash = subprocess.check_output(
-            [str(proxy_bin), "hash-key", rw_api_key], text=True
+            [str(proxy_bin), "hash-key", rw_api_key], text=True, timeout=15.0
         ).strip()
         ro_hash = subprocess.check_output(
-            [str(proxy_bin), "hash-key", ro_api_key], text=True
+            [str(proxy_bin), "hash-key", ro_api_key], text=True, timeout=15.0
         ).strip()
 
         rpc_auth_file = tmpdir / "backend.rpcauth"
         rpc_auth_file.write_text(f"{rpc_user}:{rpc_pass}\n", encoding="utf-8")
 
-        print(f"[2/7] Starting mastercoin-proxy on 127.0.0.1:{proxy_port}")
+        print(f"[2/9] Starting mastercoin-proxy on 127.0.0.1:{proxy_port}")
+        proxy_log_path = tmpdir / "proxy.stderr.log"
+        proxy_log_fh = open(proxy_log_path, "wb")
+        log_handles.append(proxy_log_fh)
         proxy_proc = subprocess.Popen(
             [
                 str(proxy_bin),
@@ -236,13 +306,21 @@ def main() -> int:
                 f"auditor:{ro_hash}:read:600:0",
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=proxy_log_fh,
         )
-        wait_for_http_200(f"http://127.0.0.1:{proxy_port}/healthz")
-        wait_for_http_200(f"http://127.0.0.1:{proxy_port}/readyz")
+        wait_for_http_200(
+            f"http://127.0.0.1:{proxy_port}/healthz",
+            proc=proxy_proc,
+            log_path=proxy_log_path,
+        )
+        wait_for_http_200(
+            f"http://127.0.0.1:{proxy_port}/readyz",
+            proc=proxy_proc,
+            log_path=proxy_log_path,
+        )
 
         # 3. Verify proxy security live against omnicored
-        print("[3/7] Verifying mastercoin-proxy auth & allowlist against live omnicored")
+        print("[3/9] Verifying mastercoin-proxy auth & allowlist against live omnicored")
         st, _ = rpc_call(proxy_url, "omni_getinfo", [])
         assert st == 401, f"expected 401 without key, got {st}"
 
@@ -258,11 +336,8 @@ def main() -> int:
         assert st == 200 and "result" in info, f"omni_getinfo failed: {st} {info}"
 
         # 4. Mine 101 regtest blocks to ISSUER_ADDR (zero wallet needed)
-        print(f"[4/7] Mining 101 regtest blocks to {ISSUER_ADDR}")
-        st, gen = rpc_call(
-            backend_url, "generatetoaddress", [101, ISSUER_ADDR], headers=backend_headers
-        )
-        assert st == 200 and len(gen["result"]) == 101, f"generatetoaddress failed: {gen}"
+        print(f"[4/9] Mining 101 regtest blocks to {ISSUER_ADDR}")
+        mine_blocks(backend_url, backend_headers, 101, ISSUER_ADDR)
 
         st, blk1_hash = rpc_call(proxy_url, "getblockhash", [1], headers=ro_headers)
         assert st == 200, blk1_hash
@@ -274,7 +349,7 @@ def main() -> int:
         assert coinbase_sats == 5_000_000_000, f"unexpected coinbase sats: {coinbase_sats}"
 
         # 5. mastercoin-issuer issue-managed (Type 54) -> broadcast via proxy -> mine 1 block
-        print("[5/7] Issuing managed divisible property via mastercoin-issuer -> mastercoin-proxy")
+        print("[5/9] Issuing managed divisible property via mastercoin-issuer -> mastercoin-proxy")
         issue_res = run_cli(
             [
                 str(issuer_bin),
@@ -310,7 +385,7 @@ def main() -> int:
         issue_txid = issue_res["broadcast"]["body"]["result"]
         assert issue_txid == issue_res["txid"], f"txid mismatch: {issue_txid} vs {issue_res['txid']}"
 
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, props = rpc_call(proxy_url, "omni_listproperties", [], headers=ro_headers)
         assert st == 200, props
@@ -325,7 +400,7 @@ def main() -> int:
         issuer_vout, issuer_sats = find_output_by_value_or_index(issue_raw["result"], ISSUER_ADDR)
 
         # 6. mastercoin-issuer mint (Type 55 Grant) -> USER_ADDR -> broadcast via proxy -> mine 1 block
-        print(f"[6/7] Minting 5.00000000 RegtestUSD (#{prop_id}) to {USER_ADDR}")
+        print(f"[6/9] Minting 5.00000000 RegtestUSD (#{prop_id}) to {USER_ADDR}")
         mint_res = run_cli(
             [
                 str(issuer_bin),
@@ -351,7 +426,7 @@ def main() -> int:
         )
         assert mint_res["broadcast"]["http_status"] == 200, mint_res
         mint_txid = mint_res["broadcast"]["body"]["result"]
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, user_bal = rpc_call(
             proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers
@@ -366,7 +441,7 @@ def main() -> int:
 
         # 7. mastercoin-tx build-send (Type 0 SimpleSend) with --fee-utxo sponsor rule!
         print(
-            f"[7/7] Sending 1.25000000 RegtestUSD from {USER_ADDR} -> {ISSUER_ADDR} "
+            f"[7/9] Sending 1.25000000 RegtestUSD from {USER_ADDR} -> {ISSUER_ADDR} "
             "using mastercoin-tx --fee-utxo sponsor + verifying mastercoin-issuer report"
         )
         send_res = run_cli(
@@ -395,7 +470,7 @@ def main() -> int:
         )
         assert st == 200 and bcast.get("result") == send_res["txid"], f"sendrawtransaction failed: {st} {bcast}"
 
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, u_bal = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers)
         st2, i_bal = rpc_call(proxy_url, "omni_getbalance", [ISSUER_ADDR, prop_id], headers=ro_headers)
@@ -419,7 +494,7 @@ def main() -> int:
 
         # 8. Live 2-phase non-custodial mastercoin-sponsor gasless relay + Web UI check!
         print(
-            f"[8/8] Verifying mastercoin-sponsor non-custodial gasless relay & Web UI on 127.0.0.1:{sponsor_port}"
+            f"[8/9] Verifying mastercoin-sponsor non-custodial gasless relay & Web UI on 127.0.0.1:{sponsor_port}"
         )
         # Mint 1.00000000 more RegtestUSD to USER_ADDR so USER_ADDR gets a fresh 1,638-sat dust anchor
         st, send_raw = rpc_call(
@@ -428,7 +503,7 @@ def main() -> int:
         assert st == 200, send_raw
         # Output 2 of send_res is ISSUER_ADDR's BTC change (output 1 was ISSUER_ADDR's dust ref)
         issuer_change_outputs = [
-            (v["n"], int(round(v["value"] * 100_000_000)))
+            (v["n"], btc_value_to_sats(v["value"]))
             for v in send_raw["result"]["vout"]
             if v.get("scriptPubKey", {}).get("address") == ISSUER_ADDR
         ]
@@ -458,7 +533,7 @@ def main() -> int:
             ]
         )
         mint2_txid = mint2_res["txid"]
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, mint2_raw = rpc_call(
             proxy_url, "getrawtransaction", [mint2_txid, True], headers=ro_headers
@@ -467,6 +542,9 @@ def main() -> int:
         u2_vout, u2_sats = find_output_by_value_or_index(mint2_raw["result"], USER_ADDR)
         sp_vout, sp_sats = find_output_by_value_or_index(mint2_raw["result"], ISSUER_ADDR)
 
+        sponsor1_log_path = tmpdir / "sponsor1.stderr.log"
+        sponsor1_log_fh = open(sponsor1_log_path, "wb")
+        log_handles.append(sponsor1_log_fh)
         sponsor_proc = subprocess.Popen(
             [
                 str(sponsor_bin),
@@ -489,9 +567,13 @@ def main() -> int:
                 rw_api_key,
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=sponsor1_log_fh,
         )
-        wait_for_http_200(f"http://127.0.0.1:{sponsor_port}/healthz")
+        wait_for_http_200(
+            f"http://127.0.0.1:{sponsor_port}/healthz",
+            proc=sponsor_proc,
+            log_path=sponsor1_log_path,
+        )
 
         # Verify Web UI HTML & live /api/v1/status telemetry
         ui_st, ui_html = http_request(f"http://127.0.0.1:{sponsor_port}/")
@@ -554,7 +636,7 @@ def main() -> int:
         fin_json = json.loads(fin_text)
         assert fin_json["broadcasted"] is True and fin_json["chained_change_vout"] == 1, fin_json
 
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
         st, u_final = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers)
         st2, i_final = rpc_call(proxy_url, "omni_getbalance", [ISSUER_ADDR, prop_id], headers=ro_headers)
         # 3.75 + 1.00 - 0.75 = 4.00000000 user; 1.25 + 0.75 = 2.00000000 issuer
@@ -571,6 +653,7 @@ def main() -> int:
             sponsor_proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             sponsor_proc.kill()
+            sponsor_proc.wait(timeout=5)
         sponsor_proc = None
 
         # Use mature block 2 coinbase (50 BTC) to issue RegtestEUR (#4), mint liquidity,
@@ -615,7 +698,7 @@ def main() -> int:
         )
         assert issue_eur["broadcast"]["http_status"] == 200, issue_eur
         eur_issue_txid = issue_eur["txid"]
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, props2 = rpc_call(proxy_url, "omni_listproperties", [], headers=ro_headers)
         assert st == 200, props2
@@ -654,14 +737,14 @@ def main() -> int:
             ]
         )
         assert mint_eur["broadcast"]["http_status"] == 200, mint_eur
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, mint_eur_raw = rpc_call(
             proxy_url, "getrawtransaction", [mint_eur["txid"], True], headers=ro_headers
         )
         assert st == 200, mint_eur_raw
         me_outputs = [
-            (v["n"], int(round(v["value"] * 100_000_000)))
+            (v["n"], btc_value_to_sats(v["value"]))
             for v in mint_eur_raw["result"]["vout"]
             if v.get("scriptPubKey", {}).get("address") == ISSUER_ADDR
         ]
@@ -692,7 +775,7 @@ def main() -> int:
             ]
         )
         assert mint3["broadcast"]["http_status"] == 200, mint3
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, mint3_raw = rpc_call(
             proxy_url, "getrawtransaction", [mint3["txid"], True], headers=ro_headers
@@ -728,7 +811,7 @@ def main() -> int:
             proxy_url, "sendrawtransaction", [act_tx["raw_tx_hex"]], headers=rw_headers
         )
         assert st == 200 and act_bcast.get("result") == act_tx["txid"], act_bcast
-        rpc_call(backend_url, "generatetoaddress", [10, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 10, ISSUER_ADDR)
 
         st, act_raw = rpc_call(
             proxy_url, "getrawtransaction", [act_tx["txid"], True], headers=ro_headers
@@ -762,7 +845,7 @@ def main() -> int:
             proxy_url, "sendrawtransaction", [maker_order["raw_tx_hex"]], headers=rw_headers
         )
         assert st == 200 and maker_bcast.get("result") == maker_order["txid"], maker_bcast
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, maker_raw = rpc_call(
             proxy_url, "getrawtransaction", [maker_order["txid"], True], headers=ro_headers
@@ -772,6 +855,9 @@ def main() -> int:
 
         # Start mastercoin-sponsor allowing both #3 (RegtestUSD) and #4 (RegtestEUR)
         sponsor_port2 = pick_free_port()
+        sponsor2_log_path = tmpdir / "sponsor2.stderr.log"
+        sponsor2_log_fh = open(sponsor2_log_path, "wb")
+        log_handles.append(sponsor2_log_fh)
         sponsor_proc = subprocess.Popen(
             [
                 str(sponsor_bin),
@@ -796,9 +882,13 @@ def main() -> int:
                 rw_api_key,
             ],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=sponsor2_log_fh,
         )
-        wait_for_http_200(f"http://127.0.0.1:{sponsor_port2}/healthz")
+        wait_for_http_200(
+            f"http://127.0.0.1:{sponsor_port2}/healthz",
+            proc=sponsor_proc,
+            log_path=sponsor2_log_path,
+        )
 
         # Query live 128-bit MetaDEx quote simulator against live omnicored orderbook
         q_st, q_text = http_request(
@@ -869,7 +959,7 @@ def main() -> int:
         sw_fin = json.loads(sw_fin_text)
         assert sw_fin["broadcasted"] is True and sw_fin["chained_change_vout"] == 1, sw_fin
 
-        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         # Verify L1 MetaDEx atomic cross-fill & USER_ADDR dust anchor preservation at vout[2]
         st, u_usd = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers)
@@ -894,18 +984,21 @@ def main() -> int:
         )
         return 0
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
         if sponsor_proc is not None:
             sponsor_proc.terminate()
             try:
                 sponsor_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 sponsor_proc.kill()
+                sponsor_proc.wait(timeout=5)
         if proxy_proc is not None:
             proxy_proc.terminate()
             try:
                 proxy_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proxy_proc.kill()
+                proxy_proc.wait(timeout=5)
         if node_proc is not None:
             try:
                 rpc_call(backend_url, "stop", [], headers=backend_headers)
@@ -916,6 +1009,12 @@ def main() -> int:
                     node_proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     node_proc.kill()
+                    node_proc.wait(timeout=5)
+        for fh in log_handles:
+            try:
+                fh.close()
+            except Exception:
+                pass
         if not args.keep_datadir:
             shutil.rmtree(tmpdir, ignore_errors=True)
 

@@ -25,10 +25,12 @@ use mastercoin_tx::builder::{
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_tx::sighash::{sign_p2pkh_input, sign_p2sh_p2wpkh_input};
 use mastercoin_wire::address::{Address, Network};
-use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
+use mastercoin_wire::dust::{
+    get_dust_threshold, omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+};
 use mastercoin_wire::payload::OmniPayload;
 use mastercoin_wire::script::omni_class_c_script;
-use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS};
 use mastercoin_wire::vsize::{fee_sats, output_size_for_script};
 
 use crate::multisig::{
@@ -38,6 +40,12 @@ use crate::multisig::{
 
 /// Non-final sequence number required by Bitcoin consensus so `nLockTime` is enforced.
 pub const LOCKTIME_ENABLED_SEQUENCE: u32 = 0xFFFF_FFFE;
+
+const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
+
+fn networks_compatible(a: Network, b: Network) -> bool {
+    (a == Network::Mainnet) == (b == Network::Mainnet)
+}
 
 /// A single recipient payout leg in a chained Type 0 `SimpleSend` settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +77,8 @@ impl EscrowTerms {
         if self.property_id == 0 {
             return Err("property_id must be non-zero".to_string());
         }
-        if self.amount == 0 {
-            return Err("escrow amount must be non-zero".to_string());
+        if self.amount == 0 || self.amount > MAX_INT_8_BYTES {
+            return Err("escrow amount must be in 1..=MAX_INT_8_BYTES".to_string());
         }
         if self.agent_fee_amount >= self.amount {
             return Err(format!(
@@ -81,12 +89,13 @@ impl EscrowTerms {
         if self.agent_fee_amount > 0 && self.agent_fee_address.is_none() {
             return Err("agent_fee_address is required when agent_fee_amount > 0".to_string());
         }
-        if self.buyer_address.network != self.network || self.seller_address.network != self.network
+        if !networks_compatible(self.buyer_address.network, self.network)
+            || !networks_compatible(self.seller_address.network, self.network)
         {
             return Err("buyer_address and seller_address must match escrow network".to_string());
         }
         if let Some(ref fee_addr) = self.agent_fee_address {
-            if fee_addr.network != self.network {
+            if !networks_compatible(fee_addr.network, self.network) {
                 return Err("agent_fee_address must match escrow network".to_string());
             }
         }
@@ -94,7 +103,8 @@ impl EscrowTerms {
     }
 }
 
-/// Result of building the funding transaction: includes the funding `OutPoint` at `vout = 1`
+/// Result of building the signed funding transaction: includes the funding `OutPoint` at the
+/// highest `vout` (`vout = 2` when buyer BTC change is present, `vout = 1` when change is omitted)
 /// so the buyer can immediately construct the pre-signed `nLockTime` refund before broadcast.
 #[derive(Debug, Clone)]
 pub struct EscrowFundingResult {
@@ -122,6 +132,10 @@ pub struct EscrowSpendDraft {
 }
 
 /// Compute the legacy Bitcoin txid (`sha256d` of the non-witness serialization).
+///
+/// Per BIP-141, SegWit witness stacks are excluded from `txid`, whereas legacy `scriptSig`s
+/// (such as P2PKH or P2SH multisig inputs) ARE included in `txid` and must be signed before
+/// deriving any child outpoint that spends this transaction.
 pub fn txid_of(tx: &Transaction) -> [u8; 32] {
     mastercoin_wire::hash::sha256d(&tx.serialize_legacy())
 }
@@ -132,6 +146,12 @@ pub fn next_continuation_outpoint(
     finalized_tx: &Transaction,
     draft: &EscrowSpendDraft,
 ) -> Result<(OutPoint, u64), String> {
+    if finalized_tx.inputs.is_empty() || finalized_tx.inputs[0].script_sig.is_empty() {
+        return Err(
+            "intermediate leg vin[0] P2SH multisig scriptSig must be finalized before deriving continuation outpoint (unsigned P2SH inputs mutate txid)"
+                .to_string(),
+        );
+    }
     let vout = draft
         .continuation_vout
         .ok_or_else(|| "draft is a final leg with no escrow continuation output".to_string())?;
@@ -151,8 +171,11 @@ pub fn next_continuation_outpoint(
     ))
 }
 
-/// Build (and optionally sign) the buyer's funding transaction: an ordinary Class C
-/// Type 0 `SimpleSend` to the derived P2SH escrow address (§1.2 step 3).
+/// Build and sign the buyer's funding transaction: an ordinary Class C Type 0 `SimpleSend`
+/// to the derived P2SH escrow address (§1.2 step 3).
+///
+/// Requires all funding inputs to be signed (`built.signed == true`) so the returned
+/// `escrow_outpoint.txid` is immutable and safe for pre-signing the `nLockTime` buyer refund.
 pub fn build_funding_tx(
     terms: &EscrowTerms,
     buyer_inputs: Vec<UtxoInput>,
@@ -162,6 +185,9 @@ pub fn build_funding_tx(
     escrow_btc_sats: Option<u64>,
 ) -> Result<EscrowFundingResult, String> {
     let escrow_script = terms.validate_and_script()?;
+    if !networks_compatible(change_address.network, terms.network) {
+        return Err("change_address network must match escrow network".to_string());
+    }
     let built = build_simple_send(&BuildSimpleSendRequest {
         property_id: terms.property_id,
         amount: terms.amount,
@@ -174,9 +200,31 @@ pub fn build_funding_tx(
         reference_amount_sats: escrow_btc_sats,
     })?;
 
-    // Output layout from mastercoin-tx: vout[0] = OP_RETURN, vout[1] = escrow P2SH reference output
+    if !built.signed {
+        return Err(
+            "escrow funding transaction must be fully signed before deriving escrow_outpoint (unsigned inputs mutate txid and break pre-signed nLockTime refunds)"
+                .to_string(),
+        );
+    }
+
+    // Output layout from mastercoin-tx:
+    // - without change: vout[0] = OP_RETURN, vout[1] = escrow P2SH reference output
+    // - with change:    vout[0] = OP_RETURN, vout[1] = BTC change, vout[2] = escrow P2SH reference output
+    let vout_idx = built
+        .tx
+        .outputs
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| "funding tx has no outputs".to_string())?;
+    if built.tx.outputs[vout_idx].script_pubkey != escrow_script.script_pubkey {
+        return Err("funding tx final output does not match escrow P2SH scriptPubKey".to_string());
+    }
+
     let txid = txid_of(&built.tx);
-    let escrow_outpoint = OutPoint { txid, vout: 1 };
+    let escrow_outpoint = OutPoint {
+        txid,
+        vout: vout_idx as u32,
+    };
     let escrow_output_value_sats = built.reference_sats;
 
     Ok(EscrowFundingResult {
@@ -245,11 +293,14 @@ fn build_escrow_simple_send(
     if fee_rate_sat_vb == 0 {
         return Err("fee_rate_sat_vb must be >= 1".to_string());
     }
-    if amount == 0 {
-        return Err("settlement leg amount must be non-zero".to_string());
+    if amount == 0 || amount > MAX_INT_8_BYTES {
+        return Err("settlement leg amount must be in 1..=MAX_INT_8_BYTES".to_string());
     }
-    if recipient.network != escrow_script.address.network {
+    if !networks_compatible(recipient.network, escrow_script.address.network) {
         return Err("recipient address network must match escrow network".to_string());
+    }
+    if !networks_compatible(change_address.network, escrow_script.address.network) {
+        return Err("change_address network must match escrow network".to_string());
     }
 
     let payload = OmniPayload::SimpleSend {
@@ -266,6 +317,9 @@ fn build_escrow_simple_send(
         total_in = total_in
             .checked_add(fu.value_sats)
             .ok_or_else(|| "input value overflow".to_string())?;
+    }
+    if total_in > MAX_MONEY_SATS {
+        return Err("total input value exceeds MAX_MONEY".to_string());
     }
 
     let recipient_spk = recipient.script_pubkey();
@@ -318,7 +372,7 @@ fn build_escrow_simple_send(
         } else {
             let change_spk = change_address.script_pubkey();
             let min_change_dust =
-                omni_dust_threshold(&change_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+                get_dust_threshold(&change_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
             let with_change_sizes = [
                 op_ret_size,
                 output_size_for_script(change_spk.len()),
@@ -412,6 +466,11 @@ fn build_escrow_simple_send(
 ///   `amount - agent_fee_amount` to `seller_address`, returning the remaining BTC to the escrow
 ///   P2SH address at `vout[1]` (`continuation_vout = Some(1)`). After finalizing leg 1, pass its
 ///   continuation outpoint (via `next_continuation_outpoint`) into `build_release_agent_fee_tx`.
+///
+/// **Co-signing & Non-Atomicity Note (`COMMERCE-PRIMITIVES.md` §1.3):** Because two chained
+/// Type 0 `SimpleSend` transactions are not atomic at the Bitcoin mempool layer, the co-signers
+/// (especially the agent in a dispute release, or buyer+seller when paying a voluntary agent fee)
+/// MUST exchange signatures on **both** finalized leg 1 and leg 2 *before* broadcasting leg 1.
 pub fn build_release_tx(
     terms: &EscrowTerms,
     escrow_outpoint: OutPoint,

@@ -9,7 +9,7 @@ use mastercoin_tx::{
     BuildClassCRequest, BuildSimpleSendRequest, SecretKey, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
-use mastercoin_wire::script::{omni_class_c_script, parse_omni_class_c_script};
+use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
 use mastercoin_wire::{hex, Address, OmniPayload, OutPoint, Transaction};
 
@@ -295,14 +295,13 @@ fn cmd_decode_tx(args: &[String]) -> Result<(), String> {
     let raw_hex = args.first().ok_or("missing raw_tx_hex")?;
     let raw = hex::decode(raw_hex).map_err(|e| e.to_string())?;
     let tx = Transaction::deserialize(&raw).map_err(|e| e.to_string())?;
-    let mut omni_payload = None;
-    for (idx, txo) in tx.outputs.iter().enumerate() {
-        if let Some(p) = parse_omni_class_c_script(&txo.script_pubkey) {
-            let decoded = OmniPayload::decode(p).map_err(|e| e.to_string())?;
-            omni_payload = Some((idx, hex::encode(p), format!("{:?}", decoded)));
-            break;
+    let omni_payload = match extract_tx_omni_class_c_payload(&tx) {
+        Some((idx, p)) => {
+            let decoded = OmniPayload::decode(&p).map_err(|e| e.to_string())?;
+            Some((idx, hex::encode(&p), format!("{:?}", decoded)))
         }
-    }
+        None => None,
+    };
     let dust_info: Vec<u64> = tx
         .outputs
         .iter()

@@ -174,5 +174,19 @@ mod tests {
             hex(&shake256(b"abc", 16)),
             "483366601360a8771c6863080cc4114d"
         );
+        // Rate-1 (135 B: pad_byte ^ 0x80 share last byte), exact rate (136 B), and multi-block squeeze (200 B > 136 B)
+        assert_eq!(
+            hex(&sha3_256(&[b'a'; 135])),
+            "8094bb53c44cfb1e67b7c30447f9a1c33696d2463ecc1d9c92538913392843c9"
+        );
+        assert_eq!(
+            hex(&sha3_256(&[b'a'; 136])),
+            "3fc5559f14db8e453a0a3091edbd2bc25e11528d81c66fa570a4efdcc2695ee1"
+        );
+        let squeezed = shake256(b"abc", 200);
+        assert_eq!(
+            hex(&squeezed[184..200]),
+            "e6f3b5d710ed3b677513771af6bfe119"
+        );
     }
 }

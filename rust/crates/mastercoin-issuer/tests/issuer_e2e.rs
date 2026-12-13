@@ -108,7 +108,7 @@ fn test_full_private_stablecoin_issuer_lifecycle_via_proxy() {
         Address::p2sh_p2wpkh_from_pubkey(&delegate_sk.compressed_pubkey(), Network::Mainnet);
     let new_issuer_addr =
         Address::p2sh_p2wpkh_from_pubkey(&new_issuer_sk.compressed_pubkey(), Network::Mainnet);
-    let holder = Address::parse("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P").unwrap();
+    let holder = Address::parse("1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh").unwrap();
 
     let funding = IssuerFunding::new(
         vec![UtxoInput {
@@ -162,20 +162,10 @@ fn test_full_private_stablecoin_issuer_lifecycle_via_proxy() {
         assert!(resp.body.contains("\"error\":null"));
     }
 
-    // 4. Anchor a 40-byte MSC1 shielded-pool checkpoint on L1
+    // 4. Anchor a 40-byte MSC1 shielded-pool checkpoint on L1 (including fee_inputs sponsorship!)
     let root = [0x77u8; 32];
-    let ckpt_funding = IssuerFunding::new(
-        vec![UtxoInput {
-            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x33u8; 32]), 0).unwrap(),
-            value_sats: 50_000,
-            kind: SpendingKind::P2shP2wpkh,
-            secret_key: Some(test_key(5)),
-        }],
-        vec![],
-        holder,
-        10,
-    );
-    let ckpt = anchor_shielded_checkpoint(12, &root, &ckpt_funding).unwrap();
+    let ckpt = anchor_shielded_checkpoint(12, &root, &funding).unwrap();
+    assert_eq!(ckpt.tx.inputs.len(), 2); // issuer dust UTXO + fee sponsor UTXO!
     assert_eq!(
         parse_msc1_checkpoint_script(&ckpt.tx.outputs[0].script_pubkey),
         Some((12, root))
@@ -185,7 +175,17 @@ fn test_full_private_stablecoin_issuer_lifecycle_via_proxy() {
         .unwrap();
     assert_eq!(resp.status_code, 200);
 
-    // All 10 transactions passed mastercoin-proxy auth + allowlist + local tx validation
+    // 5. Security regressions: NUL metadata, > i64::MAX amounts, CRLF api_key, and 2-arg sendrawtransaction rejected
+    assert!(issue_managed_property(1, 2, "Fin\0bad", "", "USDx", "", "", &funding).is_err());
+    assert!(mint_grant(42, (i64::MAX as u64) + 1, "", Some(holder), &funding).is_err());
+    let crlf_client = ProxyRpcClient::new(proxy.local_addr, "bad\r\nInjected: 1");
+    assert!(crlf_client.get_info().is_err());
+    let two_arg_send = client
+        .call("sendrawtransaction", "[\"02000000\",0]")
+        .unwrap();
+    assert!(two_arg_send.body.contains("-32602"));
+
+    // All 10 valid transactions passed mastercoin-proxy auth + allowlist + local tx validation
     assert_eq!(broadcasts.load(Ordering::SeqCst), 10);
 
     proxy.shutdown();

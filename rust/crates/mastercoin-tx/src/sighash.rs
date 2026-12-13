@@ -4,7 +4,7 @@ use mastercoin_wire::hash::{hash160, sha256d};
 use mastercoin_wire::script::{p2pkh_script_pubkey, p2sh_p2wpkh_script_sig};
 use mastercoin_wire::tx::{write_compact_size, Transaction};
 
-use crate::crypto::{verify_ecdsa_der, SecretKey};
+use crate::crypto::{verify_ecdsa_der, verify_ecdsa_der_sec1, SecretKey};
 
 pub const SIGHASH_ALL: u32 = 0x01;
 
@@ -15,6 +15,12 @@ pub fn bip143_p2wpkh_sighash(
     pubkey_hash: &[u8; 20],
     amount_sats: u64,
 ) -> [u8; 32] {
+    assert!(
+        input_index < tx.inputs.len(),
+        "input_index {} out of bounds (len {})",
+        input_index,
+        tx.inputs.len()
+    );
     let mut prevouts = Vec::with_capacity(tx.inputs.len() * 36);
     let mut sequences = Vec::with_capacity(tx.inputs.len() * 4);
     for inp in &tx.inputs {
@@ -59,6 +65,12 @@ pub fn legacy_p2pkh_sighash(
     input_index: usize,
     pubkey_hash: &[u8; 20],
 ) -> [u8; 32] {
+    assert!(
+        input_index < tx.inputs.len(),
+        "input_index {} out of bounds (len {})",
+        input_index,
+        tx.inputs.len()
+    );
     let mut tx_copy = tx.clone();
     let script_code = p2pkh_script_pubkey(pubkey_hash);
     for (idx, inp) in tx_copy.inputs.iter_mut().enumerate() {
@@ -81,6 +93,18 @@ pub fn sign_p2sh_p2wpkh_input(
     amount_sats: u64,
     sk: &SecretKey,
 ) -> Result<(), String> {
+    if input_index >= tx.inputs.len() {
+        return Err(format!(
+            "input index {} out of bounds (tx has {} inputs)",
+            input_index,
+            tx.inputs.len()
+        ));
+    }
+    if !sk.compressed {
+        return Err(
+            "BIP-141 witness v0 (P2SH-P2WPKH) requires a compressed public key".to_string(),
+        );
+    }
     let pubkey = sk.compressed_pubkey();
     let pkh = hash160(&pubkey);
     let sighash = bip143_p2wpkh_sighash(tx, input_index, &pkh, amount_sats);
@@ -96,26 +120,34 @@ pub fn sign_p2sh_p2wpkh_input(
     Ok(())
 }
 
-/// Sign a legacy P2PKH input in-place and self-verify the produced signature.
+/// Sign a legacy P2PKH input in-place (supporting both compressed 33-byte and uncompressed 65-byte WIF keys)
+/// and self-verify the produced signature.
 pub fn sign_p2pkh_input(
     tx: &mut Transaction,
     input_index: usize,
     sk: &SecretKey,
 ) -> Result<(), String> {
-    let pubkey = sk.compressed_pubkey();
+    if input_index >= tx.inputs.len() {
+        return Err(format!(
+            "input index {} out of bounds (tx has {} inputs)",
+            input_index,
+            tx.inputs.len()
+        ));
+    }
+    let pubkey = sk.sec1_pubkey_bytes();
     let pkh = hash160(&pubkey);
     let sighash = legacy_p2pkh_sighash(tx, input_index, &pkh);
     let der = sk.sign_ecdsa_der(&sighash);
-    if !verify_ecdsa_der(&pubkey, &sighash, &der)? {
+    if !verify_ecdsa_der_sec1(&pubkey, &sighash, &der)? {
         return Err("internal self-verify failed for P2PKH signature".to_string());
     }
     let mut sig_with_hashtype = der;
     sig_with_hashtype.push(SIGHASH_ALL as u8);
 
-    let mut script_sig = Vec::with_capacity(1 + sig_with_hashtype.len() + 1 + 33);
+    let mut script_sig = Vec::with_capacity(1 + sig_with_hashtype.len() + 1 + pubkey.len());
     script_sig.push(sig_with_hashtype.len() as u8);
     script_sig.extend_from_slice(&sig_with_hashtype);
-    script_sig.push(33);
+    script_sig.push(pubkey.len() as u8);
     script_sig.extend_from_slice(&pubkey);
 
     tx.inputs[input_index].script_sig = script_sig;

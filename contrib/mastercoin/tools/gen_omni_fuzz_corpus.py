@@ -81,7 +81,8 @@ def build_class_c_tx(payload: bytes) -> bytes:
         op_ret = bytes([0x6A, len(data)]) + data
     else:
         op_ret = bytes([0x6A, 0x4C, len(data)]) + data
-    p2pkh = bytes.fromhex("76a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac")
+    # Non-Exodus P2PKH (1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh) so ParseTransaction populates strReference
+    p2pkh = bytes.fromhex("76a914fa0692278488c13d420092a3570e10796d0f4e1188ac")
 
     tx = bytearray()
     tx.extend(struct.pack("<I", 2))  # version
@@ -115,15 +116,23 @@ def main() -> None:
     for d in (d_payload, d_script, d_tx):
         d.mkdir(parents=True, exist_ok=True)
 
-    # FuzzedDataProvider consumes integrals from the TAIL of the buffer, so payload bytes go first.
-    tail_meta_payload = bytes([3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    # FuzzedDataProvider pulls bytes backwards from the TAIL of buffer in little-endian order:
+    # omni_payload_parse: ref_amount(8B), tx_fee(8B), tx_idx(2B), block_height(3B), encoding_class(1B) = 22B
+    tail_meta_payload = (
+        struct.pack("<Q", 1638)
+        + struct.pack("<Q", 1000)
+        + struct.pack("<H", 1)
+        + bytes([100, 0, 0])
+        + bytes([3])
+    )
+    # omni_parse_tx: populate_coins(1B), block_time(4B), tx_idx(2B), block_height(3B) = 10B
+    tail_tx = bytes([1]) + struct.pack("<I", 0) + struct.pack("<H", 1) + bytes([100, 0, 0])
     for name, hx in PAYLOAD_VECTORS_HEX:
         raw = bytes.fromhex(hx)
         (d_payload / f"{name}.bin").write_bytes(raw + tail_meta_payload)
         if len(raw) <= 79:
             tx = build_class_c_tx(raw)
-            # Tail bytes for FuzzedDataProvider (populate_coins=1, block_time, tx_idx, block_height)
-            (d_tx / f"tx_{name}.bin").write_bytes(tx + bytes([1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0]))
+            (d_tx / f"tx_{name}.bin").write_bytes(tx + tail_tx)
 
     # Script & address seeds
     script_seeds = {
