@@ -1,12 +1,13 @@
 WINDOWS BUILD NOTES
 ====================
 
-Below are some notes on how to build Bitcoin Core for Windows.
+Below are notes on how to build Mastercoin Core (including Mastercoin-Qt /
+`omnicore-qt.exe`) for 64-bit Windows.
 
-The options known to work for building Bitcoin Core on Windows are:
+The options known to work for building Mastercoin Core for Windows are:
 
-* On Linux, using the [Mingw-w64](https://www.mingw-w64.org/) cross compiler tool chain.
-* On Windows, using [Windows Subsystem for Linux (WSL)](https://docs.microsoft.com/windows/wsl/about) and Mingw-w64.
+* On Linux (e.g. Ubuntu 24.04), using the [Mingw-w64](https://www.mingw-w64.org/) cross-compiler toolchain and the `depends/` build system.
+* On Windows, using [Windows Subsystem for Linux (WSL)](https://docs.microsoft.com/windows/wsl/about) with Ubuntu and Mingw-w64.
 * On Windows, using [Microsoft Visual Studio](https://www.visualstudio.com). See [README.md](/build_msvc/README.md).
 
 Other options which may work, but which have not been extensively tested are (please contribute instructions):
@@ -21,82 +22,81 @@ Follow the upstream installation instructions, available [here](https://docs.mic
 Cross-compilation for Ubuntu and Windows Subsystem for Linux
 ------------------------------------------------------------
 
-The steps below can be performed on Ubuntu or WSL. The depends system
-will also work on other Linux distributions, however the commands for
+The steps below can be performed on Ubuntu (22.04 / 24.04) or WSL. The `depends`
+system will also work on other Linux distributions, however the commands for
 installing the toolchain will be different.
 
 First, install the general dependencies:
 
-    sudo apt update
-    sudo apt upgrade
-    sudo apt install build-essential libtool autotools-dev automake pkg-config bsdmainutils curl git
+    sudo apt-get update
+    sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config bsdmainutils curl git python3 zip
 
 A host toolchain (`build-essential`) is necessary because some dependency
 packages need to build host utilities that are used in the build process.
 
 See [dependencies.md](dependencies.md) for a complete overview.
 
-If you want to build the windows installer with `make deploy` you need [NSIS](https://nsis.sourceforge.io/Main_Page):
+If you want to build the Windows installer (`*-win64-setup.exe`) with `make deploy`, install [NSIS](https://nsis.sourceforge.io/Main_Page):
 
-    sudo apt install nsis
+    sudo apt-get install -y nsis
 
 Acquire the source in the usual way:
 
-    git clone https://github.com/bitcoin/bitcoin.git
-    cd bitcoin
+    git clone https://github.com/mastercoin-MSC/mastercoin-core.git
+    cd mastercoin-core
 
 ## Building for 64-bit Windows
 
-The first step is to install the mingw-w64 cross-compilation tool chain:
-  - on modern systems (Ubuntu 21.04 Hirsute Hippo or newer, Debian 11 Bullseye or newer):
+Install the 64-bit mingw-w64 POSIX cross-compilation toolchain:
 
 ```sh
-sudo apt install g++-mingw-w64-x86-64-posix
+sudo apt-get install -y g++-mingw-w64-x86-64-posix
 ```
 
-  - on older systems:
+On Ubuntu 22.04 / 24.04, verify that the default `x86_64-w64-mingw32-g++` points to the POSIX threading variant (required for `std::thread` / `std::mutex`):
 
 ```sh
-sudo apt install g++-mingw-w64-x86-64
+sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
 ```
 
-Once the toolchain is installed the build steps are common:
-
-Note that for WSL the Bitcoin Core source path MUST be somewhere in the default mount file system, for
-example /usr/src/bitcoin, AND not under /mnt/d/. If this is not the case the dependency autoconf scripts will fail.
-This means you cannot use a directory that is located directly on the host Windows file system to perform the build.
+Note that for WSL the Mastercoin Core source path MUST be somewhere in the Linux filesystem (for
+example `~/mastercoin-core`), AND not under `/mnt/c/` or `/mnt/d/`. Otherwise autoconf scripts can fail.
 
 Additional WSL Note: WSL support for [launching Win32 applications](https://docs.microsoft.com/en-us/archive/blogs/wsl/windows-and-ubuntu-interoperability#launching-win32-applications-from-within-wsl)
-results in `Autoconf` configure scripts being able to execute Windows Portable Executable files. This can cause
-unexpected behaviour during the build, such as Win32 error dialogs for missing libraries. The recommended approach
-is to temporarily disable WSL support for Win32 applications.
+allows `Autoconf` configure scripts to execute Windows Portable Executable files, which can cause
+unexpected behaviour during the build. Temporarily disable Win32 binfmt interop during the build on WSL:
 
-Build using:
+    PATH=$(echo "$PATH" | sed -e 's/:\/mnt.*//g') # strip Windows %PATH% entries (WSL only)
+    sudo bash -c "echo 0 > /proc/sys/fs/binfmt_misc/status" # WSL only
 
-    PATH=$(echo "$PATH" | sed -e 's/:\/mnt.*//g') # strip out problematic Windows %PATH% imported var
-    sudo bash -c "echo 0 > /proc/sys/fs/binfmt_misc/status" # Disable WSL support for Win32 applications.
-    cd depends
-    make HOST=x86_64-w64-mingw32
-    cd ..
+Build `depends` (includes Qt5, Boost, libevent, BDB 4.8, SQLite, QRencode) and Mastercoin Core:
+
+    make -C depends HOST=x86_64-w64-mingw32 -j"$(nproc)"
     ./autogen.sh
-    CONFIG_SITE=$PWD/depends/x86_64-w64-mingw32/share/config.site ./configure --prefix=/
-    make # use "-j N" for N parallel jobs
-    sudo bash -c "echo 1 > /proc/sys/fs/binfmt_misc/status" # Enable WSL support for Win32 applications.
+    CONFIG_SITE="$PWD/depends/x86_64-w64-mingw32/share/config.site" ./configure --prefix=/ --disable-bench
+    make -j"$(nproc)"
+
+On WSL, re-enable Win32 interop after the build finishes:
+
+    sudo bash -c "echo 1 > /proc/sys/fs/binfmt_misc/status" # WSL only
 
 ## Depends system
 
 For further documentation on the depends system see [README.md](../depends/README.md) in the depends directory.
 
-Installation
--------------
+Installation and Packaging
+--------------------------
 
-After building using the Windows subsystem it can be useful to copy the compiled
-executables to a directory on the Windows drive in the same directory structure
-as they appear in the release `.zip` archive. This can be done in the following
-way. This will install to `c:\workspace\bitcoin`, for example:
+To stage the compiled executables (`omnicored.exe`, `omnicore-cli.exe`, `omnicore-qt.exe`, `bitcoin-tx.exe`, `bitcoin-wallet.exe`, `bitcoin-util.exe`):
 
-    make install DESTDIR=/mnt/c/workspace/bitcoin
+    make install DESTDIR=/path/to/staging
 
-You can also create an installer using:
+To build the Windows NSIS installer (`omnicore-<version>-win64-setup.exe`, requires `nsis` and tests enabled so `test_omnicore.exe` is built):
 
     make deploy
+
+## Automated Windows release packaging
+
+`.github/workflows/release.yml` includes a `build-windows-x86_64` job that runs the `mingw-w64` + `depends` + `nsis` cross-build on `ubuntu-24.04` and publishes both the NSIS installer (`*-win64-setup.exe`) and a portable `.zip` archive with `SHA256SUMS`.
+
