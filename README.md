@@ -1,8 +1,7 @@
-<p align="center">
-  <img src="doc/mastercoin/assets/mastercoin-logo.svg" alt="Mastercoin Core" width="144" height="144" />
-</p>
-
-<h1 align="center">Mastercoin Core</h1>
+<h1 align="center">
+  <img src="doc/mastercoin/assets/mastercoin-logo.svg" alt="Mastercoin Core" width="144" height="144" /><br />
+  Mastercoin Core
+</h1>
 
 Mastercoin Core is [Antony Vo](https://github.com/voantony)'s maintained fork of
 [Omni Core](https://github.com/OmniLayer/omnicore), the reference client for the
