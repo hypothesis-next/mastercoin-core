@@ -1,61 +1,120 @@
-# Signet QSB & Privacy Playbook — Two-Person Test Guide (Antony & David)
+# Signet QSB & Privacy Playbook — Two-Person Light-Mode Test Guide (Antony & David)
 
-A dead-simple, end-to-end guide for testing **Quantum-Safe Bitcoin (QSB)** and **Post-Quantum Shielded Privacy** on Bitcoin Signet between two people — using **Mastercoin-Qt (GUI)**, **CLI**, or by **pointing your AI assistant at `mastercoin-mcp`**.
+A dead-simple, end-to-end guide for testing **Quantum-Safe Bitcoin (QSB)** and **Post-Quantum Shielded Privacy** on Bitcoin Signet between two people — **without downloading the ~650 GB Bitcoin mainnet blockchain** — using **Light Mode (`0 GB`)**, **Pruned Signet (`~550 MB`)**, **Mastercoin-Qt (GUI)**, **CLI**, or by **pointing your AI assistant at `mastercoin-mcp`**.
 
 > **Safety & Network Reminder**
 > - Everything in this guide runs on **Signet** (free test coins, zero real BTC at risk).
 > - **Zero private keys or HORS preimages ever touch any GPU or AI.** Cloud GPUs only grind a public `nLockTime` nonce, `exportqsbgrind` works even while an encrypted wallet stays **locked**, and `mastercoin-mcp` keeps RPC/wallet secrets locally in memory and defaults to **dry-run previews** before spending.
-> - **Durable `wallet.dat` persistence (PR-4) is enabled:** QSB pending and funded key material now persists across restarts in `wallet.dat` (AES-256-CBC encrypted when your wallet is encrypted). Run `encryptwallet` and back up `wallet.dat` after creating/funding QSB addresses.
+> - **Crash-proof durable `wallet.dat` persistence:** QSB pending/funded key material and one-time HORS spend latches persist across restarts in `wallet.dat` (AES-256-CBC encrypted when your wallet is encrypted). Run `encryptwallet` and back up `wallet.dat` after creating/funding QSB addresses.
 > - **Binary names:** Run **`mastercoin-qt`** (`Mastercoin-Qt.app` on macOS, `mastercoin-qt.exe` on Windows), **`mastercoind`**, and **`mastercoin-cli`**. Backward-compatible `omnicore-qt` / `omnicored` / `omnicore-cli` aliases are also installed alongside them.
 
 ---
 
-## Part 1 — For Antony (Receiver · Mastercoin-Qt GUI)
+## Pick Your No-Full-Blockchain Mode
 
-### Step 1: Launch Mastercoin-Qt on Signet
-Launch **Mastercoin-Qt** (`mastercoin-qt`) with Signet + non-standard transaction acceptance enabled (needed locally for ~9.78 KB bare QSB scripts; `-txindex=1` is optional because `registerqsbfunding` now reads confirmed outputs directly from the UTXO set):
+You **never** need to download the ~650 GB Bitcoin mainnet blockchain to run this test:
 
-- **macOS / Linux:**
+| Mode | Disk Used on Your Laptop | Best For |
+| --- | --- | --- |
+| **A. True Light Mode (`0 GB` chain)** | **0 MB** | **Instant Private PQ transfers** (`mastercoin-desktop --managed --open` or Qt **Shielded** tab `Alt+8`), **receiving** QSB → `tb1q...` Signet spends, or connecting `mastercoin-desktop` / `mastercoin-mcp` over an SSH tunnel to one shared pruned Signet host running `mastercoin-proxy`. |
+| **B. Pruned Signet (`-signet -prune=550`)** | **~550 MB – 1 GB** *(syncs in minutes)* | Running your own self-contained **Mastercoin-Qt** (`mastercoin-qt`) or `mastercoind` QSB wallet (`createqsbaddress` / `fundqsbaddress` / `createqsbspend`) directly on your laptop with zero external servers. |
+
+> **Important:** Do **not** pass `-txindex=1` when using `-prune=550` — Bitcoin/Mastercoin Core forbids `-prune` + `-txindex` together (`src/init.cpp:911`), and `registerqsbfunding` / `fundqsbaddress` / `exportqsbgrind` / `createqsbspend` do **not** need `-txindex` because they read confirmed outputs directly from the UTXO set.
+
+---
+
+## Optional: One-Host Shared Light-Mode Backend (So Laptops Download `0 GB`)
+
+If you want **0 GB** of blockchain on *both* laptops (or on Antony's GUI laptop while one box/VPS hosts the tiny pruned Signet node):
+
+1. **On the single Signet host** (1× pruned Signet node, ~550 MB total):
+   ```sh
+   # Start pruned Signet daemon (no full blockchain, no -txindex)
+   mastercoind -signet -prune=550 -acceptnonstdtxn=1 -server=1 -daemon
+
+   # Generate an API key hash and start the hardened read+broadcast proxy on loopback
+   API_KEY="$(openssl rand -hex 24)"
+   KEY_HASH="$(mastercoin-proxy hash-key "$API_KEY")"
+   OMNIPROXY_BACKEND_AUTH="your_rpc_user:your_rpc_pass" \
+     mastercoin-proxy serve \
+       --listen 127.0.0.1:8332 \
+       --backend 127.0.0.1:38332 \
+       --key "light:$KEY_HASH:read,broadcast"
+   ```
+   *(For shared private Shielded transfers between Antony and David, also run `mastercoin-shielded-pool --bind 127.0.0.1:18700` on that host; see Part 3.)*
+
+2. **On any light laptop (`0 GB` blockchain downloaded):**
+   Open an encrypted SSH tunnel so the remote proxy/pool appear on local loopback (`mastercoin-desktop` and `mastercoin-mcp` enforce loopback-only connections for safety):
+   ```sh
+   ssh -N -L 8338:127.0.0.1:8332 -L 18700:127.0.0.1:18700 user@<SIGNET_HOST>
+   ```
+   Then launch the zero-blockchain Desktop GUI:
+   ```sh
+   mastercoin-desktop --managed --open \
+     --proxy-addr 127.0.0.1:8338 \
+     --proxy-key "$API_KEY" \
+     --pool-addr 127.0.0.1:18700
+   ```
+
+---
+
+## Part 1 — For Antony (Receiver · GUI · No Full Blockchain)
+
+### Step 1: Launch in Light Mode (`0 GB`) or Pruned Signet (`~550 MB`)
+
+- **Option 1 — Zero-Download Light Mode (`0 GB`, fastest for Shielded PQ + receiving David's QSB spend):**
   ```sh
-  ./mastercoin-qt -signet -acceptnonstdtxn=1
+  mastercoin-desktop --managed --open \
+    --proxy-addr 127.0.0.1:8338 \
+    --proxy-key "<API_KEY>" \
+    --pool-addr 127.0.0.1:18700
   ```
-- **Windows:** Create a shortcut to `mastercoin-qt.exe` and add `-signet -acceptnonstdtxn=1` to the Target field.
+  *(No `mastercoind` needed on your laptop at all! For receiving David's first QSB → classical Signet spend, any lightweight Signet `tb1q...` address works.)*
 
-Create or open a Signet wallet (e.g. `qsb_signet`) when prompted.
+- **Option 2 — Self-Contained Mastercoin-Qt GUI in Pruned Signet Mode (`~550 MB`, needed only if you also want your own local `qst1...` / `qsbt1...` QSB address):**
+  - **macOS / Linux:**
+    ```sh
+    ./mastercoin-qt -signet -prune=550 -acceptnonstdtxn=1
+    ```
+  - **Windows:** Create a shortcut to `mastercoin-qt.exe` and add `-signet -prune=550 -acceptnonstdtxn=1` to the Target field.
+  - Create or open a Signet wallet (e.g. `qsb_signet`) when prompted, and encrypt it (**Settings → Encrypt Wallet**) so your QSB keys are AES-256-CBC encrypted on disk.
+  - *(Optional Tor privacy: **Settings → Options → Network** → check **Connect through SOCKS5 proxy** → `127.0.0.1` port `9050` for Tor daemon or `9150` for Tor Browser → restart.)*
 
 ### Step 2: Get Free Signet sBTC (Optional for Receiving, Needed to Send Back)
-1. Click the **Receive** tab in Mastercoin-Qt → click **Create new receiving address** → copy your standard `tb1q...` Signet address.
+1. Copy your standard `tb1q...` Signet address (from your light wallet or Mastercoin-Qt **Receive → Create new receiving address**).
 2. Paste it into a public Signet faucet:
    - https://signetfaucet.com/
    - https://alt.signetfaucet.com/
    - https://signet.bc-2.jp/
-3. Wait 1 Signet block (~10 min) and check **Overview** to confirm your sBTC arrived.
+3. Wait 1 Signet block (~10 min) and confirm your sBTC arrived.
 
 ### Step 3: Generate Your Single-String Addresses & Share With David (Zero JSON!)
 1. **Your Standard Signet Address (for receiving David's first QSB → classical spend):**
-   - Copy your `tb1q...` address from the **Receive** tab.
-2. **Your Quantum-Safe Payment Code (`qsbt1...`, for receiving a direct QSB → QSB transfer or external QSB funding):**
-   - Open the **Quantum** tab (`Alt+0`) → click **Refresh Pool Status** until `ready >= 1` → click **Create QSB Address** → click **Copy QSB Payment Code (qsb1...)** (checksummed single string, no JSON).
-3. **Your Shielded Hybrid-PQ Unified Address (`mscs1...`, for instant private sends, 0 GPU):**
-   - Open the **Shielded** tab (`Alt+8`) → click **Start Local Daemon** (zero-config, auto-generates a 256-bit loopback token) → click **Copy Shielded Address (`mscs1...`)** (checksummed single string, no JSON).
+   - Copy your `tb1q...` Signet address (`0 GB` chain required to receive!).
+2. **Your Quantum-Safe Payment Code (`qsbt1...`, optional for receiving direct QSB → QSB or external QSB funding):**
+   - In Pruned Signet Mastercoin-Qt: open the **Quantum** tab (`Alt+0`) → click **Refresh Pool Status** until `ready >= 1` → click **Create QSB Address** → click **Copy QSB Payment Code (`qsb1...`)** (checksummed single string, no JSON).
+3. **Your Shielded Hybrid-PQ Unified Address (`mscs1...` / `msc1:...`, for instant private sends, `0 GB` chain & `0 GPU`):**
+   - In **`mastercoin-desktop`** (`0 GB` chain): open **Shielded Layer** → click **Copy `msc1:...` Address** (single string, no JSON).
+   - Or in **Mastercoin-Qt** (works without syncing L1): open the **Shielded** tab (`Alt+8`) → click **Start Local Daemon** (zero-config, auto-generates a 256-bit loopback token) → click **Copy Shielded Address (`mscs1...`)** (checksummed single string, no JSON).
 
 Send David whichever single-string address matches your test:
 - Your `tb1q...` Signet address (for QSB → classical spend), **or** your `qsbt1...` QSB Payment Code (for QSB → external QSB spend)
-- Your `mscs1...` Shielded Unified Address (for the instant private post-quantum transfer test)
+- Your `mscs1...` / `msc1:...` single-string Shielded Address (for the instant private post-quantum transfer test)
 
 ---
 
-## Part 2 — For David (Sender · Choice of Mastercoin-Qt GUI or CLI)
+## Part 2 — For David (Sender · Choice of GUI or CLI · No Full Blockchain)
 
-Everything from getting free Signet sBTC to wiring up your GPUs and sending Antony a verified **Quantum-Safe Bitcoin (QSB Config A)** transaction.
+Everything from getting free Signet sBTC to wiring up your GPUs and sending Antony a verified **Quantum-Safe Bitcoin (QSB Config A)** transaction — using only **~550 MB Pruned Signet** (or `0 GB` on your GPU box via SSH tunnel to a single pruned Signet host).
 
-### Step 1: Launch Mastercoin Core on Signet
+### Step 1: Launch Mastercoin Core in Pruned Signet Mode (`~550 MB`)
 
 | Mastercoin-Qt (GUI) | CLI (`mastercoind`) |
 | --- | --- |
-| Run `./mastercoin-qt -signet -acceptnonstdtxn=1` (Windows: `mastercoin-qt.exe -signet -acceptnonstdtxn=1`) and create wallet `qsb_signet`. | `mastercoind -signet -acceptnonstdtxn=1 -daemon`<br>`mastercoin-cli -signet createwallet qsb_signet` |
+| Run `./mastercoin-qt -signet -prune=550 -acceptnonstdtxn=1` (Windows: `mastercoin-qt.exe -signet -prune=550 -acceptnonstdtxn=1`) and create wallet `qsb_signet`. | `mastercoind -signet -prune=550 -acceptnonstdtxn=1 -daemon`<br>`mastercoin-cli -signet createwallet qsb_signet` |
 
-Wait for Signet headers/blocks to finish syncing.
+Wait a few minutes for the tiny Signet chain to sync (never downloads the ~650 GB mainnet chain).
+*(Using a separate GPU rig or RunPod/Colab? Your GPU machine downloads **0 MB** of blockchain — only the tiny public `grind_bundle.json` / `QSB1:...` token ever touches the GPU box!)*
 
 ### Step 2: Get Free Signet sBTC Into Your Wallet (Need ≥ 0.002 sBTC & ≥ 2 UTXOs)
 
@@ -77,7 +136,7 @@ Wait for `<FUND_TXID>` to confirm on Signet (note: because bare ~9.78 KB QSB scr
 
 ### Step 4: Export the Public-Only GPU Grind Bundle (Zero Private Keys Leave Your Machine)
 
-Either click **Export Public-Only GPU Grind Bundle → Save `grind_bundle.json`...** directly in Mastercoin-Qt (`Alt+0`, works even while your encrypted wallet stays locked), or run via CLI (accepts either Antony's `tb1q...` address OR Antony's `qsbt1...` QSB Payment Code):
+Either click **Export Public-Only GPU Grind Bundle → Save `grind_bundle.json`...** directly in Mastercoin-Qt (`Alt+0`, works even while your encrypted wallet stays locked), or run locally via CLI against your pruned Signet node (accepts either Antony's `tb1q...` address OR Antony's `qsbt1...` QSB Payment Code):
 
 ```sh
 python3 contrib/mastercoin/qsb/qsb_signet_grind.py prepare \
@@ -171,44 +230,44 @@ Send Antony the confirmed Signet `txid` — and post it on **Issue #65** with yo
 
 ---
 
-## Part 3 — Instant Private Post-Quantum & Private QSB Transfers (0 GPU · < 1 Second)
+## Part 3 — Instant Private Post-Quantum & Private QSB Transfers (`0 GB` Blockchain · `0 GPU` · < 1 Second)
 
-Want to send **privately** (hiding sender, recipient, amount, asset, and memo with **ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych**, `0 vB` on L1)? No GPU required for shielded transfers!
+Want to send **privately** (hiding sender, recipient, amount, asset, and memo with **ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych**, `0 vB` on L1)? **Zero blockchain download and zero GPU required for shielded transfers!**
 
 ### 1. Shared Pool Setup (Required for Two-Person Transfers Across Separate Machines)
 For David's private transfer to show up in Antony's wallet, both local `mastercoin-shielded-wallet` daemons must connect to the **same** running `mastercoin-shielded-pool` (plus its 2-of-3 `mastercoin-shielded-operator` quorum and `mastercoin-shielded-bridge` pointed at Signet):
 
 ```sh
-# On the host running the shared Signet pool (expose via TLS reverse proxy or Tor .onion):
+# On the host running the shared Signet pool (expose via TLS reverse proxy, SSH tunnel, or Tor .onion):
 mastercoin-shielded-pool --bind 127.0.0.1:18700 --admin-token-hex <64HEX> \
   --assets 1,31 --ring-size 16 --min-batch-size 2 --flush-interval-secs 30 --batch-only \
   --operator http://op1.onion:18721 --operator http://op2.onion:18722 --operator http://op3.onion:18723 \
   --socks5 127.0.0.1:9050
 
-# On BOTH Antony's and David's machines, point the local wallet daemon at that same pool:
+# On BOTH Antony's and David's machines (0 GB blockchain needed!), point the local wallet daemon at that same pool:
 mastercoin-shielded-wallet --bind 127.0.0.1:18710 \
   --pool <SHARED_POOL_HOST:PORT_OR_ONION> --socks5 127.0.0.1:9050 \
   --token-hex <LOCAL_64HEX_TOKEN> --wallet-file shielded.mcw --passphrase "<PASSPHRASE>"
 ```
 
-### 2. Sending Privately (or Bridging QSB → Private `mscs1...`)
-- **QSB → Private Shielded Transfer ("Private QSB"):** Fund/peg into the Signet shielded bridge from your quantum-safe QSB UTXO (or spend a QSB UTXO to the bridge deposit address), wait for `mastercoin-shielded-bridge` to credit your shielded note, and then send privately to the recipient's single-string **`mscs1...`** address. Because the shielded pool uses ML-KEM-768 + X25519 + Triptych + 64-bit Bulletproofs + shuffled epoch batching, the recipient, amount, asset, and link to your QSB UTXO stay hidden.
+### 2. Sending Privately (or Bridging QSB → Private `mscs1...` / `msc1:...`)
+- **QSB → Private Shielded Transfer ("Private QSB"):** Fund/peg into the Signet shielded bridge from your quantum-safe QSB UTXO (or spend a QSB UTXO to the bridge deposit address), wait for `mastercoin-shielded-bridge` to credit your shielded note, and then send privately to the recipient's single-string **`mscs1...`** / **`msc1:...`** address. Because the shielded pool uses ML-KEM-768 + X25519 + Triptych + 64-bit Bulletproofs + shuffled epoch batching, the recipient, amount, asset, and link to your QSB UTXO stay hidden.
 - **QSB-Anchored Shielded Checkpoint (`MSC1`):** To anchor a 48-byte shielded pool state root (`MSC1 || pool_tag_8B || epoch_4B || state_root_32B`) on-chain with quantum-safe authorization, open **Mastercoin-Qt → Quantum (`Alt+0`) → Step 4 → Shielded Anchor**, click **Encode Shielded MSC1 Anchor**, and export/grind the resulting 3-input / 2-output QSB spend.
-- **In Mastercoin-Qt:**
+- **In Mastercoin Desktop (Dark-Mode Light Shell — recommended, `0 GB` chain):**
+  ```sh
+  mastercoin-desktop --managed --open --pool-addr 127.0.0.1:18700
+  ```
+  - Save each other in **Contacts** (storing L1 + Shielded PQ `msc1:...` / `mscs1...` + QSB `qsbt1...` under one name).
+  - Open **Send Studio**, select **Private & Post-Quantum**, check the live **Security & Cost Receipt** (`0 sat`, `POST-QUANTUM ENCRYPTED`), and click **Prove & Send Privately**.
+- **Or in Mastercoin-Qt (works even with `-noconnect` / without syncing L1):**
   - Open the **Shielded** tab (`Alt+8`) → connect to your local `mastercoin-shielded-wallet` (or click **Start Local Daemon** for local testing).
   - Paste the other person's single-string **`mscs1...` Shielded Unified Address** (zero JSON), pick Asset ID + Amount + optional Encrypted Memo, and click **Prove & Send Privately**.
-- **Or in Mastercoin Desktop (Dark-Mode Shell):**
-  ```sh
-  mastercoin-desktop --managed --open
-  ```
-  - Save each other in **Contacts** (storing L1 + Shielded PQ `mscs1...` + QSB `qsbt1...` under one name).
-  - Open **Send Studio**, select **Private & Post-Quantum**, check the live **Security & Cost Receipt** (`0 sat`, `POST-QUANTUM ENCRYPTED`), and click **Prove & Send Privately**.
 
 ---
 
-## Part 4 — "Just Point Your AI at It" (MCP Server Setup)
+## Part 4 — "Just Point Your AI at It" (MCP Server Setup — Light Mode or Pruned Signet)
 
-Mastercoin Core ships a zero-dependency **Model Context Protocol (`mastercoin-mcp`)** server so you can connect **Claude Desktop**, **Cursor**, **Antigravity**, or **Codex** directly to your local Signet node and Shielded wallet.
+Mastercoin Core ships a zero-dependency **Model Context Protocol (`mastercoin-mcp`)** server so you can connect **Claude Desktop**, **Cursor**, **Antigravity**, or **Codex** directly to your Signet node (or SSH-tunneled `mastercoin-proxy` with `0 GB` local chain) and Shielded wallet.
 
 ### 1. Build `mastercoin-mcp` (takes ~2 seconds)
 ```sh
@@ -217,6 +276,9 @@ cargo build --release -p mastercoin-mcp --manifest-path rust/Cargo.toml
 ```
 
 ### 2. Add to Your AI Client (`claude_desktop_config.json`, Cursor MCP, or Antigravity MCP)
+
+For **Pruned Signet (`~550 MB`)**, point `--rpc-addr` at `127.0.0.1:38332`.
+For **Zero-Download Light Mode (`0 GB`)**, point `--rpc-addr` at your SSH-tunneled `mastercoin-proxy` (`127.0.0.1:8338`) and set `MASTERCOIN_PROXY_KEY` instead of RPC user/pass:
 
 ```json
 {
@@ -232,6 +294,7 @@ cargo build --release -p mastercoin-mcp --manifest-path rust/Cargo.toml
       "env": {
         "MASTERCOIN_RPC_USER": "your_local_rpc_user",
         "MASTERCOIN_RPC_PASS": "your_local_rpc_password",
+        "MASTERCOIN_PROXY_KEY": "optional_key_if_using_mastercoin_proxy_on_8338",
         "MASTERCOIN_SHIELDED_TOKEN": "optional_64hex_shielded_token"
       }
     }
@@ -288,9 +351,9 @@ STEP 2 — Build Mastercoin-Qt + CLI + Rust Shielded/MCP binaries:
     cargo build --release --manifest-path rust/Cargo.toml \
       -p mastercoin-shielded -p mastercoin-mcp
 
-STEP 3 — Launch Mastercoin-Qt on Signet:
-- Launch Mastercoin-Qt on Signet with non-standard bare QSB script acceptance enabled (no `-txindex=1` required because `registerqsbfunding` reads confirmed UTXOs directly):
-    ./src/qt/mastercoin-qt -signet -acceptnonstdtxn=1 -server=1
+STEP 3 — Launch Mastercoin-Qt on Pruned Signet (~550 MB, or 0 GB Light Mode via mastercoin-desktop):
+- Launch Mastercoin-Qt in Pruned Signet mode with non-standard bare QSB script acceptance enabled (no `-txindex=1` required because `registerqsbfunding` reads confirmed UTXOs directly):
+    ./src/qt/mastercoin-qt -signet -prune=550 -acceptnonstdtxn=1 -server=1
 - Create or load a Signet wallet named `qsb_signet` and wait for Signet headers/blocks to finish syncing.
 - Remind me to run `encryptwallet` and back up `wallet.dat` once ready (QSB pending & funded keys are durably persisted encrypted in `wallet.dat`, and `exportqsbgrind` works even while the wallet stays locked).
 
@@ -319,9 +382,9 @@ SAFETY RULES:
 - Always ask for my explicit confirmation before broadcasting any transaction.
 
 STEP 1 — Ask me first: GUI (Mastercoin-Qt) or CLI (`mastercoind`)?
-- Give me the choice between:
-  (A) Mastercoin-Qt GUI (`./src/qt/mastercoin-qt -signet -acceptnonstdtxn=1 -server=1` — includes the Quantum `Alt+0`, Shielded `Alt+8`, and Commerce `Alt+9` tabs), OR
-  (B) Headless CLI (`./src/mastercoind -signet -acceptnonstdtxn=1 -daemon` + `./src/mastercoin-cli -signet`).
+- Give me the choice between (both use `-prune=550` ~550 MB Signet — no full blockchain download):
+  (A) Mastercoin-Qt GUI (`./src/qt/mastercoin-qt -signet -prune=550 -acceptnonstdtxn=1 -server=1` — includes the Quantum `Alt+0`, Shielded `Alt+8`, and Commerce `Alt+9` tabs), OR
+  (B) Headless CLI (`./src/mastercoind -signet -prune=550 -acceptnonstdtxn=1 -daemon` + `./src/mastercoin-cli -signet`).
 
 STEP 2 — Clone & build `mastercoin-MSC/mastercoin-core` (`maintained` branch):
 - Clone https://github.com/mastercoin-MSC/mastercoin-core (or git pull) on branch `maintained`.
