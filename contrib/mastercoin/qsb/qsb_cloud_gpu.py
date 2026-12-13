@@ -74,13 +74,22 @@ def _walk_keys(obj: Any, prefix: str = "") -> List[str]:
     return keys
 
 
+ALLOWED_PUBLIC_PREIMAGE_KEYS = frozenset({"txin0_preimage_hex", "contains_preimages"})
+
+
 def audit_public_bundle(bundle: Dict[str, Any]) -> Tuple[bool, List[str]]:
     """Audits a QSB grind bundle to ensure it contains zero secret fields and all required public fields."""
     errors: List[str] = []
     if not isinstance(bundle, dict):
         return False, ["bundle must be a JSON object"]
 
+    if "contains_preimages" in bundle and bundle["contains_preimages"] is not False:
+        errors.append("REFUSED: bundle marks contains_preimages != false")
+
     for key_path in _walk_keys(bundle):
+        leaf = key_path.rsplit(".", 1)[-1].lower()
+        if leaf in ALLOWED_PUBLIC_PREIMAGE_KEYS:
+            continue
         lower = key_path.lower()
         for bad in FORBIDDEN_SECRET_SUBSTRINGS:
             if bad in lower:

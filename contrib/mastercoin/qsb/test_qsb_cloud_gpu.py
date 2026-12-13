@@ -29,6 +29,8 @@ SAMPLE_PUBLIC_BUNDLE = {
     "pin_sig": "300602010102010101",
     "sig_r1": "300602010102010101",
     "sig_r2": "300602010102010101",
+    "txin0_preimage_hex": "00" * 40,
+    "contains_preimages": False,
 }
 
 
@@ -51,6 +53,12 @@ class TestQsbCloudGpu(unittest.TestCase):
         ok, errs = qcg.audit_public_bundle(nested)
         self.assertFalse(ok)
         self.assertTrue(any("private_key" in e for e in errs))
+
+        flagged = dict(SAMPLE_PUBLIC_BUNDLE)
+        flagged["contains_preimages"] = True
+        ok, errs = qcg.audit_public_bundle(flagged)
+        self.assertFalse(ok)
+        self.assertTrue(any("contains_preimages" in e for e in errs))
 
     def test_rejects_missing_or_malformed_txid(self):
         bad = dict(SAMPLE_PUBLIC_BUNDLE)
