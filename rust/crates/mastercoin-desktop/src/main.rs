@@ -1,0 +1,138 @@
+//! CLI entrypoint for `mastercoin-desktop`.
+
+use std::net::SocketAddr;
+use std::process::Command;
+
+use mastercoin_desktop::{spawn_desktop_server, DesktopConfig};
+
+fn usage() {
+    eprintln!(
+        "mastercoin-desktop — standalone Mastercoin Desktop Shell (loopback-only)\n\
+         \n\
+         Usage:\n\
+           mastercoin-desktop [OPTIONS]\n\
+         \n\
+         Options:\n\
+           --listen <127.0.0.1:port>         Desktop UI bind address (default: 127.0.0.1:8080)\n\
+           --proxy-addr <127.0.0.1:port>     Local mastercoin-proxy / omnicored RPC (default: 127.0.0.1:8338)\n\
+           --proxy-key <key>                 Optional X-API-Key for mastercoin-proxy\n\
+           --shielded-addr <127.0.0.1:port>  Local mastercoin-shielded-wallet (default: 127.0.0.1:18710)\n\
+           --shielded-token <64hex>          Bearer token for mastercoin-shielded-wallet (kept server-side)\n\
+           --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
+           --open                            Open the desktop UI in the default browser\n\
+           -h, --help                        Show this help message"
+    );
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+fn main() {
+    let mut cfg = DesktopConfig::default();
+    let mut should_open = false;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                usage();
+                return;
+            }
+            "--open" => should_open = true,
+            "--listen" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --listen");
+                    std::process::exit(2);
+                });
+                cfg.listen_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --listen '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            "--proxy-addr" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --proxy-addr");
+                    std::process::exit(2);
+                });
+                cfg.proxy_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --proxy-addr '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            "--proxy-key" => {
+                cfg.proxy_api_key = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --proxy-key");
+                    std::process::exit(2);
+                }));
+            }
+            "--shielded-addr" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --shielded-addr");
+                    std::process::exit(2);
+                });
+                cfg.shielded_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --shielded-addr '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            "--shielded-token" => {
+                cfg.shielded_token_hex = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --shielded-token");
+                    std::process::exit(2);
+                }));
+            }
+            "--sponsor-addr" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --sponsor-addr");
+                    std::process::exit(2);
+                });
+                cfg.sponsor_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
+                    eprintln!("invalid --sponsor-addr '{}': {}", v, e);
+                    std::process::exit(2);
+                });
+            }
+            other => {
+                eprintln!("unknown option: {}", other);
+                usage();
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let srv = match spawn_desktop_server(cfg.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let url = format!("http://{}", srv.listen_addr);
+    println!("Mastercoin Desktop Shell listening on {}", url);
+    println!("  L1 Proxy:        http://{}", cfg.proxy_addr);
+    println!(
+        "  Shielded Wallet: http://{} (token {})",
+        cfg.shielded_addr,
+        if cfg.shielded_token_hex.is_some() {
+            "configured"
+        } else {
+            "not set"
+        }
+    );
+    println!("  Sponsor Relay:   http://{}", cfg.sponsor_addr);
+    println!("Press Ctrl+C to stop.");
+
+    if should_open {
+        open_browser(&url);
+    }
+
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
