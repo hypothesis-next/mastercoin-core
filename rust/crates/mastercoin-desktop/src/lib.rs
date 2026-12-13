@@ -31,8 +31,9 @@ use mastercoin_wire::hex;
 pub mod supervisor;
 pub mod ux;
 use crate::ux::{
-    audit_qsb_wizard_bundle, compute_estimate, extract_json_str, parse_contact_json,
-    parse_estimate_json, ContactBook,
+    audit_qsb_wizard_bundle, compute_estimate, decode_shielded_recipient, encode_b64_standard,
+    encode_msc1_shielded_address, extract_json_str, parse_and_validate_hors_indices,
+    parse_contact_json, parse_estimate_json, ContactBook,
 };
 
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -53,6 +54,10 @@ pub struct DesktopConfig {
     pub sponsor_addr: SocketAddr,
     pub socks5_proxy: Option<SocketAddr>,
     pub wot_store_path: Option<PathBuf>,
+    pub qsb_rpc_addr: Option<SocketAddr>,
+    pub qsb_rpc_wallet: Option<String>,
+    pub qsb_rpc_user: Option<String>,
+    pub qsb_rpc_pass: Option<String>,
 }
 
 impl Default for DesktopConfig {
@@ -66,6 +71,10 @@ impl Default for DesktopConfig {
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
             socks5_proxy: None,
             wot_store_path: None,
+            qsb_rpc_addr: None,
+            qsb_rpc_wallet: None,
+            qsb_rpc_user: None,
+            qsb_rpc_pass: None,
         }
     }
 }
@@ -107,6 +116,14 @@ impl DesktopConfig {
         if let Some(socks5) = self.socks5_proxy {
             if !is_loopback_addr(&socks5) {
                 return Err(format!("refusing non-loopback --socks5 {}", socks5));
+            }
+        }
+        if let Some(qsb_rpc) = self.qsb_rpc_addr {
+            if !is_loopback_addr(&qsb_rpc) {
+                return Err(format!(
+                    "refusing non-loopback --qsb-rpc-addr {}",
+                    qsb_rpc
+                ));
             }
         }
         Ok(())
@@ -381,20 +398,25 @@ fn handle_connection(
             }
         }
 
+        // Live 1-Click Quantum-Safe Bitcoin (QSB L1) wallet RPC bridge (loopback-only)
+        ("GET", "/api/v1/qsb/status") => handle_qsb_status(&mut stream, cfg),
+        ("POST", "/api/v1/qsb/create") => handle_qsb_create(&mut stream, cfg),
+        ("POST", "/api/v1/qsb/fund") => handle_qsb_fund(&mut stream, cfg, body),
+        ("POST", "/api/v1/qsb/export-grind") => handle_qsb_export_grind(&mut stream, cfg, body),
+        ("POST", "/api/v1/qsb/spend") => handle_qsb_spend(&mut stream, cfg, body),
+
         // L1 Mastercoin read-only proxy bridge
         ("POST", "/api/v1/l1/rpc") => handle_l1_rpc(&mut stream, cfg, body),
 
-        // Phase 4 Shielded Wallet daemon bridge (token kept server-side; shuffled epoch batching on by default)
-        ("GET", "/api/v1/shielded/address") => {
-            proxy_shielded(&mut stream, cfg, "GET", "/wallet/address", None)
-        }
+        // Phase 4 Shielded Wallet daemon bridge (token kept server-side; msc1:... single-string + epoch batching)
+        ("GET", "/api/v1/shielded/address") => handle_shielded_address(&mut stream, cfg),
         ("GET", "/api/v1/shielded/balance") => {
             proxy_shielded(&mut stream, cfg, "GET", "/wallet/balance", None)
         }
         ("POST", "/api/v1/shielded/sync") => {
             proxy_shielded(&mut stream, cfg, "POST", "/wallet/sync", Some("{}"))
         }
-        ("POST", "/api/v1/shielded/send") => match ensure_batched_default(body) {
+        ("POST", "/api/v1/shielded/send") => match normalize_shielded_send_body(body) {
             Ok(patched) => proxy_shielded(&mut stream, cfg, "POST", "/wallet/send", Some(&patched)),
             Err(e) => write_json_error(&mut stream, 400, &e),
         },
@@ -474,6 +496,10 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
         Some(a) => (true, a.to_string(), probe_tcp(a)),
         None => (false, String::new(), false),
     };
+    let (qsb_configured, qsb_addr_str, qsb_up) = match cfg.qsb_rpc_addr {
+        Some(a) => (true, a.to_string(), probe_tcp(a)),
+        None => (false, String::new(), false),
+    };
 
     let json = format!(
         concat!(
@@ -483,6 +509,7 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
             "\"proxy\":{{\"addr\":\"{}\",\"reachable\":{}}},",
             "\"shielded_wallet\":{{\"addr\":\"{}\",\"reachable\":{},\"token_configured\":{}}},",
             "\"sponsor\":{{\"addr\":\"{}\",\"reachable\":{}}},",
+            "\"qsb_wallet\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}},",
             "\"tor_socks5\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}}",
             "}}}}"
         ),
@@ -493,6 +520,9 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
         cfg.shielded_token_hex.is_some(),
         cfg.sponsor_addr,
         sponsor_up,
+        qsb_configured,
+        qsb_addr_str,
+        qsb_up,
         socks_configured,
         socks_addr_str,
         socks_up,
@@ -1277,6 +1307,314 @@ fn handle_l1_rpc(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Res
     }
 }
 
+fn raw_field_value<'a>(fields: &'a [JsonField<'a>], key: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|f| f.key == key)
+        .and_then(|f| f.raw_entry.split_once(':').map(|(_, v)| v.trim()))
+}
+
+fn handle_shielded_address(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
+    let Some(ref tok) = cfg.shielded_token_hex else {
+        return write_json_error(
+            stream,
+            503,
+            "shielded wallet token not configured (start with --shielded-token <64hex>)",
+        );
+    };
+    let auth_val = format!("Bearer {}", tok);
+    let headers = [("Authorization", auth_val.as_str())];
+    match http_forward(cfg.shielded_addr, "GET", "/wallet/address", &headers, None) {
+        Ok((status, resp_body)) => {
+            if status == 200 {
+                if let (Some(sp), Some(xp), Some(mk)) = (
+                    extract_json_str(&resp_body, "spend_pk"),
+                    extract_json_str(&resp_body, "x25519_pk"),
+                    extract_json_str(&resp_body, "mlkem768_ek"),
+                ) {
+                    if let Ok(msc1) = encode_msc1_shielded_address(&sp, &xp, &mk) {
+                        let trimmed = resp_body.trim_end();
+                        if let Some(prefix) = trimmed.strip_suffix('}') {
+                            let enriched = format!(
+                                "{},\"msc1_address\":\"{}\"}}",
+                                prefix,
+                                crate::ux::escape_json(&msc1)
+                            );
+                            return write_http(
+                                stream,
+                                status,
+                                "application/json",
+                                enriched.as_bytes(),
+                            );
+                        }
+                    }
+                }
+            }
+            write_http(stream, status, "application/json", resp_body.as_bytes())
+        }
+        Err(e) => write_json_error(stream, 502, &format!("shielded wallet unavailable: {}", e)),
+    }
+}
+
+/// Normalizes `POST /api/v1/shielded/send`: accepts either a single-string `"recipient":"msc1:..."`
+/// (or legacy JSON string) OR direct `{spend_pk, x25519_pk, mlkem768_ek}` fields, and preserves
+/// shuffled epoch batching (`batched: true`) by default.
+pub fn normalize_shielded_send_body(body: &str) -> Result<String, String> {
+    let fields = parse_top_level_json_object(body)?;
+    if let Some(recip_raw) = take_unique_str(&fields, "recipient")? {
+        let (sp, xp, mk) = decode_shielded_recipient(recip_raw)?;
+        let asset_id = take_unique_u64(&fields, "asset_id")?.unwrap_or(1);
+        let amount = take_unique_u64(&fields, "amount")?
+            .ok_or_else(|| "missing required 'amount'".to_string())?;
+        if amount == 0 {
+            return Err("amount must be > 0".to_string());
+        }
+        let memo = take_unique_str(&fields, "memo")?.unwrap_or("");
+        let batched = match fields.iter().find(|f| f.key == "batched") {
+            Some(f) => match f.value {
+                JsonValue::Bool(b) => b,
+                _ => return Err("batched must be a boolean".to_string()),
+            },
+            None => true,
+        };
+        return Ok(format!(
+            "{{\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\",\"mlkem768_ek\":\"{}\",\"asset_id\":{},\"amount\":{},\"memo\":\"{}\",\"batched\":{}}}",
+            crate::ux::escape_json(&sp),
+            crate::ux::escape_json(&xp),
+            crate::ux::escape_json(&mk),
+            asset_id,
+            amount,
+            crate::ux::escape_json(memo),
+            batched
+        ));
+    }
+    ensure_batched_default(body)
+}
+
+fn qsb_rpc_call(
+    cfg: &DesktopConfig,
+    method: &str,
+    params_json: &str,
+) -> Result<(u16, String), String> {
+    let Some(addr) = cfg.qsb_rpc_addr else {
+        return Err(
+            "QSB wallet RPC not configured (restart mastercoin-desktop with --qsb-rpc-addr 127.0.0.1:38332 --qsb-rpc-wallet qsb_signet)"
+                .to_string(),
+        );
+    };
+    let path = match cfg.qsb_rpc_wallet {
+        Some(ref w) if !w.trim().is_empty() => format!("/wallet/{}", w.trim()),
+        _ => "/".to_string(),
+    };
+    let rpc_body = format!(
+        "{{\"jsonrpc\":\"1.0\",\"id\":\"desktop-qsb\",\"method\":\"{}\",\"params\":{}}}",
+        crate::ux::escape_json(method),
+        params_json
+    );
+    let auth_header = match (&cfg.qsb_rpc_user, &cfg.qsb_rpc_pass) {
+        (Some(u), Some(p)) => Some(format!(
+            "Basic {}",
+            encode_b64_standard(format!("{}:{}", u, p).as_bytes())
+        )),
+        _ => None,
+    };
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref ah) = auth_header {
+        headers.push(("Authorization", ah.as_str()));
+    }
+    http_forward(addr, "POST", &path, &headers, Some(&rpc_body))
+}
+
+fn handle_qsb_status(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
+    match qsb_rpc_call(cfg, "qsbpoolstatus", "[]") {
+        Ok((st, resp)) => write_http(stream, st, "application/json", resp.as_bytes()),
+        Err(e) => write_json_error(stream, 503, &e),
+    }
+}
+
+fn handle_qsb_create(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
+    match qsb_rpc_call(cfg, "createqsbaddress", "[]") {
+        Ok((st, resp)) => write_http(stream, st, "application/json", resp.as_bytes()),
+        Err(e) => write_json_error(stream, 503, &e),
+    }
+}
+
+fn handle_qsb_fund(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let qsb_id = match take_unique_str(&fields, "qsb_id") {
+        Ok(Some(v)) if !v.trim().is_empty() => v.trim(),
+        _ => return write_json_error(stream, 400, "missing required 'qsb_id'"),
+    };
+    let confirm = fields
+        .iter()
+        .find(|f| f.key == "confirm")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+    if !confirm {
+        return write_json_error(
+            stream,
+            400,
+            "funding requires explicit confirm=true after reviewing amount and destination",
+        );
+    }
+    let amount_f64: f64 = match fields.iter().find(|f| f.key == "amount_btc") {
+        Some(f) => match &f.value {
+            JsonValue::Num(s) | JsonValue::Str(s) => match s.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0.0003 => v,
+                _ => {
+                    return write_json_error(
+                        stream,
+                        400,
+                        "amount_btc must be >= 0.0003 BTC (safely above ~29,826 sat QSB dust threshold)",
+                    );
+                }
+            },
+            _ => return write_json_error(stream, 400, "amount_btc must be a number"),
+        },
+        None => return write_json_error(stream, 400, "missing required 'amount_btc'"),
+    };
+    let params = format!("[\"{}\",{:.8}]", crate::ux::escape_json(qsb_id), amount_f64);
+    match qsb_rpc_call(cfg, "fundqsbaddress", &params) {
+        Ok((st, resp)) => write_http(stream, st, "application/json", resp.as_bytes()),
+        Err(e) => write_json_error(stream, 503, &e),
+    }
+}
+
+fn handle_qsb_export_grind(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let txid = match take_unique_str(&fields, "txid") {
+        Ok(Some(v)) if v.trim().len() == 64 && v.trim().bytes().all(|b| b.is_ascii_hexdigit()) => {
+            v.trim()
+        }
+        _ => return write_json_error(stream, 400, "txid must be a 64-character hex string"),
+    };
+    let vout = match take_unique_u64(&fields, "vout") {
+        Ok(Some(v)) if v <= u32::MAX as u64 => v,
+        _ => return write_json_error(stream, 400, "vout must be a u32 integer"),
+    };
+    let dest = match take_unique_str(&fields, "destination") {
+        Ok(Some(v)) if !v.trim().is_empty() => v.trim(),
+        _ => return write_json_error(stream, 400, "missing required 'destination'"),
+    };
+    let fee_sat = take_unique_u64(&fields, "fee_sat")
+        .ok()
+        .flatten()
+        .unwrap_or(31_000)
+        .clamp(1_000, 10_000_000);
+    let provider = take_unique_str(&fields, "provider")
+        .ok()
+        .flatten()
+        .unwrap_or("colab");
+
+    let params = format!(
+        "[\"{}\",{},\"{}\",\"\",null,null,{}]",
+        crate::ux::escape_json(txid),
+        vout,
+        crate::ux::escape_json(dest),
+        fee_sat
+    );
+    let (st, resp) = match qsb_rpc_call(cfg, "exportqsbgrind", &params) {
+        Ok(r) => r,
+        Err(e) => return write_json_error(stream, 503, &e),
+    };
+    if st >= 400 {
+        return write_http(stream, st, "application/json", resp.as_bytes());
+    }
+    let rpc_fields = match parse_top_level_json_object(&resp) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 502, &format!("invalid RPC JSON: {}", e)),
+    };
+    let bundle_raw = match raw_field_value(&rpc_fields, "result") {
+        Some(v) if v.starts_with('{') => v,
+        _ => return write_http(stream, st, "application/json", resp.as_bytes()),
+    };
+    let audit_json = match audit_qsb_wizard_bundle(bundle_raw, provider) {
+        Ok(j) => j,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let out = format!(
+        "{{\"ok\":true,\"safe_public_only\":true,\"bundle\":{},\"audit\":{}}}",
+        bundle_raw, audit_json
+    );
+    write_http(stream, 200, "application/json", out.as_bytes())
+}
+
+fn handle_qsb_spend(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let txid = match take_unique_str(&fields, "txid") {
+        Ok(Some(v)) if v.trim().len() == 64 && v.trim().bytes().all(|b| b.is_ascii_hexdigit()) => {
+            v.trim()
+        }
+        _ => return write_json_error(stream, 400, "txid must be a 64-character hex string"),
+    };
+    let vout = match take_unique_u64(&fields, "vout") {
+        Ok(Some(v)) if v <= u32::MAX as u64 => v,
+        _ => return write_json_error(stream, 400, "vout must be a u32 integer"),
+    };
+    let dest = match take_unique_str(&fields, "destination") {
+        Ok(Some(v)) if !v.trim().is_empty() => v.trim(),
+        _ => return write_json_error(stream, 400, "missing required 'destination'"),
+    };
+    let locktime = match take_unique_u64(&fields, "locktime") {
+        Ok(Some(v)) if v <= u32::MAX as u64 => v,
+        _ => return write_json_error(stream, 400, "locktime must be a u32 integer"),
+    };
+    let r1_raw = match fields.iter().find(|f| f.key == "round1_indices") {
+        Some(f) => match &f.value {
+            JsonValue::Str(s) => s.as_str(),
+            JsonValue::Compound => raw_field_value(&fields, "round1_indices").unwrap_or(""),
+            _ => "",
+        },
+        None => "",
+    };
+    let r2_raw = match fields.iter().find(|f| f.key == "round2_indices") {
+        Some(f) => match &f.value {
+            JsonValue::Str(s) => s.as_str(),
+            JsonValue::Compound => raw_field_value(&fields, "round2_indices").unwrap_or(""),
+            _ => "",
+        },
+        None => "",
+    };
+    let r1 = match parse_and_validate_hors_indices(r1_raw, "round1_indices") {
+        Ok(v) => v,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let r2 = match parse_and_validate_hors_indices(r2_raw, "round2_indices") {
+        Ok(v) => v,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let fmt_arr = |v: &[u32]| -> String {
+        let s: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+        format!("[{}]", s.join(","))
+    };
+    let params = format!(
+        "[\"{}\",{},\"{}\",{},{},{}]",
+        crate::ux::escape_json(txid),
+        vout,
+        crate::ux::escape_json(dest),
+        locktime,
+        fmt_arr(&r1),
+        fmt_arr(&r2)
+    );
+    match qsb_rpc_call(cfg, "createqsbspend", &params) {
+        Ok((st, resp)) => write_http(stream, st, "application/json", resp.as_bytes()),
+        Err(e) => write_json_error(stream, 503, &e),
+    }
+}
+
 fn proxy_shielded(
     stream: &mut TcpStream,
     cfg: &DesktopConfig,
@@ -2037,7 +2375,7 @@ mod tests {
             shielded_token_hex: Some("cafebabe".to_string()),
             sponsor_addr: mock_sponsor,
             socks5_proxy: Some("127.0.0.1:9050".parse().unwrap()),
-            wot_store_path: None,
+            ..DesktopConfig::default()
         };
         let mut srv = spawn_desktop_server(cfg).unwrap();
 
@@ -2209,7 +2547,7 @@ mod tests {
             shielded_token_hex: Some("deadbeef".to_string()),
             sponsor_addr: mock_sponsor,
             socks5_proxy: None,
-            wot_store_path: None,
+            ..DesktopConfig::default()
         };
         let mut srv = spawn_desktop_server(cfg).unwrap();
 
@@ -2412,7 +2750,7 @@ mod tests {
             shielded_token_hex: None,
             sponsor_addr: mock,
             socks5_proxy: None,
-            wot_store_path: None,
+            ..DesktopConfig::default()
         };
         let mut srv = spawn_desktop_server(cfg).unwrap();
 
@@ -2722,6 +3060,7 @@ mod tests {
             sponsor_addr: mock,
             socks5_proxy: None,
             wot_store_path: Some(store_path.clone()),
+            ..DesktopConfig::default()
         };
         let mut srv1 = spawn_desktop_server(cfg1).unwrap();
 
@@ -2817,6 +3156,7 @@ mod tests {
             sponsor_addr: mock,
             socks5_proxy: None,
             wot_store_path: Some(store_path.clone()),
+            ..DesktopConfig::default()
         };
         let mut srv2 = spawn_desktop_server(cfg2).unwrap();
         let (st, eval_restarted) = http_forward(
@@ -2844,6 +3184,7 @@ mod tests {
             sponsor_addr: mock,
             socks5_proxy: None,
             wot_store_path: None,
+            ..DesktopConfig::default()
         };
         let mut srv3 = spawn_desktop_server(cfg3).unwrap();
         let (st, _) = http_forward(
@@ -2886,5 +3227,236 @@ mod tests {
 
         srv3.stop();
         let _ = std::fs::remove_file(&store_path);
+    }
+
+    #[test]
+    fn shielded_msc1_single_string_address_and_send_bridge() {
+        let sp = "02".to_string() + &"ab".repeat(32);
+        let xp = "cd".repeat(32);
+        let mk = "ef".repeat(64);
+        let expected_msc1 = encode_msc1_shielded_address(&sp, &xp, &mk).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let sp_c = sp.clone();
+        let xp_c = xp.clone();
+        let mk_c = mk.clone();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /wallet/address") {
+                        format!(
+                            "{{\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\",\"mlkem768_ek\":\"{}\"}}",
+                            sp_c, xp_c, mk_c
+                        )
+                    } else if req.starts_with("POST /wallet/send") {
+                        let ok = req.contains(&sp_c)
+                            && req.contains(&xp_c)
+                            && req.contains(&mk_c)
+                            && req.contains("\"batched\":true");
+                        if ok {
+                            r#"{"ok":true,"tx_hash":"deadbeef"}"#.to_string()
+                        } else {
+                            r#"{"ok":false,"error":"decoded mismatch"}"#.to_string()
+                        }
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = DesktopConfig::default();
+        cfg.listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.shielded_addr = mock_addr;
+        cfg.shielded_token_hex = Some("aa".repeat(32));
+        let mut srv = spawn_desktop_server(cfg).unwrap();
+
+        // GET /api/v1/shielded/address returns enriched single-string msc1_address
+        let (st, addr_resp) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/shielded/address", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(addr_resp.contains(&expected_msc1), "got: {addr_resp}");
+
+        // POST /api/v1/shielded/send accepts single-string msc1:... without JSON and preserves batched=true
+        let send_body = format!(
+            "{{\"recipient\":\"{}\",\"asset_id\":1,\"amount\":100000000,\"memo\":\"hi\"}}",
+            expected_msc1
+        );
+        let (st, send_resp) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/send",
+            &[],
+            Some(&send_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(send_resp.contains("deadbeef"), "got: {send_resp}");
+
+        srv.stop();
+    }
+
+    #[test]
+    fn qsb_live_rpc_endpoints_enforce_loopback_guards_and_zero_secret_audit() {
+        let mut bad_cfg = DesktopConfig::default();
+        bad_cfg.qsb_rpc_addr = Some("192.168.1.50:38332".parse().unwrap());
+        assert!(bad_cfg.validate().is_err());
+
+        let txid = "a".repeat(64);
+        let txid_c = txid.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_rpc = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..5 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    assert!(req.contains("Authorization: Basic "));
+                    assert!(req.contains("POST /wallet/qsb_signet "));
+                    let body = if req.contains("qsbpoolstatus") {
+                        r#"{"result":{"ready":3,"target":4,"running":true},"error":null}"#
+                            .to_string()
+                    } else if req.contains("createqsbaddress") {
+                        r#"{"result":{"address":"qst1newtestaddr","status":"ready"},"error":null}"#
+                            .to_string()
+                    } else if req.contains("fundqsbaddress") {
+                        format!(
+                            r#"{{"result":{{"txid":"{}","vout":0,"status":"success"}},"error":null}}"#,
+                            txid_c
+                        )
+                    } else if req.contains("exportqsbgrind") {
+                        format!(
+                            r#"{{"result":{{"funding_txid":"{}","funding_vout":0,"dest_address":"tb1qantony","pin_sig":"3006","sig_r1":"3006","sig_r2":"3006","txin0_preimage_hex":"0102","contains_preimages":false}},"error":null}}"#,
+                            txid_c
+                        )
+                    } else if req.contains("createqsbspend") {
+                        r#"{"result":{"rawtx":"02000000deadbeef","status":"success"},"error":null}"#
+                            .to_string()
+                    } else {
+                        r#"{"result":null,"error":"unknown"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = DesktopConfig::default();
+        cfg.listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.qsb_rpc_addr = Some(mock_rpc);
+        cfg.qsb_rpc_wallet = Some("qsb_signet".to_string());
+        cfg.qsb_rpc_user = Some("rpcu".to_string());
+        cfg.qsb_rpc_pass = Some("rpcp".to_string());
+        let mut srv = spawn_desktop_server(cfg).unwrap();
+
+        let (st, s_body) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/qsb/status", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(s_body.contains("\"ready\":3"));
+
+        let (st, c_body) =
+            http_forward(srv.listen_addr, "POST", "/api/v1/qsb/create", &[], Some("{}")).unwrap();
+        assert_eq!(st, 200);
+        assert!(c_body.contains("qst1newtestaddr"));
+
+        // Fund without confirm=true rejected
+        let (st, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/qsb/fund",
+            &[],
+            Some(r#"{"qsb_id":"qst1newtestaddr","amount_btc":0.001}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+
+        // Fund below dust floor rejected
+        let (st, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/qsb/fund",
+            &[],
+            Some(r#"{"qsb_id":"qst1newtestaddr","amount_btc":0.0001,"confirm":true}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+
+        // Valid fund passes
+        let (st, f_body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/qsb/fund",
+            &[],
+            Some(r#"{"qsb_id":"qst1newtestaddr","amount_btc":0.001,"confirm":true}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(f_body.contains(&txid));
+
+        // Export grind runs zero-secret audit
+        let exp_req = format!(
+            r#"{{"txid":"{}","vout":0,"destination":"tb1qantony","provider":"runpod"}}"#,
+            txid
+        );
+        let (st, e_body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/qsb/export-grind",
+            &[],
+            Some(&exp_req),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(e_body.contains("\"safe_public_only\":true"));
+        assert!(e_body.contains("RunPod"));
+
+        // Spend rejects invalid HORS indices and accepts 9 distinct [0..149]
+        let bad_spend = format!(
+            r#"{{"txid":"{}","vout":0,"destination":"tb1qantony","locktime":500,"round1_indices":"[0,0,1]","round2_indices":"[0,1,2,3,4,5,6,7,8]"}}"#,
+            txid
+        );
+        let (st, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/qsb/spend",
+            &[],
+            Some(&bad_spend),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+
+        let ok_spend = format!(
+            r#"{{"txid":"{}","vout":0,"destination":"tb1qantony","locktime":500,"round1_indices":[0,1,2,3,4,5,6,7,8],"round2_indices":[10,11,12,13,14,15,16,17,18]}}"#,
+            txid
+        );
+        let (st, sp_body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/qsb/spend",
+            &[],
+            Some(&ok_spend),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(sp_body.contains("02000000deadbeef"));
+        // Credentials never leaked to browser
+        assert!(!sp_body.contains("rpcp"));
+
+        srv.stop();
     }
 }
