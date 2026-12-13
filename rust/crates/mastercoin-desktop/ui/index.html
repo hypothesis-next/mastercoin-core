@@ -464,8 +464,8 @@
           <article class="card">
             <h3>Direct Shielded Send (0 vB on L1)</h3>
             <label class="field">
-              <span>Recipient Shielded Address (<code>msc1...</code> — zero JSON)</span>
-              <textarea id="sh-recipient" rows="3" placeholder='msc1... (single copy-paste unified address — or legacy Shielded JSON)'></textarea>
+              <span>Recipient Shielded Address (<code>msc1...</code> — primary or subaddress)</span>
+              <textarea id="sh-recipient" rows="3" placeholder='msc1... (primary or Monero-style PQ subaddress — or legacy Shielded JSON)'></textarea>
             </label>
             <div class="row">
               <label class="field grow">
@@ -491,6 +491,22 @@
             <pre class="out" id="out-sh-send">Transfer digest appears here…</pre>
           </article>
         </div>
+
+        <article class="card" style="margin-top: 16px;">
+          <div class="card-kicker">Off-Chain Unlinkability · Monero-Style PQ Subaddresses</div>
+          <h3>Private Receiving Subaddresses (<code>msc1...</code> v2)</h3>
+          <p class="muted">Generate a fresh unlinkable <code>msc1...</code> subaddress per counterparty or invoice from your single parent seed. Nobody can link two subaddresses off-chain, while your wallet sums all accounts automatically with O(1) scanning.</p>
+          <div class="row">
+            <label class="field" style="max-width: 180px;">
+              <span>Account (Major)</span>
+              <input id="sh-subaddr-account" type="number" min="0" max="4294967295" value="0" />
+            </label>
+            <button class="btn" id="btn-sh-new-subaddr" type="button">New Private Subaddress</button>
+            <button class="btn secondary" id="btn-sh-list-subaddrs" type="button">List Subaddresses &amp; Account Balances</button>
+          </div>
+          <div id="sh-subaddr-list"></div>
+          <pre class="out" id="out-sh-subaddrs">Click “New Private Subaddress” to derive a fresh unlinkable msc1… address.</pre>
+        </article>
       </section>
 
       <!-- PRIVATE COMMERCE & SETTLEMENT -->

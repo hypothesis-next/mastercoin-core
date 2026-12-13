@@ -35,18 +35,54 @@ use crate::secp256k1::{
 use crate::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
+use crate::subaddress::{
+    encrypt_subaddress_note_envelope, ShieldedSubaddress, SubaddressIndex, SubaddressViewKey,
+    SubaddressWallet, ENV_VERSION_SUBADDR_V3,
+};
 use crate::triptych::compute_triptych_nullifier;
-use crate::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes, SecretScalar};
+use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, SecretScalar};
 
 pub const ENV_VERSION_HYBRID_PQ: u8 = 2;
 const ENVELOPE_BLOCK_SIZE: usize = 80;
+const MAX_TRACKED_ISSUED_SUBADDRESSES: usize = 1_024;
 
-/// Public Hybrid PQ shielded receiving address.
+/// Public Hybrid PQ shielded receiving address (v1 primary).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridShieldedAddress {
     pub spend_pk: [u8; 33],
     pub x25519_pk: [u8; 32],
     pub mlkem768_ek: Vec<u8>,
+}
+
+/// Unified shielded recipient accepting either a v1 primary `msc1...` address or a
+/// v2 PQ-safe Monero-style `msc1...` subaddress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShieldedRecipient {
+    Primary(HybridShieldedAddress),
+    Subaddress(ShieldedSubaddress),
+}
+
+impl ShieldedRecipient {
+    /// Decode either a version-2 PQ subaddress `msc1...` or a version-1 primary `msc1...`.
+    pub fn decode_unified(raw: &str) -> Result<Self, String> {
+        match ShieldedSubaddress::decode_unified(raw) {
+            Ok(sub) => Ok(Self::Subaddress(sub)),
+            Err(v2_err) => match HybridShieldedAddress::decode_unified(raw) {
+                Ok(prim) => Ok(Self::Primary(prim)),
+                Err(v1_err) => {
+                    if (v1_err.contains("decoded length") && !v2_err.contains("decoded length"))
+                        || v2_err.contains("checksum mismatch")
+                        || v2_err.contains("invalid secp256k1")
+                        || v2_err.contains("ML-KEM")
+                    {
+                        Err(v2_err)
+                    } else {
+                        Err(v1_err)
+                    }
+                }
+            },
+        }
+    }
 }
 
 const BECH32_ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -237,6 +273,7 @@ pub struct DecryptedNote {
 /// Owned note tracked by [`ShieldedWallet`] (includes derived one-time stealth `note_sk`).
 pub struct OwnedNote {
     pub pool_index: usize,
+    pub subaddress: Option<SubaddressIndex>,
     pub asset_id: u32,
     pub amount: u64,
     pub total_blinding: SecretScalar,
@@ -398,6 +435,8 @@ pub struct ShieldedWallet {
     spend_sk: SecretScalar,
     pub spend_pk: [u8; 33],
     pq_kp: HybridPQKeypair,
+    subaddresses: Option<SubaddressWallet>,
+    issued_subaddresses: Vec<(SubaddressIndex, String)>,
     pub pool_addr: String,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
@@ -418,18 +457,23 @@ impl Drop for ShieldedWallet {
 
 impl ShieldedWallet {
     pub fn generate(pool_addr: impl Into<String>) -> Self {
-        let seed = read_urandom_32();
-        Self::from_seed(&seed, pool_addr)
+        let mut seed = read_urandom_32();
+        let wallet = Self::from_seed(&seed, pool_addr);
+        zeroize_bytes(&mut seed);
+        wallet
     }
 
     pub fn from_seed(seed: &[u8; 32], pool_addr: impl Into<String>) -> Self {
         let spend_sk = hash_scalar(b"Mastercoin:WalletSpend:v2", &[seed]);
         let spend_pk = mul_g_ct(spend_sk).to_bytes();
         let pq_kp = derive_hybrid_pq_keypair(seed);
+        let subaddresses = SubaddressWallet::from_seed(seed).ok();
         Self {
             spend_sk: SecretScalar::new(spend_sk),
             spend_pk,
             pq_kp,
+            subaddresses,
+            issued_subaddresses: Vec::new(),
             pool_addr: pool_addr.into(),
             socks5_proxy: None,
             owned_notes: Vec::new(),
@@ -451,6 +495,71 @@ impl ShieldedWallet {
         }
     }
 
+    /// Derive and register a specific PQ-safe Monero-style subaddress `(major, minor)`.
+    pub fn subaddress(&mut self, index: SubaddressIndex) -> Result<ShieldedSubaddress, String> {
+        let sub_w = self
+            .subaddresses
+            .as_mut()
+            .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+        let addr = sub_w.subaddress(index)?;
+        let encoded = addr.encode_unified()?;
+        self.record_issued_subaddress(index, encoded);
+        Ok(addr)
+    }
+
+    /// Issue the next fresh external receiving subaddress for `account` (`minor = 1, 2, 3, ...`),
+    /// registering it in the O(1) scan table.
+    pub fn next_receiving_subaddress(
+        &mut self,
+        account: u32,
+    ) -> Result<(SubaddressIndex, ShieldedSubaddress), String> {
+        let sub_w = self
+            .subaddresses
+            .as_mut()
+            .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+        let (idx, addr) = sub_w.next_receiving_subaddress(account)?;
+        let encoded = addr.encode_unified()?;
+        self.record_issued_subaddress(idx, encoded);
+        Ok((idx, addr))
+    }
+
+    fn record_issued_subaddress(&mut self, index: SubaddressIndex, encoded: String) {
+        if self
+            .issued_subaddresses
+            .iter()
+            .any(|(existing, _)| *existing == index)
+        {
+            return;
+        }
+        if self.issued_subaddresses.len() >= MAX_TRACKED_ISSUED_SUBADDRESSES {
+            self.issued_subaddresses.remove(0);
+        }
+        self.issued_subaddresses.push((index, encoded));
+    }
+
+    /// Return all subaddresses issued/derived during this session (bounded to
+    /// `MAX_TRACKED_ISSUED_SUBADDRESSES`).
+    pub fn issued_subaddresses(&self) -> &[(SubaddressIndex, String)] {
+        &self.issued_subaddresses
+    }
+
+    /// Return the total count of `(major, minor)` subaddresses precomputed in the O(1) scan table.
+    pub fn registered_subaddress_lookahead(&self) -> usize {
+        self.subaddresses
+            .as_ref()
+            .map(|s| s.registered_subaddress_count())
+            .unwrap_or(0)
+    }
+
+    /// Export a read-only PQ-safe subaddress view key (never exposes `spend_sk`).
+    pub fn export_subaddress_view_key(&self) -> Result<SubaddressViewKey, String> {
+        let sub_w = self
+            .subaddresses
+            .as_ref()
+            .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+        sub_w.export_view_key()
+    }
+
     /// Export a read-only Hybrid PQ auditor view key (never exposes `spend_sk`).
     pub fn export_auditor_view_key(&self) -> AuditorViewKey {
         AuditorViewKey {
@@ -459,12 +568,28 @@ impl ShieldedWallet {
         }
     }
 
-    /// Return unspent balances grouped by `asset_id`.
+    /// Return unspent balances grouped by `asset_id` across both primary and subaddress notes.
     pub fn balances(&self) -> BTreeMap<u32, u64> {
         let mut out = BTreeMap::new();
         for n in &self.owned_notes {
             if !n.spent {
-                *out.entry(n.asset_id).or_insert(0) += n.amount;
+                let entry = out.entry(n.asset_id).or_insert(0u64);
+                *entry = entry.saturating_add(n.amount);
+            }
+        }
+        out
+    }
+
+    /// Return unspent subaddress balances grouped by `major` account -> `asset_id`.
+    pub fn subaddress_balances_by_account(&self) -> BTreeMap<u32, BTreeMap<u32, u64>> {
+        let mut out: BTreeMap<u32, BTreeMap<u32, u64>> = BTreeMap::new();
+        for n in &self.owned_notes {
+            if !n.spent {
+                if let Some(sub_idx) = n.subaddress {
+                    let acct = out.entry(sub_idx.major).or_default();
+                    let bal = acct.entry(n.asset_id).or_insert(0u64);
+                    *bal = bal.saturating_add(n.amount);
+                }
             }
         }
         out
@@ -480,7 +605,8 @@ impl ShieldedWallet {
     }
 
     /// Scan an incremental slice of `pool_notes` beginning at global pool index `start_index`,
-    /// decrypting Hybrid PQ envelopes locally and updating spent flags across all owned notes.
+    /// decrypting both Envelope v3 (PQ subaddress) and Envelope v2 (Hybrid PQ primary) notes
+    /// locally and updating spent flags across all owned notes.
     pub fn scan_notes_from(
         &mut self,
         start_index: usize,
@@ -498,6 +624,32 @@ impl ShieldedWallet {
             if known_indices.contains(&idx) {
                 continue;
             }
+            if rec.envelope_bytes.first().copied() == Some(ENV_VERSION_SUBADDR_V3) {
+                if let Some(sub_w) = self.subaddresses.as_mut() {
+                    if let Some(owned_sub) = sub_w.scan_pool_note(
+                        idx,
+                        &rec.commitment,
+                        &rec.note_pk,
+                        &rec.envelope_bytes,
+                        spent_nullifiers,
+                    ) {
+                        self.owned_notes.push(OwnedNote {
+                            pool_index: owned_sub.pool_index,
+                            subaddress: Some(owned_sub.subaddress),
+                            asset_id: owned_sub.asset_id,
+                            amount: owned_sub.amount,
+                            total_blinding: owned_sub.total_blinding,
+                            note_sk: owned_sub.note_sk,
+                            nullifier: owned_sub.nullifier,
+                            spent: owned_sub.spent,
+                            memo: owned_sub.memo,
+                        });
+                        known_indices.insert(idx);
+                        newly_found += 1;
+                    }
+                }
+                continue;
+            }
             if let Some((dec, tweak)) = decrypt_hybrid_envelope_inner(
                 &self.spend_pk,
                 &self.pq_kp,
@@ -512,6 +664,7 @@ impl ShieldedWallet {
                         let nf = compute_triptych_nullifier(note_sk).to_bytes();
                         self.owned_notes.push(OwnedNote {
                             pool_index: idx,
+                            subaddress: None,
                             asset_id: dec.asset_id,
                             amount: dec.amount,
                             total_blinding: SecretScalar::new(bl),
@@ -611,7 +764,13 @@ impl ShieldedWallet {
         amount: u64,
         memo: &[u8],
     ) -> Result<String, String> {
-        self.send_private_to_path(recipient, asset_id, amount, memo, "/v2/transfer")
+        self.send_private_recipient(
+            &ShieldedRecipient::Primary(recipient.clone()),
+            asset_id,
+            amount,
+            memo,
+            false,
+        )
     }
 
     /// Build, prove, and queue a private shielded transfer into the pool's shuffled epoch batch
@@ -623,28 +782,70 @@ impl ShieldedWallet {
         amount: u64,
         memo: &[u8],
     ) -> Result<String, String> {
-        self.send_private_to_path(recipient, asset_id, amount, memo, "/v2/epoch/submit")
+        self.send_private_recipient(
+            &ShieldedRecipient::Primary(recipient.clone()),
+            asset_id,
+            amount,
+            memo,
+            true,
+        )
+    }
+
+    /// Build, prove, and submit a private shielded transfer to either a v1 primary `msc1...`
+    /// address (Envelope v2) or a v2 PQ-safe Monero-style `msc1...` subaddress (uniform Envelope v3
+    /// for both recipient and change outputs so change cannot be distinguished from payment).
+    pub fn send_private_recipient(
+        &mut self,
+        recipient: &ShieldedRecipient,
+        asset_id: u32,
+        amount: u64,
+        memo: &[u8],
+        batched: bool,
+    ) -> Result<String, String> {
+        let path = if batched {
+            "/v2/epoch/submit"
+        } else {
+            "/v2/transfer"
+        };
+        self.send_private_recipient_to_path(recipient, asset_id, amount, memo, path)
     }
 
     /// Generate and queue a valid full-note dummy self-send + 0-willet blinded change output into
     /// `/v2/epoch/submit` as cover traffic. Always emits a uniform 2-output M2 transfer (zero
     /// output-count distinguishability, zero 1-willet dust fragmentation) and preserves 100% of
-    /// the sender's net balance once the epoch flushes.
+    /// the sender's net balance once the epoch flushes. When covering a subaddress note, emits
+    /// uniform Envelope v3 outputs back to that account's `(major, 0)` subaddress so the Envelope
+    /// v3 anonymity set, per-account balance, and `SubaddressViewKey` auditability are preserved.
     pub fn send_cover_traffic(&mut self, asset_id: u32) -> Result<String, String> {
         self.sync_from_pool()?;
-        let note_amount = self
+        let (note_amount, note_subaddr) = self
             .owned_notes
             .iter()
             .find(|n| !n.spent && n.asset_id == asset_id && n.amount > 0)
-            .map(|n| n.amount)
+            .map(|n| (n.amount, n.subaddress))
             .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
-        let self_addr = self.address();
-        self.send_private_batched(&self_addr, asset_id, note_amount, b"cover")
+        if let Some(sub_idx) = note_subaddr {
+            let cover_sub = self
+                .subaddresses
+                .as_mut()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?
+                .subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
+            self.send_private_recipient(
+                &ShieldedRecipient::Subaddress(cover_sub),
+                asset_id,
+                note_amount,
+                b"cover",
+                true,
+            )
+        } else {
+            let self_addr = self.address();
+            self.send_private_batched(&self_addr, asset_id, note_amount, b"cover")
+        }
     }
 
-    fn send_private_to_path(
+    fn send_private_recipient_to_path(
         &mut self,
-        recipient: &HybridShieldedAddress,
+        recipient: &ShieldedRecipient,
         asset_id: u32,
         amount: u64,
         memo: &[u8],
@@ -703,16 +904,24 @@ impl ShieldedWallet {
         let ring_pts = self.cached_ring_points.clone();
 
         // Always emit uniform 2 outputs (recipient + change/0-willet blinded dummy self-output)
-        // so exact spends and cover traffic cannot be distinguished by output count.
+        // with uniform envelope version across both outputs so neither output count nor envelope
+        // version leaks which output is payment vs. change.
         let mut out_specs = Vec::with_capacity(2);
-        let build_out = |addr: &HybridShieldedAddress,
+        let build_out = |target: &ShieldedRecipient,
                          val: u64,
                          m: &[u8]|
          -> Result<BlindedOutputSpecM2, String> {
             let r_a = random_scalar_from_urandom();
             let r_v = random_scalar_from_urandom();
             let total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
-            let (note_pk, env) = encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)?;
+            let (note_pk, env) = match target {
+                ShieldedRecipient::Primary(addr) => {
+                    encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)?
+                }
+                ShieldedRecipient::Subaddress(sub) => {
+                    encrypt_subaddress_note_envelope(sub, asset_id, val, total_bl, m)?
+                }
+            };
             Ok(BlindedOutputSpecM2 {
                 amount: val,
                 asset_id,
@@ -725,8 +934,18 @@ impl ShieldedWallet {
 
         out_specs.push(build_out(recipient, amount, memo)?);
         let change = in_amount - amount;
-        let self_addr = self.address();
-        out_specs.push(build_out(&self_addr, change, b"change")?);
+        let change_target = match recipient {
+            ShieldedRecipient::Primary(_) => ShieldedRecipient::Primary(self.address()),
+            ShieldedRecipient::Subaddress(_) => {
+                let change_sub = self
+                    .subaddresses
+                    .as_ref()
+                    .ok_or_else(|| "subaddress wallet unavailable".to_string())?
+                    .primary_subaddress()?;
+                ShieldedRecipient::Subaddress(change_sub)
+            }
+        };
+        out_specs.push(build_out(&change_target, change, b"change")?);
 
         let witness = DecoyInputWitnessM2 {
             ring_indices,
@@ -914,7 +1133,7 @@ fn handle_wallet_http(
     }
 
     if req_line.starts_with("GET /wallet/address ") {
-        let w = wallet.lock().unwrap();
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
         let addr = w.address();
         let unified = addr.encode_unified().unwrap_or_default();
         let resp = format!(
@@ -928,37 +1147,180 @@ fn handle_wallet_http(
         return;
     }
 
-    if req_line.starts_with("GET /wallet/audit-key ") {
-        let w = wallet.lock().unwrap();
-        let ak = w.export_auditor_view_key();
+    if req_line.starts_with("POST /wallet/subaddress ") {
+        let trimmed = body.trim();
+        let fields = if trimmed.is_empty() {
+            BTreeMap::new()
+        } else {
+            match parse_flat_json_object(trimmed) {
+                Ok(m) => m,
+                Err(e) => {
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            }
+        };
+        for k in fields.keys() {
+            if k != "account" && k != "index" {
+                write_wallet_error(
+                    stream,
+                    "400 Bad Request",
+                    &format!("unknown field '{k}' in /wallet/subaddress"),
+                );
+                return;
+            }
+        }
+        let account = match fields.get("account") {
+            None => 0u32,
+            Some(raw) => match parse_strict_json_u32(raw, "account") {
+                Ok(v) => v,
+                Err(e) => {
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            },
+        };
+        let explicit_index = match fields.get("index") {
+            None => None,
+            Some(raw) => match parse_strict_json_u32(raw, "index") {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            },
+        };
+
+        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let derived = match explicit_index {
+            Some(minor) => {
+                let idx = SubaddressIndex::new(account, minor);
+                w.subaddress(idx).map(|addr| (idx, addr))
+            }
+            None => w.next_receiving_subaddress(account),
+        };
+        match derived {
+            Ok((idx, addr)) => match addr.encode_unified() {
+                Ok(unified) => {
+                    let resp = format!(
+                        r#"{{"ok":true,"version":2,"account":{},"index":{},"address":"{}","spend_pk":"{}","view_pk":"{}"}}"#,
+                        idx.major,
+                        idx.minor,
+                        unified,
+                        hex::encode(&addr.spend_pk),
+                        hex::encode(&addr.view_pk)
+                    );
+                    write_wallet_json(stream, "200 OK", &resp);
+                }
+                Err(e) => write_wallet_error(stream, "500 Internal Server Error", &e),
+            },
+            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
+        }
+        return;
+    }
+
+    if req_line.starts_with("GET /wallet/subaddresses ") {
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let issued_json: Vec<String> = w
+            .issued_subaddresses()
+            .iter()
+            .map(|(idx, addr)| {
+                format!(
+                    r#"{{"account":{},"index":{},"address":"{}"}}"#,
+                    idx.major, idx.minor, addr
+                )
+            })
+            .collect();
+        let acct_bals = w.subaddress_balances_by_account();
+        let acct_entries: Vec<String> = acct_bals
+            .iter()
+            .map(|(acct, assets)| {
+                let asset_entries: Vec<String> = assets
+                    .iter()
+                    .map(|(aid, amt)| format!(r#""{}":{}"#, aid, amt))
+                    .collect();
+                format!(r#""{}":{{{}}}"#, acct, asset_entries.join(","))
+            })
+            .collect();
+        let total_bals = w.balances();
+        let total_entries: Vec<String> = total_bals
+            .iter()
+            .map(|(aid, amt)| format!(r#""{}":{}"#, aid, amt))
+            .collect();
         let resp = format!(
-            r#"{{"spend_pk":"{}","x25519_sk":"{}","mlkem768_dk":"{}"}}"#,
-            hex::encode(&ak.spend_pk),
-            hex::encode(ak.x25519_sk_bytes()),
-            hex::encode(ak.mlkem768_dk_bytes())
+            r#"{{"ok":true,"registered_lookahead":{},"issued_subaddresses":[{}],"account_balances":{{{}}},"total_balances":{{{}}}}}"#,
+            w.registered_subaddress_lookahead(),
+            issued_json.join(","),
+            acct_entries.join(","),
+            total_entries.join(",")
         );
         write_wallet_json(stream, "200 OK", &resp);
         return;
     }
 
+    if req_line.starts_with("GET /wallet/audit-key ") {
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let ak = w.export_auditor_view_key();
+        let sub_fields = match w.export_subaddress_view_key() {
+            Ok(sub_vk) => {
+                let mut vsk = sub_vk.view_sk_bytes();
+                let mut vsk_hex = hex::encode(&vsk).into_bytes();
+                zeroize_bytes(&mut vsk);
+                let mut prf_hex = hex::encode(sub_vk.view_prf_key_bytes()).into_bytes();
+                let formatted = format!(
+                    r#","subaddress_view_sk":"{}","subaddress_view_prf_key":"{}""#,
+                    String::from_utf8_lossy(&vsk_hex),
+                    String::from_utf8_lossy(&prf_hex)
+                );
+                zeroize_bytes(&mut vsk_hex);
+                zeroize_bytes(&mut prf_hex);
+                formatted
+            }
+            Err(_) => String::new(),
+        };
+        let mut x25519_hex = hex::encode(ak.x25519_sk_bytes()).into_bytes();
+        let mut mlkem_hex = hex::encode(ak.mlkem768_dk_bytes()).into_bytes();
+        let resp = format!(
+            r#"{{"spend_pk":"{}","x25519_sk":"{}","mlkem768_dk":"{}"{}}}"#,
+            hex::encode(&ak.spend_pk),
+            String::from_utf8_lossy(&x25519_hex),
+            String::from_utf8_lossy(&mlkem_hex),
+            sub_fields
+        );
+        zeroize_bytes(&mut x25519_hex);
+        zeroize_bytes(&mut mlkem_hex);
+        let mut sub_fields_bytes = sub_fields.into_bytes();
+        zeroize_bytes(&mut sub_fields_bytes);
+        write_wallet_json(stream, "200 OK", &resp);
+        let mut resp_bytes = resp.into_bytes();
+        zeroize_bytes(&mut resp_bytes);
+        return;
+    }
+
     if req_line.starts_with("GET /wallet/balance ") {
-        let w = wallet.lock().unwrap();
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
         let bals = w.balances();
         let entries: Vec<String> = bals
             .iter()
             .map(|(aid, amt)| format!(r#""{}":{}"#, aid, amt))
             .collect();
+        let sub_note_count = w
+            .owned_notes
+            .iter()
+            .filter(|n| n.subaddress.is_some())
+            .count();
         let resp = format!(
-            r#"{{"balances":{{{}}},"owned_note_count":{}}}"#,
+            r#"{{"balances":{{{}}},"owned_note_count":{},"subaddress_note_count":{}}}"#,
             entries.join(","),
-            w.owned_notes.len()
+            w.owned_notes.len(),
+            sub_note_count
         );
         write_wallet_json(stream, "200 OK", &resp);
         return;
     }
 
     if req_line.starts_with("POST /wallet/sync ") {
-        let mut w = wallet.lock().unwrap();
+        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
         match w.sync_from_pool() {
             Ok(new_cnt) => {
                 let bals = w.balances();
@@ -973,7 +1335,7 @@ fn handle_wallet_http(
                 );
                 write_wallet_json(stream, "200 OK", &resp);
             }
-            Err(e) => write_wallet_json(stream, "502 Bad Gateway", &format!(r#"{{"error":"{e}"}}"#)),
+            Err(e) => write_wallet_error(stream, "502 Bad Gateway", &e),
         }
         return;
     }
@@ -994,10 +1356,10 @@ fn handle_wallet_http(
         let batched = extract_json_bool(&body, "batched").unwrap_or(false);
 
         let recipient = if let Some(addr_str) = extract_json_str(&body, "address") {
-            match HybridShieldedAddress::decode_unified(&addr_str) {
+            match ShieldedRecipient::decode_unified(&addr_str) {
                 Ok(r) => r,
                 Err(e) => {
-                    write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#));
+                    write_wallet_error(stream, "400 Bad Request", &e);
                     return;
                 }
             }
@@ -1016,22 +1378,21 @@ fn handle_wallet_http(
                 write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient hex"}"#);
                 return;
             };
-            if sp_v.len() != 33 || xp_v.len() != 32 {
+            let (Ok(spend_pk), Ok(x25519_pk)) = (
+                <[u8; 33]>::try_from(sp_v),
+                <[u8; 32]>::try_from(xp_v),
+            ) else {
                 write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient key lengths"}"#);
                 return;
-            }
-            HybridShieldedAddress {
-                spend_pk: sp_v.try_into().unwrap(),
-                x25519_pk: xp_v.try_into().unwrap(),
+            };
+            ShieldedRecipient::Primary(HybridShieldedAddress {
+                spend_pk,
+                x25519_pk,
                 mlkem768_ek: ek_v,
-            }
+            })
         };
-        let mut w = wallet.lock().unwrap();
-        let res = if batched {
-            w.send_private_batched(&recipient, aid_u32, amt, memo_str.as_bytes())
-        } else {
-            w.send_private(&recipient, aid_u32, amt, memo_str.as_bytes())
-        };
+        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let res = w.send_private_recipient(&recipient, aid_u32, amt, memo_str.as_bytes(), batched);
         match res {
             Ok(digest) => write_wallet_json(
                 stream,
@@ -1065,28 +1426,132 @@ fn handle_wallet_http(
     }
 
     if req_line.starts_with("POST /wallet/pegin-payload ") {
-        let (Some(aid), Some(amt)) = (
-            extract_json_u64(&body, "asset_id"),
-            extract_json_u64(&body, "amount"),
-        ) else {
+        let fields = match parse_flat_json_object(body.trim()) {
+            Ok(m) => m,
+            Err(e) => {
+                write_wallet_error(stream, "400 Bad Request", &e);
+                return;
+            }
+        };
+        for k in fields.keys() {
+            if !matches!(
+                k.as_str(),
+                "asset_id" | "amount" | "memo" | "address" | "account" | "index"
+            ) {
+                write_wallet_error(
+                    stream,
+                    "400 Bad Request",
+                    &format!("unknown field '{k}' in /wallet/pegin-payload"),
+                );
+                return;
+            }
+        }
+        let (Some(aid_raw), Some(amt_raw)) = (fields.get("asset_id"), fields.get("amount")) else {
             write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing asset_id or amount"}"#);
             return;
         };
-        let Ok(aid_u32) = u32::try_from(aid) else {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"asset_id exceeds u32::MAX"}"#);
-            return;
+        let aid_u32 = match parse_strict_json_u32(aid_raw, "asset_id") {
+            Ok(v) => v,
+            Err(e) => {
+                write_wallet_error(stream, "400 Bad Request", &e);
+                return;
+            }
+        };
+        let amt = match parse_strict_json_u64(amt_raw, "amount") {
+            Ok(v) => v,
+            Err(e) => {
+                write_wallet_error(stream, "400 Bad Request", &e);
+                return;
+            }
         };
         if amt == 0 {
             write_wallet_json(stream, "400 Bad Request", r#"{"error":"amount must be > 0"}"#);
             return;
         }
-        let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-        let addr = w.address();
-        let bl = random_scalar_from_urandom();
-        match encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes()) {
+        let memo_str = match fields.get("memo") {
+            None => String::new(),
+            Some(raw) => match parse_strict_json_string(raw, "memo") {
+                Ok(s) => s,
+                Err(e) => {
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            },
+        };
+        let has_addr = fields.contains_key("address");
+        let has_acct_or_idx = fields.contains_key("account") || fields.contains_key("index");
+        if has_addr && has_acct_or_idx {
+            write_wallet_json(
+                stream,
+                "400 Bad Request",
+                r#"{"error":"cannot specify both address and account/index"}"#,
+            );
+            return;
+        }
+
+        let mut bl = random_scalar_from_urandom();
+        let enc_res = if let Some(addr_raw) = fields.get("address") {
+            let addr_str = match parse_strict_json_string(addr_raw, "address") {
+                Ok(s) => s,
+                Err(e) => {
+                    zeroize_u64s(&mut bl.0);
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            };
+            match ShieldedRecipient::decode_unified(&addr_str) {
+                Ok(ShieldedRecipient::Primary(addr)) => {
+                    encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
+                }
+                Ok(ShieldedRecipient::Subaddress(sub)) => {
+                    encrypt_subaddress_note_envelope(&sub, aid_u32, amt, bl, memo_str.as_bytes())
+                }
+                Err(e) => {
+                    zeroize_u64s(&mut bl.0);
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            }
+        } else if has_acct_or_idx {
+            let account = match fields.get("account") {
+                None => 0u32,
+                Some(raw) => match parse_strict_json_u32(raw, "account") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        zeroize_u64s(&mut bl.0);
+                        write_wallet_error(stream, "400 Bad Request", &e);
+                        return;
+                    }
+                },
+            };
+            let index = match fields.get("index") {
+                None => 0u32,
+                Some(raw) => match parse_strict_json_u32(raw, "index") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        zeroize_u64s(&mut bl.0);
+                        write_wallet_error(stream, "400 Bad Request", &e);
+                        return;
+                    }
+                },
+            };
+            let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+            match w.subaddress(SubaddressIndex::new(account, index)) {
+                Ok(sub) => {
+                    encrypt_subaddress_note_envelope(&sub, aid_u32, amt, bl, memo_str.as_bytes())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+            let addr = w.address();
+            encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
+        };
+
+        match enc_res {
             Ok((note_pk, env)) => {
                 let commit = pedersen_commit_asset(amt, bl, aid_u32);
+                zeroize_u64s(&mut bl.0);
                 let resp = format!(
                     r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
                     hex::encode(&commit.to_bytes()),
@@ -1095,12 +1560,282 @@ fn handle_wallet_http(
                 );
                 write_wallet_json(stream, "200 OK", &resp);
             }
-            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
+            Err(e) => {
+                zeroize_u64s(&mut bl.0);
+                write_wallet_error(stream, "400 Bad Request", &e);
+            }
         }
         return;
     }
 
     write_wallet_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+}
+
+fn is_valid_json_number(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    if i < b.len() && b[i] == b'-' {
+        i += 1;
+    }
+    if i >= b.len() {
+        return false;
+    }
+    if b[i] == b'0' {
+        i += 1;
+    } else if matches!(b[i], b'1'..=b'9') {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Strictly parse a flat JSON object (`{"k": v, ...}`) into raw value slices, rejecting
+/// malformed syntax, mismatched brackets, invalid literals, trailing garbage, and duplicate keys.
+fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, String>, String> {
+    const MAX_JSON_NESTING: usize = 32;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && matches!(bytes[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    let parse_str_token = |idx: &mut usize| -> Result<String, String> {
+        if *idx >= bytes.len() || bytes[*idx] != b'"' {
+            return Err("expected JSON string".to_string());
+        }
+        let start = *idx;
+        *idx += 1;
+        while *idx < bytes.len() {
+            match bytes[*idx] {
+                b'\\' => {
+                    *idx += 1;
+                    if *idx >= bytes.len() {
+                        return Err("unterminated escape in JSON string".to_string());
+                    }
+                    *idx += 1;
+                }
+                b'"' => {
+                    *idx += 1;
+                    let tok = &input[start..*idx];
+                    let _ = parse_strict_json_string(tok, "string")?;
+                    return Ok(tok.to_string());
+                }
+                c if c < 0x20 => return Err("unescaped control character in JSON string".to_string()),
+                _ => *idx += 1,
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    };
+
+    skip_ws(&mut i);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return Err("expected JSON object".to_string());
+    }
+    i += 1;
+    let mut map = BTreeMap::new();
+    skip_ws(&mut i);
+    if i < bytes.len() && bytes[i] == b'}' {
+        i += 1;
+        skip_ws(&mut i);
+        if i != bytes.len() {
+            return Err("trailing characters after JSON object".to_string());
+        }
+        return Ok(map);
+    }
+
+    loop {
+        skip_ws(&mut i);
+        let key_token = parse_str_token(&mut i)?;
+        let key = parse_strict_json_string(&key_token, "key")?;
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            return Err("expected ':' after JSON object key".to_string());
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return Err("unexpected end of JSON value".to_string());
+        }
+        let val = if bytes[i] == b'"' {
+            parse_str_token(&mut i)?
+        } else if matches!(bytes[i], b'{' | b'[') {
+            let start = i;
+            let mut stack: Vec<u8> = Vec::new();
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        let _ = parse_str_token(&mut i)?;
+                    }
+                    b'{' => {
+                        if stack.len() >= MAX_JSON_NESTING {
+                            return Err("JSON nesting depth exceeded".to_string());
+                        }
+                        stack.push(b'}');
+                        i += 1;
+                    }
+                    b'[' => {
+                        if stack.len() >= MAX_JSON_NESTING {
+                            return Err("JSON nesting depth exceeded".to_string());
+                        }
+                        stack.push(b']');
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        let Some(expected) = stack.pop() else {
+                            return Err("unexpected closing delimiter in JSON value".to_string());
+                        };
+                        if bytes[i] != expected {
+                            return Err("mismatched JSON delimiter".to_string());
+                        }
+                        i += 1;
+                        if stack.is_empty() {
+                            break;
+                        }
+                    }
+                    c if c < 0x20 && !matches!(c, b'\t' | b'\r' | b'\n') => {
+                        return Err("unescaped control character in JSON value".to_string());
+                    }
+                    _ => i += 1,
+                }
+            }
+            if !stack.is_empty() {
+                return Err("unterminated nested JSON value".to_string());
+            }
+            input[start..i].to_string()
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                if bytes[i] < 0x20 {
+                    return Err("control character in JSON literal".to_string());
+                }
+                i += 1;
+            }
+            let raw = &input[start..i];
+            if raw.is_empty() {
+                return Err(format!("empty JSON value for '{key}'"));
+            }
+            if raw != "true" && raw != "false" && raw != "null" && !is_valid_json_number(raw) {
+                return Err(format!("invalid JSON literal for '{key}'"));
+            }
+            raw.to_string()
+        };
+        if map.insert(key.clone(), val).is_some() {
+            return Err(format!("duplicate JSON key '{key}'"));
+        }
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return Err("unterminated JSON object".to_string());
+        }
+        match bytes[i] {
+            b',' => {
+                i += 1;
+            }
+            b'}' => {
+                i += 1;
+                skip_ws(&mut i);
+                if i != bytes.len() {
+                    return Err("trailing characters after JSON object".to_string());
+                }
+                return Ok(map);
+            }
+            _ => return Err("expected ',' or '}' in JSON object".to_string()),
+        }
+    }
+}
+
+fn parse_strict_json_u64(raw: &str, field: &str) -> Result<u64, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {field}: expected non-negative integer"));
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return Err(format!("invalid {field}: leading zeros not allowed"));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid {field}: exceeds u64::MAX"))
+}
+
+fn parse_strict_json_u32(raw: &str, field: &str) -> Result<u32, String> {
+    let v = parse_strict_json_u64(raw, field)?;
+    u32::try_from(v).map_err(|_| format!("{field} exceeds u32::MAX"))
+}
+
+fn parse_strict_json_string(raw: &str, field: &str) -> Result<String, String> {
+    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+        return Err(format!("invalid {field}: expected JSON string"));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if (ch as u32) < 0x20 {
+            return Err(format!("invalid {field}: unescaped control character"));
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return Err(format!("invalid {field}: trailing backslash"));
+        };
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'u' => {
+                let mut hex_buf = String::with_capacity(4);
+                for _ in 0..4 {
+                    let Some(h) = chars.next() else {
+                        return Err(format!("invalid {field}: truncated unicode escape"));
+                    };
+                    hex_buf.push(h);
+                }
+                if !hex_buf.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("invalid {field}: invalid unicode escape"));
+                }
+                let code = u32::from_str_radix(&hex_buf, 16)
+                    .map_err(|_| format!("invalid {field}: invalid unicode escape"))?;
+                let c = char::from_u32(code)
+                    .ok_or_else(|| format!("invalid {field}: invalid unicode scalar"))?;
+                out.push(c);
+            }
+            _ => return Err(format!("invalid {field}: unsupported JSON escape '\\{esc}'")),
+        }
+    }
+    Ok(out)
 }
 
 fn json_escape_str(s: &str) -> String {

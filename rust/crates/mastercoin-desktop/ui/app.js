@@ -758,6 +758,102 @@
     $("out-sh-send").textContent = pretty(res.data);
   });
 
+  function renderSubaddressList(items) {
+    const container = $("sh-subaddr-list");
+    if (!container) return;
+    while (container.firstChild) {
+      container.removeChild(container.firstChild);
+    }
+    if (!Array.isArray(items) || items.length === 0) return;
+    for (const item of items) {
+      if (!item || typeof item.address !== "string") continue;
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.marginTop = "8px";
+      row.style.alignItems = "center";
+
+      const badge = document.createElement("span");
+      badge.className = "badge cyan";
+      badge.textContent = "Acct #" + String(item.account ?? 0) + " · #" + String(item.index ?? 0);
+
+      const code = document.createElement("code");
+      code.style.flex = "1";
+      code.style.overflow = "hidden";
+      code.style.textOverflow = "ellipsis";
+      code.style.whiteSpace = "nowrap";
+      code.title = item.address;
+      code.textContent = item.address.length > 44
+        ? item.address.slice(0, 24) + "…" + item.address.slice(-16)
+        : item.address;
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn secondary";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(item.address);
+          $("out-sh-subaddrs").textContent =
+            "Copied subaddress (" + String(item.account ?? 0) + ":" + String(item.index ?? 0) + "):\n" + item.address;
+        } catch (_) {
+          $("out-sh-subaddrs").textContent =
+            "Subaddress (" + String(item.account ?? 0) + ":" + String(item.index ?? 0) + ") — copy manually:\n" + item.address;
+        }
+      });
+
+      row.appendChild(badge);
+      row.appendChild(code);
+      row.appendChild(copyBtn);
+      container.appendChild(row);
+    }
+  }
+
+  async function refreshSubaddresses(latest) {
+    const listRes = await api("GET", "/api/v1/shielded/subaddresses");
+    if (listRes.data && Array.isArray(listRes.data.issued_subaddresses)) {
+      renderSubaddressList(listRes.data.issued_subaddresses);
+    }
+    if (latest) {
+      $("out-sh-subaddrs").textContent = pretty({ latest, subaddresses: listRes.data });
+    } else {
+      $("out-sh-subaddrs").textContent = pretty(listRes.data);
+    }
+  }
+
+  if ($("btn-sh-new-subaddr")) {
+    $("btn-sh-new-subaddr").addEventListener("click", async () => {
+      const acctEl = $("sh-subaddr-account");
+      if (acctEl && acctEl.validity && acctEl.validity.badInput) {
+        $("out-sh-subaddrs").textContent = "Account must be a non-negative integer (0..4294967295).";
+        return;
+      }
+      const acctRaw = (acctEl && acctEl.value.trim()) || "0";
+      if (!/^\d+$/.test(acctRaw)) {
+        $("out-sh-subaddrs").textContent = "Account must be a non-negative integer (0..4294967295).";
+        return;
+      }
+      const account = Number(acctRaw);
+      if (!Number.isSafeInteger(account) || account < 0 || account > 4294967295) {
+        $("out-sh-subaddrs").textContent = "Account must be in 0..4294967295.";
+        return;
+      }
+      $("out-sh-subaddrs").textContent = "Deriving fresh unlinkable PQ subaddress for account #" + account + "…";
+      const res = await api("POST", "/api/v1/shielded/subaddress", { account });
+      if (res.data && res.data.ok) {
+        await refreshSubaddresses(res.data);
+      } else {
+        $("out-sh-subaddrs").textContent = pretty(res.data);
+      }
+    });
+  }
+
+  if ($("btn-sh-list-subaddrs")) {
+    $("btn-sh-list-subaddrs").addEventListener("click", async () => {
+      $("out-sh-subaddrs").textContent = "Loading issued subaddresses and per-account balances…";
+      await refreshSubaddresses(null);
+    });
+  }
+
   // Private Commerce & Settlement (Default)
   $("btn-cm-priv-pay").addEventListener("click", async () => {
     const amount = parseInt($("cm-priv-amount").value, 10) || 0;

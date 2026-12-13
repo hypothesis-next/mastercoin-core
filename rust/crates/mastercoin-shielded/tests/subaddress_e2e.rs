@@ -394,3 +394,468 @@ fn test_subaddress_cli_derive_and_verify_smoke() {
 
     let _ = std::fs::remove_file(&wf_path);
 }
+
+fn json_str_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!(r#""{key}":"#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let inner = rest.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some(&inner[..end])
+}
+
+#[test]
+fn test_live_wallet_daemon_subaddress_http_e2e() {
+    use mastercoin_shielded::pool_server::ShieldedPoolServer;
+    use mastercoin_shielded::subaddress::{SubaddressViewKey, ENV_VERSION_SUBADDR_V3};
+    use mastercoin_shielded::wallet_daemon::{
+        http_request, ShieldedWallet, ShieldedWalletServer,
+    };
+
+    let pool_id = sha256(b"live-daemon-subaddr-pool");
+    let admin_token = sha256(b"live-daemon-admin");
+    let admin_hex = hex::encode(&admin_token);
+    let pool_state = ShieldedPoolState::new(pool_id, vec![1u32, 3u32], 4, None).unwrap();
+    let mut pool_srv = ShieldedPoolServer::start("127.0.0.1:0", pool_state, admin_token, None)
+        .expect("start pool server");
+
+    let alice_tok = sha256(b"alice-daemon-token");
+    let alice_tok_hex = hex::encode(&alice_tok);
+    let bob_tok = sha256(b"bob-daemon-token");
+    let bob_tok_hex = hex::encode(&bob_tok);
+
+    let alice_w = ShieldedWallet::from_seed(&sha256(b"alice-daemon-seed"), &pool_srv.bind_addr);
+    let bob_w = ShieldedWallet::from_seed(&sha256(b"bob-daemon-seed"), &pool_srv.bind_addr);
+
+    let mut alice_srv = ShieldedWalletServer::start("127.0.0.1:0", alice_w, alice_tok)
+        .expect("start Alice wallet daemon");
+    let mut bob_srv = ShieldedWalletServer::start("127.0.0.1:0", bob_w, bob_tok)
+        .expect("start Bob wallet daemon");
+
+    // 1. Bob issues fresh unlinkable subaddresses via POST /wallet/subaddress
+    let bob_s1_json = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/subaddress",
+        Some(&bob_tok_hex),
+        Some("{}"),
+    )
+    .expect("issue Bob (0, 1)");
+    assert!(bob_s1_json.contains(r#""ok":true"#));
+    assert!(bob_s1_json.contains(r#""version":2"#));
+    assert!(bob_s1_json.contains(r#""account":0,"index":1"#));
+    let bob_0_1 = json_str_field(&bob_s1_json, "address")
+        .expect("bob_0_1 address")
+        .to_string();
+    assert!(bob_0_1.starts_with("msc1"));
+    assert!(ShieldedSubaddress::decode_unified(&bob_0_1).is_ok());
+
+    let bob_s2_json = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/subaddress",
+        Some(&bob_tok_hex),
+        Some(r#"{"account":0}"#),
+    )
+    .expect("issue Bob (0, 2)");
+    assert!(bob_s2_json.contains(r#""account":0,"index":2"#));
+    let bob_0_2 = json_str_field(&bob_s2_json, "address")
+        .expect("bob_0_2 address")
+        .to_string();
+    assert_ne!(bob_0_1, bob_0_2, "consecutive subaddresses must be distinct");
+
+    let bob_s3_json = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/subaddress",
+        Some(&bob_tok_hex),
+        Some(r#"{"account":2,"index":5}"#),
+    )
+    .expect("derive Bob (2, 5)");
+    assert!(bob_s3_json.contains(r#""account":2,"index":5"#));
+    let bob_2_5 = json_str_field(&bob_s3_json, "address")
+        .expect("bob_2_5 address")
+        .to_string();
+    assert_ne!(bob_0_1, bob_2_5);
+
+    // Negative /wallet/subaddress checks (strict JSON validation, incl. QA parser regressions)
+    for bad_body in [
+        r#"{"bogus":1}"#,
+        r#"{"account":4294967296}"#,
+        r#"{"index":4294967296}"#,
+        r#"{"account":-1}"#,
+        r#"{"account":"0"}"#,
+        r#"{"account":0,"account":1}"#,
+        r#"{"\u+061ccount":0}"#,
+        r#"{"account":[1,2}}"#,
+        r#"{"account":not_json}"#,
+        r#"{not-json"#,
+    ] {
+        let err = http_request(
+            &bob_srv.bind_addr,
+            "POST",
+            "/wallet/subaddress",
+            Some(&bob_tok_hex),
+            Some(bad_body),
+        )
+        .expect_err(&format!("expected 400 for {bad_body}"));
+        assert!(err.contains("400"), "expected 400 for {bad_body}, got {err}");
+    }
+
+    // GET /wallet/subaddresses lists all 3 issued subaddresses & lookahead count
+    let bob_list = http_request(
+        &bob_srv.bind_addr,
+        "GET",
+        "/wallet/subaddresses",
+        Some(&bob_tok_hex),
+        None,
+    )
+    .expect("GET /wallet/subaddresses");
+    assert!(bob_list.contains(&bob_0_1));
+    assert!(bob_list.contains(&bob_0_2));
+    assert!(bob_list.contains(&bob_2_5));
+    assert!(bob_list.contains(r#""registered_lookahead":"#));
+
+    // 2. Alice generates an Envelope v3 peg-in payload to her own subaddress (0, 1)
+    let pegin_resp = http_request(
+        &alice_srv.bind_addr,
+        "POST",
+        "/wallet/pegin-payload",
+        Some(&alice_tok_hex),
+        Some(r#"{"asset_id":3,"amount":500,"account":0,"index":1,"memo":"alice-subaddr-pegin"}"#),
+    )
+    .expect("Alice subaddress pegin-payload");
+    let pegin_env_hex = json_str_field(&pegin_resp, "envelope_hex").expect("envelope_hex");
+    assert!(
+        pegin_env_hex.starts_with(&format!("{:02x}", ENV_VERSION_SUBADDR_V3)),
+        "subaddress peg-in must emit Envelope v3"
+    );
+
+    // Combining address + account or sending unknown fields on /wallet/pegin-payload MUST be rejected
+    for bad_pegin_body in [
+        format!(r#"{{"asset_id":3,"amount":500,"address":"{bob_0_1}","account":0}}"#),
+        format!(r#"{{"asset_id":3,"amount":500,"recipient":"{bob_0_1}"}}"#),
+        r#"{"asset_id":3,"amount":500,"acct":2,"idx":5}"#.to_string(),
+        r#"{"asset_id":3,"amount":500,"junk":[1,2}}"#.to_string(),
+        r#"{"asset_id":3,"amount":500,"memo":"\u+041"}"#.to_string(),
+    ] {
+        let bad_pegin = http_request(
+            &alice_srv.bind_addr,
+            "POST",
+            "/wallet/pegin-payload",
+            Some(&alice_tok_hex),
+            Some(&bad_pegin_body),
+        )
+        .expect_err(&format!("expected 400 for {bad_pegin_body}"));
+        assert!(
+            bad_pegin.contains("400"),
+            "expected 400 for {bad_pegin_body}, got {bad_pegin}"
+        );
+    }
+
+    // Submit Alice's subaddress peg-in + 3 decoy peg-ins into the live pool
+    let pegin_c = json_str_field(&pegin_resp, "commitment").unwrap();
+    let pegin_pk = json_str_field(&pegin_resp, "note_pk").unwrap();
+    http_request(
+        &pool_srv.bind_addr,
+        "POST",
+        "/v2/pegin",
+        Some(&admin_hex),
+        Some(&format!(
+            r#"{{"commitment":"{pegin_c}","note_pk":"{pegin_pk}","envelope_hex":"{pegin_env_hex}"}}"#
+        )),
+    )
+    .expect("pool accepts Alice subaddress peg-in");
+
+    let mut decoy = SubaddressWallet::from_seed(&sha256(b"decoy-daemon-seed")).unwrap();
+    for i in 0..3u32 {
+        let d_addr = decoy.subaddress(SubaddressIndex::new(0, i)).unwrap();
+        let bl = random_scalar_from_urandom();
+        let (pk, env) =
+            encrypt_subaddress_note_envelope(&d_addr, 3, 100 + i as u64, bl, b"decoy").unwrap();
+        let c = pedersen_commit_asset(100 + i as u64, bl, 3).to_bytes();
+        http_request(
+            &pool_srv.bind_addr,
+            "POST",
+            "/v2/pegin",
+            Some(&admin_hex),
+            Some(&format!(
+                r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                hex::encode(&c),
+                hex::encode(&pk),
+                hex::encode(&env)
+            )),
+        )
+        .expect("pool accepts decoy peg-in");
+    }
+
+    // 3. Alice syncs via HTTP -> detects Envelope v3 note on (0, 1)
+    let alice_sync = http_request(
+        &alice_srv.bind_addr,
+        "POST",
+        "/wallet/sync",
+        Some(&alice_tok_hex),
+        Some("{}"),
+    )
+    .expect("Alice sync");
+    assert!(alice_sync.contains(r#""new_notes":1"#), "alice_sync: {alice_sync}");
+    let alice_bal = http_request(
+        &alice_srv.bind_addr,
+        "GET",
+        "/wallet/balance",
+        Some(&alice_tok_hex),
+        None,
+    )
+    .expect("Alice balance");
+    assert!(alice_bal.contains(r#""3":500"#), "alice_bal: {alice_bal}");
+    assert!(
+        alice_bal.contains(r#""subaddress_note_count":1"#),
+        "alice_bal: {alice_bal}"
+    );
+
+    // 4. Alice sends 200 to Bob's subaddress (2, 5) via direct POST /wallet/send
+    let send1 = http_request(
+        &alice_srv.bind_addr,
+        "POST",
+        "/wallet/send",
+        Some(&alice_tok_hex),
+        Some(&format!(
+            r#"{{"address":"{bob_2_5}","asset_id":3,"amount":200,"memo":"inv-2-5","batched":false}}"#
+        )),
+    )
+    .expect("Alice direct send to Bob (2, 5)");
+    assert!(send1.contains(r#""ok":true"#), "send1: {send1}");
+
+    // Verify BOTH outputs of Alice's subaddress send use uniform Envelope v3 (indices 4 & 5)
+    {
+        let st = pool_srv.state.lock().unwrap();
+        assert_eq!(st.notes.len(), 6);
+        assert_eq!(st.notes[4].envelope_bytes[0], ENV_VERSION_SUBADDR_V3);
+        assert_eq!(st.notes[5].envelope_bytes[0], ENV_VERSION_SUBADDR_V3);
+    }
+
+    // Bob syncs -> sees 200 on account 2
+    let bob_sync1 = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/sync",
+        Some(&bob_tok_hex),
+        Some("{}"),
+    )
+    .expect("Bob sync 1");
+    assert!(bob_sync1.contains(r#""new_notes":1"#), "bob_sync1: {bob_sync1}");
+    let bob_subs1 = http_request(
+        &bob_srv.bind_addr,
+        "GET",
+        "/wallet/subaddresses",
+        Some(&bob_tok_hex),
+        None,
+    )
+    .expect("Bob subaddresses 1");
+    assert!(
+        bob_subs1.contains(r#""account_balances":{"2":{"3":200}}"#),
+        "bob_subs1: {bob_subs1}"
+    );
+
+    // Alice syncs -> recovers 300 Envelope v3 change on (0, 0)
+    let alice_sync2 = http_request(
+        &alice_srv.bind_addr,
+        "POST",
+        "/wallet/sync",
+        Some(&alice_tok_hex),
+        Some("{}"),
+    )
+    .expect("Alice sync 2");
+    assert!(alice_sync2.contains(r#""3":300"#), "alice_sync2: {alice_sync2}");
+
+    // 5. Alice sends 100 to Bob's subaddress (0, 1) via shuffled epoch batching (`batched: true`)
+    let send2 = http_request(
+        &alice_srv.bind_addr,
+        "POST",
+        "/wallet/send",
+        Some(&alice_tok_hex),
+        Some(&format!(
+            r#"{{"address":"{bob_0_1}","asset_id":3,"amount":100,"memo":"batched-0-1","batched":true}}"#
+        )),
+    )
+    .expect("Alice batched send to Bob (0, 1)");
+    assert!(send2.contains(r#""batched":true"#), "send2: {send2}");
+
+    http_request(
+        &pool_srv.bind_addr,
+        "POST",
+        "/v2/epoch/flush",
+        Some(&admin_hex),
+        Some("{}"),
+    )
+    .expect("flush epoch");
+
+    // Bob syncs again -> total balance is 300 across Account 0 (100) + Account 2 (200)
+    let bob_sync2 = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/sync",
+        Some(&bob_tok_hex),
+        Some("{}"),
+    )
+    .expect("Bob sync 2");
+    assert!(bob_sync2.contains(r#""3":300"#), "bob_sync2: {bob_sync2}");
+    let bob_subs2 = http_request(
+        &bob_srv.bind_addr,
+        "GET",
+        "/wallet/subaddresses",
+        Some(&bob_tok_hex),
+        None,
+    )
+    .expect("Bob subaddresses 2");
+    assert!(
+        bob_subs2.contains(r#""0":{"3":100}"#) && bob_subs2.contains(r#""2":{"3":200}"#),
+        "bob_subs2: {bob_subs2}"
+    );
+    assert!(
+        bob_subs2.contains(r#""total_balances":{"3":300}"#),
+        "bob_subs2: {bob_subs2}"
+    );
+
+    // 6. QA regression: Bob sends cover traffic -> MUST emit uniform Envelope v3 outputs,
+    //    preserve Account 2 balance (200) + Account 0 balance (100), and remain auditor-visible!
+    let pre_cover_len = { pool_srv.state.lock().unwrap().notes.len() };
+    let cover_resp = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/cover",
+        Some(&bob_tok_hex),
+        Some(r#"{"asset_id":3}"#),
+    )
+    .expect("Bob Envelope v3 cover traffic");
+    assert!(cover_resp.contains(r#""cover":true"#), "cover_resp: {cover_resp}");
+
+    http_request(
+        &pool_srv.bind_addr,
+        "POST",
+        "/v2/epoch/flush",
+        Some(&admin_hex),
+        Some("{}"),
+    )
+    .expect("flush cover epoch");
+
+    {
+        let st = pool_srv.state.lock().unwrap();
+        assert_eq!(st.notes.len(), pre_cover_len + 2);
+        assert_eq!(
+            st.notes[pre_cover_len].envelope_bytes[0], ENV_VERSION_SUBADDR_V3,
+            "cover output 0 must be Envelope v3"
+        );
+        assert_eq!(
+            st.notes[pre_cover_len + 1].envelope_bytes[0], ENV_VERSION_SUBADDR_V3,
+            "cover output 1 must be Envelope v3"
+        );
+    }
+
+    let bob_sync3 = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/sync",
+        Some(&bob_tok_hex),
+        Some("{}"),
+    )
+    .expect("Bob sync after cover");
+    assert!(bob_sync3.contains(r#""3":300"#), "bob_sync3: {bob_sync3}");
+    let bob_subs3 = http_request(
+        &bob_srv.bind_addr,
+        "GET",
+        "/wallet/subaddresses",
+        Some(&bob_tok_hex),
+        None,
+    )
+    .expect("Bob subaddresses after cover");
+    assert!(
+        bob_subs3.contains(r#""0":{"3":100}"#) && bob_subs3.contains(r#""2":{"3":200}"#),
+        "cover traffic must preserve per-account balances: {bob_subs3}"
+    );
+
+    // 7. Export Bob's read-only audit key via HTTP and confirm SubaddressViewKey decrypts
+    //    both original notes AND the new Envelope v3 cover note on (2, 0)
+    let bob_ak = http_request(
+        &bob_srv.bind_addr,
+        "GET",
+        "/wallet/audit-key",
+        Some(&bob_tok_hex),
+        None,
+    )
+    .expect("Bob audit-key");
+    let sp_hex = json_str_field(&bob_ak, "spend_pk").expect("spend_pk");
+    let vsk_hex = json_str_field(&bob_ak, "subaddress_view_sk").expect("subaddress_view_sk");
+    let prf_hex =
+        json_str_field(&bob_ak, "subaddress_view_prf_key").expect("subaddress_view_prf_key");
+    let sp_arr: [u8; 33] = hex::decode(sp_hex).unwrap().try_into().unwrap();
+    let vsk_arr: [u8; 32] = hex::decode(vsk_hex).unwrap().try_into().unwrap();
+    let prf_arr: [u8; 32] = hex::decode(prf_hex).unwrap().try_into().unwrap();
+    let vsk = Scalar::from_be_bytes_exact(&vsk_arr).expect("valid view_sk scalar");
+    let mut auditor_vk =
+        SubaddressViewKey::from_parts(sp_arr, vsk, prf_arr).expect("reconstruct SubaddressViewKey");
+
+    let mut audited_sum = 0u64;
+    let mut audited_indices = BTreeSet::new();
+    {
+        let st = pool_srv.state.lock().unwrap();
+        for rec in &st.notes {
+            if let Some(dec) = auditor_vk.try_decrypt_note(&rec.note_pk, &rec.envelope_bytes) {
+                if dec.amount > 0 {
+                    audited_sum += dec.amount;
+                    audited_indices.insert(dec.index);
+                }
+            }
+        }
+    }
+    // 200 (2, 5) + 100 (0, 1) + 200 cover self-send (2, 0) = 500 gross incoming decrypted
+    assert_eq!(audited_sum, 500);
+    assert!(audited_indices.contains(&SubaddressIndex::new(2, 5)));
+    assert!(audited_indices.contains(&SubaddressIndex::new(0, 1)));
+    assert!(audited_indices.contains(&SubaddressIndex::new(2, 0)));
+
+    alice_srv.stop();
+    bob_srv.stop();
+    pool_srv.stop();
+}
+
+#[test]
+fn test_unified_recipient_decode_does_not_shadow_v2_errors() {
+    use mastercoin_shielded::keccak::sha3_256;
+    use mastercoin_shielded::subaddress::SHIELDED_SUBADDR_PAYLOAD_BYTES;
+    use mastercoin_shielded::wallet_daemon::ShieldedRecipient;
+
+    // Build a syntactically valid 1255-byte (v2-length) payload with a VALID v2 checksum,
+    // but an unsupported version byte (99) so v2 validation rejects it on version.
+    let mut wire = vec![0u8; SHIELDED_SUBADDR_PAYLOAD_BYTES];
+    wire[0] = 99;
+    let mut pre = Vec::from(&b"Mastercoin:ShieldedSubaddr:v2:"[..]);
+    pre.extend_from_slice(&wire);
+    let h = sha3_256(&pre);
+    wire.extend_from_slice(&h[..4]);
+
+    // Encode with Bech32 alphabet
+    const ALPHA: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let mut out = String::from("msc1");
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &b in &wire {
+        acc = (acc << 8) | (b as u32);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHA[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHA[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+
+    let err = ShieldedRecipient::decode_unified(&out).expect_err("version 99 must fail");
+    assert!(
+        err.contains("unsupported shielded subaddress version 99"),
+        "expected v2 version error without v1 length shadowing, got: {err}"
+    );
+}
+
+

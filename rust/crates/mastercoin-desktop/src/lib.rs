@@ -445,8 +445,15 @@ fn handle_connection(
         // L1 Mastercoin read-only proxy bridge
         ("POST", "/api/v1/l1/rpc") => handle_l1_rpc(&mut stream, cfg, body),
 
-        // Phase 4 Shielded Wallet daemon bridge (token kept server-side; universal msc1... + epoch batching)
+        // Phase 4 Shielded Wallet daemon bridge (token kept server-side; universal msc1... + epoch batching + PQ subaddresses)
         ("GET", "/api/v1/shielded/address") => handle_shielded_address(&mut stream, cfg),
+        ("POST", "/api/v1/shielded/subaddress") => match validate_subaddress_body(body) {
+            Ok(norm) => proxy_shielded(&mut stream, cfg, "POST", "/wallet/subaddress", Some(&norm)),
+            Err(e) => write_json_error(&mut stream, 400, &e),
+        },
+        ("GET", "/api/v1/shielded/subaddresses") => {
+            proxy_shielded(&mut stream, cfg, "GET", "/wallet/subaddresses", None)
+        }
         ("GET", "/api/v1/shielded/balance") => {
             proxy_shielded(&mut stream, cfg, "GET", "/wallet/balance", None)
         }
@@ -807,6 +814,35 @@ pub fn validate_cover_body(body: &str) -> Result<String, String> {
         return Err("asset_id must be in 0..=u32::MAX".to_string());
     }
     Ok(format!("{{\"asset_id\":{}}}", asset_id))
+}
+
+/// Validates `POST /api/v1/shielded/subaddress` and normalizes optional `account` and `index`
+/// (`u32`) fields, rejecting unknown keys, duplicate keys, wrong types, and out-of-range values.
+pub fn validate_subaddress_body(body: &str) -> Result<String, String> {
+    if body.trim().is_empty() {
+        return Ok("{\"account\":0}".to_string());
+    }
+    let fields = parse_top_level_json_object(body)?;
+    for entry in &fields {
+        if entry.key != "account" && entry.key != "index" {
+            return Err(format!(
+                "unknown field '{}' in shielded subaddress request",
+                truncate_err_token(&entry.key)
+            ));
+        }
+    }
+    let account = take_unique_u64(&fields, "account")?.unwrap_or(0);
+    if account > u32::MAX as u64 {
+        return Err("account must be in 0..=u32::MAX".to_string());
+    }
+    if let Some(index) = take_unique_u64(&fields, "index")? {
+        if index > u32::MAX as u64 {
+            return Err("index must be in 0..=u32::MAX".to_string());
+        }
+        Ok(format!("{{\"account\":{},\"index\":{}}}", account, index))
+    } else {
+        Ok(format!("{{\"account\":{}}}", account))
+    }
 }
 
 fn lock_wot<'a>(wot: &'a Mutex<WotGraph>) -> Result<std::sync::MutexGuard<'a, WotGraph>, String> {
@@ -4117,4 +4153,139 @@ mod tests {
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(&cursors_path);
     }
+
+    #[test]
+    fn validate_subaddress_body_accepts_valid_and_rejects_malformed() {
+        assert_eq!(validate_subaddress_body("").unwrap(), r#"{"account":0}"#);
+        assert_eq!(validate_subaddress_body("{}").unwrap(), r#"{"account":0}"#);
+        assert_eq!(
+            validate_subaddress_body(r#"{"account":2}"#).unwrap(),
+            r#"{"account":2}"#
+        );
+        assert_eq!(
+            validate_subaddress_body(r#"{"account":1,"index":7}"#).unwrap(),
+            r#"{"account":1,"index":7}"#
+        );
+        assert_eq!(
+            validate_subaddress_body(r#"{"index":0}"#).unwrap(),
+            r#"{"account":0,"index":0}"#
+        );
+
+        for bad in [
+            r#"{"bogus":1}"#,
+            r#"{"account":4294967296}"#,
+            r#"{"index":4294967296}"#,
+            r#"{"account":-1}"#,
+            r#"{"account":"0"}"#,
+            r#"{"account":0,"account":1}"#,
+            r#"{"index":1,"index":2}"#,
+            r#"[]"#,
+        ] {
+            assert!(
+                validate_subaddress_body(bad).is_err(),
+                "expected error for {}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_shielded_subaddress_proxy_live_bridge() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mock_wallet = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_wallet.local_addr().unwrap();
+        let expected_token = "ab".repeat(32);
+        let tok_bg = expected_token.clone();
+
+        let wallet_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = mock_wallet.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let auth_ok = req.contains(&format!("Authorization: Bearer {}", tok_bg));
+                let body = if !auth_ok {
+                    r#"{"error":"unauthorized"}"#.to_string()
+                } else if req.starts_with("POST /wallet/subaddress ") {
+                    assert!(req.contains(r#"{"account":3,"index":4}"#), "req: {req}");
+                    r#"{"ok":true,"version":2,"account":3,"index":4,"address":"msc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"}"#.to_string()
+                } else if req.starts_with("GET /wallet/subaddresses ") {
+                    r#"{"ok":true,"registered_lookahead":200,"issued_subaddresses":[{"account":3,"index":4,"address":"msc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"}],"account_balances":{"3":{"1":250}},"total_balances":{"1":250}}"#.to_string()
+                } else {
+                    r#"{"error":"unexpected route"}"#.to_string()
+                };
+                let status = if auth_ok { "200 OK" } else { "401 Unauthorized" };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock_addr,
+            shielded_addr: mock_addr,
+            shielded_token_hex: Some(expected_token),
+            sponsor_addr: mock_addr,
+            ..DesktopConfig::default()
+        };
+        let mut srv = spawn_desktop_server(cfg).unwrap();
+
+        // 1. Valid POST /api/v1/shielded/subaddress forwards normalized JSON + server-side Bearer token
+        let (st, created) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/subaddress",
+            &[],
+            Some(r#"{"account":3,"index":4}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "created: {}", created);
+        assert!(created.contains(r#""version":2"#), "created: {}", created);
+        assert!(created.contains(r#""account":3,"index":4"#), "created: {}", created);
+
+        // 2. Valid GET /api/v1/shielded/subaddresses forwards server-side Bearer token
+        let (st, listed) = http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/shielded/subaddresses",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200, "listed: {}", listed);
+        assert!(listed.contains(r#""registered_lookahead":200"#), "listed: {}", listed);
+        assert!(listed.contains(r#""account_balances":{"3":{"1":250}}"#), "listed: {}", listed);
+
+        // 3. Invalid POST /api/v1/shielded/subaddress rejected locally with 400 before hitting wallet
+        let (st_bad, err_body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/subaddress",
+            &[],
+            Some(r#"{"account":4294967296}"#),
+        )
+        .unwrap();
+        assert_eq!(st_bad, 400, "err_body: {}", err_body);
+
+        // 4. HTML and JS include the new subaddress UI controls without innerHTML
+        let (st_html, html) = http_forward(srv.listen_addr, "GET", "/", &[], None).unwrap();
+        assert_eq!(st_html, 200);
+        assert!(html.contains("btn-sh-new-subaddr"));
+        assert!(html.contains("btn-sh-list-subaddrs"));
+
+        let (st_js, js) = http_forward(srv.listen_addr, "GET", "/app.js", &[], None).unwrap();
+        assert_eq!(st_js, 200);
+        assert!(js.contains("/api/v1/shielded/subaddress"));
+        assert!(js.contains("/api/v1/shielded/subaddresses"));
+        assert!(!js.contains("innerHTML"), "app.js must never use innerHTML");
+
+        srv.stop();
+        wallet_thread.join().unwrap();
+    }
 }
+
