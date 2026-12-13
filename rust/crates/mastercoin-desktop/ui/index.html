@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mastercoin Desktop</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div>
+          <div class="brand-title">Mastercoin Desktop</div>
+          <div class="brand-sub">Loopback Shell · v0.1.0</div>
+        </div>
+      </div>
+
+      <nav class="nav" role="tablist">
+        <button class="nav-btn active" data-view="overview" type="button">Overview</button>
+        <button class="nav-btn" data-view="l1" type="button">L1 Mastercoin</button>
+        <button class="nav-btn" data-view="shielded" type="button">Shielded Layer</button>
+        <button class="nav-btn" data-view="commerce" type="button">Commerce &amp; Swap</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="pill" id="global-status">Checking daemons…</div>
+        <button class="btn secondary full" id="btn-refresh-all" type="button">Refresh Health</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- OVERVIEW -->
+      <section class="view active" id="view-overview">
+        <header class="view-header">
+          <h1>Overview</h1>
+          <p>Unified local control plane for <code>omnicored</code> / <code>mastercoin-proxy</code>, <code>mastercoin-shielded-wallet</code>, and <code>mastercoin-sponsor</code>. All traffic stays strictly on loopback.</p>
+        </header>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-kicker">Layer 1 · Consensus &amp; Proxy</div>
+            <h2 id="svc-proxy-status">—</h2>
+            <div class="mono muted" id="svc-proxy-addr">127.0.0.1:8338</div>
+          </article>
+          <article class="card">
+            <div class="card-kicker">Phase 4 · Hybrid PQ Shielded</div>
+            <h2 id="svc-shielded-status">—</h2>
+            <div class="mono muted" id="svc-shielded-addr">127.0.0.1:18710</div>
+          </article>
+          <article class="card">
+            <div class="card-kicker">Commerce · Sponsor &amp; MetaDEx</div>
+            <h2 id="svc-sponsor-status">—</h2>
+            <div class="mono muted" id="svc-sponsor-addr">127.0.0.1:8090</div>
+          </article>
+        </div>
+      </section>
+
+      <!-- L1 MASTERCOIN -->
+      <section class="view" id="view-l1">
+        <header class="view-header">
+          <h1>L1 Mastercoin</h1>
+          <p>Read-only queries routed through local <code>mastercoin-proxy</code> (wallet-mutating RPCs are blocked at the shell allowlist).</p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card">
+            <h3>Node &amp; Protocol Info</h3>
+            <div class="row">
+              <button class="btn" id="btn-l1-info" type="button">Fetch omni_getinfo</button>
+            </div>
+            <pre class="out" id="out-l1-info">Click "Fetch omni_getinfo" to query local node…</pre>
+          </article>
+
+          <article class="card">
+            <h3>Lookup Property / Address Balances</h3>
+            <label class="field">
+              <span>Property ID (e.g. 1 = OMNI, 31 = USDT)</span>
+              <input id="l1-prop-id" type="number" min="1" value="1" />
+            </label>
+            <button class="btn" id="btn-l1-prop" type="button">Lookup Property</button>
+            <hr class="sep" />
+            <label class="field">
+              <span>Bitcoin / Mastercoin Address</span>
+              <input id="l1-addr" type="text" placeholder="1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P" />
+            </label>
+            <button class="btn secondary" id="btn-l1-addr" type="button">Get Address Balances</button>
+            <pre class="out" id="out-l1-lookup">Results appear here…</pre>
+          </article>
+        </div>
+      </section>
+
+      <!-- SHIELDED LAYER -->
+      <section class="view" id="view-shielded">
+        <header class="view-header">
+          <h1>Shielded Layer (Hybrid PQ)</h1>
+          <p>ML-KEM-768 + X25519 stealth envelopes, 64-bit Bulletproofs, and Triptych proofs. Bearer auth token stays server-side in <code>mastercoin-desktop</code>.</p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card">
+            <h3>Shielded Address &amp; Balances</h3>
+            <div class="row">
+              <button class="btn" id="btn-sh-sync" type="button">Sync Pool</button>
+              <button class="btn secondary" id="btn-sh-refresh" type="button">Refresh</button>
+              <button class="btn secondary" id="btn-sh-audit" type="button">Export Auditor View Key</button>
+            </div>
+            <pre class="out" id="out-sh-state">Click Refresh or Sync Pool…</pre>
+          </article>
+
+          <article class="card">
+            <h3>Private Shielded Send (0 vB on L1)</h3>
+            <label class="field">
+              <span>Recipient Address JSON</span>
+              <textarea id="sh-recipient" rows="3" placeholder='{"spend_pk":"...","x25519_pk":"...","mlkem768_ek":"..."}'></textarea>
+            </label>
+            <div class="row">
+              <label class="field grow">
+                <span>Asset ID</span>
+                <input id="sh-asset" type="number" min="1" value="1" />
+              </label>
+              <label class="field grow">
+                <span>Amount (base units)</span>
+                <input id="sh-amount" type="number" min="1" value="100000000" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Encrypted Memo</span>
+              <input id="sh-memo" type="text" placeholder="Optional private note" />
+            </label>
+            <button class="btn" id="btn-sh-send" type="button">Prove &amp; Send Privately</button>
+            <pre class="out" id="out-sh-send">Transfer digest appears here…</pre>
+          </article>
+        </div>
+      </section>
+
+      <!-- COMMERCE & SWAP -->
+      <section class="view" id="view-commerce">
+        <header class="view-header">
+          <h1>Commerce &amp; Gasless Swap</h1>
+          <p>Fee-sponsored Community Dollar transfers, 128-bit MetaDEx quote simulation, and unsigned 2-of-3 escrow settlement drafts.</p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card">
+            <h3>Sponsor Relay &amp; Community Dollar Status</h3>
+            <button class="btn" id="btn-cm-status" type="button">Refresh Sponsor Status</button>
+            <pre class="out" id="out-cm-status">Click Refresh Sponsor Status…</pre>
+          </article>
+
+          <article class="card">
+            <h3>MetaDEx 128-bit Quote Simulator</h3>
+            <div class="row">
+              <label class="field grow">
+                <span>Sell Property ID</span>
+                <input id="cm-sell-prop" type="number" min="1" value="3" />
+              </label>
+              <label class="field grow">
+                <span>Buy Property ID</span>
+                <input id="cm-buy-prop" type="number" min="1" value="1" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Sell Amount (base units)</span>
+              <input id="cm-sell-amt" type="number" min="1" value="100000000" />
+            </label>
+            <button class="btn" id="btn-cm-quote" type="button">Simulate Quote</button>
+            <pre class="out" id="out-cm-quote">Quote output appears here…</pre>
+          </article>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

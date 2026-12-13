@@ -1,0 +1,9 @@
+[package]
+name = "mastercoin-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency standalone desktop shell unifying omnicored/mastercoin-proxy, mastercoin-shielded-wallet, and mastercoin-sponsor"
+
+[dependencies]
