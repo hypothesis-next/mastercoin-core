@@ -5,15 +5,19 @@
 //!    the escrow P2SH output back to the buyer with `tx.lock_time = refund_locktime` and
 //!    `sequence = 0xFFFF_FFFE` so Bitcoin consensus enforces the deadline.
 //! 3. **Happy-path / dispute release (§1.2–§1.3):**
-//!    - Without agent fee: Class C Type 0 `SimpleSend` to seller (or buyer on dispute refund).
-//!    - With agent fee: Class C Type 7 `SendToMany` paying `(amount - agent_fee)` to seller and
-//!      `agent_fee` to agent in a single atomic transaction.
-//! 4. **Dispute split (§1.3):** Class C Type 7 `SendToMany` splitting `amount` across buyer,
-//!    seller, and optional agent fee.
+//!    - Without agent fee: single Class C Type 0 `SimpleSend` to seller.
+//!    - With agent fee: two chained Class C Type 0 `SimpleSend` transactions (leg 1 pays
+//!      `amount - agent_fee` to seller and returns the escrow continuation UTXO at `vout[1]`;
+//!      leg 2 spends `vout[1]` to pay `agent_fee` to agent). Mainnet-ready on v0.12.0.1 today.
+//! 4. **Dispute split (§1.3):** Ordered chain of Class C Type 0 `SimpleSend` legs across buyer,
+//!    seller, and optional agent fee, chained via the escrow continuation output at `vout[1]`.
 //!
-//! All escrow spends place the escrow P2SH output at `vin[0]` (establishing the escrow address
-//! as the Omni sender under modern Omni `vin[0]` rules) and accept an optional separate fee-payer
-//! input (`vin[1]`) so the escrow UTXO itself only needs to hold Omni dust.
+//! All escrow spends:
+//! - Place the escrow P2SH output at `vin[0]` (establishing the escrow address as the Omni sender
+//!   under modern Omni `vin[0]` rules) and accept an optional separate fee-payer input (`vin[1]`).
+//! - Place the Omni reference recipient output **last** (highest `vout`) after any BTC change or
+//!   escrow continuation output, ensuring `omnicored` (`omnicore.cpp` highest-vout rule) always
+//!   resolves `strReference` to the intended recipient even when `change_address != escrow_address`.
 
 use mastercoin_tx::builder::{
     build_simple_send, BuildSimpleSendRequest, BuiltTransaction, SpendingKind, UtxoInput,
@@ -34,6 +38,13 @@ use crate::multisig::{
 
 /// Non-final sequence number required by Bitcoin consensus so `nLockTime` is enforced.
 pub const LOCKTIME_ENABLED_SEQUENCE: u32 = 0xFFFF_FFFE;
+
+/// A single recipient payout leg in a chained Type 0 `SimpleSend` settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettlementLeg {
+    pub recipient: Address,
+    pub amount: u64,
+}
 
 /// Agreed off-protocol terms for a single wallet-level escrow trade.
 #[derive(Debug, Clone)]
@@ -93,7 +104,7 @@ pub struct EscrowFundingResult {
     pub escrow_output_value_sats: u64,
 }
 
-/// An unsigned escrow spend transaction (release, refund, or split) ready for M-of-N co-signing.
+/// An unsigned escrow spend transaction (release, refund, or split leg) ready for M-of-N co-signing.
 #[derive(Debug, Clone)]
 pub struct EscrowSpendDraft {
     pub escrow_script: EscrowScript,
@@ -103,6 +114,41 @@ pub struct EscrowSpendDraft {
     pub fee_sats: u64,
     pub change_sats: u64,
     pub modeled_vsize: usize,
+    /// When `Some(vout)`, this is an intermediate chained settlement leg whose output at `vout`
+    /// returns BTC to the escrow P2SH address so the next Type 0 leg can spend it.
+    pub continuation_vout: Option<u32>,
+    /// Satoshi value locked in the continuation output (`0` on a final leg).
+    pub continuation_value_sats: u64,
+}
+
+/// Compute the legacy Bitcoin txid (`sha256d` of the non-witness serialization).
+pub fn txid_of(tx: &Transaction) -> [u8; 32] {
+    mastercoin_wire::hash::sha256d(&tx.serialize_legacy())
+}
+
+/// Extract the `(OutPoint, value_sats)` of the escrow continuation output from a finalized
+/// intermediate leg so the caller can immediately construct the next chained Type 0 leg.
+pub fn next_continuation_outpoint(
+    finalized_tx: &Transaction,
+    draft: &EscrowSpendDraft,
+) -> Result<(OutPoint, u64), String> {
+    let vout = draft
+        .continuation_vout
+        .ok_or_else(|| "draft is a final leg with no escrow continuation output".to_string())?;
+    let out = finalized_tx
+        .outputs
+        .get(vout as usize)
+        .ok_or_else(|| format!("continuation vout {} out of range", vout))?;
+    if out.script_pubkey != draft.escrow_script.script_pubkey {
+        return Err("continuation output scriptPubKey does not match escrow address".to_string());
+    }
+    Ok((
+        OutPoint {
+            txid: txid_of(finalized_tx),
+            vout,
+        },
+        out.value,
+    ))
 }
 
 /// Build (and optionally sign) the buyer's funding transaction: an ordinary Class C
@@ -129,7 +175,7 @@ pub fn build_funding_tx(
     })?;
 
     // Output layout from mastercoin-tx: vout[0] = OP_RETURN, vout[1] = escrow P2SH reference output
-    let txid = mastercoin_wire::hash::sha256d(&built.tx.serialize_legacy());
+    let txid = txid_of(&built.tx);
     let escrow_outpoint = OutPoint { txid, vout: 1 };
     let escrow_output_value_sats = built.reference_sats;
 
@@ -172,23 +218,44 @@ fn estimate_escrow_spend_vsize(
     }
 }
 
-/// Internal helper to construct an unsigned escrow spend carrying `payload` and 1+ reference outputs.
+/// Internal helper to construct an unsigned Class C Type 0 `SimpleSend` escrow spend.
+///
+/// Output ordering enforces `omnicored`'s highest-vout `strReference` rule:
+/// - **Intermediate leg (`continuation_to_escrow == true`):**
+///   `vout[0] = OP_RETURN`, `vout[1] = escrow_script.address` (continuation UTXO),
+///   `vout[2] = recipient` (highest vout -> Omni reference address).
+/// - **Final leg (`continuation_to_escrow == false`):**
+///   `vout[0] = OP_RETURN`, optional `vout[1] = change_address`, `vout[last] = recipient`
+///   (highest vout -> Omni reference address even when `change_address != escrow_address`).
 #[allow(clippy::too_many_arguments)]
-fn build_escrow_spend_draft(
+fn build_escrow_simple_send(
     escrow_script: EscrowScript,
     escrow_outpoint: OutPoint,
     escrow_value_sats: u64,
-    payload: OmniPayload,
-    ref_outputs: Vec<(&Address, u64)>,
+    property_id: u32,
+    amount: u64,
+    recipient: &Address,
     fee_utxo: Option<UtxoInput>,
     change_address: &Address,
     fee_rate_sat_vb: u64,
     lock_time: u32,
     sequence: u32,
+    continuation_to_escrow: bool,
 ) -> Result<EscrowSpendDraft, String> {
     if fee_rate_sat_vb == 0 {
         return Err("fee_rate_sat_vb must be >= 1".to_string());
     }
+    if amount == 0 {
+        return Err("settlement leg amount must be non-zero".to_string());
+    }
+    if recipient.network != escrow_script.address.network {
+        return Err("recipient address network must match escrow network".to_string());
+    }
+
+    let payload = OmniPayload::SimpleSend {
+        property_id,
+        amount,
+    };
     let payload_bytes = payload.encode();
     let payload_hex = mastercoin_wire::hex::encode(&payload_bytes);
     let op_return_script =
@@ -201,82 +268,106 @@ fn build_escrow_spend_draft(
             .ok_or_else(|| "input value overflow".to_string())?;
     }
 
-    let mut fixed_outputs = Vec::with_capacity(1 + ref_outputs.len());
-    fixed_outputs.push(TxOut {
+    let recipient_spk = recipient.script_pubkey();
+    let ref_sats = omni_dust_threshold(&recipient_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+
+    let op_ret_out = TxOut {
         value: 0,
         script_pubkey: op_return_script,
-    });
-    let mut ref_sats_total = 0u64;
-    for (addr, requested_sats) in ref_outputs {
-        let spk = addr.script_pubkey();
-        let min_dust = omni_dust_threshold(&spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
-        let sats = if requested_sats == 0 {
-            min_dust
-        } else if requested_sats < min_dust {
-            return Err(format!(
-                "reference output {} sat is below Omni dust threshold {} sat",
-                requested_sats, min_dust
-            ));
-        } else {
-            requested_sats
-        };
-        ref_sats_total = ref_sats_total
-            .checked_add(sats)
-            .ok_or_else(|| "reference output value overflow".to_string())?;
-        fixed_outputs.push(TxOut {
-            value: sats,
-            script_pubkey: spk,
-        });
-    }
-
-    let change_spk = change_address.script_pubkey();
-    let min_change_dust = omni_dust_threshold(&change_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
-
-    let base_out_sizes: Vec<usize> = fixed_outputs
-        .iter()
-        .map(|o| output_size_for_script(o.script_pubkey.len()))
-        .collect();
-    let mut with_change_sizes = base_out_sizes.clone();
-    with_change_sizes.push(output_size_for_script(change_spk.len()));
-
-    let vsize_with_change = estimate_escrow_spend_vsize(
-        escrow_script.m,
-        escrow_script.n,
-        fee_utxo.as_ref(),
-        &with_change_sizes,
-    );
-    let fee_with_change = fee_sats(vsize_with_change, fee_rate_sat_vb);
-
-    let (outputs, change_sats, actual_fee, modeled_vsize) = if total_in
-        >= ref_sats_total
-            .saturating_add(fee_with_change)
-            .saturating_add(min_change_dust)
-    {
-        let change = total_in - ref_sats_total - fee_with_change;
-        let mut outs = fixed_outputs;
-        outs.push(TxOut {
-            value: change,
-            script_pubkey: change_spk,
-        });
-        (outs, change, fee_with_change, vsize_with_change)
-    } else {
-        let vsize_no_change = estimate_escrow_spend_vsize(
-            escrow_script.m,
-            escrow_script.n,
-            fee_utxo.as_ref(),
-            &base_out_sizes,
-        );
-        let min_fee = fee_sats(vsize_no_change, fee_rate_sat_vb);
-        let required = ref_sats_total.saturating_add(min_fee);
-        if total_in < required {
-            return Err(format!(
-                "insufficient funds for escrow spend: total_in={} sat, required={} sat (refs={} + fee={} at {} sat/vB for {} vB)",
-                total_in, required, ref_sats_total, min_fee, fee_rate_sat_vb, vsize_no_change
-            ));
-        }
-        let fee = total_in - ref_sats_total;
-        (fixed_outputs, 0, fee, vsize_no_change)
     };
+    let ref_out = TxOut {
+        value: ref_sats,
+        script_pubkey: recipient_spk,
+    };
+
+    let op_ret_size = output_size_for_script(op_ret_out.script_pubkey.len());
+    let ref_size = output_size_for_script(ref_out.script_pubkey.len());
+
+    let (outputs, change_sats, actual_fee, modeled_vsize, continuation_vout, continuation_value_sats) =
+        if continuation_to_escrow {
+            let cont_spk = escrow_script.script_pubkey.clone();
+            let min_cont_dust =
+                omni_dust_threshold(&cont_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+            let sizes = [op_ret_size, output_size_for_script(cont_spk.len()), ref_size];
+            let vsize = estimate_escrow_spend_vsize(
+                escrow_script.m,
+                escrow_script.n,
+                fee_utxo.as_ref(),
+                &sizes,
+            );
+            let fee = fee_sats(vsize, fee_rate_sat_vb);
+            let required = ref_sats
+                .saturating_add(fee)
+                .saturating_add(min_cont_dust);
+            if total_in < required {
+                return Err(format!(
+                    "insufficient funds for intermediate escrow leg: total_in={} sat, required={} sat (ref={} + fee={} + min_continuation={})",
+                    total_in, required, ref_sats, fee, min_cont_dust
+                ));
+            }
+            let cont_sats = total_in - ref_sats - fee;
+            let outs = vec![
+                op_ret_out,
+                TxOut {
+                    value: cont_sats,
+                    script_pubkey: cont_spk,
+                },
+                ref_out,
+            ];
+            (outs, 0, fee, vsize, Some(1), cont_sats)
+        } else {
+            let change_spk = change_address.script_pubkey();
+            let min_change_dust =
+                omni_dust_threshold(&change_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+            let with_change_sizes = [
+                op_ret_size,
+                output_size_for_script(change_spk.len()),
+                ref_size,
+            ];
+            let vsize_with_change = estimate_escrow_spend_vsize(
+                escrow_script.m,
+                escrow_script.n,
+                fee_utxo.as_ref(),
+                &with_change_sizes,
+            );
+            let fee_with_change = fee_sats(vsize_with_change, fee_rate_sat_vb);
+
+            if total_in
+                >= ref_sats
+                    .saturating_add(fee_with_change)
+                    .saturating_add(min_change_dust)
+            {
+                let change = total_in - ref_sats - fee_with_change;
+                // Place BTC change BEFORE recipient so recipient is the highest vout (Omni strReference).
+                let outs = vec![
+                    op_ret_out,
+                    TxOut {
+                        value: change,
+                        script_pubkey: change_spk,
+                    },
+                    ref_out,
+                ];
+                (outs, change, fee_with_change, vsize_with_change, None, 0)
+            } else {
+                let no_change_sizes = [op_ret_size, ref_size];
+                let vsize_no_change = estimate_escrow_spend_vsize(
+                    escrow_script.m,
+                    escrow_script.n,
+                    fee_utxo.as_ref(),
+                    &no_change_sizes,
+                );
+                let min_fee = fee_sats(vsize_no_change, fee_rate_sat_vb);
+                let required = ref_sats.saturating_add(min_fee);
+                if total_in < required {
+                    return Err(format!(
+                        "insufficient funds for escrow spend: total_in={} sat, required={} sat (ref={} + fee={} at {} sat/vB for {} vB)",
+                        total_in, required, ref_sats, min_fee, fee_rate_sat_vb, vsize_no_change
+                    ));
+                }
+                let fee = total_in - ref_sats;
+                (vec![op_ret_out, ref_out], 0, fee, vsize_no_change, None, 0)
+            }
+        };
 
     let mut inputs = vec![TxIn {
         previous_output: escrow_outpoint,
@@ -308,14 +399,19 @@ fn build_escrow_spend_draft(
         fee_sats: actual_fee,
         change_sats,
         modeled_vsize,
+        continuation_vout,
+        continuation_value_sats,
     })
 }
 
-/// Build an unsigned **release** transaction paying the seller (and optional agent fee).
+/// Build an unsigned **release** transaction paying the seller (Class C Type 0 `SimpleSend`).
 ///
-/// - When `terms.agent_fee_amount == 0`: uses Class C Type 0 `SimpleSend` to `seller_address`.
-/// - When `terms.agent_fee_amount > 0`: uses Class C Type 7 `SendToMany` paying
-///   `amount - agent_fee_amount` to `vout[1]` (seller) and `agent_fee_amount` to `vout[2]` (agent).
+/// - When `terms.agent_fee_amount == 0`: builds the single final `SimpleSend` of `terms.amount`
+///   to `seller_address` (`continuation_vout = None`).
+/// - When `terms.agent_fee_amount > 0`: builds **leg 1 of 2** — a Type 0 `SimpleSend` of
+///   `amount - agent_fee_amount` to `seller_address`, returning the remaining BTC to the escrow
+///   P2SH address at `vout[1]` (`continuation_vout = Some(1)`). After finalizing leg 1, pass its
+///   continuation outpoint (via `next_continuation_outpoint`) into `build_release_agent_fee_tx`.
 pub fn build_release_tx(
     terms: &EscrowTerms,
     escrow_outpoint: OutPoint,
@@ -325,47 +421,56 @@ pub fn build_release_tx(
     fee_rate_sat_vb: u64,
 ) -> Result<EscrowSpendDraft, String> {
     let escrow_script = terms.validate_and_script()?;
+    let has_agent_fee = terms.agent_fee_amount > 0;
+    let seller_net = terms.amount - terms.agent_fee_amount;
+    build_escrow_simple_send(
+        escrow_script,
+        escrow_outpoint,
+        escrow_value_sats,
+        terms.property_id,
+        seller_net,
+        &terms.seller_address,
+        fee_utxo,
+        change_address,
+        fee_rate_sat_vb,
+        0,
+        DEFAULT_SEQUENCE,
+        has_agent_fee,
+    )
+}
+
+/// Build **leg 2 of 2** of a release with agent fee: a Class C Type 0 `SimpleSend` of
+/// `terms.agent_fee_amount` from the leg-1 escrow continuation outpoint to `agent_fee_address`.
+pub fn build_release_agent_fee_tx(
+    terms: &EscrowTerms,
+    continuation_outpoint: OutPoint,
+    continuation_value_sats: u64,
+    fee_utxo: Option<UtxoInput>,
+    change_address: &Address,
+    fee_rate_sat_vb: u64,
+) -> Result<EscrowSpendDraft, String> {
+    let escrow_script = terms.validate_and_script()?;
     if terms.agent_fee_amount == 0 {
-        let payload = OmniPayload::SimpleSend {
-            property_id: terms.property_id,
-            amount: terms.amount,
-        };
-        build_escrow_spend_draft(
-            escrow_script,
-            escrow_outpoint,
-            escrow_value_sats,
-            payload,
-            vec![(&terms.seller_address, 0)],
-            fee_utxo,
-            change_address,
-            fee_rate_sat_vb,
-            0,
-            DEFAULT_SEQUENCE,
-        )
-    } else {
-        let agent_addr = terms
-            .agent_fee_address
-            .as_ref()
-            .ok_or_else(|| "agent_fee_address required".to_string())?;
-        let seller_net = terms.amount - terms.agent_fee_amount;
-        // vout[0] = OP_RETURN, vout[1] = seller, vout[2] = agent
-        let payload = OmniPayload::SendToMany {
-            property_id: terms.property_id,
-            outputs: vec![(1, seller_net), (2, terms.agent_fee_amount)],
-        };
-        build_escrow_spend_draft(
-            escrow_script,
-            escrow_outpoint,
-            escrow_value_sats,
-            payload,
-            vec![(&terms.seller_address, 0), (agent_addr, 0)],
-            fee_utxo,
-            change_address,
-            fee_rate_sat_vb,
-            0,
-            DEFAULT_SEQUENCE,
-        )
+        return Err("terms.agent_fee_amount is 0; no second release leg needed".to_string());
     }
+    let agent_addr = terms
+        .agent_fee_address
+        .as_ref()
+        .ok_or_else(|| "agent_fee_address required".to_string())?;
+    build_escrow_simple_send(
+        escrow_script,
+        continuation_outpoint,
+        continuation_value_sats,
+        terms.property_id,
+        terms.agent_fee_amount,
+        agent_addr,
+        fee_utxo,
+        change_address,
+        fee_rate_sat_vb,
+        0,
+        DEFAULT_SEQUENCE,
+        false,
+    )
 }
 
 /// Build an unsigned **pre-signed `nLockTime` buyer refund** transaction (`COMMERCE-PRIMITIVES.md` §1.6.1).
@@ -389,39 +494,31 @@ pub fn build_refund_tx(
     } else {
         DEFAULT_SEQUENCE
     };
-    let payload = OmniPayload::SimpleSend {
-        property_id: terms.property_id,
-        amount: terms.amount,
-    };
-    build_escrow_spend_draft(
+    build_escrow_simple_send(
         escrow_script,
         escrow_outpoint,
         escrow_value_sats,
-        payload,
-        vec![(&terms.buyer_address, 0)],
+        terms.property_id,
+        terms.amount,
+        &terms.buyer_address,
         fee_utxo,
         change_address,
         fee_rate_sat_vb,
         lock_time,
         sequence,
+        false,
     )
 }
 
-/// Build an unsigned **dispute split** transaction (`COMMERCE-PRIMITIVES.md` §1.3) using
-/// Class C Type 7 `SendToMany` across buyer, seller, and optional agent fee.
-#[allow(clippy::too_many_arguments)]
-pub fn build_split_tx(
+/// Validate a dispute split ruling (`COMMERCE-PRIMITIVES.md` §1.3) and return the ordered
+/// non-zero Type 0 `SimpleSend` payout legs (`buyer`, `seller`, `agent`).
+pub fn plan_split_legs(
     terms: &EscrowTerms,
-    escrow_outpoint: OutPoint,
-    escrow_value_sats: u64,
     buyer_share: u64,
     seller_share: u64,
     agent_fee: u64,
-    fee_utxo: Option<UtxoInput>,
-    change_address: &Address,
-    fee_rate_sat_vb: u64,
-) -> Result<EscrowSpendDraft, String> {
-    let escrow_script = terms.validate_and_script()?;
+) -> Result<Vec<SettlementLeg>, String> {
+    terms.validate_and_script()?;
     let sum = buyer_share
         .checked_add(seller_share)
         .and_then(|s| s.checked_add(agent_fee))
@@ -433,44 +530,63 @@ pub fn build_split_tx(
         ));
     }
 
-    let mut ref_outputs: Vec<(&Address, u64)> = Vec::new();
-    let mut stm_entries: Vec<(u8, u64)> = Vec::new();
-    let mut next_vout = 1u8; // vout[0] is OP_RETURN
-
+    let mut legs = Vec::new();
     if buyer_share > 0 {
-        ref_outputs.push((&terms.buyer_address, 0));
-        stm_entries.push((next_vout, buyer_share));
-        next_vout += 1;
+        legs.push(SettlementLeg {
+            recipient: terms.buyer_address.clone(),
+            amount: buyer_share,
+        });
     }
     if seller_share > 0 {
-        ref_outputs.push((&terms.seller_address, 0));
-        stm_entries.push((next_vout, seller_share));
-        next_vout += 1;
+        legs.push(SettlementLeg {
+            recipient: terms.seller_address.clone(),
+            amount: seller_share,
+        });
     }
     if agent_fee > 0 {
         let agent_addr = terms
             .agent_fee_address
             .as_ref()
             .ok_or_else(|| "agent_fee_address is required for non-zero agent_fee".to_string())?;
-        ref_outputs.push((agent_addr, 0));
-        stm_entries.push((next_vout, agent_fee));
+        legs.push(SettlementLeg {
+            recipient: agent_addr.clone(),
+            amount: agent_fee,
+        });
     }
+    if legs.is_empty() {
+        return Err("split must have at least one non-zero leg".to_string());
+    }
+    Ok(legs)
+}
 
-    let payload = OmniPayload::SendToMany {
-        property_id: terms.property_id,
-        outputs: stm_entries,
-    };
-    build_escrow_spend_draft(
+/// Build one leg of a multi-recipient Type 0 `SimpleSend` settlement chain (dispute split or
+/// custom payout schedule). Set `is_final_leg = false` for all legs except the last so BTC is
+/// carried forward into the escrow continuation output at `vout[1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_settlement_leg(
+    terms: &EscrowTerms,
+    leg: &SettlementLeg,
+    is_final_leg: bool,
+    escrow_outpoint: OutPoint,
+    escrow_value_sats: u64,
+    fee_utxo: Option<UtxoInput>,
+    change_address: &Address,
+    fee_rate_sat_vb: u64,
+) -> Result<EscrowSpendDraft, String> {
+    let escrow_script = terms.validate_and_script()?;
+    build_escrow_simple_send(
         escrow_script,
         escrow_outpoint,
         escrow_value_sats,
-        payload,
-        ref_outputs,
+        terms.property_id,
+        leg.amount,
+        &leg.recipient,
         fee_utxo,
         change_address,
         fee_rate_sat_vb,
         0,
         DEFAULT_SEQUENCE,
+        !is_final_leg,
     )
 }
 

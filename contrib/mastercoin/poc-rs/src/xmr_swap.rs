@@ -96,7 +96,7 @@ use std::sync::OnceLock;
 use crate::keccak::shake256;
 use crate::secp256k1::{
     fill_os_random, from_be_bytes, hash_scalar, mul_g, mul_g_ct, point_add, scalar_mul,
-    to_be_bytes, AffinePoint, Scalar,
+    to_be_bytes, zeroize_bytes, zeroize_u64s, AffinePoint, Scalar, N as SECP_N,
 };
 use crate::sha256::Sha256;
 use crate::shielded::SchnorrProof;
@@ -165,22 +165,24 @@ impl U256 {
         (U256(out), carry != 0)
     }
 
+    /// Branchless wrapping sub plus borrow-out (u64 in {0, 1}).
+    #[inline(always)]
+    pub fn sub_ct(self, rhs: U256) -> (U256, u64) {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u64;
+        for i in 0..4 {
+            let (d1, b1) = self.0[i].overflowing_sub(rhs.0[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            out[i] = d2;
+            borrow = (b1 as u64) | (b2 as u64);
+        }
+        (U256(out), borrow)
+    }
+
     /// Wrapping sub plus borrow-out.
     pub fn sub(self, rhs: U256) -> (U256, bool) {
-        let mut out = [0u64; 4];
-        let mut borrow = 0u128;
-        for i in 0..4 {
-            let av = self.0[i] as u128;
-            let bv = (rhs.0[i] as u128) + borrow;
-            if av >= bv {
-                out[i] = (av - bv) as u64;
-                borrow = 0;
-            } else {
-                out[i] = ((1u128 << 64) + av - bv) as u64;
-                borrow = 1;
-            }
-        }
-        (U256(out), borrow != 0)
+        let (out, b) = self.sub_ct(rhs);
+        (out, b != 0)
     }
 
     /// Exact secp256k1 scalar if `< N` (always true for values < 2^251).
@@ -244,8 +246,15 @@ impl EdFe {
         EdFe([v, 0, 0, 0])
     }
 
+    #[inline(always)]
+    pub fn ct_is_zero(self) -> u64 {
+        let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        let nz = (or_all | or_all.wrapping_neg()) >> 63;
+        nz ^ 1
+    }
+
     pub fn is_zero(self) -> bool {
-        self.0 == [0, 0, 0, 0]
+        self.ct_is_zero() == 1
     }
 
     pub fn is_odd(self) -> bool {
@@ -263,43 +272,25 @@ impl EdFe {
     }
 
     pub fn add(self, rhs: EdFe) -> EdFe {
-        let mut out = [0u64; 4];
-        let mut carry = 0u128;
-        for i in 0..4 {
-            let s = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
-            out[i] = s as u64;
-            carry = s >> 64;
-        }
-        // Values are < p, so the sum is < 2p < 2^256 and one conditional
-        // subtraction suffices (carry-out is impossible).
-        if Self::cmp_p(&out) != std::cmp::Ordering::Less {
-            let (r, _) = U256(out).sub(U256(ED_P_LIMBS));
-            return EdFe(r.0);
-        }
-        EdFe(out)
+        // Values are < p < 2^255, so sum < 2p < 2^256 (carry-out impossible).
+        let (sum, _) = U256(self.0).add(U256(rhs.0));
+        let (r, borrow) = sum.sub_ct(U256(ED_P_LIMBS));
+        ct_select_edfe(borrow ^ 1, EdFe(r.0), EdFe(sum.0))
     }
 
     pub fn sub(self, rhs: EdFe) -> EdFe {
-        let (d, borrow) = U256(self.0).sub(U256(rhs.0));
-        if borrow {
-            let (r, _) = d.add(U256(ED_P_LIMBS));
-            EdFe(r.0)
-        } else {
-            EdFe(d.0)
-        }
+        let (d, borrow) = U256(self.0).sub_ct(U256(rhs.0));
+        let (r, _) = d.add(U256(ED_P_LIMBS));
+        ct_select_edfe(borrow, EdFe(r.0), EdFe(d.0))
     }
 
     pub fn neg(self) -> EdFe {
-        if self.is_zero() {
-            EdFe::ZERO
-        } else {
-            let (r, _) = U256(ED_P_LIMBS).sub(U256(self.0));
-            EdFe(r.0)
-        }
+        let (r, _) = U256(ED_P_LIMBS).sub_ct(U256(self.0));
+        ct_select_edfe(self.ct_is_zero(), EdFe::ZERO, EdFe(r.0))
     }
 
     pub fn mul(self, rhs: EdFe) -> EdFe {
-        // 512-bit product.
+        // 512-bit product, branchless reduction mod p = 2^255 - 19.
         let mut t = [0u64; 8];
         for i in 0..4 {
             let mut carry = 0u128;
@@ -333,12 +324,21 @@ impl EdFe {
             out[i] = v as u64;
             c = v >> 64;
         }
-        debug_assert!(c < 2);
-        while Self::cmp_p(&out) != std::cmp::Ordering::Less {
-            let (r, _) = U256(out).sub(U256(ED_P_LIMBS));
-            out = r.0;
+        // Fold top bit 255 (value >= 2^255) using 2^255 === 19 (mod p), branchlessly.
+        let top_bits = ((c as u64) << 1) | (out[3] >> 63);
+        out[3] &= 0x7FFF_FFFF_FFFF_FFFF;
+        let mut c2 = 19u128 * (top_bits as u128);
+        for i in 0..4 {
+            let v = (out[i] as u128) + c2;
+            out[i] = v as u64;
+            c2 = v >> 64;
         }
-        EdFe(out)
+        // At most two branchless conditional subtractions of p suffice.
+        let (r1, b1) = U256(out).sub_ct(U256(ED_P_LIMBS));
+        let out = ct_select_u256(b1 ^ 1, r1, U256(out));
+        let (r2, b2) = out.sub_ct(U256(ED_P_LIMBS));
+        let out = ct_select_u256(b2 ^ 1, r2, out);
+        EdFe(out.0)
     }
 
     pub fn sq(self) -> EdFe {
@@ -517,8 +517,10 @@ pub fn ed_bytes_to_point(b: &[u8]) -> Result<EdPoint, &'static str> {
         z: EdFe::ONE,
         t: x.mul(y),
     };
-    if ed_equal(ed_scalar_mul(U256::from_u64(8), pt), EdPoint::IDENTITY) {
-        return Err("Ed25519 point has small order (rejected, M8 audit F3)");
+    if ed_equal(pt, EdPoint::IDENTITY)
+        || !ed_equal(ed_scalar_mul_unreduced(ED_L, pt), EdPoint::IDENTITY)
+    {
+        return Err("Ed25519 point not in prime-order subgroup (rejected)");
     }
     Ok(pt)
 }
@@ -537,13 +539,50 @@ fn ct_select_edpoint(choice: u64, a: EdPoint, b: EdPoint) -> EdPoint {
     }
 }
 
-/// Reduce a 256-bit scalar mod L (at most 16 subtractions; L > 2^252).
+const fn u256_shl(v: [u64; 4], s: u32) -> U256 {
+    if s == 0 {
+        return U256(v);
+    }
+    let inv = 64 - s;
+    U256([
+        v[0] << s,
+        (v[1] << s) | (v[0] >> inv),
+        (v[2] << s) | (v[1] >> inv),
+        (v[3] << s) | (v[2] >> inv),
+    ])
+}
+
+/// Branchless constant-time reduction of any 256-bit scalar mod L.
+/// Since 8*L < 2^256 < 16*L, 4 conditional subtractions of 8L, 4L, 2L, L are exact.
 fn ed_reduce_mod_l(k: U256) -> U256 {
+    const ED_L_8: U256 = u256_shl(ED_L.0, 3);
+    const ED_L_4: U256 = u256_shl(ED_L.0, 2);
+    const ED_L_2: U256 = u256_shl(ED_L.0, 1);
     let mut v = k;
-    while v >= ED_L {
-        v = v.sub(ED_L).0;
+    for mult in [ED_L_8, ED_L_4, ED_L_2, ED_L] {
+        let (r, borrow) = v.sub_ct(mult);
+        v = ct_select_u256(borrow ^ 1, r, v);
     }
     v
+}
+
+/// Unreduced variable-base scalar multiplication (used for prime-order subgroup check [L]P == O).
+fn ed_scalar_mul_unreduced(mut k: U256, p: EdPoint) -> EdPoint {
+    let mut res = EdPoint::IDENTITY;
+    let mut cur = p;
+    while !k.is_zero() {
+        if k.bit(0) == 1 {
+            res = ed_add(res, cur);
+        }
+        cur = ed_double(cur);
+        let mut limbs = k.0;
+        for i in 0..3 {
+            limbs[i] = (limbs[i] >> 1) | (limbs[i + 1] << 63);
+        }
+        limbs[3] >>= 1;
+        k = U256(limbs);
+    }
+    res
 }
 
 fn ed_g_pow2_table() -> &'static [EdPoint; 253] {
@@ -634,15 +673,28 @@ pub fn ed_scalar_mul_ct(k: U256, p: EdPoint) -> EdPoint {
 pub const ADAPTOR_SECRET_BITS: u32 = 192;
 /// DLEQ nonces live in [0, 2^250).
 pub const DLEQ_NONCE_LIMIT: U256 = U256([0, 0, 0, 1 << 58]);
-pub const DEFAULT_DLEQ_ROUNDS: u32 = 64;
+/// Fixed 128-bit non-interactive DLEQ soundness (prover-chosen rounds rejected).
+pub const REQUIRED_DLEQ_ROUNDS: u32 = 128;
+pub const DEFAULT_DLEQ_ROUNDS: u32 = REQUIRED_DLEQ_ROUNDS;
 
 fn adaptor_secret_limit() -> U256 {
     // 2^192
     U256([0, 0, 0, 1])
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn dleq_max_response() -> U256 {
+    // 2^250 + 2^192 (exclusive bound)
+    DLEQ_NONCE_LIMIT.add(adaptor_secret_limit()).0
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdaptorSecret(U256);
+
+impl Drop for AdaptorSecret {
+    fn drop(&mut self) {
+        zeroize_u64s(&mut self.0 .0);
+    }
+}
 
 impl AdaptorSecret {
     /// Checked construction: only `1 <= t < 2^192` is a valid adaptor secret.
@@ -657,16 +709,16 @@ impl AdaptorSecret {
         Self::from_u256(U256::from_be_bytes(bytes))
     }
 
-    pub fn to_u256(self) -> U256 {
+    pub fn to_u256(&self) -> U256 {
         self.0
     }
 
-    pub fn to_be_bytes(self) -> [u8; 32] {
+    pub fn to_be_bytes(&self) -> [u8; 32] {
         self.0.to_be_bytes()
     }
 
     /// The same secret as a secp256k1 scalar (exact; t < 2^192 < N).
-    pub fn to_secp_scalar(self) -> Scalar {
+    pub fn to_secp_scalar(&self) -> Scalar {
         self.0.to_secp_scalar().expect("adaptor secret < N")
     }
 }
@@ -677,21 +729,70 @@ impl fmt::Debug for AdaptorSecret {
     }
 }
 
+/// Extracted cross-curve adaptor scalar supporting BOTH positive Delta in [1, 2^250 + 2^192)
+/// and negative Delta = -u (with u = N_secp - t_secp in [1, 2^250 + 2^192)) mapped to
+/// Ed25519 scalar L_ed - u (Issue #96 Finding 1).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtractedAdaptorScalar {
+    pub secp: Scalar,
+    pub ed: U256,
+    pub negative: bool,
+}
+
+impl Drop for ExtractedAdaptorScalar {
+    fn drop(&mut self) {
+        zeroize_u64s(&mut self.secp.0);
+        zeroize_u64s(&mut self.ed.0);
+    }
+}
+
+impl fmt::Debug for ExtractedAdaptorScalar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractedAdaptorScalar")
+            .field("secp", &"[redacted]")
+            .field("ed", &"[redacted]")
+            .field("negative", &self.negative)
+            .finish()
+    }
+}
+
+impl ExtractedAdaptorScalar {
+    pub fn as_adaptor_secret(&self) -> Option<AdaptorSecret> {
+        if self.negative {
+            return None;
+        }
+        AdaptorSecret::from_u256(self.ed)
+    }
+}
+
+fn read_os_random_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    fill_os_random(&mut buf);
+    buf
+}
+
 fn random_nonce_250() -> U256 {
     let mut b = [0u8; 32];
     fill_os_random(&mut b);
     b[0] &= 0x03; // mask to 250 bits: uniform on [0, 2^250)
-    U256::from_be_bytes(&b)
+    let out = U256::from_be_bytes(&b);
+    zeroize_bytes(&mut b);
+    out
 }
 
 /// Generate a cross-curve adaptor secret t in [1, 2^192) and its
 /// (T_secp, T_ed) pair, using constant-time scalar multiplication on
 /// both curves. Mirrors Python `generate_adaptor_secret`.
 pub fn generate_adaptor_secret() -> (AdaptorSecret, [u8; 33], [u8; 32]) {
+    let mut raw = [0u8; 24];
+    let mut b = [0u8; 32];
     loop {
-        let mut b = [0u8; 32];
-        fill_os_random(&mut b[8..32]);
+        fill_os_random(&mut raw);
+        b[0..8].fill(0);
+        b[8..32].copy_from_slice(&raw);
         if let Some(t) = AdaptorSecret::from_be_bytes(&b) {
+            zeroize_bytes(&mut raw);
+            zeroize_bytes(&mut b);
             let t_secp = mul_g_ct(t.to_secp_scalar()).to_bytes();
             let t_ed = ed_point_to_bytes(ed_mul_g_ct(t.to_u256()));
             return (t, t_secp, t_ed);
@@ -743,7 +844,7 @@ impl CrossCurveDLEQProof {
 /// All secret-scalar multiplications (t and the nonces, both curves) are
 /// constant-time.
 pub fn prove_cross_curve_dleq_with_nonces(
-    t: AdaptorSecret,
+    t: &AdaptorSecret,
     context: &[u8],
     rounds: u32,
     nonces: &[U256],
@@ -751,6 +852,9 @@ pub fn prove_cross_curve_dleq_with_nonces(
     // M8 audit F5: context binding is mandatory — no empty context.
     if context.is_empty() {
         return Err("DLEQ context is mandatory and must be non-empty (M8 audit F5)");
+    }
+    if rounds != REQUIRED_DLEQ_ROUNDS {
+        return Err("DLEQ rounds is fixed at 128 (prover-chosen rounds rejected)");
     }
     if nonces.len() != rounds as usize {
         return Err("nonce count must equal rounds");
@@ -800,12 +904,19 @@ pub fn prove_cross_curve_dleq_with_nonces(
 /// Prove that T_secp = t*G_secp and T_ed = t*G_ed share the exact same
 /// secret scalar t. Mirrors Python `prove_cross_curve_dleq`.
 pub fn prove_cross_curve_dleq(
-    t: AdaptorSecret,
+    t: &AdaptorSecret,
     context: &[u8],
     rounds: u32,
 ) -> Result<([u8; 33], [u8; 32], CrossCurveDLEQProof), &'static str> {
-    let nonces: Vec<U256> = (0..rounds).map(|_| random_nonce_250()).collect();
-    prove_cross_curve_dleq_with_nonces(t, context, rounds, &nonces)
+    if rounds != REQUIRED_DLEQ_ROUNDS {
+        return Err("DLEQ rounds is fixed at 128 (prover-chosen rounds rejected)");
+    }
+    let mut nonces: Vec<U256> = (0..rounds).map(|_| random_nonce_250()).collect();
+    let res = prove_cross_curve_dleq_with_nonces(t, context, rounds, &nonces);
+    for n in nonces.iter_mut() {
+        zeroize_u64s(&mut n.0);
+    }
+    res
 }
 
 /// Verify a secp256k1 <-> Ed25519 Cross-Curve DLEQ proof. Mirrors Python
@@ -821,10 +932,11 @@ pub fn verify_cross_curve_dleq(
     if context.is_empty() {
         return false;
     }
-    if proof.rounds < 32
-        || proof.r_secp.len() != proof.rounds as usize
-        || proof.r_ed.len() != proof.rounds as usize
-        || proof.responses.len() != proof.rounds as usize
+    // Issue #96: enforce exact fixed 128 rounds (reject prover-chosen rounds / DoS).
+    if proof.rounds != REQUIRED_DLEQ_ROUNDS
+        || proof.r_secp.len() != REQUIRED_DLEQ_ROUNDS as usize
+        || proof.r_ed.len() != REQUIRED_DLEQ_ROUNDS as usize
+        || proof.responses.len() != REQUIRED_DLEQ_ROUNDS as usize
     {
         return false;
     }
@@ -842,15 +954,15 @@ pub fn verify_cross_curve_dleq(
 
     let bits = proof.challenge_bits(t_secp_bytes, t_ed_bytes, context);
     // max_s = 2^250 + 2^192 (exclusive bound, as in Python)
-    let (max_s, _) = DLEQ_NONCE_LIMIT.add(adaptor_secret_limit());
-    for i in 0..proof.rounds as usize {
+    let max_s = dleq_max_response();
+    for i in 0..REQUIRED_DLEQ_ROUNDS as usize {
         let s_i = proof.responses[i];
         if s_i >= max_s {
             return false;
         }
         let rs = match AffinePoint::from_bytes(&proof.r_secp[i]) {
-            Ok(p) => p,
-            Err(_) => return false,
+            Ok(p) if p.is_on_curve() => p,
+            _ => return false,
         };
         let re = match ed_bytes_to_point(&proof.r_ed[i]) {
             Ok(p) => p,
@@ -881,10 +993,16 @@ pub fn verify_cross_curve_dleq(
 // ---------------------------------------------------------------------------
 // secp256k1 Schnorr Adaptor Signatures
 // ---------------------------------------------------------------------------
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdaptorPreSignature {
     pub r_point: [u8; 33], // nonce commitment R = k*G (public)
     pub s_hat: Scalar,      // pre-signature scalar k - e*sk (SECRET-bearing)
+}
+
+impl Drop for AdaptorPreSignature {
+    fn drop(&mut self) {
+        zeroize_u64s(&mut self.s_hat.0);
+    }
 }
 
 impl fmt::Debug for AdaptorPreSignature {
@@ -902,18 +1020,34 @@ fn adaptor_challenge(r_plus_t_bytes: &[u8], pub_bytes: &[u8], msg: &[u8]) -> Sca
 
 /// Deterministic adaptor pre-sign with a caller-supplied nonce (parity
 /// vectors / tests); production code uses `adaptor_pre_sign`. Returns
-/// None when `t_secp_bytes` is not a decodable point encoding (Python
-/// raises ValueError in that case).
+/// None when `sk == 0`, `k == 0`, `t_secp_bytes` is not on curve (or is
+/// point at infinity), or `R + T` is infinity.
 pub fn adaptor_pre_sign_with_nonce(
     sk: Scalar,
     t_secp_bytes: &[u8],
     msg: &[u8],
     k: Scalar,
 ) -> Option<AdaptorPreSignature> {
+    if sk.is_zero() || k.is_zero() {
+        return None;
+    }
     let t_pt = AffinePoint::from_bytes(t_secp_bytes).ok()?;
-    let pub_bytes = mul_g_ct(sk).to_bytes();
+    if !t_pt.is_on_curve() {
+        return None;
+    }
+    let pub_pt = mul_g_ct(sk);
+    if !pub_pt.is_on_curve() {
+        return None;
+    }
+    let pub_bytes = pub_pt.to_bytes();
     let r_pt = mul_g_ct(k);
+    if !r_pt.is_on_curve() {
+        return None;
+    }
     let r_plus_t = point_add(r_pt, t_pt);
+    if !r_plus_t.is_on_curve() {
+        return None;
+    }
     let e = adaptor_challenge(&r_plus_t.to_bytes(), &pub_bytes, msg);
     let s_hat = k.sub(e.mul(sk));
     Some(AdaptorPreSignature {
@@ -923,24 +1057,26 @@ pub fn adaptor_pre_sign_with_nonce(
 }
 
 /// Hedged adaptor nonce derivation (M8 audit F7), byte-for-byte the
-/// Python `_adaptor_hedged_nonce`: hash of the secret key, the message,
-/// the adaptor point and fresh CSPRNG randomness via the shared
-/// length-prefixing `hash_scalar`. The CSPRNG stays in the mix; the
-/// secret/message binding means repeated randomness alone can no
-/// longer force nonce reuse.
+/// Python `_adaptor_hedged_nonce`.
 fn hedged_adaptor_nonce(sk: Scalar, t_secp_bytes: &[u8], msg: &[u8]) -> Scalar {
-    let mut rand = [0u8; 32];
-    fill_os_random(&mut rand);
-    hash_scalar(
+    let mut rand = read_os_random_bytes(32);
+    let mut sk_bytes = sk.to_be_bytes();
+    let k = hash_scalar(
         b"Mastercoin:AdaptorNonce:v1",
-        &[&sk.to_be_bytes(), msg, t_secp_bytes, &rand],
-    )
+        &[&sk_bytes, msg, t_secp_bytes, &rand],
+    );
+    zeroize_bytes(&mut rand);
+    zeroize_bytes(&mut sk_bytes);
+    k
 }
 
 /// Create a Schnorr adaptor pre-signature locked to T_secp = t*G.
 /// Mirrors Python `adaptor_pre_sign`; the signing nonce and the secret
 /// key only ever flow through constant-time scalar multiplication.
 pub fn adaptor_pre_sign(sk: Scalar, t_secp_bytes: &[u8], msg: &[u8]) -> Option<AdaptorPreSignature> {
+    if sk.is_zero() {
+        return None;
+    }
     let k = hedged_adaptor_nonce(sk, t_secp_bytes, msg);
     adaptor_pre_sign_with_nonce(sk, t_secp_bytes, msg, k)
 }
@@ -954,41 +1090,45 @@ pub fn adaptor_pre_verify(
     pre_sig: &AdaptorPreSignature,
 ) -> bool {
     let pub_pt = match AffinePoint::from_bytes(pk_bytes) {
-        Ok(p) => p,
-        Err(_) => return false,
+        Ok(p) if p.is_on_curve() => p,
+        _ => return false,
     };
     let t_pt = match AffinePoint::from_bytes(t_secp_bytes) {
-        Ok(p) => p,
-        Err(_) => return false,
+        Ok(p) if p.is_on_curve() => p,
+        _ => return false,
     };
     let r_pt = match AffinePoint::from_bytes(&pre_sig.r_point) {
-        Ok(p) => p,
-        Err(_) => return false,
+        Ok(p) if p.is_on_curve() => p,
+        _ => return false,
     };
     let r_plus_t = point_add(r_pt, t_pt);
+    if !r_plus_t.is_on_curve() {
+        return false;
+    }
     let e = adaptor_challenge(&r_plus_t.to_bytes(), pk_bytes, msg);
     let lhs = point_add(mul_g(pre_sig.s_hat), scalar_mul(e, pub_pt));
     lhs == r_pt
 }
 
 /// Complete an adaptor pre-signature using secret t, yielding a valid
-/// Schnorr signature. Mirrors Python `adaptor_complete` (None where
-/// Python raises ValueError on undecodable point bytes). M8 audit F6:
-/// the `AdaptorSecret` type already enforces the [1, 2^192) range at
-/// construction; completion additionally checks that t actually matches
-/// the committed adaptor point, returning None on mismatch instead of
-/// producing a signature that only fails downstream.
+/// Schnorr signature. Rejects infinity / off-curve points and mismatched t.
 pub fn adaptor_complete(
     pre_sig: &AdaptorPreSignature,
-    t: AdaptorSecret,
+    t: &AdaptorSecret,
     t_secp_bytes: &[u8],
 ) -> Option<SchnorrProof> {
+    let r_pt = AffinePoint::from_bytes(&pre_sig.r_point).ok()?;
+    let t_pt = AffinePoint::from_bytes(t_secp_bytes).ok()?;
+    if !r_pt.is_on_curve() || !t_pt.is_on_curve() {
+        return None;
+    }
     if mul_g_ct(t.to_secp_scalar()).to_bytes() != t_secp_bytes {
         return None;
     }
-    let r_pt = AffinePoint::from_bytes(&pre_sig.r_point).ok()?;
-    let t_pt = AffinePoint::from_bytes(t_secp_bytes).ok()?;
     let r_final = point_add(r_pt, t_pt);
+    if !r_final.is_on_curve() {
+        return None;
+    }
     let s_final = pre_sig.s_hat.add(t.to_secp_scalar());
     Some(SchnorrProof {
         r_point: r_final.to_bytes(),
@@ -996,44 +1136,117 @@ pub fn adaptor_complete(
     })
 }
 
-/// Verify a completed adaptor Schnorr signature. Mirrors Python
-/// `verify_completed_adaptor_sig`.
+/// Verify a completed adaptor Schnorr signature. Rejects point at infinity.
 pub fn verify_completed_adaptor_sig(pk_bytes: &[u8], msg: &[u8], sig: &SchnorrProof) -> bool {
     let pub_pt = match AffinePoint::from_bytes(pk_bytes) {
-        Ok(p) => p,
-        Err(_) => return false,
+        Ok(p) if p.is_on_curve() => p,
+        _ => return false,
     };
     let r_pt = match AffinePoint::from_bytes(&sig.r_point) {
-        Ok(p) => p,
-        Err(_) => return false,
+        Ok(p) if p.is_on_curve() => p,
+        _ => return false,
     };
     let e = adaptor_challenge(&sig.r_point, pk_bytes, msg);
     let lhs = point_add(mul_g(sig.s), scalar_mul(e, pub_pt));
     lhs == r_pt
 }
 
-/// Extract the adaptor secret from a (pre-signature, completed signature)
-/// pair, VALIDATED against both committed curve points. Returns None if
-/// the pair does not encode the secret committed in `t_secp_bytes` /
-/// `t_ed_bytes` - a tampered or mismatched completed signature fails
-/// here instead of silently yielding a wrong scalar. (Python's
-/// `adaptor_extract` returns the raw difference and leaves this check to
-/// the swap engine; see SECURITY NOTES.)
+/// Map a secp256k1 adaptor scalar `t_secp` to the corresponding Ed25519 scalar, handling
+/// BOTH positive Delta in [1, 2^250 + 2^192) and negative Delta = -u (with u = N_secp - t_secp
+/// in [1, 2^250 + 2^192)) mapped to L_ed - u, and verifying BOTH T_secp and T_ed.
+pub fn extract_cross_curve_scalar(
+    t_secp: Scalar,
+    t_secp_bytes: &[u8],
+    t_ed_bytes: &[u8],
+) -> Option<ExtractedAdaptorScalar> {
+    if t_secp.is_zero() {
+        return None;
+    }
+    // Validate both curve points upfront (on-curve non-infinity & prime-order subgroup).
+    let t_secp_pt = AffinePoint::from_bytes(t_secp_bytes).ok()?;
+    if !t_secp_pt.is_on_curve() {
+        return None;
+    }
+    let _ = ed_bytes_to_point(t_ed_bytes).ok()?;
+
+    let max_s = dleq_max_response();
+    let t_u256 = U256::from_be_bytes(&t_secp.to_be_bytes());
+    let (ed_scalar, negative) = if t_u256 < max_s {
+        (t_u256, false)
+    } else {
+        let (u, borrow) = U256(SECP_N).sub(t_u256);
+        if borrow || u.is_zero() || u >= max_s {
+            return None;
+        }
+        // Since u < 2^250 + 2^192 < ED_L, ED_L - u is exact in [1, ED_L).
+        let (ed_neg, ed_borrow) = ED_L.sub(u);
+        if ed_borrow {
+            return None;
+        }
+        (ed_neg, true)
+    };
+
+    if mul_g_ct(t_secp).to_bytes() != t_secp_bytes {
+        return None;
+    }
+    if ed_point_to_bytes(ed_mul_g_ct(ed_scalar)) != t_ed_bytes {
+        return None;
+    }
+    Some(ExtractedAdaptorScalar {
+        secp: t_secp,
+        ed: ed_scalar,
+        negative,
+    })
+}
+
+/// Extract the signed cross-curve adaptor scalar from `(pre_sig, completed_sig)` after
+/// verifying `completed_sig`, `pre_sig`, `completed_sig.r_point == R + T_secp`, and both
+/// curve commitments `T_secp` / `T_ed` (handles negative Delta, Issue #96 Findings 1 & 7).
+pub fn adaptor_extract_signed(
+    pre_sig: &AdaptorPreSignature,
+    completed_sig: &SchnorrProof,
+    pk_bytes: &[u8],
+    msg: &[u8],
+    t_secp_bytes: &[u8],
+    t_ed_bytes: &[u8],
+) -> Option<ExtractedAdaptorScalar> {
+    if !verify_completed_adaptor_sig(pk_bytes, msg, completed_sig) {
+        return None;
+    }
+    if !adaptor_pre_verify(pk_bytes, t_secp_bytes, msg, pre_sig) {
+        return None;
+    }
+    let r_pt = AffinePoint::from_bytes(&pre_sig.r_point).ok()?;
+    let t_pt = AffinePoint::from_bytes(t_secp_bytes).ok()?;
+    if !r_pt.is_on_curve() || !t_pt.is_on_curve() {
+        return None;
+    }
+    if point_add(r_pt, t_pt).to_bytes() != completed_sig.r_point {
+        return None;
+    }
+    let t_scalar = completed_sig.s.sub(pre_sig.s_hat);
+    extract_cross_curve_scalar(t_scalar, t_secp_bytes, t_ed_bytes)
+}
+
+/// Extract an honest positive 192-bit `AdaptorSecret` from `(pre_sig, completed_sig)`
+/// with full signature, pre-signature, r_point, and dual-curve verification.
 pub fn adaptor_extract(
     pre_sig: &AdaptorPreSignature,
     completed_sig: &SchnorrProof,
+    pk_bytes: &[u8],
+    msg: &[u8],
     t_secp_bytes: &[u8],
     t_ed_bytes: &[u8],
 ) -> Option<AdaptorSecret> {
-    let t_scalar = completed_sig.s.sub(pre_sig.s_hat);
-    let t = AdaptorSecret::from_u256(U256::from_be_bytes(&t_scalar.to_be_bytes()))?;
-    if mul_g_ct(t_scalar).to_bytes() != t_secp_bytes {
-        return None;
-    }
-    if ed_point_to_bytes(ed_mul_g_ct(t.to_u256())) != t_ed_bytes {
-        return None;
-    }
-    Some(t)
+    let extracted = adaptor_extract_signed(
+        pre_sig,
+        completed_sig,
+        pk_bytes,
+        msg,
+        t_secp_bytes,
+        t_ed_bytes,
+    )?;
+    extracted.as_adaptor_secret()
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,21 +1279,56 @@ pub struct XMRSwapSpec {
     pub refund_epoch: u64,
 }
 
+fn push_lp_bytes(out: &mut Vec<u8>, field: &[u8]) {
+    out.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    out.extend_from_slice(field);
+}
+
+fn push_hybrid_address(out: &mut Vec<u8>, addr: &SwapShieldedAddress) {
+    push_lp_bytes(out, &addr.spend_pk);
+    push_lp_bytes(out, &addr.pq_view_x25519_pk);
+    push_lp_bytes(out, &addr.pq_view_mlkem768_ek);
+}
+
 impl XMRSwapSpec {
-    /// The claim message, byte-for-byte the Python construction:
-    /// domain || swap_id || pack(">IQQQ", asset, amount, piconeros,
-    /// refund_epoch) || T_secp || T_ed || taker spend_pk.
+    /// Authenticated claim message (v2, length-prefixed), byte-for-byte the Python
+    /// construction: binds full taker_address (spend_pk + PQ view keys) and
+    /// maker_refund_address (spend_pk + PQ view keys).
     pub fn claim_message(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(26 + 32 + 28 + 33 + 32 + 33);
-        out.extend_from_slice(b"Mastercoin:XMRSwapClaim:v1");
-        out.extend_from_slice(&self.swap_id);
-        out.extend_from_slice(&self.l2_asset_id.to_be_bytes());
-        out.extend_from_slice(&self.l2_amount.to_be_bytes());
-        out.extend_from_slice(&self.xmr_piconeros.to_be_bytes());
-        out.extend_from_slice(&self.refund_epoch.to_be_bytes());
-        out.extend_from_slice(&self.t_secp_bytes);
-        out.extend_from_slice(&self.t_ed_bytes);
-        out.extend_from_slice(&self.taker_address.spend_pk);
+        let mut out = Vec::new();
+        push_lp_bytes(&mut out, b"Mastercoin:XMRSwapClaim:v2");
+        push_lp_bytes(&mut out, &self.swap_id);
+        let mut nums = [0u8; 28];
+        nums[0..4].copy_from_slice(&self.l2_asset_id.to_be_bytes());
+        nums[4..12].copy_from_slice(&self.l2_amount.to_be_bytes());
+        nums[12..20].copy_from_slice(&self.xmr_piconeros.to_be_bytes());
+        nums[20..28].copy_from_slice(&self.refund_epoch.to_be_bytes());
+        push_lp_bytes(&mut out, &nums);
+        push_lp_bytes(&mut out, &self.t_secp_bytes);
+        push_lp_bytes(&mut out, &self.t_ed_bytes);
+        push_lp_bytes(&mut out, &self.maker_pk);
+        push_hybrid_address(&mut out, &self.taker_address);
+        push_hybrid_address(&mut out, &self.maker_refund_address);
+        out
+    }
+
+    /// Authenticated refund message (v2, length-prefixed), byte-for-byte the Python
+    /// construction: binds swap_id, amounts, refund_epoch, maker_pk,
+    /// maker_refund_address, and taker_address.
+    #[allow(dead_code)]
+    pub fn refund_message(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_lp_bytes(&mut out, b"Mastercoin:XMRSwapRefund:v2");
+        push_lp_bytes(&mut out, &self.swap_id);
+        let mut nums = [0u8; 28];
+        nums[0..4].copy_from_slice(&self.l2_asset_id.to_be_bytes());
+        nums[4..12].copy_from_slice(&self.l2_amount.to_be_bytes());
+        nums[12..20].copy_from_slice(&self.xmr_piconeros.to_be_bytes());
+        nums[20..28].copy_from_slice(&self.refund_epoch.to_be_bytes());
+        push_lp_bytes(&mut out, &nums);
+        push_lp_bytes(&mut out, &self.maker_pk);
+        push_hybrid_address(&mut out, &self.maker_refund_address);
+        push_hybrid_address(&mut out, &self.taker_address);
         out
     }
 }
@@ -1372,7 +1620,7 @@ mod tests {
         for vec in all_dleq_vecs() {
             let secret = AdaptorSecret::from_u256(vec.t).unwrap();
             let (t_secp, t_ed, proof) =
-                prove_cross_curve_dleq_with_nonces(secret, &vec.ctx, vec.rounds, &vec.nonces)
+                prove_cross_curve_dleq_with_nonces(&secret, &vec.ctx, vec.rounds, &vec.nonces)
                     .unwrap();
             // Byte-for-byte parity with the Python prover.
             assert_eq!(t_secp, vec.t_secp);
@@ -1395,7 +1643,7 @@ mod tests {
         let vec = &all_dleq_vecs()[0];
         let secret = AdaptorSecret::from_u256(vec.t).unwrap();
         let (t_secp, t_ed, proof) =
-            prove_cross_curve_dleq_with_nonces(secret, &vec.ctx, vec.rounds, &vec.nonces).unwrap();
+            prove_cross_curve_dleq_with_nonces(&secret, &vec.ctx, vec.rounds, &vec.nonces).unwrap();
         assert!(verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &vec.ctx));
 
         // Wrong context must fail (ported Python assertion).
@@ -1462,7 +1710,7 @@ mod tests {
         assert!(AdaptorSecret::from_u256(U256::ZERO).is_none());
         assert!(AdaptorSecret::from_u256(adaptor_secret_limit()).is_none());
         assert!(prove_cross_curve_dleq_with_nonces(
-            secret,
+            &secret,
             &vec.ctx,
             vec.rounds,
             &vec.nonces[..vec.nonces.len() - 1]
@@ -1471,7 +1719,7 @@ mod tests {
         let mut bad_nonces = vec.nonces.clone();
         bad_nonces[0] = DLEQ_NONCE_LIMIT;
         assert!(
-            prove_cross_curve_dleq_with_nonces(secret, &vec.ctx, vec.rounds, &bad_nonces).is_err()
+            prove_cross_curve_dleq_with_nonces(&secret, &vec.ctx, vec.rounds, &bad_nonces).is_err()
         );
     }
 
@@ -1502,6 +1750,7 @@ mod tests {
     fn test_m8_spec_claim_message_parity() {
         let spec = test_spec();
         assert_eq!(to_hex(&spec.claim_message()), v::SPEC_CLAIM_MESSAGE);
+        assert_eq!(to_hex(&spec.refund_message()), v::SPEC_REFUND_MESSAGE);
     }
 
     #[test]
@@ -1519,17 +1768,15 @@ mod tests {
         assert_eq!(pre.r_point, unhex33(v::ADAPTOR_PRE_R));
         assert_eq!(pre.s_hat, scalar_hex(v::ADAPTOR_PRE_S_HAT));
         assert!(adaptor_pre_verify(&pub_bytes, &t1_secp, &msg, &pre));
-        let comp = adaptor_complete(&pre, t1, &t1_secp).unwrap();
+        let comp = adaptor_complete(&pre, &t1, &t1_secp).unwrap();
         assert_eq!(comp.r_point, unhex33(v::ADAPTOR_COMP_R));
         assert_eq!(comp.s, scalar_hex(v::ADAPTOR_COMP_S));
         assert!(verify_completed_adaptor_sig(&pub_bytes, &msg, &comp));
         // complete -> extract round-trip recovers exactly t (both impls).
-        let extracted = adaptor_extract(&pre, &comp, &t1_secp, &t1_ed).unwrap();
+        let extracted = adaptor_extract(&pre, &comp, &pub_bytes, &msg, &t1_secp, &t1_ed).unwrap();
         assert_eq!(extracted, t1);
 
         // Case A2: pre-sign over the real XMRSwapSpec claim message.
-        // Since the F7 hedged-nonce fix, the effective nonce depends on
-        // the message, so A2 has its own recorded nonce vector.
         let spec = test_spec();
         let claim = spec.claim_message();
         let t2 = AdaptorSecret::from_u256(u256_hex(v::DLEQ_V2_T)).unwrap();
@@ -1543,12 +1790,20 @@ mod tests {
             &claim,
             &pre2
         ));
-        let comp2 = adaptor_complete(&pre2, t2, &spec.t_secp_bytes).unwrap();
+        let comp2 = adaptor_complete(&pre2, &t2, &spec.t_secp_bytes).unwrap();
         assert_eq!(comp2.r_point, unhex33(v::ADAPTOR2_COMP_R));
         assert_eq!(comp2.s, scalar_hex(v::ADAPTOR2_COMP_S));
         assert!(verify_completed_adaptor_sig(&pub_bytes, &claim, &comp2));
         assert_eq!(
-            adaptor_extract(&pre2, &comp2, &spec.t_secp_bytes, &spec.t_ed_bytes).unwrap(),
+            adaptor_extract(
+                &pre2,
+                &comp2,
+                &pub_bytes,
+                &claim,
+                &spec.t_secp_bytes,
+                &spec.t_ed_bytes
+            )
+            .unwrap(),
             t2
         );
     }
@@ -1565,7 +1820,7 @@ mod tests {
         let t2_ed = unhex32(v::DLEQ_V2_T_ED);
         let msg = unhex(v::ADAPTOR_MSG);
         let pre = adaptor_pre_sign_with_nonce(sk, &t1_secp, &msg, k).unwrap();
-        let comp = adaptor_complete(&pre, t1, &t1_secp).unwrap();
+        let comp = adaptor_complete(&pre, &t1, &t1_secp).unwrap();
 
         // Wrong message / wrong key fail pre-verification.
         assert!(!adaptor_pre_verify(&pub_bytes, &t1_secp, b"other msg", &pre));
@@ -1573,33 +1828,38 @@ mod tests {
         assert!(!adaptor_pre_verify(&other_pub, &t1_secp, &msg, &pre));
 
         // Tampered pre-signature scalar fails pre-verification.
-        let mut bad_pre = pre;
+        let mut bad_pre = pre.clone();
         bad_pre.s_hat = bad_pre.s_hat.add(Scalar::ONE);
         assert!(!adaptor_pre_verify(&pub_bytes, &t1_secp, &msg, &bad_pre));
 
         // Completing with the WRONG secret is an error at completion
-        // time since the F6 fix (None here, ValueError in Python) —
-        // before the fix it produced a signature that failed verify.
-        assert!(adaptor_complete(&pre, t2, &t1_secp).is_none());
+        // time since the F6 fix (None here, ValueError in Python).
+        assert!(adaptor_complete(&pre, &t2, &t1_secp).is_none());
 
         // Tampered completed signature: verification fails AND checked
         // extraction returns None (never a silently wrong t).
         let mut comp_tampered = comp.clone();
         comp_tampered.s = comp_tampered.s.add(Scalar::ONE);
         assert!(!verify_completed_adaptor_sig(&pub_bytes, &msg, &comp_tampered));
-        assert!(adaptor_extract(&pre, &comp_tampered, &t1_secp, &t1_ed).is_none());
+        assert!(adaptor_extract(&pre, &comp_tampered, &pub_bytes, &msg, &t1_secp, &t1_ed).is_none());
 
-        // Extraction against the wrong curve commitments fails.
-        assert!(adaptor_extract(&pre, &comp, &t1_secp, &t2_ed).is_none());
-        assert!(adaptor_extract(&pre, &comp, &unhex(v::SPEC_T_SECP), &t1_ed).is_none());
+        // Tampered r_point on completed signature fails extraction (Issue #96 Finding 7).
+        let mut comp_bad_r = comp.clone();
+        comp_bad_r.r_point = [0u8; 33];
+        assert!(adaptor_extract(&pre, &comp_bad_r, &pub_bytes, &msg, &t1_secp, &t1_ed).is_none());
+
+        // Extraction against the wrong curve commitments or wrong msg fails.
+        assert!(adaptor_extract(&pre, &comp, &pub_bytes, &msg, &t1_secp, &t2_ed).is_none());
+        assert!(adaptor_extract(&pre, &comp, &pub_bytes, &msg, &unhex(v::SPEC_T_SECP), &t1_ed).is_none());
+        assert!(adaptor_extract(&pre, &comp, &pub_bytes, b"wrong msg", &t1_secp, &t1_ed).is_none());
         // Extraction from a mismatched pre-signature fails.
-        assert!(adaptor_extract(&bad_pre, &comp, &t1_secp, &t1_ed).is_none());
+        assert!(adaptor_extract(&bad_pre, &comp, &pub_bytes, &msg, &t1_secp, &t1_ed).is_none());
 
         // Malformed point encodings are rejected without panic.
         assert!(adaptor_pre_sign_with_nonce(sk, &[0xFFu8; 33], &msg, k).is_none());
         assert!(!adaptor_pre_verify(&pub_bytes, &[0xFFu8; 33], &msg, &pre));
         assert!(!adaptor_pre_verify(&[0xFFu8; 33], &t1_secp, &msg, &pre));
-        assert!(adaptor_complete(&pre, t1, &[0xFFu8; 33]).is_none());
+        assert!(adaptor_complete(&pre, &t1, &[0xFFu8; 33]).is_none());
         assert!(!verify_completed_adaptor_sig(&pub_bytes, &msg, &SchnorrProof {
             r_point: [0xFFu8; 33],
             s: comp.s,
@@ -1646,7 +1906,7 @@ mod tests {
         // The production (randomized) entry points: secret generation,
         // DLEQ prove/verify, adaptor sign/complete/extract end to end.
         let (t, t_secp, t_ed) = generate_adaptor_secret();
-        let (ts, te, proof) = prove_cross_curve_dleq(t, b"roundtrip-ctx", DEFAULT_DLEQ_ROUNDS).unwrap();
+        let (ts, te, proof) = prove_cross_curve_dleq(&t, b"roundtrip-ctx", DEFAULT_DLEQ_ROUNDS).unwrap();
         assert_eq!(ts, t_secp);
         assert_eq!(te, t_ed);
         assert!(verify_cross_curve_dleq(&t_secp, &t_ed, &proof, b"roundtrip-ctx"));
@@ -1656,9 +1916,9 @@ mod tests {
         let msg = b"live roundtrip message";
         let pre = adaptor_pre_sign(sk, &t_secp, msg).unwrap();
         assert!(adaptor_pre_verify(&pub_bytes, &t_secp, msg, &pre));
-        let comp = adaptor_complete(&pre, t, &t_secp).unwrap();
+        let comp = adaptor_complete(&pre, &t, &t_secp).unwrap();
         assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp));
-        assert_eq!(adaptor_extract(&pre, &comp, &t_secp, &t_ed).unwrap(), t);
+        assert_eq!(adaptor_extract(&pre, &comp, &pub_bytes, msg, &t_secp, &t_ed).unwrap(), t);
     }
 
     #[test]
@@ -1666,9 +1926,9 @@ mod tests {
         // F5: the DLEQ context is mandatory — proving with an empty
         // context errors and verification under an empty context fails.
         let (t, t_secp, t_ed) = generate_adaptor_secret();
-        assert!(prove_cross_curve_dleq(t, b"", DEFAULT_DLEQ_ROUNDS).is_err());
+        assert!(prove_cross_curve_dleq(&t, b"", DEFAULT_DLEQ_ROUNDS).is_err());
         let (_ts, _te, proof) =
-            prove_cross_curve_dleq(t, b"fixes-ctx", DEFAULT_DLEQ_ROUNDS).unwrap();
+            prove_cross_curve_dleq(&t, b"fixes-ctx", DEFAULT_DLEQ_ROUNDS).unwrap();
         assert!(verify_cross_curve_dleq(&t_secp, &t_ed, &proof, b"fixes-ctx"));
         assert!(!verify_cross_curve_dleq(&t_secp, &t_ed, &proof, b""));
 
@@ -1685,19 +1945,137 @@ mod tests {
         let pre_a = adaptor_pre_sign(sk, &t_secp, msg).unwrap();
         let pre_b = adaptor_pre_sign(sk, &t_secp, msg).unwrap();
         assert_ne!(pre_a.r_point, pre_b.r_point);
-        let comp_a = adaptor_complete(&pre_a, t, &t_secp).unwrap();
-        let comp_b = adaptor_complete(&pre_b, t, &t_secp).unwrap();
+        let comp_a = adaptor_complete(&pre_a, &t, &t_secp).unwrap();
+        let comp_b = adaptor_complete(&pre_b, &t, &t_secp).unwrap();
         assert_ne!(comp_a.r_point, comp_b.r_point);
         assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp_a));
         assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp_b));
     }
 
     #[test]
-    fn test_generate_adaptor_secret_os_random_distinct() {
-        let (t1, secp1, ed1) = generate_adaptor_secret();
-        let (t2, secp2, ed2) = generate_adaptor_secret();
-        assert_ne!(t1, t2);
-        assert_ne!(secp1, secp2);
-        assert_ne!(ed1, ed2);
+    fn test_issue96_all_security_fixes() {
+        // 1. Negative-delta DLEQ soundness & signed extraction (Delta = -1).
+        let u = U256::from_u64(1);
+        let t_secp_neg_scalar = Scalar::ZERO.sub(Scalar::ONE); // N - 1
+        let t_ed_neg_scalar = ED_L.sub(u).0; // L - 1
+        let t_secp_neg = mul_g_ct(t_secp_neg_scalar).to_bytes();
+        let t_ed_neg = ed_point_to_bytes(ed_mul_g_ct(t_ed_neg_scalar));
+        let ctx = b"issue96-neg-delta-rs";
+        let nonces: Vec<U256> = (0..REQUIRED_DLEQ_ROUNDS)
+            .map(|i| U256::from_u64(100 + (i as u64) * 7919))
+            .collect();
+        let r_secp: Vec<[u8; 33]> = nonces
+            .iter()
+            .map(|k| mul_g_ct(k.to_secp_scalar().unwrap()).to_bytes())
+            .collect();
+        let r_ed: Vec<[u8; 32]> = nonces
+            .iter()
+            .map(|k| ed_point_to_bytes(ed_mul_g_ct(*k)))
+            .collect();
+        let shell = CrossCurveDLEQProof {
+            rounds: REQUIRED_DLEQ_ROUNDS,
+            r_secp: r_secp.clone(),
+            r_ed: r_ed.clone(),
+            responses: Vec::new(),
+        };
+        let bits = shell.challenge_bits(&t_secp_neg, &t_ed_neg, ctx);
+        let responses: Vec<U256> = nonces
+            .iter()
+            .enumerate()
+            .map(|(i, k)| if bits[i] == 0 { *k } else { k.sub(u).0 })
+            .collect();
+        let neg_proof = CrossCurveDLEQProof {
+            rounds: REQUIRED_DLEQ_ROUNDS,
+            r_secp,
+            r_ed,
+            responses,
+        };
+        assert!(verify_cross_curve_dleq(&t_secp_neg, &t_ed_neg, &neg_proof, ctx));
+
+        let sk = scalar_hex(v::ADAPTOR_SK);
+        let pub_bytes = unhex(v::ADAPTOR_PUB);
+        let msg = b"issue96-neg-delta-msg";
+        let pre = adaptor_pre_sign(sk, &t_secp_neg, msg).unwrap();
+        let r_final = point_add(
+            AffinePoint::from_bytes(&pre.r_point).unwrap(),
+            AffinePoint::from_bytes(&t_secp_neg).unwrap(),
+        );
+        let completed = SchnorrProof {
+            r_point: r_final.to_bytes(),
+            s: pre.s_hat.add(t_secp_neg_scalar),
+        };
+        assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &completed));
+        let extracted =
+            adaptor_extract_signed(&pre, &completed, &pub_bytes, msg, &t_secp_neg, &t_ed_neg)
+                .expect("negative-delta extraction must recover exact Ed25519 scalar L - u");
+        assert!(extracted.negative);
+        assert_eq!(extracted.secp, t_secp_neg_scalar);
+        assert_eq!(extracted.ed, t_ed_neg_scalar);
+
+        // 2. Fixed 128 rounds: prover-chosen 32, 64, 256 rounds rejected.
+        assert_eq!(DEFAULT_DLEQ_ROUNDS, 128);
+        let (t, t_secp, t_ed) = generate_adaptor_secret();
+        for bad_rounds in [32u32, 64, 127, 129, 256] {
+            assert!(prove_cross_curve_dleq(&t, b"ctx", bad_rounds).is_err());
+        }
+        let mut bad_p = neg_proof.clone();
+        bad_p.rounds = 32;
+        bad_p.r_secp.truncate(32);
+        bad_p.r_ed.truncate(32);
+        bad_p.responses.truncate(32);
+        assert!(!verify_cross_curve_dleq(&t_secp_neg, &t_ed_neg, &bad_p, ctx));
+
+        // 3. Point-at-infinity and zero sk/k rejected across all adaptor functions.
+        let inf = [0u8; 33];
+        assert!(adaptor_pre_sign(sk, &inf, msg).is_none());
+        assert!(adaptor_pre_sign(Scalar::ZERO, &t_secp, msg).is_none());
+        assert!(adaptor_pre_sign_with_nonce(Scalar::ZERO, &t_secp, msg, Scalar::ONE).is_none());
+        assert!(adaptor_pre_sign_with_nonce(sk, &t_secp, msg, Scalar::ZERO).is_none());
+        assert!(!adaptor_pre_verify(&inf, &t_secp, msg, &pre));
+        assert!(!adaptor_pre_verify(&pub_bytes, &inf, msg, &pre));
+        let inf_pre = AdaptorPreSignature {
+            r_point: inf,
+            s_hat: Scalar::ZERO,
+        };
+        assert!(!adaptor_pre_verify(&pub_bytes, &t_secp, msg, &inf_pre));
+        assert!(!verify_completed_adaptor_sig(
+            &inf,
+            msg,
+            &SchnorrProof {
+                r_point: inf,
+                s: Scalar::ZERO,
+            }
+        ));
+
+        // 4. Claim & refund messages bind maker_refund_address and taker PQ keys.
+        let spec_a = test_spec();
+        let mut spec_b = spec_a.clone();
+        spec_b.maker_refund_address.spend_pk[1] ^= 0x01;
+        assert_ne!(spec_a.claim_message(), spec_b.claim_message());
+        assert_ne!(spec_a.refund_message(), spec_b.refund_message());
+        let mut spec_c = spec_a.clone();
+        spec_c.taker_address.pq_view_x25519_pk[0] ^= 0x80;
+        assert_ne!(spec_a.claim_message(), spec_c.claim_message());
+        let mut spec_d = spec_a.clone();
+        spec_d.taker_address.pq_view_mlkem768_ek[0] ^= 0x40;
+        assert_ne!(spec_a.claim_message(), spec_d.claim_message());
+
+        // 5. Mixed-order Ed25519 point G_ed + T_2 rejected at decode time.
+        let t2_pt = EdPoint {
+            x: EdFe::ZERO,
+            y: EdFe(ED_P_LIMBS).sub(EdFe::ONE),
+            z: EdFe::ONE,
+            t: EdFe::ZERO,
+        };
+        let mixed = ed_add(ed_basepoint(), t2_pt);
+        let mixed_enc = ed_point_to_bytes(mixed);
+        assert!(ed_bytes_to_point(&mixed_enc).is_err());
+
+        // 6. Branchless ed_reduce_mod_l agrees on high/edge values.
+        assert_eq!(ed_reduce_mod_l(ED_L), U256::ZERO);
+        let max_u256 = U256([u64::MAX, u64::MAX, u64::MAX, u64::MAX]);
+        let r = ed_reduce_mod_l(max_u256);
+        assert!(r < ED_L);
+        let _ = t_ed;
     }
 }

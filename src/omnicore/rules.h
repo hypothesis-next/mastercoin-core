@@ -244,6 +244,21 @@ public:
     virtual ~CTestNetConsensusParams() {}
 };
 
+/** Consensus parameters for signet.
+ */
+class CSigNetConsensusParams: public CConsensusParams
+{
+public:
+    /** Constructor for signet consensus parameters. */
+    CSigNetConsensusParams();
+
+    /** Returns Omni bech32 prefixes. */
+    std::string GetBech32HRO() const override { return "to"; }
+
+    /** Destructor. */
+    virtual ~CSigNetConsensusParams() {}
+};
+
 /** Consensus parameters for regtest mode.
  */
 class CRegTestConsensusParams: public CConsensusParams

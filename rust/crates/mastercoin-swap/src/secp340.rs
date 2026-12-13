@@ -15,7 +15,7 @@ const P: [u64; 4] = [
 ];
 
 /// Group order n (little-endian u64 limbs).
-const N: [u64; 4] = [
+pub const N: [u64; 4] = [
     0xBFD2_5E8C_D036_4141,
     0xBAAE_DCE6_AF48_A03B,
     0xFFFF_FFFF_FFFF_FFFE,
@@ -67,22 +67,23 @@ fn add_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     (out, carry != 0)
 }
 
+#[inline(always)]
+fn sub_u256_ct(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        out[i] = d2;
+        borrow = (b1 as u64) | (b2 as u64);
+    }
+    (out, borrow)
+}
+
 #[inline]
 fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
-    let mut out = [0u64; 4];
-    let mut borrow = 0u128;
-    for i in 0..4 {
-        let av = a[i] as u128;
-        let bv = (b[i] as u128) + borrow;
-        if av >= bv {
-            out[i] = (av - bv) as u64;
-            borrow = 0;
-        } else {
-            out[i] = ((1u128 << 64) + av - bv) as u64;
-            borrow = 1;
-        }
-    }
-    (out, borrow != 0)
+    let (out, b) = sub_u256_ct(a, b);
+    (out, b != 0)
 }
 
 #[inline]
@@ -140,8 +141,25 @@ impl Fe {
         to_be(&self.0)
     }
 
+    #[inline(always)]
+    pub fn ct_is_zero(self) -> u64 {
+        let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        let nz = (or_all | or_all.wrapping_neg()) >> 63;
+        nz ^ 1
+    }
+
+    #[inline(always)]
+    pub fn ct_eq(self, rhs: Fe) -> u64 {
+        let diff = (self.0[0] ^ rhs.0[0])
+            | (self.0[1] ^ rhs.0[1])
+            | (self.0[2] ^ rhs.0[2])
+            | (self.0[3] ^ rhs.0[3]);
+        let nz = (diff | diff.wrapping_neg()) >> 63;
+        nz ^ 1
+    }
+
     pub fn is_zero(self) -> bool {
-        self.0 == [0, 0, 0, 0]
+        self.ct_is_zero() == 1
     }
 
     pub fn is_odd(self) -> bool {
@@ -150,28 +168,19 @@ impl Fe {
 
     pub fn add(self, rhs: Fe) -> Fe {
         let (s, c) = add_u256(&self.0, &rhs.0);
-        if c || cmp_u256(&s, &P) != std::cmp::Ordering::Less {
-            Fe(sub_u256(&s, &P).0)
-        } else {
-            Fe(s)
-        }
+        let (r, b) = sub_u256_ct(&s, &P);
+        ct_select_fe((c as u64) | (b ^ 1), Fe(r), Fe(s))
     }
 
     pub fn sub(self, rhs: Fe) -> Fe {
-        let (d, b) = sub_u256(&self.0, &rhs.0);
-        if b {
-            Fe(add_u256(&d, &P).0)
-        } else {
-            Fe(d)
-        }
+        let (d, b) = sub_u256_ct(&self.0, &rhs.0);
+        let (r, _) = add_u256(&d, &P);
+        ct_select_fe(b, Fe(r), Fe(d))
     }
 
     pub fn neg(self) -> Fe {
-        if self.is_zero() {
-            Fe::ZERO
-        } else {
-            Fe(sub_u256(&P, &self.0).0)
-        }
+        let (r, _) = sub_u256_ct(&P, &self.0);
+        ct_select_fe(self.ct_is_zero(), Fe::ZERO, Fe(r))
     }
 
     pub fn mul(self, rhs: Fe) -> Fe {
@@ -258,6 +267,18 @@ pub struct Scalar([u64; 4]);
 impl Scalar {
     pub const ZERO: Scalar = Scalar([0, 0, 0, 0]);
     pub const ONE: Scalar = Scalar([1, 0, 0, 0]);
+
+    pub fn from_u64(v: u64) -> Self {
+        Scalar([v, 0, 0, 0])
+    }
+
+    #[inline(never)]
+    pub fn zeroize(&mut self) {
+        for w in self.0.iter_mut() {
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 
     pub fn from_be_bytes_exact(b: &[u8; 32]) -> Option<Self> {
         let l = from_be(b);
@@ -465,6 +486,62 @@ impl JacPoint {
         }
     }
 
+    fn double_ct(self) -> JacPoint {
+        let y_sq = self.y.sq();
+        let s = self.x.mul(y_sq);
+        let s2 = s.add(s);
+        let s4 = s2.add(s2);
+        let x_sq = self.x.sq();
+        let m = x_sq.add(x_sq).add(x_sq);
+        let x3 = m.sq().sub(s4.add(s4));
+        let y4 = y_sq.sq();
+        let y4_2 = y4.add(y4);
+        let y4_4 = y4_2.add(y4_2);
+        let y4_8 = y4_4.add(y4_4);
+        let y3 = m.mul(s4.sub(x3)).sub(y4_8);
+        let z3 = self.y.mul(self.z);
+        let z3 = z3.add(z3);
+        let res = JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        };
+        let is_inf = self.z.ct_is_zero() | self.y.ct_is_zero();
+        ct_select_jac(is_inf, JacPoint::INFINITY, res)
+    }
+
+    fn add_ct(self, rhs: JacPoint) -> JacPoint {
+        let z1_zero = self.z.ct_is_zero();
+        let z2_zero = rhs.z.ct_is_zero();
+        let z1z1 = self.z.sq();
+        let z2z2 = rhs.z.sq();
+        let u1 = self.x.mul(z2z2);
+        let u2 = rhs.x.mul(z1z1);
+        let s1 = self.y.mul(rhs.z).mul(z2z2);
+        let s2 = rhs.y.mul(self.z).mul(z1z1);
+        let h = u2.sub(u1);
+        let r = s2.sub(s1);
+        let hh = h.sq();
+        let hhh = h.mul(hh);
+        let v = u1.mul(hh);
+        let x3 = r.sq().sub(hhh).sub(v.add(v));
+        let y3 = r.mul(v.sub(x3)).sub(s1.mul(hhh));
+        let z3 = self.z.mul(rhs.z).mul(h);
+        let general = JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        };
+        let doubled = self.double_ct();
+        let u_eq = u1.ct_eq(u2);
+        let s_eq = s1.ct_eq(s2);
+        let eq_case = ct_select_jac(s_eq, doubled, JacPoint::INFINITY);
+        let mut out = ct_select_jac(u_eq, eq_case, general);
+        out = ct_select_jac(z2_zero, self, out);
+        out = ct_select_jac(z1_zero, rhs, out);
+        out
+    }
+
     fn to_affine(self) -> AffinePoint {
         if self.z.is_zero() {
             return AffinePoint::INFINITY;
@@ -509,6 +586,15 @@ impl AffinePoint {
         y: Fe(GY),
         infinity: false,
     };
+
+    pub fn is_on_curve(self) -> bool {
+        if self.infinity {
+            return false;
+        }
+        let lhs = self.y.sq();
+        let rhs = self.x.sq().mul(self.x).add(Fe([7, 0, 0, 0]));
+        lhs == rhs
+    }
 
     fn to_jac(self) -> JacPoint {
         if self.infinity {
@@ -574,9 +660,9 @@ pub fn mul_g_ct(k: Scalar) -> AffinePoint {
     for &limb in k.0.iter() {
         for bit in 0..64 {
             let b = (limb >> bit) & 1;
-            let added = acc.add(cur);
+            let added = acc.add_ct(cur);
             acc = ct_select_jac(b, added, acc);
-            cur = cur.double();
+            cur = cur.double_ct();
         }
     }
     acc.to_affine()
@@ -757,7 +843,7 @@ pub fn bip340_adaptor_presign(
     msg: &[u8; 32],
     nonce_seed: &[u8; 32],
 ) -> Result<Bip340AdaptorPreSig, String> {
-    if sk.is_zero() || t_pt.infinity {
+    if sk.is_zero() || !t_pt.is_on_curve() {
         return Err("invalid sk or adaptor point".to_string());
     }
     let p = mul_g_ct(sk);
@@ -800,6 +886,9 @@ pub fn bip340_adaptor_preverify(
     msg: &[u8; 32],
     pre: &Bip340AdaptorPreSig,
 ) -> bool {
+    if !t_pt.is_on_curve() {
+        return false;
+    }
     let p = match AffinePoint::lift_x(pk_xonly) {
         Some(pt) => pt,
         None => return false,
@@ -841,12 +930,23 @@ pub fn bip340_adaptor_complete(
     t: Scalar,
     t_pt: AffinePoint,
 ) -> Result<[u8; 64], String> {
+    if t.is_zero() || !t_pt.is_on_curve() {
+        return Err("invalid adaptor secret or adaptor point".to_string());
+    }
+    if mul_g_ct(t) != t_pt {
+        return Err("adaptor secret does not match adaptor point".to_string());
+    }
     let rx: [u8; 32] = pre.r_compressed[1..33].try_into().unwrap();
     let mut r_pt = AffinePoint::lift_x(&rx).ok_or("invalid R in pre-sig")?;
     if pre.r_compressed[0] == 0x03 {
         r_pt = r_pt.neg();
+    } else if pre.r_compressed[0] != 0x02 {
+        return Err("invalid R prefix in pre-sig".to_string());
     }
     let r_eff = point_add(r_pt, t_pt);
+    if !r_eff.is_on_curve() {
+        return Err("R + T is infinity".to_string());
+    }
     let s_hat = Scalar::from_be_bytes_exact(&pre.s_hat).ok_or("invalid s_hat")?;
     let s_final = if pre.negated_t {
         s_hat.sub(t)

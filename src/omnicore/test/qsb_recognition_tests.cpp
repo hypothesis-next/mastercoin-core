@@ -162,8 +162,12 @@ BOOST_AUTO_TEST_CASE(qsb_allowed_gated_on_qsb_block)
     BOOST_CHECK(!IsAllowedInputType(TxoutType::QSB_BARE, 2000000));
     BOOST_CHECK(!IsAllowedOutputType(TxoutType::QSB_BARE, 2000000));
 
-    // Testnet/regtest: immediate activation
+    // Testnet/signet/regtest: immediate activation
     SelectParams(CBaseChainParams::TESTNET);
+    BOOST_CHECK(IsAllowedInputType(TxoutType::QSB_BARE, 0));
+    BOOST_CHECK(IsAllowedOutputType(TxoutType::QSB_BARE, 0));
+
+    SelectParams(CBaseChainParams::SIGNET);
     BOOST_CHECK(IsAllowedInputType(TxoutType::QSB_BARE, 0));
     BOOST_CHECK(IsAllowedOutputType(TxoutType::QSB_BARE, 0));
 
@@ -190,6 +194,15 @@ BOOST_AUTO_TEST_CASE(qsb_destination_roundtrip_address)
     CTxDestination decoded = DecodeDestination(encoded);
     BOOST_REQUIRE(std::holds_alternative<QSBHash>(decoded));
     BOOST_CHECK(std::get<QSBHash>(decoded) == std::get<QSBHash>(dest));
+
+    // Signet uses testnet Bech32 HRP ("tb"), so QSB encodes as qst1...
+    SelectParams(CBaseChainParams::SIGNET);
+    std::string encodedSignet = EncodeDestination(dest);
+    BOOST_CHECK(encodedSignet.substr(0, 4) == "qst1");
+
+    CTxDestination decodedSignet = DecodeDestination(encodedSignet);
+    BOOST_REQUIRE(std::holds_alternative<QSBHash>(decodedSignet));
+    BOOST_CHECK(std::get<QSBHash>(decodedSignet) == std::get<QSBHash>(dest));
 
     SelectParams(CBaseChainParams::MAIN);
 }

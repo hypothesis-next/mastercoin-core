@@ -1,11 +1,13 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/rules.h>
+#include <omnicore/utilsbitcoin.h>
 
 #include <chainparams.h>
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <stdint.h>
 #include <string>
 
@@ -30,6 +32,44 @@ BOOST_AUTO_TEST_CASE(network_restrictions_test)
     const CConsensusParams& params = ConsensusParams("test");
     BOOST_CHECK_EQUAL(params.MSC_STO_BLOCK, 0);
     BOOST_CHECK_EQUAL(params.MSC_METADEX_BLOCK, 0);
+}
+
+BOOST_AUTO_TEST_CASE(network_restrictions_signet)
+{
+    const CConsensusParams& params = ConsensusParams("signet");
+    BOOST_CHECK_EQUAL(params.GENESIS_BLOCK, 1);
+    BOOST_CHECK_EQUAL(params.LAST_EXODUS_BLOCK, std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(params.NULLDATA_BLOCK, 0);
+    BOOST_CHECK_EQUAL(params.WITNESS_V0_BLOCK, 0);
+    BOOST_CHECK_EQUAL(params.WITNESS_V1_BLOCK, 0);
+    BOOST_CHECK_EQUAL(params.QSB_BLOCK, 0);
+    BOOST_CHECK_EQUAL(params.MSC_STO_BLOCK, 0);
+    BOOST_CHECK_EQUAL(params.MSC_METADEX_BLOCK, 0);
+    BOOST_CHECK_EQUAL(params.MSC_BET_BLOCK, std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(params.MSC_NFT_BLOCK, std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(params.AUTHORITY_ROTATION_BLOCK, 0);
+    BOOST_CHECK_EQUAL(params.GetBech32HRO(), "to");
+    BOOST_CHECK(params.GetCheckpoints().empty());
+    BOOST_CHECK(params.GetTransactions().empty());
+
+    SelectParams(CBaseChainParams::SIGNET);
+    BOOST_CHECK(SigNet());
+    BOOST_CHECK(isNonMainNet());
+    BOOST_CHECK(!MainNet());
+    BOOST_CHECK(!TestNet());
+    BOOST_CHECK(!RegTest());
+    BOOST_CHECK_EQUAL(ConsensusParams().GENESIS_BLOCK, 1);
+    BOOST_CHECK_EQUAL(ConsensusParams().QSB_BLOCK, 0);
+    BOOST_CHECK(ConsensusParams().GetCheckpoints().empty());
+    BOOST_CHECK(ConsensusParams().GetTransactions().empty());
+
+    // Verify ResetConsensusParams() restores mutated signet parameters
+    MutableConsensusParams().MSC_BET_BLOCK = 42;
+    BOOST_CHECK_EQUAL(ConsensusParams().MSC_BET_BLOCK, 42);
+    ResetConsensusParams();
+    BOOST_CHECK_EQUAL(ConsensusParams().MSC_BET_BLOCK, std::numeric_limits<int>::max());
+
+    SelectParams(CBaseChainParams::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(ecosystem_restrictions_main)

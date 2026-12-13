@@ -5,7 +5,7 @@
 
 use crate::config::KeyClass;
 
-/// Exact-match read-only allowlist (23 methods).
+/// Exact-match read-only allowlist (31 methods).
 pub const READ_ALLOWLIST: &[&str] = &[
     // Bitcoin Core chain & fee reads
     "getblockchaininfo",
@@ -32,6 +32,15 @@ pub const READ_ALLOWLIST: &[&str] = &[
     "omni_listblockstransactions",
     "omni_getactivations",
     "omni_getcurrentconsensushash",
+    // Omni MetaDEx / DEx & mempool non-wallet reads (Phase 5 Step 12a)
+    "omni_getorderbook",
+    "omni_getactivemarkets",
+    "omni_gettrade",
+    "omni_gettradehistoryforaddress",
+    "omni_gettradehistoryforpair",
+    "omni_getmetadexhash",
+    "omni_getactivedexsells",
+    "omni_listpendingtransactions",
 ];
 
 /// Exact-match broadcast allowlist (2 methods, requires `Broadcast` key class).
@@ -54,16 +63,30 @@ mod tests {
 
     #[test]
     fn test_exact_allowlist_and_wallet_exclusions() {
-        assert_eq!(READ_ALLOWLIST.len(), 23);
+        assert_eq!(READ_ALLOWLIST.len(), 31);
         assert_eq!(BROADCAST_ALLOWLIST.len(), 2);
 
-        // Included reads (including estimatesmartfee missing from stock proxy)
-        assert_eq!(classify_method("estimatesmartfee"), Some(KeyClass::Read));
-        assert_eq!(classify_method("omni_getbalance"), Some(KeyClass::Read));
-        assert_eq!(
-            classify_method("omni_getcurrentconsensushash"),
-            Some(KeyClass::Read)
-        );
+        // Included reads (including estimatesmartfee + MetaDEx/DEx reads)
+        for allowed in &[
+            "estimatesmartfee",
+            "omni_getbalance",
+            "omni_getcurrentconsensushash",
+            "omni_getorderbook",
+            "omni_getactivemarkets",
+            "omni_gettrade",
+            "omni_gettradehistoryforaddress",
+            "omni_gettradehistoryforpair",
+            "omni_getmetadexhash",
+            "omni_getactivedexsells",
+            "omni_listpendingtransactions",
+        ] {
+            assert_eq!(
+                classify_method(allowed),
+                Some(KeyClass::Read),
+                "method '{}' must be allowlisted as Read",
+                allowed
+            );
+        }
 
         // Included broadcasts
         assert_eq!(
@@ -72,7 +95,7 @@ mod tests {
         );
         assert_eq!(classify_method("omni_sendrawtx"), Some(KeyClass::Broadcast));
 
-        // Explicitly disallowed wallet / dangerous methods
+        // Explicitly disallowed wallet / dangerous / mutating DEx methods
         for forbidden in &[
             "omni_getwalletbalances",
             "omni_getwalletaddressbalances",
@@ -80,6 +103,12 @@ mod tests {
             "omni_send",
             "omni_funded_send",
             "omni_sendissuancefixed",
+            "omni_sendtrade",
+            "omni_sendcanceltradesbyprice",
+            "omni_sendcanceltradesbypair",
+            "omni_sendcancelalltrades",
+            "omni_senddexsell",
+            "omni_senddexaccept",
             "sendtoaddress",
             "dumpprivkey",
             "stop",

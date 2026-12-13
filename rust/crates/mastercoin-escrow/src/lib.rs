@@ -3,7 +3,8 @@
 //!
 //! - Canonical BIP-67 2-of-3 (`Standard2Of3`) and 3-of-5 (`Panel3Of5`) P2SH multisig
 //! - Ordinary Class C `SimpleSend` funding + pre-signed `nLockTime` buyer refund (§1.6.1)
-//! - Happy-path release (agent never signs), dispute release/refund, and `SendToMany` splits/fees
+//! - Happy-path release (agent never signs), dispute release/refund, and chained Type 0
+//!   `SimpleSend` splits/fees (100% mainnet-valid on v0.12.0.1 today, zero Type 7 dependency)
 //! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`) and counterparty-signed
 //!   `TradeReceipt` (§1.7 / issue #70)
 
@@ -12,8 +13,9 @@ pub mod multisig;
 pub mod reputation;
 
 pub use flow::{
-    build_funding_tx, build_refund_tx, build_release_tx, build_split_tx, finalize_escrow_spend,
-    sign_escrow_input, EscrowFundingResult, EscrowSpendDraft, EscrowTerms,
+    build_funding_tx, build_refund_tx, build_release_agent_fee_tx, build_release_tx,
+    build_settlement_leg, finalize_escrow_spend, next_continuation_outpoint, plan_split_legs,
+    sign_escrow_input, txid_of, EscrowFundingResult, EscrowSpendDraft, EscrowTerms, SettlementLeg,
     LOCKTIME_ENABLED_SEQUENCE,
 };
 pub use multisig::{
@@ -130,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn release_with_agent_fee_uses_send_to_many_and_fee_utxo() {
+    fn release_with_agent_fee_uses_chained_type0_and_fee_utxo() {
         let (mut terms, buyer_sk, seller_sk, agent_sk) = sample_terms_2of3();
         terms.agent_fee_amount = 1_000_000; // 1%
         terms.agent_fee_address = Some(p2pkh_addr(&agent_sk, Network::Regtest));
@@ -148,8 +150,8 @@ mod tests {
             secret_key: Some(fee_sk.clone()),
         };
 
-        // Escrow holds only Omni dust (1620 sat), fee_utxo pays miner fee
-        let draft = build_release_tx(
+        // Leg 1: Escrow holds only Omni dust (1620 sat), fee_utxo funds both legs
+        let leg1 = build_release_tx(
             &terms,
             OutPoint {
                 txid: [0xcc; 32],
@@ -160,22 +162,54 @@ mod tests {
             &fee_addr,
             5,
         )
-        .expect("release draft with agent fee");
+        .expect("release leg 1 draft");
+        assert_eq!(leg1.continuation_vout, Some(1));
 
-        let s1 = sign_escrow_input(&draft, &buyer_sk).unwrap();
-        let s2 = sign_escrow_input(&draft, &seller_sk).unwrap();
-        let finalized = finalize_escrow_spend(&draft, &[s1, s2], Some(&fee_sk)).unwrap();
+        let s1 = sign_escrow_input(&leg1, &buyer_sk).unwrap();
+        let s2 = sign_escrow_input(&leg1, &seller_sk).unwrap();
+        let tx1 = finalize_escrow_spend(&leg1, &[s1, s2], Some(&fee_sk)).unwrap();
 
-        verify_p2sh_multisig_script_sig(&finalized, 0, &escrow_script.script_pubkey).unwrap();
-        assert_eq!(finalized.inputs.len(), 2);
-        assert!(!finalized.inputs[1].witness.is_empty());
-
-        let raw_payload = parse_omni_class_c_script(&finalized.outputs[0].script_pubkey).unwrap();
+        verify_p2sh_multisig_script_sig(&tx1, 0, &escrow_script.script_pubkey).unwrap();
+        assert_eq!(tx1.inputs.len(), 2);
+        assert!(!tx1.inputs[1].witness.is_empty());
+        // vout[1] = escrow continuation, vout[2] (highest) = seller reference output
+        assert_eq!(tx1.outputs[1].script_pubkey, escrow_script.script_pubkey);
         assert_eq!(
-            OmniPayload::decode(&raw_payload).unwrap(),
-            OmniPayload::SendToMany {
+            tx1.outputs.last().unwrap().script_pubkey,
+            terms.seller_address.script_pubkey()
+        );
+        let raw1 = parse_omni_class_c_script(&tx1.outputs[0].script_pubkey).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&raw1).unwrap(),
+            OmniPayload::SimpleSend {
                 property_id: 1,
-                outputs: vec![(1, 99_000_000), (2, 1_000_000)],
+                amount: 99_000_000,
+            }
+        );
+
+        // Leg 2: spends leg 1's continuation UTXO to pay agent fee and sweep BTC change to fee_addr
+        let (cont_op, cont_sats) = next_continuation_outpoint(&tx1, &leg1).unwrap();
+        let leg2 = build_release_agent_fee_tx(&terms, cont_op, cont_sats, None, &fee_addr, 5)
+            .expect("release leg 2 draft");
+        assert_eq!(leg2.continuation_vout, None);
+
+        let a1 = sign_escrow_input(&leg2, &buyer_sk).unwrap();
+        let a2 = sign_escrow_input(&leg2, &seller_sk).unwrap();
+        let tx2 = finalize_escrow_spend(&leg2, &[a1, a2], None).unwrap();
+
+        verify_p2sh_multisig_script_sig(&tx2, 0, &escrow_script.script_pubkey).unwrap();
+        // Recipient (agent) MUST be last vout even when fee_addr receives BTC change at vout[1]
+        assert_eq!(tx2.outputs[1].script_pubkey, fee_addr.script_pubkey());
+        assert_eq!(
+            tx2.outputs.last().unwrap().script_pubkey,
+            terms.agent_fee_address.as_ref().unwrap().script_pubkey()
+        );
+        let raw2 = parse_omni_class_c_script(&tx2.outputs[0].script_pubkey).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&raw2).unwrap(),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 1_000_000,
             }
         );
     }
@@ -207,7 +241,10 @@ mod tests {
         let finalized = finalize_escrow_spend(&draft, &[s1, s2], None).unwrap();
 
         verify_p2sh_multisig_script_sig(&finalized, 0, &escrow_script.script_pubkey).unwrap();
-        assert_eq!(finalized.outputs[1].script_pubkey, terms.buyer_address.script_pubkey());
+        assert_eq!(
+            finalized.outputs.last().unwrap().script_pubkey,
+            terms.buyer_address.script_pubkey()
+        );
     }
 
     #[test]
@@ -216,40 +253,64 @@ mod tests {
         terms.agent_fee_address = Some(p2pkh_addr(&agent_sk, Network::Regtest));
         let escrow_script = terms.validate_and_script().unwrap();
 
-        let draft = build_split_tx(
-            &terms,
-            OutPoint {
-                txid: [0xee; 32],
-                vout: 1,
-            },
-            25_000,
-            60_000_000,
-            39_000_000,
-            1_000_000,
-            None,
-            &terms.buyer_address,
-            5,
-        )
-        .expect("split draft");
+        let legs = plan_split_legs(&terms, 60_000_000, 39_000_000, 1_000_000)
+            .expect("valid 3-leg split plan");
+        assert_eq!(legs.len(), 3);
 
-        // Agent + buyer co-sign the ruling
-        let s_agent = sign_escrow_input(&draft, &agent_sk).unwrap();
-        let s_buyer = sign_escrow_input(&draft, &buyer_sk).unwrap();
-        let finalized = finalize_escrow_spend(&draft, &[s_agent, s_buyer], None).unwrap();
+        let mut cur_op = OutPoint {
+            txid: [0xee; 32],
+            vout: 1,
+        };
+        let mut cur_sats = 25_000u64;
+        let expected_amounts = [60_000_000u64, 39_000_000, 1_000_000];
+        let expected_spks = [
+            terms.buyer_address.script_pubkey(),
+            terms.seller_address.script_pubkey(),
+            terms.agent_fee_address.as_ref().unwrap().script_pubkey(),
+        ];
 
-        let signers =
-            verify_p2sh_multisig_script_sig(&finalized, 0, &escrow_script.script_pubkey).unwrap();
-        assert!(signers.contains(&agent_sk.compressed_pubkey()));
-        assert!(signers.contains(&buyer_sk.compressed_pubkey()));
+        for (idx, leg) in legs.iter().enumerate() {
+            let is_final = idx + 1 == legs.len();
+            let draft = build_settlement_leg(
+                &terms,
+                leg,
+                is_final,
+                cur_op.clone(),
+                cur_sats,
+                None,
+                &terms.buyer_address,
+                5,
+            )
+            .expect("split leg draft");
 
-        let raw = parse_omni_class_c_script(&finalized.outputs[0].script_pubkey).unwrap();
-        assert_eq!(
-            OmniPayload::decode(&raw).unwrap(),
-            OmniPayload::SendToMany {
-                property_id: 1,
-                outputs: vec![(1, 60_000_000), (2, 39_000_000), (3, 1_000_000)],
+            // Agent + buyer co-sign each leg of the ruling
+            let s_agent = sign_escrow_input(&draft, &agent_sk).unwrap();
+            let s_buyer = sign_escrow_input(&draft, &buyer_sk).unwrap();
+            let tx = finalize_escrow_spend(&draft, &[s_agent, s_buyer], None).unwrap();
+
+            let signers =
+                verify_p2sh_multisig_script_sig(&tx, 0, &escrow_script.script_pubkey).unwrap();
+            assert!(signers.contains(&agent_sk.compressed_pubkey()));
+            assert!(signers.contains(&buyer_sk.compressed_pubkey()));
+            assert_eq!(tx.outputs.last().unwrap().script_pubkey, expected_spks[idx]);
+
+            let raw = parse_omni_class_c_script(&tx.outputs[0].script_pubkey).unwrap();
+            assert_eq!(
+                OmniPayload::decode(&raw).unwrap(),
+                OmniPayload::SimpleSend {
+                    property_id: 1,
+                    amount: expected_amounts[idx],
+                }
+            );
+
+            if !is_final {
+                let (next_op, next_sats) = next_continuation_outpoint(&tx, &draft).unwrap();
+                cur_op = next_op;
+                cur_sats = next_sats;
+            } else {
+                assert_eq!(draft.continuation_vout, None);
             }
-        );
+        }
     }
 
     #[test]
