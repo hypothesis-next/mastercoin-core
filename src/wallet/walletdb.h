@@ -7,10 +7,12 @@
 #define BITCOIN_WALLET_WALLETDB_H
 
 #include <script/sign.h>
+#include <support/cleanse.h>
 #include <wallet/db.h>
 #include <wallet/walletutil.h>
 #include <key.h>
 
+#include <map>
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -77,6 +79,8 @@ extern const std::string OLD_KEY;
 extern const std::string ORDERPOSNEXT;
 extern const std::string POOL;
 extern const std::string PURPOSE;
+extern const std::string QSB_FUNDED;
+extern const std::string QSB_PENDING;
 extern const std::string SETTINGS;
 extern const std::string TX;
 extern const std::string VERSION;
@@ -89,6 +93,49 @@ extern const std::string WATCHS;
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
 } // namespace DBKeys
+
+/**
+ * Durable wallet.dat envelope for pending and funded QSB script material.
+ *
+ * Separates secret HORS preimages (`secret_payload`) from public metadata
+ * (`public_payload`) so `secret_payload` is AES-256-CBC encrypted under the
+ * wallet master key (`EncryptSecret` / `DecryptSecret` with per-record 32-byte
+ * CSPRNG `iv`) whenever the wallet is encrypted, while public metadata remains
+ * loadable when the wallet is locked.
+ */
+struct WalletQSBRecord
+{
+    static constexpr uint8_t CURRENT_VERSION = 1;
+
+    uint8_t version{CURRENT_VERSION};
+    bool encrypted{false};
+    uint256 iv{};
+    std::vector<unsigned char> secret_payload;
+    std::vector<unsigned char> public_payload;
+
+    WalletQSBRecord() = default;
+    WalletQSBRecord(const WalletQSBRecord&) = default;
+    WalletQSBRecord& operator=(const WalletQSBRecord&) = default;
+    WalletQSBRecord(WalletQSBRecord&&) noexcept = default;
+    WalletQSBRecord& operator=(WalletQSBRecord&&) noexcept = default;
+
+    void Cleanse() noexcept
+    {
+        if (!secret_payload.empty()) {
+            memory_cleanse(secret_payload.data(), secret_payload.size());
+        }
+    }
+
+    ~WalletQSBRecord()
+    {
+        Cleanse();
+    }
+
+    SERIALIZE_METHODS(WalletQSBRecord, obj)
+    {
+        READWRITE(obj.version, obj.encrypted, obj.iv, obj.secret_payload, obj.public_payload);
+    }
+};
 
 /* simple HD chain data model */
 class CHDChain
@@ -262,6 +309,12 @@ public:
 
     bool WriteLockedUTXO(const COutPoint& output);
     bool EraseLockedUTXO(const COutPoint& output);
+
+    bool WriteQSBPending(const uint160& qsb_id, const WalletQSBRecord& record);
+    bool EraseQSBPending(const uint160& qsb_id);
+    bool WriteQSBFunded(const COutPoint& outpoint, const WalletQSBRecord& record);
+    bool EraseQSBFunded(const COutPoint& outpoint);
+    bool LoadQSBRecords(std::map<uint160, WalletQSBRecord>& pending, std::map<COutPoint, WalletQSBRecord>& funded);
 
     /// Write destination data key,value tuple to database
     bool WriteDestData(const std::string &address, const std::string &key, const std::string &value);

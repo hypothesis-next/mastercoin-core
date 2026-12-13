@@ -14,7 +14,14 @@
 
 #include <chainparams.h>
 #include <test/util/setup_common.h>
+#ifdef ENABLE_WALLET
+#include <wallet/db.h>
+#include <wallet/wallet.h>
+#include <wallet/walletdb.h>
+#endif
 
+#include <algorithm>
+#include <fstream>
 #include <boost/test/unit_test.hpp>
 
 #include <thread>
@@ -1698,5 +1705,163 @@ BOOST_AUTO_TEST_CASE(wallet_spend_wrong_index_count_fails)
 
     qsb.Shutdown();
 }
+
+#ifdef ENABLE_WALLET
+BOOST_AUTO_TEST_CASE(wallet_qsb_persistence_and_encryption_migration)
+{
+    const fs::path wallet_dir = m_path_root / "qsb_persisted_wallet";
+    wallet::DatabaseOptions db_opts;
+    db_opts.require_create = true;
+    wallet::DatabaseStatus db_status;
+    bilingual_str db_error;
+    auto db = wallet::MakeDatabase(wallet_dir, db_opts, db_status, db_error);
+    BOOST_REQUIRE_MESSAGE(db != nullptr, db_error.original);
+
+    auto cwallet = std::make_shared<wallet::CWallet>(m_node.chain.get(), "qsb_test", m_args, std::move(db));
+    BOOST_REQUIRE(cwallet->LoadWallet() == wallet::DBErrors::LOAD_OK);
+    {
+        LOCK(cwallet->cs_wallet);
+        cwallet->SetWalletFlag(wallet::WALLET_FLAG_DESCRIPTORS);
+        cwallet->SetupDescriptorScriptPubKeyMans();
+    }
+
+    uint160 pendingId;
+    CScript pendingScript;
+    std::vector<unsigned char> pendingSecret0;
+
+    uint160 fundedId;
+    CScript fundedScript;
+    std::vector<unsigned char> fundedSecret0;
+    const COutPoint fundedOutpoint(uint256S("111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0001"), 1);
+
+    // Phase 1: Create pending & funded QSB records on an unencrypted wallet
+    {
+        QSBWallet qsb1;
+        qsb1.Initialize();
+        BOOST_REQUIRE(qsb1.AttachWallet(*cwallet));
+
+        BOOST_REQUIRE(qsb1.CreateQSBAddress(pendingId, pendingScript, 5000));
+        QSBScriptMaterial pMat;
+        CScript pScr;
+        BOOST_REQUIRE(qsb1.PeekPendingMaterial(pendingId, pMat, pScr));
+        BOOST_REQUIRE(pMat.IsValid());
+        pendingSecret0 = pMat.rounds[0].preimages[0];
+        BOOST_REQUIRE_EQUAL(pendingSecret0.size(), 32u);
+
+        BOOST_REQUIRE(qsb1.CreateQSBAddress(fundedId, fundedScript, 5000));
+        QSBScriptMaterial fMat;
+        CScript fScr;
+        BOOST_REQUIRE(qsb1.PeekPendingMaterial(fundedId, fMat, fScr));
+        BOOST_REQUIRE(fMat.IsValid());
+        fundedSecret0 = fMat.rounds[0].preimages[0];
+        BOOST_REQUIRE_EQUAL(fundedSecret0.size(), 32u);
+
+        BOOST_REQUIRE(qsb1.RegisterFunding(fundedId, fundedOutpoint, 250000));
+        // Pending entry for fundedId was atomically promoted to funded store
+        BOOST_CHECK(!qsb1.PeekPendingScript(fundedId, fScr));
+
+        qsb1.Shutdown();
+    }
+
+    // Phase 2: Fresh QSBWallet instance reloads unencrypted records from wallet.dat
+    {
+        QSBWallet qsb2;
+        qsb2.Initialize();
+        BOOST_REQUIRE(qsb2.AttachWallet(*cwallet));
+
+        QSBScriptMaterial reloadedPending;
+        CScript reloadedScript;
+        BOOST_REQUIRE(qsb2.PeekPendingMaterial(pendingId, reloadedPending, reloadedScript));
+        BOOST_CHECK(reloadedScript == pendingScript);
+        BOOST_REQUIRE(reloadedPending.IsValid());
+        BOOST_CHECK(reloadedPending.rounds[0].preimages[0] == pendingSecret0);
+
+        // Encrypt the wallet while qsb2 is attached; existing plaintext records must migrate atomically
+        auto qsb_reg = GetOrCreateQSBWallet(*cwallet);
+        BOOST_REQUIRE(qsb_reg != nullptr);
+        BOOST_REQUIRE(cwallet->EncryptWallet(SecureString{"qsb-pr4-strong-passphrase"}));
+        BOOST_CHECK(cwallet->IsCrypted());
+        BOOST_CHECK(cwallet->IsLocked());
+
+        // Verify DB records are now flagged encrypted with non-null IV and contain zero plaintext preimages
+        std::map<uint160, wallet::WalletQSBRecord> db_pending;
+        std::map<COutPoint, wallet::WalletQSBRecord> db_funded;
+        BOOST_REQUIRE(wallet::WalletBatch(cwallet->GetDatabase()).LoadQSBRecords(db_pending, db_funded));
+        BOOST_REQUIRE_EQUAL(db_pending.size(), 1u);
+        BOOST_REQUIRE_EQUAL(db_funded.size(), 1u);
+
+        const auto& enc_p = db_pending.at(pendingId);
+        const auto& enc_f = db_funded.at(fundedOutpoint);
+        BOOST_CHECK(enc_p.encrypted);
+        BOOST_CHECK(!enc_p.iv.IsNull());
+        BOOST_CHECK(enc_f.encrypted);
+        BOOST_CHECK(!enc_f.iv.IsNull());
+        BOOST_CHECK(std::search(enc_p.secret_payload.begin(), enc_p.secret_payload.end(),
+                                pendingSecret0.begin(), pendingSecret0.end()) == enc_p.secret_payload.end());
+        BOOST_CHECK(std::search(enc_f.secret_payload.begin(), enc_f.secret_payload.end(),
+                                fundedSecret0.begin(), fundedSecret0.end()) == enc_f.secret_payload.end());
+
+        // Also scan the raw wallet.dat file on disk to verify Rewrite() purged plaintext preimages
+        cwallet->GetDatabase().Flush();
+        const fs::path data_file = fs::PathFromString(cwallet->GetDatabase().Filename());
+        if (fs::exists(data_file)) {
+            std::ifstream ifs(data_file, std::ios::binary);
+            std::vector<unsigned char> raw_bytes((std::istreambuf_iterator<char>(ifs)),
+                                                 std::istreambuf_iterator<char>());
+            BOOST_CHECK(!raw_bytes.empty());
+            BOOST_CHECK(std::search(raw_bytes.begin(), raw_bytes.end(),
+                                    pendingSecret0.begin(), pendingSecret0.end()) == raw_bytes.end());
+            BOOST_CHECK(std::search(raw_bytes.begin(), raw_bytes.end(),
+                                    fundedSecret0.begin(), fundedSecret0.end()) == raw_bytes.end());
+        }
+
+        // While locked: public script peek works, but secret access, address creation, and spending fail closed
+        CScript pubOnlyScript;
+        BOOST_CHECK(qsb_reg->PeekPendingScript(pendingId, pubOnlyScript));
+        BOOST_CHECK(pubOnlyScript == pendingScript);
+
+        QSBScriptMaterial deniedMat;
+        BOOST_CHECK(!qsb_reg->PeekPendingMaterial(pendingId, deniedMat, pubOnlyScript));
+
+        uint160 deniedId;
+        CScript deniedScript;
+        BOOST_CHECK(!qsb_reg->CreateQSBAddress(deniedId, deniedScript, 5000));
+
+        CMutableTransaction spendTx;
+        std::string spendErr;
+        BOOST_CHECK(!qsb_reg->CreateQSBSpendTx(
+            nullptr, fundedOutpoint, CScript() << OP_TRUE, {}, 700000,
+            {0, 1, 2, 3, 4, 5, 6, 7, 8}, {0, 1, 2, 3, 4, 5, 6, 7, 8}, spendTx, spendErr));
+        BOOST_CHECK_MESSAGE(spendErr.find("locked") != std::string::npos, "Expected locked error, got: " + spendErr);
+
+        // Unlock wallet: secret decryption & fresh encrypted address creation succeed
+        BOOST_REQUIRE(cwallet->Unlock(SecureString{"qsb-pr4-strong-passphrase"}));
+        QSBScriptMaterial decryptedPending;
+        BOOST_REQUIRE(qsb_reg->PeekPendingMaterial(pendingId, decryptedPending, pubOnlyScript));
+        BOOST_REQUIRE(decryptedPending.IsValid());
+        BOOST_CHECK(decryptedPending.rounds[0].preimages[0] == pendingSecret0);
+
+        uint160 freshEncId;
+        CScript freshEncScript;
+        BOOST_REQUIRE(qsb_reg->CreateQSBAddress(freshEncId, freshEncScript, 5000));
+        BOOST_REQUIRE(wallet::WalletBatch(cwallet->GetDatabase()).LoadQSBRecords(db_pending, db_funded));
+        BOOST_REQUIRE(db_pending.count(freshEncId) == 1);
+        BOOST_CHECK(db_pending.at(freshEncId).encrypted);
+        BOOST_CHECK(!db_pending.at(freshEncId).iv.IsNull());
+
+        // Tamper 1 byte of ciphertext in wallet.dat -> reload + decryption must fail closed
+        wallet::WalletQSBRecord tampered = db_pending.at(freshEncId);
+        tampered.secret_payload[0] ^= 0xff;
+        BOOST_REQUIRE(wallet::WalletBatch(cwallet->GetDatabase()).WriteQSBPending(freshEncId, tampered));
+        BOOST_REQUIRE(qsb_reg->ReloadFromWalletDB());
+        QSBScriptMaterial tamperedMat;
+        BOOST_CHECK(!qsb_reg->PeekPendingMaterial(freshEncId, tamperedMat, pubOnlyScript));
+
+        qsb2.Shutdown();
+    }
+
+    cwallet->NotifyUnload();
+}
+#endif // ENABLE_WALLET
 
 BOOST_AUTO_TEST_SUITE_END()

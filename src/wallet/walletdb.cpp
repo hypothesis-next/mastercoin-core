@@ -49,6 +49,8 @@ const std::string OLD_KEY{"wkey"};
 const std::string ORDERPOSNEXT{"orderposnext"};
 const std::string POOL{"pool"};
 const std::string PURPOSE{"purpose"};
+const std::string QSB_FUNDED{"qsb_funded"};
+const std::string QSB_PENDING{"qsb_pending"};
 const std::string SETTINGS{"settings"};
 const std::string TX{"tx"};
 const std::string VERSION{"version"};
@@ -295,6 +297,86 @@ bool WalletBatch::WriteLockedUTXO(const COutPoint& output)
 bool WalletBatch::EraseLockedUTXO(const COutPoint& output)
 {
     return EraseIC(std::make_pair(DBKeys::LOCKED_UTXO, std::make_pair(output.hash, output.n)));
+}
+
+bool WalletBatch::WriteQSBPending(const uint160& qsb_id, const WalletQSBRecord& record)
+{
+    return WriteIC(std::make_pair(DBKeys::QSB_PENDING, qsb_id), record);
+}
+
+bool WalletBatch::EraseQSBPending(const uint160& qsb_id)
+{
+    return EraseIC(std::make_pair(DBKeys::QSB_PENDING, qsb_id));
+}
+
+bool WalletBatch::WriteQSBFunded(const COutPoint& outpoint, const WalletQSBRecord& record)
+{
+    return WriteIC(std::make_pair(DBKeys::QSB_FUNDED, std::make_pair(outpoint.hash, outpoint.n)), record);
+}
+
+bool WalletBatch::EraseQSBFunded(const COutPoint& outpoint)
+{
+    return EraseIC(std::make_pair(DBKeys::QSB_FUNDED, std::make_pair(outpoint.hash, outpoint.n)));
+}
+
+bool WalletBatch::LoadQSBRecords(std::map<uint160, WalletQSBRecord>& pending, std::map<COutPoint, WalletQSBRecord>& funded)
+{
+    pending.clear();
+    funded.clear();
+    if (!m_batch->StartCursor()) {
+        return false;
+    }
+    bool ok = true;
+    while (true) {
+        CDataStream ssKey(SER_DISK, CLIENT_VERSION);
+        CDataStream ssValue(SER_DISK, CLIENT_VERSION);
+        bool complete = false;
+        const bool ret = m_batch->ReadAtCursor(ssKey, ssValue, complete);
+        if (complete) {
+            break;
+        }
+        if (!ret) {
+            ok = false;
+            break;
+        }
+        if (ssKey.empty()) {
+            // DummyDatabase::ReadAtCursor leaves ssKey empty without setting complete.
+            break;
+        }
+        try {
+            std::string strType;
+            ssKey >> strType;
+            if (strType == DBKeys::QSB_PENDING) {
+                uint160 qsb_id;
+                WalletQSBRecord rec;
+                ssKey >> qsb_id;
+                ssValue >> rec;
+                if (rec.version == 0 || rec.version > WalletQSBRecord::CURRENT_VERSION ||
+                    rec.public_payload.empty() || rec.secret_payload.empty()) {
+                    ok = false;
+                    break;
+                }
+                pending[qsb_id] = std::move(rec);
+            } else if (strType == DBKeys::QSB_FUNDED) {
+                uint256 hash;
+                uint32_t n = 0;
+                WalletQSBRecord rec;
+                ssKey >> hash >> n;
+                ssValue >> rec;
+                if (rec.version == 0 || rec.version > WalletQSBRecord::CURRENT_VERSION ||
+                    rec.public_payload.empty() || rec.secret_payload.empty()) {
+                    ok = false;
+                    break;
+                }
+                funded[COutPoint(hash, n)] = std::move(rec);
+            }
+        } catch (const std::exception&) {
+            ok = false;
+            break;
+        }
+    }
+    m_batch->CloseCursor();
+    return ok;
 }
 
 class CWalletScanState {
@@ -733,6 +815,28 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             ssKey >> hash;
             ssKey >> n;
             pwallet->LockCoin(COutPoint(hash, n));
+        } else if (strType == DBKeys::QSB_PENDING) {
+            uint160 qsb_id;
+            WalletQSBRecord rec;
+            ssKey >> qsb_id;
+            ssValue >> rec;
+            if (rec.version == 0 || rec.version > WalletQSBRecord::CURRENT_VERSION ||
+                rec.public_payload.empty() || rec.secret_payload.empty()) {
+                strErr = "Error reading wallet database: QSB pending record corrupt";
+                return false;
+            }
+        } else if (strType == DBKeys::QSB_FUNDED) {
+            uint256 hash;
+            uint32_t n;
+            WalletQSBRecord rec;
+            ssKey >> hash;
+            ssKey >> n;
+            ssValue >> rec;
+            if (rec.version == 0 || rec.version > WalletQSBRecord::CURRENT_VERSION ||
+                rec.public_payload.empty() || rec.secret_payload.empty()) {
+                strErr = "Error reading wallet database: QSB funded record corrupt";
+                return false;
+            }
         } else if (strType != DBKeys::BESTBLOCK && strType != DBKeys::BESTBLOCK_NOMERKLE &&
                    strType != DBKeys::MINVERSION && strType != DBKeys::ACENTRY &&
                    strType != DBKeys::VERSION && strType != DBKeys::SETTINGS &&
@@ -763,7 +867,8 @@ bool ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue, st
 bool WalletBatch::IsKeyType(const std::string& strType)
 {
     return (strType == DBKeys::KEY ||
-            strType == DBKeys::MASTER_KEY || strType == DBKeys::CRYPTED_KEY);
+            strType == DBKeys::MASTER_KEY || strType == DBKeys::CRYPTED_KEY ||
+            strType == DBKeys::QSB_PENDING || strType == DBKeys::QSB_FUNDED);
 }
 
 DBErrors WalletBatch::LoadWallet(CWallet* pwallet)

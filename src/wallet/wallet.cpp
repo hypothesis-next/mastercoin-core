@@ -729,9 +729,16 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
     {
         LOCK(cs_wallet);
+        std::map<uint160, WalletQSBRecord> qsb_pending;
+        std::map<COutPoint, WalletQSBRecord> qsb_funded;
+        if (!WalletBatch(GetDatabase()).LoadQSBRecords(qsb_pending, qsb_funded)) {
+            return false;
+        }
+
         mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(GetDatabase());
         if (!encrypted_batch->TxnBegin()) {
+            mapMasterKeys.erase(nMasterKeyMaxID--);
             delete encrypted_batch;
             encrypted_batch = nullptr;
             return false;
@@ -746,6 +753,37 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
                 encrypted_batch = nullptr;
                 // We now probably have half of our keys encrypted in memory, and half not...
                 // die and let the user reload the unencrypted wallet.
+                assert(false);
+            }
+        }
+
+        auto encrypt_qsb_record = [&](WalletQSBRecord& rec) -> bool {
+            if (rec.encrypted) {
+                return true;
+            }
+            CKeyingMaterial plain(rec.secret_payload.begin(), rec.secret_payload.end());
+            rec.Cleanse();
+            rec.secret_payload.clear();
+            GetStrongRandBytes(rec.iv);
+            if (!EncryptSecret(_vMasterKey, plain, rec.iv, rec.secret_payload)) {
+                return false;
+            }
+            rec.encrypted = true;
+            return true;
+        };
+        for (auto& [qsb_id, rec] : qsb_pending) {
+            if (!encrypt_qsb_record(rec) || !encrypted_batch->WriteQSBPending(qsb_id, rec)) {
+                encrypted_batch->TxnAbort();
+                delete encrypted_batch;
+                encrypted_batch = nullptr;
+                assert(false);
+            }
+        }
+        for (auto& [outpoint, rec] : qsb_funded) {
+            if (!encrypt_qsb_record(rec) || !encrypted_batch->WriteQSBFunded(outpoint, rec)) {
+                encrypted_batch->TxnAbort();
+                delete encrypted_batch;
+                encrypted_batch = nullptr;
                 assert(false);
             }
         }

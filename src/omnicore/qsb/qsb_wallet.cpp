@@ -26,8 +26,13 @@
 #include <uint256.h>
 #ifdef ENABLE_WALLET
 #include <boost/signals2/connection.hpp>
+#include <clientversion.h>
+#include <random.h>
+#include <support/cleanse.h>
+#include <wallet/crypter.h>
 #include <wallet/ismine.h>
 #include <wallet/wallet.h>
+#include <wallet/walletdb.h>
 #endif
 
 #include <limits>
@@ -92,8 +97,306 @@ void QSBWallet::Shutdown()
         std::lock_guard<std::mutex> lock(m_material_mutex);
         m_pending_material.clear();
         m_material_store.clear();
+#ifdef ENABLE_WALLET
+        m_cwallet = nullptr;
+#endif
     }
 }
+
+#ifdef ENABLE_WALLET
+namespace {
+
+struct WalletEncryptionSnapshot {
+    bool attached{false};
+    bool is_crypted{false};
+    bool is_locked{false};
+    wallet::CKeyingMaterial master_key;
+};
+
+WalletEncryptionSnapshot SnapshotWalletEncryption(wallet::CWallet* cwallet)
+{
+    WalletEncryptionSnapshot snap;
+    if (!cwallet) {
+        return snap;
+    }
+    LOCK(cwallet->cs_wallet);
+    snap.attached = true;
+    snap.is_crypted = cwallet->IsCrypted();
+    snap.is_locked = cwallet->IsLocked();
+    if (snap.is_crypted && !snap.is_locked) {
+        snap.master_key = cwallet->GetEncryptionKey();
+    }
+    return snap;
+}
+
+void StripSecretsFromMaterial(QSBScriptMaterial& mat) noexcept
+{
+    for (auto& r : mat.rounds) {
+        r.Cleanse();
+        r.preimages.clear();
+    }
+    memory_cleanse(mat.pin_k.begin(), mat.pin_k.size());
+    mat.pin_k.SetNull();
+    memory_cleanse(mat.r1_k.begin(), mat.r1_k.size());
+    mat.r1_k.SetNull();
+    memory_cleanse(mat.r2_k.begin(), mat.r2_k.size());
+    mat.r2_k.SetNull();
+}
+
+uint256 ComputeQSBSecretIntegrityTag(const CScript& script,
+                                     const std::vector<std::vector<unsigned char>>& r0_pre,
+                                     const std::vector<std::vector<unsigned char>>& r1_pre,
+                                     const uint256& pin_k,
+                                     const uint256& r1_k,
+                                     const uint256& r2_k)
+{
+    CHashWriter hw(SER_DISK, CLIENT_VERSION);
+    hw << std::string("Mastercoin-QSB-Secret-v1") << script << r0_pre << r1_pre << pin_k << r1_k << r2_k;
+    return hw.GetSHA256();
+}
+
+bool SerializeQSBPublicPayload(const QSBScriptMaterial& mat,
+                               const QSBConfig& cfg,
+                               const CScript& script,
+                               CAmount amount,
+                               bool spend_built,
+                               std::vector<unsigned char>& out)
+{
+    if (mat.rounds.size() != 2 || script.empty()) {
+        return false;
+    }
+    CDataStream ss(SER_DISK, CLIENT_VERSION);
+    const uint8_t pub_ver = 1;
+    const uint8_t hash_mode = static_cast<uint8_t>(cfg.hash_mode);
+    ss << pub_ver
+       << static_cast<int32_t>(cfg.n)
+       << static_cast<int32_t>(cfg.t1_signed)
+       << static_cast<int32_t>(cfg.t1_bonus)
+       << static_cast<int32_t>(cfg.t2_signed)
+       << static_cast<int32_t>(cfg.t2_bonus)
+       << hash_mode
+       << script
+       << amount
+       << spend_built
+       << mat.pin_sig
+       << mat.sig_r1
+       << mat.sig_r2
+       << mat.pin_r
+       << mat.pin_s
+       << mat.r1_r
+       << mat.r1_s
+       << mat.r2_r
+       << mat.r2_s;
+    for (int r = 0; r < 2; ++r) {
+        ss << static_cast<int32_t>(mat.rounds[r].num_keys)
+           << mat.rounds[r].commitments
+           << mat.rounds[r].scriptcode_midstate
+           << mat.rounds[r].dummy_sigs;
+    }
+    const unsigned char* p = UCharCast(ss.data());
+    out.assign(p, p + ss.size());
+    return true;
+}
+
+bool DeserializeQSBPublicPayload(const std::vector<unsigned char>& blob,
+                                 QSBScriptMaterial& mat,
+                                 QSBConfig& cfg,
+                                 CScript& script,
+                                 CAmount& amount,
+                                 bool& spend_built)
+{
+    if (blob.empty()) {
+        return false;
+    }
+    try {
+        CDataStream ss(blob, SER_DISK, CLIENT_VERSION);
+        uint8_t pub_ver = 0;
+        int32_t n = 0, t1s = 0, t1b = 0, t2s = 0, t2b = 0;
+        uint8_t hash_mode = 0;
+        ss >> pub_ver >> n >> t1s >> t1b >> t2s >> t2b >> hash_mode;
+        if (pub_ver != 1 || hash_mode > 2 || n <= 0 || n > 1024) {
+            return false;
+        }
+        cfg = QSBConfig(n, t1s, t1b, t2s, t2b, static_cast<QSBHashMode>(hash_mode));
+        mat = QSBScriptMaterial();
+        mat.rounds.resize(2);
+        ss >> script
+           >> amount
+           >> spend_built
+           >> mat.pin_sig
+           >> mat.sig_r1
+           >> mat.sig_r2
+           >> mat.pin_r
+           >> mat.pin_s
+           >> mat.r1_r
+           >> mat.r1_s
+           >> mat.r2_r
+           >> mat.r2_s;
+        if (script.empty() || mat.pin_sig.size() != 9 || mat.sig_r1.size() != 9 || mat.sig_r2.size() != 9) {
+            return false;
+        }
+        for (int r = 0; r < 2; ++r) {
+            int32_t num_keys = 0;
+            ss >> num_keys
+               >> mat.rounds[r].commitments
+               >> mat.rounds[r].scriptcode_midstate
+               >> mat.rounds[r].dummy_sigs;
+            mat.rounds[r].num_keys = num_keys;
+            if (mat.rounds[r].commitments.size() != static_cast<size_t>(cfg.n) ||
+                mat.rounds[r].dummy_sigs.size() != static_cast<size_t>(cfg.n)) {
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool BuildWalletQSBRecord(const QSBScriptMaterial& mat,
+                          const QSBConfig& cfg,
+                          const CScript& script,
+                          CAmount amount,
+                          bool spend_built,
+                          const WalletEncryptionSnapshot& snap,
+                          wallet::WalletQSBRecord& out_rec)
+{
+    if (mat.rounds.size() != 2 ||
+        mat.rounds[0].preimages.empty() ||
+        mat.rounds[1].preimages.empty()) {
+        return false;
+    }
+    out_rec = wallet::WalletQSBRecord{};
+    out_rec.version = wallet::WalletQSBRecord::CURRENT_VERSION;
+    if (!SerializeQSBPublicPayload(mat, cfg, script, amount, spend_built, out_rec.public_payload)) {
+        return false;
+    }
+
+    const uint256 tag = ComputeQSBSecretIntegrityTag(
+        script, mat.rounds[0].preimages, mat.rounds[1].preimages, mat.pin_k, mat.r1_k, mat.r2_k);
+
+    wallet::CKeyingMaterial plain;
+    {
+        CDataStream ss(SER_DISK, CLIENT_VERSION);
+        const uint8_t sec_ver = 1;
+        ss << sec_ver
+           << mat.rounds[0].preimages
+           << mat.rounds[1].preimages
+           << mat.pin_k
+           << mat.r1_k
+           << mat.r2_k
+           << tag;
+        const unsigned char* p = UCharCast(ss.data());
+        plain.assign(p, p + ss.size());
+        if (!ss.empty()) {
+            memory_cleanse(ss.data(), ss.size());
+        }
+    }
+
+    if (snap.is_crypted) {
+        if (snap.is_locked || snap.master_key.empty()) {
+            return false;
+        }
+        GetStrongRandBytes(out_rec.iv);
+        if (!wallet::EncryptSecret(snap.master_key, plain, out_rec.iv, out_rec.secret_payload)) {
+            return false;
+        }
+        out_rec.encrypted = true;
+    } else {
+        out_rec.iv.SetNull();
+        out_rec.secret_payload.assign(plain.begin(), plain.end());
+        out_rec.encrypted = false;
+    }
+    return true;
+}
+
+bool UpdateWalletQSBRecordPublicOnly(const wallet::WalletQSBRecord& existing,
+                                     const QSBScriptMaterial& mat,
+                                     const QSBConfig& cfg,
+                                     const CScript& script,
+                                     CAmount amount,
+                                     bool spend_built,
+                                     wallet::WalletQSBRecord& out_rec)
+{
+    out_rec = existing;
+    return SerializeQSBPublicPayload(mat, cfg, script, amount, spend_built, out_rec.public_payload);
+}
+
+bool PopulateMaterialSecretsFromRecord(const wallet::WalletQSBRecord& rec,
+                                       const CScript& script,
+                                       const WalletEncryptionSnapshot& snap,
+                                       QSBScriptMaterial& mat,
+                                       std::string* out_err = nullptr)
+{
+    if (mat.rounds.size() != 2) {
+        if (out_err) *out_err = "Stored QSB material is incomplete";
+        return false;
+    }
+    if (!mat.rounds[0].preimages.empty() && !mat.rounds[1].preimages.empty()) {
+        return true;
+    }
+
+    wallet::CKeyingMaterial plain;
+    if (rec.encrypted) {
+        if (snap.is_locked || snap.master_key.empty()) {
+            if (out_err) *out_err = "Wallet is locked; unlock with walletpassphrase to access encrypted QSB key material";
+            return false;
+        }
+        if (!wallet::DecryptSecret(snap.master_key, rec.secret_payload, rec.iv, plain)) {
+            if (out_err) *out_err = "Failed to decrypt QSB secret key material from wallet.dat";
+            return false;
+        }
+    } else {
+        plain.assign(rec.secret_payload.begin(), rec.secret_payload.end());
+    }
+
+    CDataStream ss(Span<const uint8_t>{plain.data(), plain.size()}, SER_DISK, CLIENT_VERSION);
+
+    try {
+        uint8_t sec_ver = 0;
+        std::vector<std::vector<unsigned char>> r0_pre, r1_pre;
+        uint256 pin_k, r1_k, r2_k, stored_tag;
+        ss >> sec_ver >> r0_pre >> r1_pre >> pin_k >> r1_k >> r2_k >> stored_tag;
+        if (sec_ver != 1) {
+            if (out_err) *out_err = "Unsupported QSB secret record version";
+            return false;
+        }
+        const uint256 expected_tag = ComputeQSBSecretIntegrityTag(script, r0_pre, r1_pre, pin_k, r1_k, r2_k);
+        if (stored_tag != expected_tag) {
+            if (out_err) *out_err = "QSB secret key material integrity verification failed";
+            return false;
+        }
+        if (r0_pre.size() != mat.rounds[0].commitments.size() ||
+            r1_pre.size() != mat.rounds[1].commitments.size()) {
+            if (out_err) *out_err = "QSB secret preimage count does not match commitments";
+            return false;
+        }
+        for (size_t i = 0; i < r0_pre.size(); ++i) {
+            if (ComputeHash160(r0_pre[i]) != mat.rounds[0].commitments[i]) {
+                if (out_err) *out_err = "QSB Round 1 preimage commitment verification failed";
+                return false;
+            }
+        }
+        for (size_t i = 0; i < r1_pre.size(); ++i) {
+            if (ComputeHash160(r1_pre[i]) != mat.rounds[1].commitments[i]) {
+                if (out_err) *out_err = "QSB Round 2 preimage commitment verification failed";
+                return false;
+            }
+        }
+        mat.rounds[0].preimages = std::move(r0_pre);
+        mat.rounds[1].preimages = std::move(r1_pre);
+        mat.pin_k = pin_k;
+        mat.r1_k = r1_k;
+        mat.r2_k = r2_k;
+        return true;
+    } catch (const std::exception&) {
+        if (out_err) *out_err = "Corrupt QSB secret key material in wallet.dat";
+        return false;
+    }
+}
+
+} // namespace
+#endif // ENABLE_WALLET
 
 // ---------------------------------------------------------------------------
 // Pool Operations
@@ -270,12 +573,27 @@ bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms
         return false;
     }
 
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+        if (m_pending_material.size() >= MAX_PENDING_MATERIAL) {
+            return false;
+        }
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+    if (snap.attached && snap.is_crypted && (snap.is_locked || snap.master_key.empty())) {
+        return false;
+    }
+#else
     {
         std::lock_guard<std::mutex> lock(m_material_mutex);
         if (m_pending_material.size() >= MAX_PENDING_MATERIAL) {
             return false;
         }
     }
+#endif
 
     QSBPoolEntry entry;
     bool acquired = false;
@@ -309,11 +627,34 @@ bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms
 
     PendingMaterial pm;
     pm.material = std::move(material);
+    pm.config = QSBConfig::ConfigA();
     pm.script = script;
     pm.in_flight = false;
+
+#ifdef ENABLE_WALLET
+    if (snap.attached && cwallet) {
+        auto rec = std::make_shared<wallet::WalletQSBRecord>();
+        if (!BuildWalletQSBRecord(pm.material, pm.config, pm.script, /*amount=*/0, /*spend_built=*/false, snap, *rec)) {
+            return false;
+        }
+        if (!wallet::WalletBatch(cwallet->GetDatabase()).WriteQSBPending(qsbId, *rec)) {
+            return false;
+        }
+        if (snap.is_crypted) {
+            StripSecretsFromMaterial(pm.material);
+        }
+        pm.persisted_record = std::move(rec);
+    }
+#endif
+
     {
         std::lock_guard<std::mutex> lock(m_material_mutex);
         if (m_pending_material.size() >= MAX_PENDING_MATERIAL) {
+#ifdef ENABLE_WALLET
+            if (snap.attached && cwallet) {
+                wallet::WalletBatch(cwallet->GetDatabase()).EraseQSBPending(qsbId);
+            }
+#endif
             return false;
         }
         m_pending_material[qsbId] = std::move(pm);
@@ -326,12 +667,34 @@ bool QSBWallet::TakePendingMaterial(const uint160& qsbId,
                                      QSBScriptMaterial& material,
                                      CScript& script)
 {
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+#endif
+
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_pending_material.find(qsbId);
     if (it == m_pending_material.end() || it->second.in_flight) {
         return false;
     }
-    material = std::move(it->second.material);
+    QSBScriptMaterial resolved = it->second.material;
+#ifdef ENABLE_WALLET
+    if (it->second.persisted_record) {
+        if (!PopulateMaterialSecretsFromRecord(*it->second.persisted_record, it->second.script, snap, resolved)) {
+            return false;
+        }
+    }
+    if (cwallet) {
+        if (!wallet::WalletBatch(cwallet->GetDatabase()).EraseQSBPending(qsbId)) {
+            return false;
+        }
+    }
+#endif
+    material = std::move(resolved);
     script = std::move(it->second.script);
     m_pending_material.erase(it);
     return true;
@@ -341,13 +704,30 @@ bool QSBWallet::ReservePendingMaterial(const uint160& qsbId,
                                         QSBScriptMaterial& material,
                                         CScript& script)
 {
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+#endif
+
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_pending_material.find(qsbId);
     if (it == m_pending_material.end() || it->second.in_flight) {
         return false;
     }
+    QSBScriptMaterial resolved = it->second.material;
+#ifdef ENABLE_WALLET
+    if (it->second.persisted_record) {
+        if (!PopulateMaterialSecretsFromRecord(*it->second.persisted_record, it->second.script, snap, resolved)) {
+            return false;
+        }
+    }
+#endif
     it->second.in_flight = true;
-    material = it->second.material;
+    material = std::move(resolved);
     script = it->second.script;
     return true;
 }
@@ -365,12 +745,40 @@ bool QSBWallet::PeekPendingMaterial(const uint160& qsbId,
                                      QSBScriptMaterial& material,
                                      CScript& script) const
 {
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+#endif
+
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_pending_material.find(qsbId);
     if (it == m_pending_material.end()) {
         return false;
     }
-    material = it->second.material;
+    QSBScriptMaterial resolved = it->second.material;
+#ifdef ENABLE_WALLET
+    if (it->second.persisted_record) {
+        if (!PopulateMaterialSecretsFromRecord(*it->second.persisted_record, it->second.script, snap, resolved)) {
+            return false;
+        }
+    }
+#endif
+    material = std::move(resolved);
+    script = it->second.script;
+    return true;
+}
+
+bool QSBWallet::PeekPendingScript(const uint160& qsbId, CScript& script) const
+{
+    std::lock_guard<std::mutex> lock(m_material_mutex);
+    auto it = m_pending_material.find(qsbId);
+    if (it == m_pending_material.end() || it->second.script.empty()) {
+        return false;
+    }
     script = it->second.script;
     return true;
 }
@@ -384,40 +792,116 @@ bool QSBWallet::CommitReservedMaterial(const uint160& qsbId,
                                         const COutPoint& outpoint,
                                         CAmount amount)
 {
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+#endif
+
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_pending_material.find(qsbId);
     if (it == m_pending_material.end() || !it->second.in_flight) {
         return false;
     }
-    PendingMaterial pm = std::move(it->second);
-    m_pending_material.erase(it);
 
     StoredMaterial sm;
-    sm.material = std::move(pm.material);
-    sm.config = QSBConfig::ConfigA();
-    sm.script = std::move(pm.script);
+    sm.outpoint = outpoint;
+    sm.material = it->second.material;
+    sm.config = it->second.config;
+    sm.script = it->second.script;
     sm.amount = amount;
     sm.spend_built = false;
+
+#ifdef ENABLE_WALLET
+    if (cwallet) {
+        auto funded_rec = std::make_shared<wallet::WalletQSBRecord>();
+        if (it->second.persisted_record) {
+            if (!UpdateWalletQSBRecordPublicOnly(*it->second.persisted_record, sm.material, sm.config, sm.script, sm.amount, sm.spend_built, *funded_rec)) {
+                return false;
+            }
+        } else if (!BuildWalletQSBRecord(sm.material, sm.config, sm.script, sm.amount, sm.spend_built, snap, *funded_rec)) {
+            return false;
+        }
+        wallet::WalletBatch batch(cwallet->GetDatabase());
+        if (!batch.TxnBegin()) {
+            return false;
+        }
+        if (!batch.WriteQSBFunded(outpoint, *funded_rec) || !batch.EraseQSBPending(qsbId)) {
+            batch.TxnAbort();
+            return false;
+        }
+        if (!batch.TxnCommit()) {
+            return false;
+        }
+        if (snap.is_crypted || funded_rec->encrypted) {
+            StripSecretsFromMaterial(sm.material);
+        }
+        sm.persisted_record = std::move(funded_rec);
+    }
+#endif
+
+    m_pending_material.erase(it);
     m_material_store[OutpointKey(outpoint)] = std::move(sm);
     return true;
 }
 
 bool QSBWallet::RegisterFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount)
 {
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+#endif
+
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_pending_material.find(qsbId);
     if (it == m_pending_material.end() || it->second.in_flight) {
         return false;
     }
-    PendingMaterial pm = std::move(it->second);
-    m_pending_material.erase(it);
 
     StoredMaterial sm;
-    sm.material = std::move(pm.material);
-    sm.config = QSBConfig::ConfigA();
-    sm.script = std::move(pm.script);
+    sm.outpoint = outpoint;
+    sm.material = it->second.material;
+    sm.config = it->second.config;
+    sm.script = it->second.script;
     sm.amount = amount;
     sm.spend_built = false;
+
+#ifdef ENABLE_WALLET
+    if (cwallet) {
+        auto funded_rec = std::make_shared<wallet::WalletQSBRecord>();
+        if (it->second.persisted_record) {
+            if (!UpdateWalletQSBRecordPublicOnly(*it->second.persisted_record, sm.material, sm.config, sm.script, sm.amount, sm.spend_built, *funded_rec)) {
+                return false;
+            }
+        } else if (!BuildWalletQSBRecord(sm.material, sm.config, sm.script, sm.amount, sm.spend_built, snap, *funded_rec)) {
+            return false;
+        }
+        wallet::WalletBatch batch(cwallet->GetDatabase());
+        if (!batch.TxnBegin()) {
+            return false;
+        }
+        if (!batch.WriteQSBFunded(outpoint, *funded_rec) || !batch.EraseQSBPending(qsbId)) {
+            batch.TxnAbort();
+            return false;
+        }
+        if (!batch.TxnCommit()) {
+            return false;
+        }
+        if (snap.is_crypted || funded_rec->encrypted) {
+            StripSecretsFromMaterial(sm.material);
+        }
+        sm.persisted_record = std::move(funded_rec);
+    }
+#endif
+
+    m_pending_material.erase(it);
     m_material_store[OutpointKey(outpoint)] = std::move(sm);
     return true;
 }
@@ -432,13 +916,37 @@ void QSBWallet::StoreMaterial(const COutPoint& outpoint,
                                const CScript& script,
                                CAmount amount)
 {
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+#endif
+
     std::lock_guard<std::mutex> lock(m_material_mutex);
     StoredMaterial sm;
+    sm.outpoint = outpoint;
     sm.material = material;
     sm.config = config;
     sm.script = script;
     sm.amount = amount;
     sm.spend_built = false;
+
+#ifdef ENABLE_WALLET
+    if (cwallet) {
+        auto rec = std::make_shared<wallet::WalletQSBRecord>();
+        if (BuildWalletQSBRecord(sm.material, sm.config, sm.script, sm.amount, sm.spend_built, snap, *rec) &&
+            wallet::WalletBatch(cwallet->GetDatabase()).WriteQSBFunded(outpoint, *rec)) {
+            if (snap.is_crypted) {
+                StripSecretsFromMaterial(sm.material);
+            }
+            sm.persisted_record = std::move(rec);
+        }
+    }
+#endif
+
     m_material_store[OutpointKey(outpoint)] = std::move(sm);
 }
 
@@ -468,6 +976,15 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
 
     const std::string key = OutpointKey(qsbOutpoint);
 
+#ifdef ENABLE_WALLET
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+#endif
+
     // Snapshot stored material under lock and enforce HORS one-time spend protection
     StoredMaterial sm;
     {
@@ -485,6 +1002,14 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
         }
         sm = it->second;
     }
+
+#ifdef ENABLE_WALLET
+    if (sm.persisted_record) {
+        if (!PopulateMaterialSecretsFromRecord(*sm.persisted_record, sm.script, snap, sm.material, &outError)) {
+            return false;
+        }
+    }
+#endif
 
     // Validate index counts match config
     if ((int)r1_indices.size() != sm.config.T1Total()) {
@@ -544,11 +1069,33 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
         return false;
     }
 
-    // Mark HORS one-time material as spent once a spend tx has been constructed
+    // Mark HORS one-time material as spent once a spend tx has been constructed,
+    // persisting spend_built=true durably to wallet.dat BEFORE returning the signed spend.
     {
         std::lock_guard<std::mutex> lock(m_material_mutex);
         auto it = m_material_store.find(key);
         if (it != m_material_store.end()) {
+#ifdef ENABLE_WALLET
+            if (m_cwallet && !it->second.spend_built) {
+                auto updated_rec = std::make_shared<wallet::WalletQSBRecord>();
+                bool rec_ok = false;
+                if (it->second.persisted_record) {
+                    rec_ok = UpdateWalletQSBRecordPublicOnly(
+                        *it->second.persisted_record, it->second.material, it->second.config,
+                        it->second.script, it->second.amount, /*spend_built=*/true, *updated_rec);
+                } else {
+                    rec_ok = BuildWalletQSBRecord(
+                        sm.material, it->second.config, it->second.script,
+                        it->second.amount, /*spend_built=*/true, snap, *updated_rec);
+                }
+                if (!rec_ok || !wallet::WalletBatch(m_cwallet->GetDatabase()).WriteQSBFunded(qsbOutpoint, *updated_rec)) {
+                    outError = "Failed to persist QSB one-time spend state to wallet.dat";
+                    outTx = CMutableTransaction();
+                    return false;
+                }
+                it->second.persisted_record = std::move(updated_rec);
+            }
+#endif
             it->second.spend_built = true;
         }
     }
@@ -819,10 +1366,102 @@ bool QSBWallet::GetUTXOValue(interfaces::Wallet* iWallet,
 // standalone bitcoin-wallet links without libbitcoin_node.a)
 // ---------------------------------------------------------------------------
 #ifdef ENABLE_WALLET
+bool QSBWallet::AttachWallet(wallet::CWallet& wallet)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        m_cwallet = &wallet;
+    }
+    return ReloadFromWalletDB();
+}
+
+bool QSBWallet::ReloadFromWalletDB()
+{
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    if (!cwallet) {
+        return false;
+    }
+
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+    std::map<uint160, wallet::WalletQSBRecord> db_pending;
+    std::map<COutPoint, wallet::WalletQSBRecord> db_funded;
+    if (!wallet::WalletBatch(cwallet->GetDatabase()).LoadQSBRecords(db_pending, db_funded)) {
+        return false;
+    }
+
+    std::map<uint160, PendingMaterial> loaded_pending;
+    for (auto& [qsb_id, rec] : db_pending) {
+        PendingMaterial pm;
+        CAmount unused_amount = 0;
+        bool unused_spend_built = false;
+        if (!DeserializeQSBPublicPayload(rec.public_payload, pm.material, pm.config, pm.script, unused_amount, unused_spend_built)) {
+            return false;
+        }
+        if (!rec.encrypted && !snap.is_crypted) {
+            if (!PopulateMaterialSecretsFromRecord(rec, pm.script, snap, pm.material)) {
+                return false;
+            }
+        } else {
+            StripSecretsFromMaterial(pm.material);
+        }
+        pm.in_flight = false;
+        pm.persisted_record = std::make_shared<wallet::WalletQSBRecord>(std::move(rec));
+        loaded_pending[qsb_id] = std::move(pm);
+    }
+
+    std::map<std::string, StoredMaterial> loaded_funded;
+    for (auto& [outpoint, rec] : db_funded) {
+        StoredMaterial sm;
+        sm.outpoint = outpoint;
+        if (!DeserializeQSBPublicPayload(rec.public_payload, sm.material, sm.config, sm.script, sm.amount, sm.spend_built)) {
+            return false;
+        }
+        if (!rec.encrypted && !snap.is_crypted) {
+            if (!PopulateMaterialSecretsFromRecord(rec, sm.script, snap, sm.material)) {
+                return false;
+            }
+        } else {
+            StripSecretsFromMaterial(sm.material);
+        }
+        sm.persisted_record = std::make_shared<wallet::WalletQSBRecord>(std::move(rec));
+        loaded_funded[OutpointKey(outpoint)] = std::move(sm);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        m_pending_material.swap(loaded_pending);
+        m_material_store.swap(loaded_funded);
+    }
+    return true;
+}
+
+void QSBWallet::OnWalletStatusChanged()
+{
+    wallet::CWallet* cwallet = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        cwallet = m_cwallet;
+    }
+    if (!cwallet) {
+        return;
+    }
+    const WalletEncryptionSnapshot snap = SnapshotWalletEncryption(cwallet);
+    if (snap.is_crypted) {
+        // Reload encrypted records (handling EncryptWallet migration) and ensure
+        // no plaintext preimages remain resident in RAM when encrypted/locked.
+        ReloadFromWalletDB();
+    }
+}
+
 namespace {
 struct QSBWalletEntry {
     std::shared_ptr<QSBWallet> qsb;
     boost::signals2::connection unload_conn;
+    boost::signals2::connection status_conn;
 };
 
 std::mutex g_qsb_wallets_mutex;
@@ -840,9 +1479,16 @@ std::shared_ptr<QSBWallet> GetOrCreateQSBWallet(wallet::CWallet& wallet)
     QSBWalletEntry entry;
     entry.qsb = std::make_shared<QSBWallet>();
     entry.qsb->Initialize();
+    entry.qsb->AttachWallet(wallet);
     std::shared_ptr<QSBWallet> ret = entry.qsb;
 
     wallet::CWallet* wallet_ptr = &wallet;
+    std::weak_ptr<QSBWallet> weak_qsb = entry.qsb;
+    entry.status_conn = wallet.NotifyStatusChanged.connect([weak_qsb](wallet::CWallet*) {
+        if (auto qsb = weak_qsb.lock()) {
+            qsb->OnWalletStatusChanged();
+        }
+    });
     entry.unload_conn = wallet.NotifyUnload.connect([wallet_ptr]() {
         QSBWalletEntry removed;
         {
@@ -853,6 +1499,7 @@ std::shared_ptr<QSBWallet> GetOrCreateQSBWallet(wallet::CWallet& wallet)
                 g_qsb_wallets.erase(found);
             }
         }
+        removed.status_conn.disconnect();
         removed.unload_conn.disconnect();
         if (removed.qsb) {
             removed.qsb->Shutdown();
@@ -871,6 +1518,7 @@ void ShutdownAllQSBWallets()
         to_stop.swap(g_qsb_wallets);
     }
     for (auto& [ptr, entry] : to_stop) {
+        entry.status_conn.disconnect();
         entry.unload_conn.disconnect();
         if (entry.qsb) {
             entry.qsb->Shutdown();

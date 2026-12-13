@@ -27,6 +27,13 @@ namespace interfaces {
 class Wallet;
 }
 
+#ifdef ENABLE_WALLET
+namespace wallet {
+class CWallet;
+struct WalletQSBRecord;
+} // namespace wallet
+#endif
+
 /**
  * QSB Wallet Integration — Gateway to Morpheus Compute
  *
@@ -232,10 +239,37 @@ public:
 
     /**
      * Non-destructive read of pending material for a QSB address.
+     * Requires wallet to be unlocked if encrypted.
      */
     bool PeekPendingMaterial(const uint160& qsbId,
                              QSBScriptMaterial& material,
                              CScript& script) const;
+
+    /**
+     * Non-destructive read of the public pending bare scriptPubKey for a QSB
+     * address (safe even while an encrypted wallet is locked).
+     */
+    bool PeekPendingScript(const uint160& qsbId, CScript& script) const;
+
+#ifdef ENABLE_WALLET
+    /**
+     * Attach a backing wallet::CWallet for durable wallet.dat persistence and
+     * AES-256-CBC secret preimage encryption, immediately loading any persisted
+     * pending and funded QSB records.
+     */
+    bool AttachWallet(wallet::CWallet& wallet);
+
+    /**
+     * Reload persisted pending and funded QSB records from the attached wallet's
+     * WalletDatabase (wiping any plaintext preimages from RAM if encrypted/locked).
+     */
+    bool ReloadFromWalletDB();
+
+    /**
+     * Handle wallet lock/unlock/encrypt status transitions.
+     */
+    void OnWalletStatusChanged();
+#endif
 
     /**
      * Register the funding outpoint for a QSB address: move pending material
@@ -321,11 +355,15 @@ public:
      * Stored material for a funded QSB outpoint.
      */
     struct StoredMaterial {
+        COutPoint outpoint;
         QSBScriptMaterial material;
         QSBConfig config;
         CScript script;
         CAmount amount{0};
         bool spend_built{false};
+#ifdef ENABLE_WALLET
+        std::shared_ptr<wallet::WalletQSBRecord> persisted_record;
+#endif
     };
 
 private:
@@ -337,6 +375,9 @@ private:
 
     //! Wallet interface for helper-UTXO selection (optional fallback)
     interfaces::Wallet* m_wallet = nullptr;
+#ifdef ENABLE_WALLET
+    wallet::CWallet* m_cwallet = nullptr;
+#endif
 
     /** Select the smallest real unspent wallet UTXO suitable as the helper input (Config A input 0). */
     bool SelectHelperUTXO(interfaces::Wallet* iWallet,
@@ -361,8 +402,12 @@ private:
     //! Pending material: QSB ID → material created but not yet funded.
     struct PendingMaterial {
         QSBScriptMaterial material;
+        QSBConfig config;
         CScript script;
         bool in_flight{false};
+#ifdef ENABLE_WALLET
+        std::shared_ptr<wallet::WalletQSBRecord> persisted_record;
+#endif
     };
     std::map<uint160, PendingMaterial> m_pending_material;
 

@@ -6,6 +6,8 @@
 qsbpoolstatus, createqsbaddress, fundqsbaddress, registerqsbfunding, createqsbspend.
 """
 
+import os
+
 from test_framework.messages import CTransaction, CTxOut, COIN
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -369,12 +371,165 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["address"], qsb_addr3)
         assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["hex"], created3["scriptPubKey"])
 
-        # 6. Verify clean wallet unload + reload lifecycle (NotifyUnload disconnects cleanly)
+        # 6. QSB PR-4 durable wallet.dat persistence across wallet reload, encryptwallet migration,
+        #    full omnicored restart (locked vs unlocked), and backupwallet/restorewallet!
         node.unloadwallet("w0")
         node.loadwallet("w0")
         reloaded = node.get_wallet_rpc("w0")
         status2 = reloaded.qsbpoolstatus()
         assert_equal(status2["running"], True)
+
+        # 6a. One-time HORS spend_built latch on fund_txid:fund_vout AND ext_txid:ext_vout MUST survive reload
+        assert_raises_rpc_error(
+            -1,
+            "already used",
+            reloaded.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700002,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
+        )
+        assert_raises_rpc_error(
+            -1,
+            "already used",
+            reloaded.createqsbspend,
+            ext_txid,
+            ext_vout,
+            dest_addr,
+            500002,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            explicit_helper["txid"],
+            explicit_helper["vout"],
+            0xfffffffe,
+            False,
+            True,
+        )
+
+        # 6b. Pending QSB material (qsb_addr3 created before unload) MUST survive reload and be fundable
+        funded3 = reloaded.fundqsbaddress(qsb_addr3, 0.75)
+        assert_equal(funded3["status"], "success")
+        fund3_txid = funded3["txid"]
+        fund3_vout = funded3["vout"]
+        self.generatetoaddress(node, 1, miner_addr)
+
+        # Also create one more pending QSB address (qsb_addr4) before encrypting the wallet
+        self.wait_until(lambda: reloaded.qsbpoolstatus()["ready"] >= 1, timeout=30)
+        created4 = reloaded.createqsbaddress()
+        qsb_addr4 = created4["address"]
+
+        # 6c. Back up unspent funded3 wallet state, then encrypt wallet in-place (migrating funded3 + pending4)
+        backup_path = os.path.join(self.options.tmpdir, "w0_pre_encrypt_qsb.bak")
+        reloaded.backupwallet(backup_path)
+
+        passphrase = "qsb-pr4-regtest-passphrase"
+        reloaded.encryptwallet(passphrase)
+
+        # 6d. Full omnicored process restart with encrypted wallet (starts LOCKED)
+        self.restart_node(0)
+        if "w0" not in node.listwallets():
+            node.loadwallet("w0")
+        enc_wallet = node.get_wallet_rpc("w0")
+        winfo = enc_wallet.getwalletinfo()
+        assert_equal(winfo["unlocked_until"], 0)
+
+        # Public-only exportqsbgrind (even to pending QSB destination qsb_addr4!) works while LOCKED
+        grind_locked = enc_wallet.exportqsbgrind(fund3_txid, fund3_vout, qsb_addr4, "", None, None, 25000)
+        assert_equal(grind_locked["contains_preimages"], False)
+        assert_equal(grind_locked["dest_is_qsb"], True)
+        assert_equal(grind_locked["dest_script_hex"], created4["scriptPubKey"])
+
+        # Secret-touching RPCs (createqsbaddress, createqsbspend) fail closed while wallet is LOCKED
+        assert_raises_rpc_error(-13, "walletpassphrase", enc_wallet.createqsbaddress)
+        assert_raises_rpc_error(
+            -13,
+            "walletpassphrase",
+            enc_wallet.createqsbspend,
+            fund3_txid,
+            fund3_vout,
+            dest_addr,
+            600000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
+        )
+
+        # Unlock encrypted wallet -> createqsbspend decrypts persisted HORS preimages and signs helper vin[0]!
+        enc_wallet.walletpassphrase(passphrase, 120)
+        spend3 = enc_wallet.createqsbspend(
+            fund3_txid,
+            fund3_vout,
+            dest_addr,
+            600000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
+        )
+        assert_equal(spend3["status"], "success")
+        assert_equal(spend3["helper_signed"], True)
+
+        # Restart node a second time and verify spend3's spend_built=True latch persisted in encrypted wallet.dat!
+        self.restart_node(0)
+        if "w0" not in node.listwallets():
+            node.loadwallet("w0")
+        enc_wallet2 = node.get_wallet_rpc("w0")
+        enc_wallet2.walletpassphrase(passphrase, 120)
+        assert_raises_rpc_error(
+            -1,
+            "already used",
+            enc_wallet2.createqsbspend,
+            fund3_txid,
+            fund3_vout,
+            dest_addr,
+            600001,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
+        )
+
+        # 6e. Restore backupwallet snapshot into w0_restored and verify persisted QSB material restores cleanly
+        node.restorewallet("w0_restored", backup_path)
+        restored = node.get_wallet_rpc("w0_restored")
+        spend_restored = restored.createqsbspend(
+            fund3_txid,
+            fund3_vout,
+            dest_addr,
+            600002,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
+        )
+        assert_equal(spend_restored["status"], "success")
+        assert_equal(spend_restored["helper_signed"], True)
 
 
 if __name__ == "__main__":

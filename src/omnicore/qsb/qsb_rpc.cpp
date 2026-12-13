@@ -52,16 +52,21 @@
 
 namespace {
 
-static const char* const kRamOnlyWarning =
-    "QSB key material is stored in RAM only (durable wallet.dat persistence arrives in PR-4). "
-    "Restarting the node or unloading the wallet will make funded QSB UTXOs unspendable.";
+static std::string GetQSBPersistenceNote(const wallet::CWallet& wallet)
+{
+    if (wallet.IsCrypted()) {
+        return "QSB key material is persisted encrypted in wallet.dat (AES-256-CBC under wallet master key). "
+               "Back up wallet.dat after generating or funding new one-time QSB HORS addresses.";
+    }
+    return "QSB key material is persisted in wallet.dat (wallet is currently unencrypted; run encryptwallet "
+           "to AES-256-CBC encrypt HORS preimages at rest, and back up wallet.dat after funding).";
+}
 
 void EnsureQSBNetworkAllowed()
 {
     if (Params().NetworkIDString() == "main") {
         throw JSONRPCError(RPC_MISC_ERROR,
-            "QSB wallet RPCs are disabled on mainnet while QSB_BLOCK is NEVER_ACTIVATED_BLOCK "
-            "and durable wallet.dat persistence (PR-4) is not yet enabled.");
+            "QSB wallet RPCs are disabled on mainnet while QSB_BLOCK is NEVER_ACTIVATED_BLOCK.");
     }
 }
 
@@ -181,7 +186,7 @@ static UniValue createqsbaddress(const JSONRPCRequest& request)
         "\nCreates a new Quantum-Safe Bitcoin address from the pre-generation pool.\n"
         "\nThe address is derived from the assembled Config A bare script\n"
         "(Config A: n=150, t1=8+1b, t2=7+2b, SHA256, ~9,783 bytes).\n"
-        "\nWARNING: Key material is currently stored in RAM only (not persisted to wallet.dat).\n",
+        "\nKey material is durably persisted to wallet.dat (AES-256-CBC encrypted when the wallet is encrypted).\n",
         {
             {"config", RPCArg::Type::STR, RPCArg::Default{"Config_A"}, "QSB config name (currently only \"Config_A\" is supported)"},
         },
@@ -193,7 +198,7 @@ static UniValue createqsbaddress(const JSONRPCRequest& request)
                 {RPCResult::Type::STR, "status", "Address creation status (\"ready\")"},
                 {RPCResult::Type::NUM, "pool_ready", "Number of ready outputs remaining in pool"},
                 {RPCResult::Type::NUM, "script_size", "Size of assembled script in bytes"},
-                {RPCResult::Type::STR, "warnings", "Operational warnings (e.g. RAM-only material persistence)"},
+                {RPCResult::Type::STR, "warnings", "Operational notes (wallet.dat encryption and backup guidance)"},
             }
         },
         RPCExamples{
@@ -243,7 +248,7 @@ static UniValue createqsbaddress(const JSONRPCRequest& request)
     result.pushKV("status", "ready");
     result.pushKV("pool_ready", ready_count);
     result.pushKV("script_size", static_cast<int>(scriptPubKey.size()));
-    result.pushKV("warnings", kRamOnlyWarning);
+    result.pushKV("warnings", GetQSBPersistenceNote(*h.pwallet));
 
     return result;
 }
@@ -267,9 +272,8 @@ static CScript ResolveQSBSpendDestination(const QSBWallet& qsb,
     }
     if (std::holds_alternative<QSBHash>(dest)) {
         const uint160 destQsbId(std::get<QSBHash>(dest));
-        QSBScriptMaterial unusedMat;
         CScript pendingScript;
-        if (!qsb.PeekPendingMaterial(destQsbId, unusedMat, pendingScript) || pendingScript.empty()) {
+        if (!qsb.PeekPendingScript(destQsbId, pendingScript) || pendingScript.empty()) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                 "Destination QSB address has no pending material in this wallet; "
                 "generate a fresh QSB destination with createqsbaddress first");
@@ -535,7 +539,7 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
         "standardness/policy rejections never lock wallet coins or burn pending\n"
         "one-time QSB material. Requires -acceptnonstdtxn=1 on test/signet nodes\n"
         "where default mempool policy rejects non-standard bare QSB outputs.\n"
-        "\nWARNING: Key material is stored in RAM only (not persisted to wallet.dat).\n",
+        "\nFunded QSB key material is durably persisted to wallet.dat (AES-256-CBC encrypted when the wallet is encrypted).\n",
         {
             {"qsb_id", RPCArg::Type::STR, RPCArg::Optional::NO, "The QSB address (qs1/qst1/qsrt1...) to fund"},
             {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount to fund in " + CURRENCY_UNIT},
@@ -550,7 +554,7 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
                 {RPCResult::Type::STR_AMOUNT, "fee", "Transaction fee paid in " + CURRENCY_UNIT},
                 {RPCResult::Type::NUM, "script_size", "Assembled script size in bytes"},
                 {RPCResult::Type::STR, "status", "success"},
-                {RPCResult::Type::STR, "warnings", "Operational warnings (RAM-only persistence)"},
+                {RPCResult::Type::STR, "warnings", "Operational notes (wallet.dat encryption and backup guidance)"},
             }
         },
         RPCExamples{
@@ -678,7 +682,7 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
     result.pushKV("fee", ValueFromAmount(txFee));
     result.pushKV("script_size", static_cast<int>(qsbScript.size()));
     result.pushKV("status", "success");
-    result.pushKV("warnings", kRamOnlyWarning);
+    result.pushKV("warnings", GetQSBPersistenceNote(*h.pwallet));
     return result;
 }
 
