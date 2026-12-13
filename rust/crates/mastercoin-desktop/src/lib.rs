@@ -424,6 +424,28 @@ fn handle_connection(
             };
             proxy_sponsor(&mut stream, cfg, "GET", &full, None)
         }
+        ("GET", "/api/v1/commerce/operator-bond") => {
+            if query.bytes().any(|b| b <= b' ' || b >= 0x7f) {
+                return write_json_error(&mut stream, 400, "invalid query string");
+            }
+            let full = if query.is_empty() {
+                "/api/v1/operator/bond".to_string()
+            } else {
+                format!("/api/v1/operator/bond?{}", query)
+            };
+            proxy_sponsor(&mut stream, cfg, "GET", &full, None)
+        }
+        ("GET", "/api/v1/commerce/balance") => {
+            if query.bytes().any(|b| b <= b' ' || b >= 0x7f) {
+                return write_json_error(&mut stream, 400, "invalid query string");
+            }
+            let full = if query.is_empty() {
+                "/api/v1/balance".to_string()
+            } else {
+                format!("/api/v1/balance?{}", query)
+            };
+            proxy_sponsor(&mut stream, cfg, "GET", &full, None)
+        }
         ("POST", "/api/v1/commerce/escrow-draft") => {
             proxy_sponsor(&mut stream, cfg, "POST", "/api/v1/escrow/draft", Some(body))
         }
@@ -1125,8 +1147,12 @@ fn handle_l1_rpc(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> Res
         "omni_getinfo",
         "omni_getproperty",
         "omni_listproperties",
+        "omni_getbalance",
         "omni_getallbalancesforaddress",
         "omni_gettransaction",
+        "omni_getnonfungibletokens",
+        "omni_getnonfungibletokendata",
+        "omni_getpegstatus",
         "getblockchaininfo",
     ];
     let Some(method) = extract_top_level_json_string(body, "method") else {
@@ -2090,6 +2116,8 @@ mod tests {
         let (st, html) = http_forward(srv.listen_addr, "GET", "/", &[], None).unwrap();
         assert_eq!(st, 200);
         assert!(html.contains("Mastercoin Desktop"));
+        assert!(html.contains("cm-bond-addr"));
+        assert!(html.contains("cm-bal-addr"));
 
         let (st, css) = http_forward(srv.listen_addr, "GET", "/styles.css", &[], None).unwrap();
         assert_eq!(st, 200);
@@ -2117,7 +2145,46 @@ mod tests {
         assert_eq!(st, 200);
         assert!(sp.contains("\"available_utxos\":4"));
 
-        // 5. L1 read-only allowlist blocks wallet RPCs, allows omni_getinfo
+        // 4b. Opt-in MSC (#1) operator bond & live balance proxy routes
+        let (st, js) = http_forward(srv.listen_addr, "GET", "/app.js", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(js.contains("/api/v1/commerce/operator-bond?address="));
+        assert!(js.contains("/api/v1/commerce/balance?address="));
+        assert!(js.contains("&property="), "balance lookup must use mastercoin-sponsor's property= param");
+        assert!(!js.contains("&property_id="), "balance lookup must not send property_id=");
+
+        let (st, bond_resp) = http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/commerce/operator-bond?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&capacity_bps=2500",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(bond_resp.contains("\"ok\":true"));
+
+        let (st, bal_resp) = http_forward(
+            srv.listen_addr,
+            "GET",
+            "/api/v1/commerce/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property=1",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(bal_resp.contains("\"ok\":true"));
+
+        // Invalid query chars (DEL / non-ASCII) MUST be rejected with 400
+        for bad_path in [
+            "/api/v1/commerce/operator-bond?address=abc\x7fdef",
+            "/api/v1/commerce/balance?address=abc\u{0080}def",
+        ] {
+            let (st_bad, _) = http_forward(srv.listen_addr, "GET", bad_path, &[], None).unwrap();
+            assert_eq!(st_bad, 400, "expected 400 for invalid query in {bad_path}");
+        }
+
+        // 5. L1 read-only allowlist blocks wallet RPCs, allows omni_getinfo + Phase 3 read-only RPCs
         let (st, denied) = http_forward(
             srv.listen_addr,
             "POST",
@@ -2129,16 +2196,28 @@ mod tests {
         assert_eq!(st, 403);
         assert!(denied.contains("allowlist"));
 
-        let (st, ok_rpc) = http_forward(
-            srv.listen_addr,
-            "POST",
-            "/api/v1/l1/rpc",
-            &[],
-            Some(r#"{"jsonrpc":"1.0","id":1,"method":"omni_getinfo","params":[]}"#),
-        )
-        .unwrap();
-        assert_eq!(st, 200);
-        assert!(ok_rpc.contains("0.12.0.1"));
+        for allowed_method in [
+            "omni_getinfo",
+            "omni_getbalance",
+            "omni_getpegstatus",
+            "omni_getnonfungibletokens",
+            "omni_getnonfungibletokendata",
+        ] {
+            let rpc_body = format!(
+                r#"{{"jsonrpc":"1.0","id":1,"method":"{}","params":[]}}"#,
+                allowed_method
+            );
+            let (st, ok_rpc) = http_forward(
+                srv.listen_addr,
+                "POST",
+                "/api/v1/l1/rpc",
+                &[],
+                Some(&rpc_body),
+            )
+            .unwrap();
+            assert_eq!(st, 200, "expected 200 for {allowed_method}");
+            assert!(ok_rpc.contains("0.12.0.1"));
+        }
 
         // 6. Substring-spoofed L1 allowlist bypass MUST be rejected
         let (st, spoofed) = http_forward(

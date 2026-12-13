@@ -709,6 +709,50 @@
     );
     $("out-cm-quote").textContent = pretty(res.data);
   });
+  $("btn-cm-bond").addEventListener("click", async () => {
+    const addr = $("cm-bond-addr").value.trim();
+    const capRaw = $("cm-bond-cap").value.trim();
+    const capPct = capRaw === "" ? 25 : Number(capRaw);
+    if (!addr) {
+      $("out-cm-bond").textContent = "Enter an operator Bitcoin address first.";
+      return;
+    }
+    if (!Number.isInteger(capPct) || capPct < 1 || capPct > 100) {
+      $("out-cm-bond").textContent = "Max Trade Ratio (%) must be an integer between 1 and 100.";
+      return;
+    }
+    $("out-cm-bond").textContent = "Checking live on-chain MSC (#1) operator bond…";
+    const res = await api(
+      "GET",
+      "/api/v1/commerce/operator-bond?address=" +
+        encodeURIComponent(addr) +
+        "&capacity_bps=" +
+        encodeURIComponent(String(capPct * 100))
+    );
+    $("out-cm-bond").textContent = pretty(res.data);
+  });
+  $("btn-cm-bal").addEventListener("click", async () => {
+    const addr = $("cm-bal-addr").value.trim();
+    const propRaw = $("cm-bal-prop").value.trim();
+    const propId = propRaw === "" ? 1 : Number(propRaw);
+    if (!addr) {
+      $("out-cm-bal").textContent = "Enter a Bitcoin address first.";
+      return;
+    }
+    if (!Number.isInteger(propId) || propId < 1 || propId > 4294967295) {
+      $("out-cm-bal").textContent = "Property ID must be an integer between 1 and 4294967295.";
+      return;
+    }
+    $("out-cm-bal").textContent = "Querying live on-chain balance…";
+    const res = await api(
+      "GET",
+      "/api/v1/commerce/balance?address=" +
+        encodeURIComponent(addr) +
+        "&property=" +
+        encodeURIComponent(String(propId))
+    );
+    $("out-cm-bal").textContent = pretty(res.data);
+  });
 
   $("btn-refresh-all").addEventListener("click", refreshHealth);
   refreshHealth();
