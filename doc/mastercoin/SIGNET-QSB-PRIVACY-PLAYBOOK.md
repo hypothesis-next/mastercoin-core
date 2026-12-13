@@ -258,34 +258,52 @@ Send Antony the confirmed Signet `txid` — and post it on **Issue #65** with yo
 
 Want to send **privately** (hiding sender, recipient, amount, asset, and memo with **ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych**, `0 vB` on L1)? **Zero blockchain download and zero GPU required for shielded transfers!**
 
-### 1. Shared Pool Setup (Required for Two-Person Transfers Across Separate Machines)
-For David's private transfer to show up in Antony's wallet, both local `mastercoin-shielded-wallet` daemons must connect to the **same** running `mastercoin-shielded-pool` (plus its 2-of-3 `mastercoin-shielded-operator` quorum and `mastercoin-shielded-bridge` pointed at Signet):
+### 1. Shared Pool & Native sBTC Bridge Setup (Required for Two-Person Transfers Across Separate Machines)
+For David's private **sBTC (`asset_id = 0`)** or **Mastercoin (`asset_id = 1`)** transfer to show up in Antony's wallet, both local `mastercoin-shielded-wallet` daemons connect to the **same** `mastercoin-shielded-pool` (with `--assets 0,1,31`) and `mastercoin-shielded-bridge` watching Signet:
 
 ```sh
-# On the host running the shared Signet pool (expose via TLS reverse proxy, SSH tunnel, or Tor .onion):
+# 1. On the host running the shared Signet pool (supports native sBTC=0, MSC=1, USDT=31):
 mastercoin-shielded-pool --bind 127.0.0.1:18700 --admin-token-hex <64HEX> \
-  --assets 1,31 --ring-size 16 --min-batch-size 2 --flush-interval-secs 30 --batch-only \
+  --assets 0,1,31 --ring-size 16 --min-batch-size 2 --flush-interval-secs 30 --batch-only \
   --operator http://op1.onion:18721 --operator http://op2.onion:18722 --operator http://op3.onion:18723 \
   --socks5 127.0.0.1:9050
 
-# On BOTH Antony's and David's machines (0 GB blockchain needed!), point the local wallet daemon at that same pool:
+# 2. On the Signet host, watch for confirmed native sBTC (QSB or classical) deposits & Omni peg-ins
+#    (works on pruned -prune=550 nodes with zero -txindex!):
+MASTERCOIN_RPC_AUTH="your_rpc_user:your_rpc_pass" \
+  mastercoin-shielded-bridge watch \
+    --omni-rpc 127.0.0.1:38332 \
+    --pool 127.0.0.1:18700 \
+    --pool-admin-token <64HEX> \
+    --peg-address <BRIDGE_SIGNET_ADDR> \
+    --state-file bridge_state.json \
+    --assets 0,1,31 --min-conf 1 \
+    --btc-deposit <DAVID_DEPOSIT_TB1Q>=<DAVID_MSCS1_ADDR> \
+    --btc-deposit <ANTONY_DEPOSIT_TB1Q>=<ANTONY_MSCS1_ADDR>
+
+# 3. On BOTH Antony's and David's machines (0 GB blockchain needed!), point the local wallet daemon at that same pool:
 mastercoin-shielded-wallet --bind 127.0.0.1:18710 \
   --pool <SHARED_POOL_HOST:PORT_OR_ONION> --socks5 127.0.0.1:9050 \
   --token-hex <LOCAL_64HEX_TOKEN> --wallet-file shielded.mcw --passphrase "<PASSPHRASE>"
 ```
 
-### 2. Sending Privately (or Bridging QSB → Private `mscs1...` / `msc1:...`)
-- **QSB → Private Shielded Transfer ("Private QSB"):** Fund/peg into the Signet shielded bridge from your quantum-safe QSB UTXO (or spend a QSB UTXO to the bridge deposit address), wait for `mastercoin-shielded-bridge` to credit your shielded note, and then send privately to the recipient's single-string **`mscs1...`** / **`msc1:...`** address. Because the shielded pool uses ML-KEM-768 + X25519 + Triptych + 64-bit Bulletproofs + shuffled epoch batching, the recipient, amount, asset, and link to your QSB UTXO stay hidden.
+### 2. Sending Shielded Quantum-Safe sBTC (`asset_id = 0`) — "Private QSB"
+- **Direct QSB sBTC → Private `mscs1...`:**
+  1. David spends his **QSB sBTC UTXO** (via Mastercoin Desktop's **Auto-Shield Bridge** panel or Mastercoin-Qt `Alt+0`) paying `<DAVID_DEPOSIT_TB1Q>` (Hop 1).
+  2. After 1 Signet block, `mastercoin-shielded-bridge` automatically mints a **Hybrid-PQ Shielded sBTC (`asset_id = 0`)** note into David's shielded wallet.
+  3. David clicks **Sync Pool** and sends privately (`asset_id = 0`, `amount` in satoshis) to Antony's single-string **`mscs1...`** address (Hop 2 — `< 1 second`, `0 GPU`, hides sender, recipient, amount, asset, and breaks the link to David's L1 QSB UTXO).
+- **Want Test Mastercoin (`MSC #1` / `TMSC #2`) on Signet too?**
+  - Send any tiny amount of free Signet faucet sBTC (e.g. `0.001 sBTC`) to the Testnet/Signet Exodus address **`mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`** — Mastercoin Core automatically credits your sending address with **Test MSC (`#1`)** and **Test TMSC (`#2`)** at 100 per BTC (`0.001 sBTC` → `0.1 MSC` + `0.1 TMSC`), **or** create your own custom test property in 1 RPC call with `mastercoin-cli -signet omni_sendissuancefixed`.
 - **QSB-Anchored Shielded Checkpoint (`MSC1`):** To anchor a 48-byte shielded pool state root (`MSC1 || pool_tag_8B || epoch_4B || state_root_32B`) on-chain with quantum-safe authorization, open **Mastercoin-Qt → Quantum (`Alt+0`) → Step 4 → Shielded Anchor**, click **Encode Shielded MSC1 Anchor**, and export/grind the resulting 3-input / 2-output QSB spend.
 - **In Mastercoin Desktop (Mastercoin Blue Light Shell — recommended, `0 GB` chain):**
   ```sh
   mastercoin-desktop --managed --open --pool-addr 127.0.0.1:18700
   ```
-  - Save each other in **Contacts** (storing L1 + Shielded PQ `msc1:...` / `mscs1...` + QSB `qsbt1...` under one name).
-  - Open **Send Studio**, select **Private & Post-Quantum**, check the live **Security & Cost Receipt** (`0 sat`, `POST-QUANTUM ENCRYPTED`), and click **Prove & Send Privately**.
+  - Save each other in **Contacts** (storing L1 + Shielded PQ `mscs1...` + QSB `qsbt1...` under one name).
+  - Open **Send Studio**, select **Private & Post-Quantum**, set **Asset ID = `0`** (for sBTC) or **`1`** (for MSC), check the live **Security & Cost Receipt** (`0 sat`, `POST-QUANTUM ENCRYPTED`), and click **Prove & Send Privately**.
 - **Or in Mastercoin-Qt (works in `0 GB` `-light` mode without syncing L1):**
   - Open the **Shielded** tab (`Alt+8`) → connect to your local `mastercoin-shielded-wallet` (or click **Start Local Daemon** for local testing).
-  - Paste the other person's single-string **`mscs1...` Shielded Unified Address** (zero JSON), pick Asset ID + Amount + optional Encrypted Memo, and click **Prove & Send Privately**.
+  - Paste the other person's single-string **`mscs1...` Shielded Unified Address** (zero JSON), pick Asset ID (`0` = sBTC, `1` = MSC) + Amount + optional Encrypted Memo, and click **Prove & Send Privately**.
 
 ---
 

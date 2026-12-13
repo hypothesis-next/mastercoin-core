@@ -152,8 +152,8 @@
             </label>
             <div class="row">
               <label class="field grow">
-                <span>Asset / Property ID</span>
-                <input id="send-asset" type="number" min="1" value="1" />
+                <span>Asset / Property ID (0 = BTC/sBTC, 1 = MSC)</span>
+                <input id="send-asset" type="number" min="0" value="1" />
               </label>
               <label class="field grow">
                 <span>Amount (base units)</span>
@@ -469,11 +469,11 @@
             </label>
             <div class="row">
               <label class="field grow">
-                <span>Asset ID</span>
-                <input id="sh-asset" type="number" min="1" value="1" />
+                <span>Asset ID (0 = BTC/sBTC, 1 = MSC)</span>
+                <input id="sh-asset" type="number" min="0" value="1" />
               </label>
               <label class="field grow">
-                <span>Amount (base units)</span>
+                <span>Amount (base units / sats)</span>
                 <input id="sh-amount" type="number" min="1" value="100000000" />
               </label>
             </div>
@@ -516,8 +516,8 @@
             </label>
             <div class="row">
               <label class="field grow">
-                <span>Asset ID (1 = MSC, 31 = USDT)</span>
-                <input id="cm-priv-asset" type="number" min="1" value="1" />
+                <span>Asset ID (0 = BTC/sBTC, 1 = MSC, 31 = USDT)</span>
+                <input id="cm-priv-asset" type="number" min="0" value="1" />
               </label>
               <label class="field grow">
                 <span>Amount (base units)</span>

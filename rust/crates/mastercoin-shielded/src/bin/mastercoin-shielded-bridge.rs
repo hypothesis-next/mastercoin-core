@@ -1,20 +1,78 @@
 //! `mastercoin-shielded-bridge` — Zero-dependency Rust L1 Bridge Watcher Daemon
-//! connecting `omnicored` L1 (Type-0 SimpleSend + `MSC1` checkpoints) to `ShieldedPoolServer`.
+//! connecting `mastercoind`/`omnicored` L1 (native BTC/sBTC `asset_id=0` + Omni Type-0 SimpleSend
+//! + `MSC1` checkpoints) to `ShieldedPoolServer`.
 
 use std::env;
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
-use mastercoin_shielded::l1_bridge::OmniRpcClient;
+use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient};
+use mastercoin_shielded::wallet_daemon::HybridShieldedAddress;
 
 fn usage() -> &'static str {
-    "mastercoin-shielded-bridge — Rust L1 Bridge Watcher (omnicored <-> ShieldedPoolServer)\n\n\
+    "mastercoin-shielded-bridge — Rust L1 Bridge Watcher (mastercoind <-> ShieldedPoolServer)\n\n\
 USAGE:\n\
   mastercoin-shielded-bridge status --omni-rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
-  mastercoin-shielded-bridge --help\n"
+  mastercoin-shielded-bridge watch  --omni-rpc <host:port> --pool <host:port> --pool-admin-token <64hex>\n\
+                                    --peg-address <l1_addr> [--state-file <path>] [--assets 0,1,31]\n\
+                                    [--min-conf 1] [--start-height <H>] [--poll-secs 10] [--once]\n\
+                                    [--btc-deposit <l1_addr>=<mscs1...>]...\n\
+                                    [--omni-intent <sender_l1_addr>=<mscs1...>]...\n\
+                                    [--auth <user:pass>] [--socks5 <host:port>]\n\
+  mastercoin-shielded-bridge --help\n\n\
+NOTES:\n\
+  - Asset ID 0 is native Bitcoin / Signet sBTC (works with QSB Config A spends & pruned nodes).\n\
+  - Use --state-file <path> for crash-proof restarts (atomic fsync + SHA-256 integrity check).\n\
+  - RPC auth may also be supplied via MASTERCOIN_RPC_AUTH=\"user:pass\" env var.\n"
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn flag_vals(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == name {
+            out.push(args[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_intent_pair(spec: &str, flag_name: &str) -> Result<(String, HybridShieldedAddress), String> {
+    let Some((l1_addr, mscs1)) = spec.split_once('=') else {
+        return Err(format!(
+            "invalid {flag_name} '{spec}': expected '<l1_address>=<mscs1...>'"
+        ));
+    };
+    let l1_addr = l1_addr.trim();
+    let mscs1 = mscs1.trim();
+    if l1_addr.is_empty() {
+        return Err(format!("empty L1 address in {flag_name}"));
+    }
+    let shielded = HybridShieldedAddress::decode_unified(mscs1)
+        .map_err(|e| format!("invalid mscs1... address in {flag_name}: {e}"))?;
+    Ok((l1_addr.to_string(), shielded))
+}
+
+fn build_rpc_client(args: &[String], ep: String) -> OmniRpcClient {
+    let mut client = OmniRpcClient::new(ep);
+    let auth = flag_val(args, "--auth").or_else(|| env::var("MASTERCOIN_RPC_AUTH").ok());
+    if let Some(auth) = auth {
+        if let Some((u, p)) = auth.split_once(':') {
+            client = client.with_basic_auth(u, p);
+        }
+    }
+    if let Some(proxy) = flag_val(args, "--socks5") {
+        client = client.with_socks5_proxy(proxy);
+    }
+    client
 }
 
 fn main() -> ExitCode {
@@ -30,15 +88,7 @@ fn main() -> ExitCode {
                 eprintln!("error: missing --omni-rpc <host:port>");
                 return ExitCode::FAILURE;
             };
-            let mut client = OmniRpcClient::new(ep);
-            if let Some(auth) = flag_val(&args, "--auth") {
-                if let Some((u, p)) = auth.split_once(':') {
-                    client = client.with_basic_auth(u, p);
-                }
-            }
-            if let Some(proxy) = flag_val(&args, "--socks5") {
-                client = client.with_socks5_proxy(proxy);
-            }
+            let client = build_rpc_client(&args, ep);
             match client.get_block_count() {
                 Ok(h) => {
                     println!("{{\"omni_l1_height\": {h}}}");
@@ -48,6 +98,141 @@ fn main() -> ExitCode {
                     eprintln!("error: {e}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        "watch" => {
+            let Some(ep) = flag_val(&args, "--omni-rpc") else {
+                eprintln!("error: missing --omni-rpc <host:port>");
+                return ExitCode::FAILURE;
+            };
+            let Some(pool) = flag_val(&args, "--pool") else {
+                eprintln!("error: missing --pool <host:port>");
+                return ExitCode::FAILURE;
+            };
+            let Some(pool_tok) = flag_val(&args, "--pool-admin-token")
+                .or_else(|| env::var("MASTERCOIN_POOL_ADMIN_TOKEN").ok())
+            else {
+                eprintln!("error: missing --pool-admin-token <64hex>");
+                return ExitCode::FAILURE;
+            };
+            let Some(peg_addr) = flag_val(&args, "--peg-address") else {
+                eprintln!("error: missing --peg-address <l1_addr>");
+                return ExitCode::FAILURE;
+            };
+            let assets: Vec<u32> = match flag_val(&args, "--assets") {
+                Some(raw) => {
+                    let mut v = Vec::new();
+                    for part in raw.split(',') {
+                        match part.trim().parse::<u32>() {
+                            Ok(id) => v.push(id),
+                            Err(_) => {
+                                eprintln!("error: invalid asset id '{part}' in --assets");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    if v.is_empty() {
+                        eprintln!("error: --assets must not be empty");
+                        return ExitCode::FAILURE;
+                    }
+                    v
+                }
+                None => vec![0, 1, 31],
+            };
+            let min_conf: u64 = match flag_val(&args, "--min-conf") {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(v) if v >= 1 => v,
+                    _ => {
+                        eprintln!("error: --min-conf must be an integer >= 1");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 1,
+            };
+            let poll_secs: u64 = match flag_val(&args, "--poll-secs") {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(v) if v >= 1 => v,
+                    _ => {
+                        eprintln!("error: --poll-secs must be an integer >= 1");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 10,
+            };
+            let once = args.iter().any(|a| a == "--once");
+
+            let client = build_rpc_client(&args, ep);
+            let start_height = match flag_val(&args, "--start-height") {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(h) => h,
+                    Err(_) => {
+                        eprintln!("error: invalid --start-height '{s}'");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => match client.get_block_count() {
+                    Ok(tip) => tip,
+                    Err(e) => {
+                        eprintln!("error fetching tip height: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
+
+            let mut watcher =
+                L1BridgeWatcher::new(client, pool, pool_tok, peg_addr, &assets, min_conf);
+
+            if let Some(state_path) = flag_val(&args, "--state-file") {
+                watcher = match watcher.with_state_file(state_path) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        eprintln!("error loading bridge state file: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+
+            for spec in flag_vals(&args, "--btc-deposit") {
+                match parse_intent_pair(&spec, "--btc-deposit") {
+                    Ok((addr, dest)) => watcher.register_btc_deposit_address(addr, dest),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            for spec in flag_vals(&args, "--omni-intent") {
+                match parse_intent_pair(&spec, "--omni-intent") {
+                    Ok((addr, dest)) => watcher.register_pegin_intent(addr, dest),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+
+            loop {
+                match watcher.scan_and_mint_pegins(start_height) {
+                    Ok((minted, reorged)) => {
+                        println!(
+                            "{{\"ok\":true,\"scanned_height\":{},\"minted\":{},\"reorg_detected\":{},\"minted_total\":{}}}",
+                            watcher.last_scanned_height.unwrap_or(start_height),
+                            minted,
+                            reorged,
+                            watcher.minted_txids.len()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("bridge scan error: {e}");
+                        if once {
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                if once {
+                    return ExitCode::SUCCESS;
+                }
+                thread::sleep(Duration::from_secs(poll_secs));
             }
         }
         other => {

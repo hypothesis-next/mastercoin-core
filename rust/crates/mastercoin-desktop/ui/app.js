@@ -249,13 +249,18 @@
     $("qsb-live-dest").addEventListener("change", updateQsbAutoShieldBanner);
   }
 
+  function parseAssetId(inputEl, fallback) {
+    const n = parseInt(inputEl && inputEl.value, 10);
+    return Number.isInteger(n) && n >= 0 ? n : fallback;
+  }
+
   $("btn-studio-send").addEventListener("click", async () => {
     if (lastEstimate && lastEstimate.blocked_by_quantum_guard) {
       $("out-studio-send").textContent = "Blocked by Require Quantum-Safe guardrail.";
       return;
     }
     const dest = $("send-dest").value.trim();
-    const assetId = parseInt($("send-asset").value, 10) || 1;
+    const assetId = parseAssetId($("send-asset"), 1);
     const amount = parseInt($("send-amount").value, 10) || 0;
     if (!dest || amount <= 0) {
       $("out-studio-send").textContent = "Enter a destination and positive amount first.";
@@ -733,7 +738,7 @@
     $("out-sh-state").textContent = pretty(res.data);
   });
   $("btn-sh-cover").addEventListener("click", async () => {
-    const assetId = parseInt($("sh-asset").value, 10) || 1;
+    const assetId = parseAssetId($("sh-asset"), 1);
     $("out-sh-state").textContent = "Proving & queueing uniform 2-output cover traffic for asset #" + assetId + "…";
     const res = await api("POST", "/api/v1/shielded/cover", { asset_id: assetId });
     $("out-sh-state").textContent = pretty(res.data);
@@ -754,7 +759,7 @@
     const batched = $("sh-batched").checked;
     const built = buildShieldedSendPayload(
       $("sh-recipient").value,
-      parseInt($("sh-asset").value, 10) || 1,
+      parseAssetId($("sh-asset"), 1),
       amount,
       $("sh-memo").value || "",
       batched
@@ -780,7 +785,7 @@
     const batched = $("cm-priv-batched").checked;
     const built = buildShieldedSendPayload(
       $("cm-priv-recipient").value,
-      parseInt($("cm-priv-asset").value, 10) || 1,
+      parseAssetId($("cm-priv-asset"), 1),
       amount,
       $("cm-priv-memo").value || "",
       batched
@@ -797,7 +802,7 @@
   });
 
   $("btn-cm-cover").addEventListener("click", async () => {
-    const assetId = parseInt($("cm-priv-asset").value, 10) || 1;
+    const assetId = parseAssetId($("cm-priv-asset"), 1);
     $("out-cm-priv-pay").textContent = "Proving & queueing uniform 2-output cover traffic for asset #" + assetId + "…";
     const res = await api("POST", "/api/v1/shielded/cover", { asset_id: assetId });
     $("out-cm-priv-pay").textContent = pretty(res.data);

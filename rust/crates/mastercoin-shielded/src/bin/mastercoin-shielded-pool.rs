@@ -254,9 +254,14 @@ fn main() -> ExitCode {
     let assets: Vec<u32> = match parsed.assets {
         Some(raw) => {
             let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
             for part in raw.split(',') {
                 match part.trim().parse::<u32>() {
-                    Ok(v) if v > 0 => out.push(v),
+                    Ok(v) => {
+                        if seen.insert(v) {
+                            out.push(v);
+                        }
+                    }
                     _ => {
                         eprintln!("error: invalid asset id '{part}' in --assets");
                         return ExitCode::FAILURE;
@@ -269,7 +274,7 @@ fn main() -> ExitCode {
             }
             out
         }
-        None => vec![1, 31],
+        None => vec![0, 1, 31],
     };
 
     let ring_size: usize = match parsed.ring_size {

@@ -804,8 +804,8 @@ pub fn validate_cover_body(body: &str) -> Result<String, String> {
     }
     let fields = parse_top_level_json_object(body)?;
     let asset_id = take_unique_u64(&fields, "asset_id")?.unwrap_or(1);
-    if asset_id == 0 || asset_id > u32::MAX as u64 {
-        return Err("asset_id must be in 1..=u32::MAX".to_string());
+    if asset_id > u32::MAX as u64 {
+        return Err("asset_id must be in 0..=u32::MAX".to_string());
     }
     Ok(format!("{{\"asset_id\":{}}}", asset_id))
 }
@@ -2663,8 +2663,11 @@ mod tests {
             validate_cover_body(r#"{"asset_id":31}"#).unwrap(),
             r#"{"asset_id":31}"#
         );
+        assert_eq!(
+            validate_cover_body(r#"{"asset_id":0}"#).unwrap(),
+            r#"{"asset_id":0}"#
+        );
         assert!(validate_cover_body("not-json").is_err());
-        assert!(validate_cover_body(r#"{"asset_id":0}"#).is_err());
         assert!(validate_cover_body(r#"{"asset_id":-1}"#).is_err());
         assert!(validate_cover_body(r#"{"asset_id":"1"}"#).is_err());
         assert!(validate_cover_body(r#"{"asset_id":4294967296}"#).is_err());
