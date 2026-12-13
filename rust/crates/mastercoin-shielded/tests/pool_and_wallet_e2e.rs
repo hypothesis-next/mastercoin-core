@@ -151,6 +151,22 @@ fn test_full_rust_pool_wallet_and_2of3_operator_e2e() {
     )
     .expect("alice private send");
     assert!(send_resp.contains(r#""ok":true"#));
+    assert!(send_resp.contains(r#""batched":false"#));
+
+    // Verify browser CORS OPTIONS preflight succeeds WITHOUT Authorization header
+    {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(&alice_srv.bind_addr).expect("connect cors");
+        s.write_all(
+            b"OPTIONS /wallet/send HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:8787\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Authorization, Content-Type\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 204 No Content\r\n"), "got: {raw}");
+        assert!(raw.contains("Access-Control-Allow-Origin: *"));
+        assert!(raw.contains("Access-Control-Allow-Headers: Authorization, Content-Type"));
+    }
 
     // 7. Bob syncs -> sees 40.0 MSC; Alice syncs -> sees 60.0 MSC change!
     let sync_b = http_request(
@@ -174,7 +190,27 @@ fn test_full_rust_pool_wallet_and_2of3_operator_e2e() {
     let expected_change = alice_amount - pay_amount;
     assert!(sync_a2.contains(&format!(r#""1":{expected_change}"#)));
 
-    // 8. Stop 1 operator (op3) and flush epoch -> 2-of-3 quorum still produces valid 48-byte MSC1 checkpoint!
+    // 7b. Bob sends 10.0 MSC back to Alice using shuffled epoch batching ("batched":true)
+    let bob_return_amt: u64 = 10 * 100_000_000;
+    let send_batched_body = format!(
+        r#"{{"spend_pk":"{}","x25519_pk":"{}","mlkem768_ek":"{}","asset_id":1,"amount":{},"memo":"tip-batched","batched":true}}"#,
+        hex::encode(&alice_addr.spend_pk),
+        hex::encode(&alice_addr.x25519_pk),
+        hex::encode(&alice_addr.mlkem768_ek),
+        bob_return_amt
+    );
+    let send_batched_resp = http_request(
+        &bob_srv.bind_addr,
+        "POST",
+        "/wallet/send",
+        Some(&bob_tok_hex),
+        Some(&send_batched_body),
+    )
+    .expect("bob batched send");
+    assert!(send_batched_resp.contains(r#""ok":true"#));
+    assert!(send_batched_resp.contains(r#""batched":true"#));
+
+    // 8. Stop 1 operator (op3) and flush epoch -> drains batched tx AND 2-of-3 quorum produces valid 48-byte MSC1 checkpoint!
     op_servers[2].stop();
     let flush_resp = http_request(
         &pool.bind_addr,
@@ -186,6 +222,18 @@ fn test_full_rust_pool_wallet_and_2of3_operator_e2e() {
     .expect("epoch flush with 2/3 quorum");
     assert!(flush_resp.contains(r#""epoch":1"#));
     assert!(flush_resp.contains(r#""attestation_count":2"#));
+
+    // Verify Alice sees the batched 10.0 MSC transfer from Bob after epoch flush
+    let sync_a3 = http_request(
+        &alice_srv.bind_addr,
+        "POST",
+        "/wallet/sync",
+        Some(&alice_tok_hex),
+        Some("{}"),
+    )
+    .expect("alice post-flush sync");
+    let expected_alice_final = expected_change + bob_return_amt;
+    assert!(sync_a3.contains(&format!(r#""1":{expected_alice_final}"#)));
 
     let cp_resp = http_request(&pool.bind_addr, "GET", "/v2/checkpoint", None, None).unwrap();
     let opret_start = cp_resp.find(r#""opreturn_hex":""#).unwrap() + 16;
@@ -203,8 +251,8 @@ fn test_full_rust_pool_wallet_and_2of3_operator_e2e() {
         ShieldedPoolState::replay_from_wal(pool_id, vec![1, 31], 8, &wal_path).unwrap();
     assert_eq!(torn, 0);
     assert_eq!(replayed.state_root(), live_root);
-    assert_eq!(replayed.notes.len(), 10); // 8 peg-ins + 2 outputs (Bob + Alice change)
-    assert_eq!(replayed.nullifiers.len(), 1);
+    assert_eq!(replayed.notes.len(), 12); // 8 peg-ins + 2 outputs (Alice->Bob) + 2 outputs (Bob->Alice batched)
+    assert_eq!(replayed.nullifiers.len(), 2);
 
     alice_srv.stop();
     bob_srv.stop();

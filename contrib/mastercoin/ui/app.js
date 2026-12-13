@@ -6,6 +6,7 @@
     { btn: "tab-btn-escrow", panel: "panel-escrow" },
     { btn: "tab-btn-treasury", panel: "panel-treasury" },
     { btn: "tab-btn-swap", panel: "panel-swap" },
+    { btn: "tab-btn-shielded", panel: "panel-shielded" },
   ];
 
   tabs.forEach(({ btn, panel }) => {
@@ -373,6 +374,160 @@
   const btnCancelPair = document.getElementById("btn-cancel-pair");
   if (btnCancelPair) {
     btnCancelPair.addEventListener("click", () => prepareGaslessSwap(true));
+  }
+
+  // Panel 5: Shielded Privacy (Local Hybrid PQ Wallet Daemon)
+  function getShieldedConfig() {
+    const baseUrl = (document.getElementById("sh-wallet-url").value || "")
+      .trim()
+      .replace(/\/+$/, "");
+    const token = (document.getElementById("sh-wallet-token").value || "").trim();
+    if (!baseUrl) throw new Error("Enter your local mastercoin-shielded-wallet URL.");
+    if (!token) throw new Error("Enter your 64-char hex Bearer auth token.");
+    return { baseUrl, token };
+  }
+
+  function parseWilletsExact(rawStr) {
+    const s = String(rawStr || "").trim();
+    if (!/^\d+(?:\.\d{1,8})?$/.test(s)) {
+      throw new Error("Enter a positive decimal amount with up to 8 decimal places.");
+    }
+    const [whole, frac = ""] = s.split(".");
+    const padded = frac.padEnd(8, "0");
+    const bi = BigInt(whole) * 100000000n + BigInt(padded);
+    if (bi <= 0n) {
+      throw new Error("Amount must be greater than 0.");
+    }
+    if (bi > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error("Amount exceeds safe integer limit.");
+    }
+    return Number(bi);
+  }
+
+  async function walletDaemonFetch(path, method, payload) {
+    const { baseUrl, token } = getShieldedConfig();
+    const opts = {
+      method: method || "GET",
+      headers: {
+        Authorization: "Bearer " + token,
+        "Content-Type": "application/json",
+      },
+    };
+    if (payload !== undefined) {
+      opts.body = JSON.stringify(payload);
+    }
+    const resp = await fetch(baseUrl + path, opts);
+    const text = await resp.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch (_e) {
+      if (!resp.ok) {
+        throw new Error("Wallet daemon HTTP " + resp.status + ": " + text.slice(0, 120));
+      }
+      throw new Error("Invalid JSON from wallet daemon");
+    }
+    if (!resp.ok || data.error) {
+      throw new Error(data.error || "Wallet daemon HTTP " + resp.status);
+    }
+    return data;
+  }
+
+  function formatShieldedBalances(balancesObj) {
+    const entries = Object.entries(balancesObj || {});
+    if (entries.length === 0) return "0.00000000 (empty)";
+    return entries
+      .map(([aid, willets]) => "#" + aid + ": " + (Number(willets) / 1e8).toFixed(8))
+      .join(" · ");
+  }
+
+  async function syncShieldedWallet() {
+    const errBox = document.getElementById("sh-error");
+    errBox.hidden = true;
+    try {
+      setText("sh-st-status", "Syncing with shielded pool…");
+      const addr = await walletDaemonFetch("/wallet/address", "GET");
+      const sync = await walletDaemonFetch("/wallet/sync", "POST", {});
+      const bal = await walletDaemonFetch("/wallet/balance", "GET");
+      setText("sh-st-status", "Connected · +" + (sync.new_notes || 0) + " new notes");
+      setText("sh-st-notes", String(bal.owned_note_count || 0));
+      setText("sh-st-balances", formatShieldedBalances(bal.balances));
+      setText("sh-st-spend", addr.spend_pk.slice(0, 22) + "…");
+      setText("sh-st-x25519", addr.x25519_pk.slice(0, 22) + "…");
+      setText(
+        "sh-out-json",
+        "Hybrid PQ Shielded Address (share with senders):\n" +
+          JSON.stringify(addr, null, 2)
+      );
+    } catch (err) {
+      setText("sh-st-status", "Connection error");
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    }
+  }
+
+  const btnShSync = document.getElementById("btn-sh-sync");
+  if (btnShSync) btnShSync.addEventListener("click", syncShieldedWallet);
+
+  const btnShAudit = document.getElementById("btn-sh-audit");
+  if (btnShAudit) {
+    btnShAudit.addEventListener("click", async () => {
+      const errBox = document.getElementById("sh-error");
+      errBox.hidden = true;
+      try {
+        const ak = await walletDaemonFetch("/wallet/audit-key", "GET");
+        setText(
+          "sh-out-json",
+          "Read-Only Hybrid PQ Auditor View Key (cannot spend funds):\n" +
+            JSON.stringify(ak, null, 2)
+        );
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.hidden = false;
+      }
+    });
+  }
+
+  const shSendForm = document.getElementById("shielded-send-form");
+  if (shSendForm) {
+    shSendForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const errBox = document.getElementById("sh-error");
+      errBox.hidden = true;
+      try {
+        const assetId = parseInt(document.getElementById("sh-asset-id").value, 10);
+        const willets = parseWilletsExact(document.getElementById("sh-amount").value);
+        const spendPk = document.getElementById("sh-recip-spend").value.trim();
+        const x25519Pk = document.getElementById("sh-recip-x25519").value.trim();
+        const mlkemEk = document.getElementById("sh-recip-mlkem").value.trim();
+        const memo = document.getElementById("sh-memo").value.trim();
+        const batched = document.getElementById("sh-batched").checked;
+
+        setText("sh-st-status", "Generating Triptych + Bulletproofs proof locally…");
+        const res = await walletDaemonFetch("/wallet/send", "POST", {
+          spend_pk: spendPk,
+          x25519_pk: x25519Pk,
+          mlkem768_ek: mlkemEk,
+          asset_id: assetId,
+          amount: willets,
+          memo,
+          batched,
+        });
+        setText(
+          "sh-st-status",
+          res.batched ? "Queued in Shuffled Epoch Batch" : "Confirmed in Shielded Pool"
+        );
+        setText("sh-st-digest", res.tx_digest);
+        setText(
+          "sh-out-json",
+          "Shielded Transfer Receipt:\n" + JSON.stringify(res, null, 2)
+        );
+      } catch (err) {
+        setText("sh-st-status", "Send failed");
+        errBox.textContent = err.message;
+        errBox.hidden = false;
+      }
+    });
   }
 
   refreshStatus();

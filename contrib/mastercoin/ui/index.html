@@ -33,6 +33,9 @@
       <button type="button" class="mode-tab" role="tab" id="tab-btn-swap" aria-selected="false" aria-controls="panel-swap">
         4. Swap Assets (MetaDEx)
       </button>
+      <button type="button" class="mode-tab" role="tab" id="tab-btn-shielded" aria-selected="false" aria-controls="panel-shielded">
+        5. Shielded Privacy (PQ)
+      </button>
     </nav>
 
     <main>
@@ -358,6 +361,103 @@
             <div class="code-drawer" id="sw-out-hex">Click "Preview 128-bit Orderbook Quote" or "Prepare Gasless Swap" to inspect the Type 25 / Type 27 Class C draft.</div>
             <div class="honesty-note">
               <strong>Sovereign settlement note:</strong> On-chain MetaDEx orders settle at Bitcoin block intervals (~10 min) with zero custody and zero listing committee; unfilled remainders rest on-chain until matched or cancelled via Type 27.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 5: SHIELDED PRIVACY (HYBRID POST-QUANTUM) -->
+      <section id="panel-shielded" class="panel-section" role="tabpanel" aria-labelledby="tab-btn-shielded" hidden>
+        <div class="two-col-layout">
+          <div class="surface-card">
+            <h2>Shielded Private Transfers (M2 Triptych · PQ)</h2>
+            <p class="card-lead">
+              Connect to your local <code>mastercoin-shielded-wallet</code> daemon. All Triptych decoy-ring proofs, 64-bit Bulletproofs, asset surjection proofs, and <code>ML-KEM-768 + X25519</code> note encryption run locally — your spend key never leaves your machine.
+            </p>
+            <div class="field-stack" style="margin-bottom:16px;">
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="sh-wallet-url">Local Wallet Daemon URL</label>
+                  <input id="sh-wallet-url" class="mono-input" type="text" value="http://127.0.0.1:18710" />
+                </div>
+                <div class="field-group">
+                  <label for="sh-wallet-token">Bearer Auth Token (64-char hex)</label>
+                  <input id="sh-wallet-token" class="mono-input" type="password" placeholder="paste 32-byte hex token" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn-primary" id="btn-sh-sync">Load PQ Address &amp; Sync Pool</button>
+                <button type="button" class="btn-secondary" id="btn-sh-audit">Export Read-Only PQ Audit Key</button>
+              </div>
+            </div>
+
+            <form id="shielded-send-form" class="field-stack">
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="sh-asset-id">Shielded Asset</label>
+                  <select id="sh-asset-id">
+                    <option value="1">Mastercoin OMNI (#1 · Divisible)</option>
+                    <option value="3">Community USD (#3 · Divisible)</option>
+                    <option value="31">Tether USD (#31 · Divisible)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="sh-amount">Private Amount (Whole Units)</label>
+                  <input id="sh-amount" type="number" step="0.00000001" min="0.00000001" value="10.00" required />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="sh-recip-spend">Recipient Spend Pubkey (33-byte hex)</label>
+                <input id="sh-recip-spend" class="mono-input" type="text" placeholder="02... or 03... (66 hex chars)" required />
+              </div>
+
+              <div class="field-group">
+                <label for="sh-recip-x25519">Recipient X25519 Pubkey (32-byte hex)</label>
+                <input id="sh-recip-x25519" class="mono-input" type="text" placeholder="64 hex chars" required />
+              </div>
+
+              <div class="field-group">
+                <label for="sh-recip-mlkem">Recipient ML-KEM-768 Encapsulation Key (1184-byte hex)</label>
+                <input id="sh-recip-mlkem" class="mono-input" type="text" placeholder="2368 hex chars" required />
+              </div>
+
+              <div class="field-group">
+                <label for="sh-memo">Encrypted Memo (Optional · Hybrid PQ AEAD)</label>
+                <input id="sh-memo" type="text" placeholder="private invoice or note" />
+              </div>
+
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.86rem;color:var(--ink-secondary);cursor:pointer;">
+                <input id="sh-batched" type="checkbox" checked />
+                <span>Queue in Shuffled Epoch Batch (<code>/v2/epoch/submit</code> · breaks submission-time correlation)</span>
+              </label>
+
+              <div class="fee-banner">
+                <span>On-Chain Linkability &amp; Artificial MSC Toll</span>
+                <strong>Hidden (Triptych + Blinded Asset) · $0.00 Protocol Toll</strong>
+              </div>
+
+              <div class="btn-row">
+                <button type="submit" class="btn-primary" id="btn-sh-send">Prove &amp; Send Private Transfer</button>
+              </div>
+            </form>
+            <div id="sh-error" class="error-box" hidden></div>
+          </div>
+
+          <div class="surface-card">
+            <h2>Hybrid PQ Address, Private Balances &amp; Receipt</h2>
+            <p class="card-lead">Verified locally via <code>mastercoin-shielded-wallet</code> (supports Tor/SOCKS5 upstream to pool).</p>
+            <ul class="spec-list">
+              <li class="spec-item"><span class="spec-label">Wallet Daemon Status</span><span class="spec-val" id="sh-st-status">Not connected</span></li>
+              <li class="spec-item"><span class="spec-label">Owned Shielded Notes</span><span class="spec-val" id="sh-st-notes">—</span></li>
+              <li class="spec-item"><span class="spec-label">Private Balances</span><span class="spec-val" id="sh-st-balances">—</span></li>
+              <li class="spec-item"><span class="spec-label">Your Spend Pubkey</span><span class="spec-val" id="sh-st-spend">—</span></li>
+              <li class="spec-item"><span class="spec-label">Your X25519 Pubkey</span><span class="spec-val" id="sh-st-x25519">—</span></li>
+              <li class="spec-item"><span class="spec-label">Last Transfer Digest</span><span class="spec-val" id="sh-st-digest">—</span></li>
+            </ul>
+            <div class="code-drawer" id="sh-out-json">Enter your local wallet daemon URL and Bearer token, then click "Load PQ Address &amp; Sync Pool".</div>
+            <div class="honesty-note">
+              <strong>Post-Quantum &amp; Metadata Guarantee:</strong> Note envelopes are encrypted with hybrid <code>ML-KEM-768 + X25519</code> for harvest-now-decrypt-later protection. Spend proofs use single-nullifier Triptych rings with recency-weighted decoys; enabling Shuffled Epoch Batching decorrelates submission timestamps on the pool.
             </div>
           </div>
         </div>
