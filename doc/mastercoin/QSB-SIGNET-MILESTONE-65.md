@@ -23,7 +23,7 @@ Bare Config A QSB scripts (~9,783 bytes, non-cleanstack) are **consensus-valid**
 
 - Start your local Signet node with `-acceptnonstdtxn=1` so local `fundqsbaddress` and `testmempoolaccept` accept bare QSB outputs/inputs.
 - **Public Signet miners:** Standard public Signet peers will not relay bare ~9.78 KB scripts unless a Signet block producer accepts non-standard transactions (or submits directly to a Signet miner). If public Signet peers reject non-standard relay, either submit directly to a cooperating public Signet miner or run a publicly verifiable custom Signet (whose `-signetchallenge` and block explorer / seed peer are published on #65 per the issue fallback plan).
-- **Post-quantum hygiene:** Keep `omnicored` running continuously from `createqsbaddress` through `createqsbspend` until PR-4 encrypted `wallet.dat` persistence lands. Never reuse HORS material across multiple public mempool broadcasts.
+- **Post-quantum hygiene:** QSB pending and funded key material is now durably persisted in `wallet.dat` (AES-256-CBC encrypted when your wallet is encrypted — run `encryptwallet` and back up `wallet.dat` after funding; `exportqsbgrind` works even while the wallet stays locked). Never reuse HORS material across multiple public mempool broadcasts.
 
 ---
 
@@ -33,10 +33,11 @@ Bare Config A QSB scripts (~9,783 bytes, non-cleanstack) are **consensus-valid**
 
 ```sh
 ./autogen.sh && ./configure && make -j"$(nproc)"
-src/omnicored -signet -txindex=1 -acceptnonstdtxn=1 -daemon
-src/omnicore-cli -signet createwallet qsb_signet
-src/omnicore-cli -signet -rpcwallet=qsb_signet getnewaddress
+src/mastercoind -signet -acceptnonstdtxn=1 -daemon
+src/mastercoin-cli -signet createwallet qsb_signet
+src/mastercoin-cli -signet -rpcwallet=qsb_signet getnewaddress
 ```
+*(Backward-compatible aliases `src/omnicored` and `src/omnicore-cli` also remain available; `-txindex=1` is optional because `registerqsbfunding` reads confirmed outputs directly from the UTXO set.)*
 
 Fund that address from a Signet faucet with at least **0.002 sBTC** (enough for: a QSB funding output >= 35,000 sats, a small classical helper UTXO for `vin[0]`, and fees). Confirm at least 2 UTXOs in `listunspent` (one to fund QSB, one small UTXO to act as helper `vin[0]`).
 
@@ -44,17 +45,17 @@ Fund that address from a Signet faucet with at least **0.002 sBTC** (enough for:
 
 ```sh
 # Wait for the pregen pool to populate
-src/omnicore-cli -signet -rpcwallet=qsb_signet qsbpoolstatus
+src/mastercoin-cli -signet -rpcwallet=qsb_signet qsbpoolstatus
 
-# Create the source QSB address (qst1...)
-src/omnicore-cli -signet -rpcwallet=qsb_signet createqsbaddress
+# Create the source QSB address (qst1... + shareable qsbt1... payment code)
+src/mastercoin-cli -signet -rpcwallet=qsb_signet createqsbaddress
 
 # Fund the QSB address (0.001 sBTC = 100,000 sats, well above the ~29,826 sat dust threshold)
-src/omnicore-cli -signet -rpcwallet=qsb_signet fundqsbaddress <QSB_ADDR_1> 0.001
+src/mastercoin-cli -signet -rpcwallet=qsb_signet fundqsbaddress <QSB_ADDR_1> 0.001
 
 # Optional (recommended for pure QSB -> QSB rotation without classical output pubkey exposure):
-src/omnicore-cli -signet -rpcwallet=qsb_signet createqsbaddress
-# -> yields <QSB_ADDR_2> (pending in RAM; do NOT fund it separately)
+src/mastercoin-cli -signet -rpcwallet=qsb_signet createqsbaddress
+# -> yields <QSB_ADDR_2> (or use another party's single-string qsbt1... payment code)
 ```
 
 Wait for `<FUND_TXID>` to confirm on Signet (`getrawtransaction <FUND_TXID> true`).
@@ -63,11 +64,11 @@ Wait for `<FUND_TXID>` to confirm on Signet (`getrawtransaction <FUND_TXID> true
 
 ```sh
 python3 contrib/mastercoin/qsb/qsb_signet_grind.py prepare \
-  --cli "src/omnicore-cli -signet" \
+  --cli "src/mastercoin-cli -signet" \
   --rpcwallet qsb_signet \
   --txid <FUND_TXID> \
   --vout <FUND_VOUT> \
-  --destination <DEST_ADDR_OR_QSB_ADDR_2> \
+  --destination <DEST_ADDR_OR_QSBT1_PAYMENT_CODE> \
   --fee-sat 31000 \
   --out grind_bundle.json
 ```
@@ -102,7 +103,7 @@ python3 contrib/mastercoin/qsb/qsb_signet_grind.py verify-hit \
 
 # 2) Assemble QSB scriptSig + sign helper vin[0] (verified with VerifyScript) + testmempoolaccept
 python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \
-  --cli "src/omnicore-cli -signet" \
+  --cli "src/mastercoin-cli -signet" \
   --rpcwallet qsb_signet \
   --bundle grind_bundle.json \
   --sequence <SOLVED_SEQUENCE> \
@@ -113,10 +114,10 @@ python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \
   --broadcast
 ```
 
-If `<DEST_ADDR>` was a pending QSB address (`dest_is_qsb: true`), register the newly created QSB output immediately after broadcast:
+If `<DEST_ADDR>` was a pending QSB address (`dest_is_qsb: true`), register the newly created QSB output immediately after broadcast (or share `<SPEND_TXID>:0` with the recipient if you paid an external `qsbt1...` payment code):
 
 ```sh
-src/omnicore-cli -signet -rpcwallet=qsb_signet registerqsbfunding <QSB_ADDR_2> <SPEND_TXID> 0
+src/mastercoin-cli -signet -rpcwallet=qsb_signet registerqsbfunding <QSB_ADDR_2> <SPEND_TXID> 0
 ```
 
 ---
@@ -127,14 +128,14 @@ Anyone running `maintained` synced on the same Signet can independently verify t
 
 ```sh
 # 1. Verify the funding output is recognized as consensus TX_QSB_BARE with its qst1... address
-src/omnicore-cli -signet getrawtransaction <FUND_TXID> true
+src/mastercoin-cli -signet getrawtransaction <FUND_TXID> true
 # Confirm vout[<FUND_VOUT>].scriptPubKey.type == "qsb_bare" and address starts with "qst1"
 
 # 2. Verify the spending transaction is confirmed in a block and spends <FUND_TXID>:<FUND_VOUT> at vin[1]
-src/omnicore-cli -signet getrawtransaction <SPEND_TXID> true
+src/mastercoin-cli -signet getrawtransaction <SPEND_TXID> true
 # Confirm confirmations >= 1, vin[1].txid == <FUND_TXID>, vin[1].vout == <FUND_VOUT>,
 # and (for QSB->QSB) vout[0].scriptPubKey.type == "qsb_bare"
 
 # 3. Verify block consensus validity directly
-src/omnicore-cli -signet getblock <SPEND_BLOCKHASH> 2
+src/mastercoin-cli -signet getblock <SPEND_BLOCKHASH> 2
 ```

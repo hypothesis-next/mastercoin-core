@@ -16,6 +16,8 @@ src/test/test_bitcoin
 src/qt/test/test_bitcoin-qt
 src/omnicored
 src/omnicore-cli
+src/mastercoind
+src/mastercoin-cli
 src/test/test_omnicore
 src/qt/test/test_omnicore-qt
 
@@ -100,6 +102,7 @@ Makefile
 src/qt/bitcoin-qt
 Bitcoin-Qt.app
 omnicore-qt
+mastercoin-qt
 Mastercoin-Qt.app
 background.tiff*
 

@@ -8,21 +8,21 @@ Mastercoin Core gives you full control over **privacy**, **fees**, and **quantum
 
 | Setup | Full Blockchain Required? | Best For |
 | --- | --- | --- |
-| **Mastercoin-Qt (`omnicore-qt`)** | Yes (`-prune=2000` caps disk to ~2 GB) | Sovereign verification, token issuers, auditors, and local QSB wallet RPCs |
+| **Mastercoin-Qt (`mastercoin-qt`)** | Yes (`-prune=2000` caps disk to ~2 GB) | Sovereign verification, token issuers, auditors, and local QSB wallet RPCs |
 | **Mastercoin Desktop (`mastercoin-desktop --managed --open`)** | **No (0 GB sync, instant start)** | Everyday users who want a modern dark-mode UI, 1-click Shielded daemon startup, and non-custodial light mode via `mastercoin-proxy` |
 
 ### One-Click Start (Zero Terminal Config)
 - **Mastercoin Desktop:** Run `mastercoin-desktop --managed --open` (auto-generates a 256-bit loopback Bearer token, launches `mastercoin-shielded-wallet` locally, and opens the UI at `http://127.0.0.1:8080`).
-- **Mastercoin-Qt:** Open the **Shielded** tab (`Alt+8`) and click **Start Local Daemon** — it locates the sibling `mastercoin-shielded-wallet` binary, auto-generates a 256-bit loopback token, and connects automatically.
+- **Mastercoin-Qt:** Run `./mastercoin-qt` (backward-compatible alias: `omnicore-qt`), open the **Shielded** tab (`Alt+8`), and click **Start Local Daemon** — it locates the sibling `mastercoin-shielded-wallet` binary, auto-generates a 256-bit loopback token, and connects automatically.
 
 ---
 
 ## 2. Unified Contact Book (No More Address Juggling)
 
-Every person in Mastercoin can have up to three address rails:
-1. **Public L1 (`1...` / `3...`)** — standard Bitcoin/Mastercoin address.
-2. **Shielded Hybrid-PQ (`spend_pk`, `x25519_pk`, `mlkem768_ek`)** — private, post-quantum encrypted address.
-3. **Quantum-Safe L1 (`qs1...` / `qst1...`)** — QSB Config A bare-script address.
+Every person in Mastercoin can have up to three single-string address rails (no JSON needed):
+1. **Public L1 (`1...` / `3...` / `bc1...`)** — standard Bitcoin/Mastercoin address.
+2. **Shielded Hybrid-PQ (`mscs1...`)** — single-string checksummed unified address encoding `(spend_pk, x25519_pk, mlkem768_ek)` for private, post-quantum encrypted transfers.
+3. **Quantum-Safe L1 (`qs1...` / `qst1...` + shareable `qsb1...` / `qsbt1...` payment code)** — QSB Config A bare-script address & checksummed payment code.
 
 In **Mastercoin Desktop → Contacts**, save all three rails under one name (e.g. *Alice* or *David*). When you pick that contact in **Send Studio**, the app automatically fills the right address for whichever rail you choose — and you can copy/share a `.msc-contact.json` card in one click.
 
