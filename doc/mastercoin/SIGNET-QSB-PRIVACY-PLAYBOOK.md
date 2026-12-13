@@ -179,9 +179,9 @@ python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py audit --bundle grind_bundle.json
 # Expected: AUDIT PASS: bundle is public-only (zero secret fields detected).
 ```
 
-### Step 5: Set Up & Run Your GPUs (Pick Any of the 4 Options)
+### Step 5: Set Up & Run Your GPUs (Pick Any Option — Or Combine Them!)
 
-Config A requires ~3 × 2^44.2 (~6.1 × 10¹³) hash+EC evaluations to find `(SOLVED_SEQUENCE, SOLVED_LOCKTIME, SOLVED_R1_INDICES, SOLVED_R2_INDICES)`. Pick whichever GPU option you prefer:
+Config A requires ~3 × 2^44.2 (~6.1 × 10¹³) hash+EC evaluations to find `(SOLVED_SEQUENCE, SOLVED_LOCKTIME, SOLVED_R1_INDICES, SOLVED_R2_INDICES)`. Pick any single GPU option below — **or combine multiple GPUs, cloud providers, and even a second person's machine on the same `grind_bundle.json` using Option E**:
 
 #### Option A — Your Own NVIDIA GPU(s) (Maximum Privacy · \$0 · Offline)
 *Time estimate: ~6–12 hrs on 1× RTX 4090 · ~2–4 hrs on 8× RTX 4090 · ~1–3 days on 1× RTX 4060.*
@@ -222,24 +222,43 @@ Or configure your Morpheus/Lumerin provider endpoint in `mastercoind` (`qsb_morp
    ```
 2. Open the [1-Click Colab QSB Notebook](https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb), paste your `QSB1:...` token into Step 1, and run.
 
+#### Option E — Combine Multiple GPUs, Cloud Providers, or People on One TX (1-Command Fleet Mode)
+You can throw **any mix of hardware** at a single `grind_bundle.json` (e.g., your local RTX PC + a RunPod/Vast.ai pod + Google Colab + Morpheus + Antony's GPU as `peer:antony-gpu:1`) with **zero duplicate work** and **zero private keys ever leaving David's wallet**:
+
+```sh
+# 1. Stage 1 (Pinning): assign weighted non-overlapping ranges + ready-to-paste cards for every GPU/provider
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
+  --bundle grind_bundle.json \
+  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:antony-4060:1"
+
+# 2. The moment ANY GPU solves Stage 1 Pinning, stop the others and save the hit:
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit \
+  --checkpoint grind_checkpoint.json --stage pinning \
+  --sequence <SEQ> --locktime <LT> --worker runpod:8x4090
+
+# 3. Re-run the exact same `fleet plan` command — it automatically splits your fleet
+#    across Round 1 and Round 2 IN PARALLEL (with the solved sequence & locktime embedded!):
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
+  --bundle grind_bundle.json \
+  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:antony-4060:1"
+
+# 4. If different machines produced separate checkpoint files (e.g. Colab Drive + RunPod + local PC),
+#    safely merge them into one (verifies bundle_sha256, zero secrets, and matching Pinning values):
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint merge \
+  --out grind_checkpoint.json pc_ckpt.json colab_ckpt.json runpod_ckpt.json
+
+# 5. Export gpu_solution.json for 1-click loading in Mastercoin-Qt ("Load GPU Solution JSON...")
+#    OR print the local CLI `assemble` command:
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint export-solution \
+  --checkpoint grind_checkpoint.json --out gpu_solution.json
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint assemble-cmd \
+  --checkpoint grind_checkpoint.json --bundle grind_bundle.json
+```
+
 #### Crash Recovery — Resuming After a Colab Disconnect or PC Reboot
 QSB Config A grinding is **resumable by design**:
-- **Colab sessions:** `qsb_colab_grinder.ipynb` sets `ENABLE_DRIVE_CHECKPOINT = True`, saving `grind_checkpoint_<hash>.json` atomically to Google Drive. If Colab disconnects, just re-run Step 1 with the same `QSB1:...` token — it reloads your completed stages automatically.
-- **Local PC / RunPod / Multi-GPU:** Track completed stages and non-overlapping GPU ranges with `qsb_cloud_gpu.py checkpoint`:
-  ```sh
-  # Initialize or check current progress
-  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint init --bundle grind_bundle.json
-  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint status
-
-  # Claim the next non-overlapping range on a restarted (or second) GPU
-  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint claim-range --stage pinning --size 1000000000 --worker rtx4060
-
-  # Save each solved stage immediately (once Stage 1 Pinning is solved, Round 1 & Round 2 can run in parallel!)
-  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit --stage pinning --sequence <SEQ> --locktime <LT>
-
-  # When all 3 stages are solved, emit the exact local assemble command
-  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint assemble-cmd --bundle grind_bundle.json
-  ```
+- **Colab sessions:** `qsb_colab_grinder.ipynb` sets `ENABLE_DRIVE_CHECKPOINT = True`, saving `grind_checkpoint_<hash>.json` atomically to Google Drive. If Colab disconnects, just re-run Step 1 with the same `QSB1:...` token — it reloads your completed stages automatically (and can be merged with local/RunPod checkpoints via `checkpoint merge`).
+- **Local PC / RunPod / Multi-GPU:** Use `fleet plan` (above) or individual `qsb_cloud_gpu.py checkpoint` commands (`init`, `status`, `claim-range`, `record-hit`, `merge`, `export-solution`, `assemble-cmd`) to track completed stages and non-overlapping GPU ranges across reboots.
 - **AI-assisted resume:** Paste your `grind_checkpoint.json` to your AI connected to `mastercoin-mcp` and ask it to call `qsb_resume_checkpoint` — it tells you which stages are done, whether Round 1 & Round 2 can run in parallel, the next non-overlapping range, and the final `assemble` command.
 
 ### Step 6: Verify Locally, Sign & Broadcast to Antony
@@ -452,12 +471,12 @@ STEP 5 — Ask me for Antony's destination & export the public-only GPU grind bu
 - Ask me for Antony's destination: either his standard `tb1q...` Signet address OR his single-string `qsbt1...` QSB Payment Code (no JSON needed!).
 - Export `grind_bundle.json` via Mastercoin-Qt Step 4 ("Export Public-Only GPU Grind Bundle") or `contrib/mastercoin/qsb/qsb_signet_grind.py prepare`, then run `qsb_cloud_gpu.py audit --bundle grind_bundle.json` to confirm zero secrets.
 
-STEP 6 — Run the Config A GPU grinder (with crash-proof checkpointing):
-- Detect whether I have a local NVIDIA GPU (`qsb_cloud_gpu.py status`), or let me pick RunPod/Vast.ai, Morpheus/Lumerin, or 1-Click Google Colab (`qsb_cloud_gpu.py export-paste`).
-- Use `avihu28/Quantum-Safe-Bitcoin-Transactions` (`config_a/gpu`) and track progress with `qsb_cloud_gpu.py checkpoint` so any reboot/disconnect resumes cleanly.
+STEP 6 — Run the Config A GPU grinder (single GPU or combined multi-GPU fleet, with crash-proof checkpointing):
+- Detect whether I have a local NVIDIA GPU (`qsb_cloud_gpu.py status`), let me pick RunPod/Vast.ai, Morpheus/Lumerin, or 1-Click Google Colab (`qsb_cloud_gpu.py export-paste`), OR combine multiple GPUs/providers/people on one grind in a single command (`qsb_cloud_gpu.py fleet plan --bundle grind_bundle.json --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:antony-4060:1"`).
+- Use `avihu28/Quantum-Safe-Bitcoin-Transactions` (`config_a/gpu`). Once Stage 1 Pinning hits, re-run `fleet plan` to split Round 1 & Round 2 in parallel; merge separate machine checkpoints with `qsb_cloud_gpu.py checkpoint merge --out grind_checkpoint.json <files...>`.
 
 STEP 7 — Locally verify, sign, test-accept & broadcast to Antony:
-- Once the GPU returns `(sequence, locktime, round1_indices, round2_indices)`, load them in Mastercoin-Qt Step 4 ("Load GPU Solution JSON..." -> "Build Quantum-Safe Spend" -> "Test Mempool Accept" -> "Broadcast Spend TX") OR run `qsb_signet_grind.py assemble ... --test-accept --broadcast` after my confirmation.
+- Once all 3 stages are solved, export a Mastercoin-Qt compatible `gpu_solution.json` (`qsb_cloud_gpu.py checkpoint export-solution --checkpoint grind_checkpoint.json --out gpu_solution.json`) and load it in Mastercoin-Qt Step 4 ("Load GPU Solution JSON..." -> "Build Quantum-Safe Spend" -> "Test Mempool Accept" -> "Broadcast Spend TX") OR run `qsb_signet_grind.py assemble ... --test-accept --broadcast` after my confirmation.
 - If we sent to Antony's `qsbt1...` payment code, print the exact `txid:vout` for me to send Antony so he can register it.
 - (Optional Private Transfer): If Antony also gave me his universal `msc1...` Shielded Unified Address and shared Signet pool URL, help me connect `mastercoin-shielded-wallet --pool <URL>` and send him a private post-quantum transfer.
 ```

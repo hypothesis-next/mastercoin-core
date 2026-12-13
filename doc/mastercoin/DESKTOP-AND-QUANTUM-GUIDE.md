@@ -60,6 +60,7 @@ Open **Mastercoin Desktop → Quantum Wizard** and follow the 4 guided steps:
 | **Morpheus / Lumerin** | ~45 min – 2 hours | ~\$0.15 – \$2.00 | **High** (decentralized, no Google login) |
 | **RunPod / Vast.ai (8× 4090 / 4× H100)** | ~45 min – 2 hours | ~\$2.00 – \$5.00 | **Medium-High** (ephemeral pod, no Google login) |
 | **Google Colab** | Free T4: test-only (disconnects) · Pro L4: ~14–34h · Pro+ A100: ~7–17h | Free – Colab Pro+ | **Standard** (zero private keys ever touch Google) |
+| **Mixed Fleet (Combine Any of the Above + Friends)** | Linear speedup across all GPUs + parallel Round 1 & Round 2 | Mix & match | **Zero private keys leave your wallet** (`fleet plan` + `checkpoint merge`) |
 
 ### Step 2 — Export & Audit Your Public-Only Grind Bundle
 Export the public-only job from your local node:
@@ -70,22 +71,23 @@ python3 contrib/mastercoin/qsb/qsb_signet_grind.py prepare \
 ```
 Paste `grind_bundle.json` into **Quantum Wizard → Step 2** and click **Audit Bundle**. Mastercoin Desktop scans every key and displays a green **SAFE: ZERO PRIVATE KEYS DETECTED** badge (or triggers a hard **SECURITY STOP** if any secret key is present).
 
-### Step 3 — Run the GPU Grind (1-Click Colab or Private Cloud 1-Liner)
-Generate your compact `QSB1:...` token or 1-liner:
+### Step 3 — Run the GPU Grind (Single Provider OR Combined Mixed Fleet)
+Generate your compact `QSB1:...` token, 1-liner, or a **1-command mixed-GPU fleet plan** spanning local GPUs, RunPod/Vast.ai, Colab, Morpheus, and collaborators:
 ```sh
-# 1-Click Google Colab:
+# Combine multiple GPUs/providers/people on ONE grind (non-overlapping ranges + parallel Round 1/2):
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
+  --bundle grind_bundle.json \
+  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:friend-4060:1"
+
+# Or pick a single provider:
 python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider colab
-
-# Private Cloud GPU (RunPod / Vast.ai / SSH — no Google login):
 python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider runpod
-
-# Decentralized GPU (Morpheus / Lumerin):
 python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py export-paste --bundle grind_bundle.json --provider morpheus
 ```
-For Google Colab, click **Open in Colab** inside the Quantum Wizard (or in `contrib/mastercoin/qsb/README.md`) and paste your `QSB1:...` token.
+For Google Colab, click **Open in Colab** inside the Quantum Wizard (or in `contrib/mastercoin/qsb/README.md`) and paste your `QSB1:...` token. If different machines produce separate `grind_checkpoint.json` files, combine them safely with `qsb_cloud_gpu.py checkpoint merge --out grind_checkpoint.json <files...>`.
 
 ### Step 4 — Verify & Sign Locally
-Paste the GPU's `(sequence, locktime, round1_indices, round2_indices)` back into **Quantum Wizard → Step 3** (or **Mastercoin-Qt → Quantum tab `Alt+0`**). Your local wallet cryptographically verifies the solution (`verify_solution`) before signing with your private HORS preimages and broadcasting:
+Export a Mastercoin-Qt compatible `gpu_solution.json` (`qsb_cloud_gpu.py checkpoint export-solution --checkpoint grind_checkpoint.json --out gpu_solution.json`) and click **Load GPU Solution JSON...** in **Mastercoin-Qt → Quantum tab `Alt+0`** (or paste the values into **Mastercoin Desktop → Quantum Wizard → Step 3**). Your local wallet cryptographically verifies the solution (`verify_solution`) before signing with your private HORS preimages and broadcasting:
 ```sh
 python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \
   --bundle grind_bundle.json \

@@ -81,7 +81,24 @@ Expected search work for Config A (`n=150`, `R1 = 8 + 1b`, `R2 = 7 + 2b`, SHA-25
 - **Pinning:** ~2^44.2 SHA-256 + secp256k1 point-recovery evaluations over `(qsb_sequence, locktime)` using `pin_prefix_hex` + `serialized_output_hex`.
 - **Round 1:** ~2^44.2 evaluations over 9-of-150 `round1_dummy_sigs` subsets (with `qsb_sequence` and `locktime` fixed from Pinning).
 - **Round 2:** ~2^44.2 evaluations over 9-of-150 `round2_dummy_sigs` subsets.
-- **Total:** ~3 × 2^44.2 evaluations (~2–4 GPU-hours on an 8× RTX 4090 rig / ~$50–$100 cloud GPU fleet via `avihu28/Quantum-Safe-Bitcoin-Transactions/config_a/gpu`).
+- **Total:** ~3 × 2^44.2 evaluations (~2–4 GPU-hours on an 8× RTX 4090 rig / ~\$50–\$100 cloud GPU fleet via `avihu28/Quantum-Safe-Bitcoin-Transactions/config_a/gpu`).
+
+**Combining multiple GPUs, cloud providers, or collaborators:** Because Config A search ranges are stateless and **Round 1** & **Round 2** are independent once Pinning hits, you can combine local GPUs, RunPod/Vast.ai, Colab, Morpheus, and collaborators in one command using `contrib/mastercoin/qsb/qsb_cloud_gpu.py`:
+
+```sh
+# 1) Assign weighted non-overlapping ranges (re-run after Pinning hits to split Round 1 & Round 2 in parallel)
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py fleet plan \
+  --bundle grind_bundle.json \
+  --workers "local:rtx4090:2,runpod:8x4090:8,colab:a100:2,peer:collab-gpu:1"
+
+# 2) Merge checkpoints from separate machines (enforces identical bundle_sha256 & matching Pinning values)
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint merge \
+  --out grind_checkpoint.json pc_ckpt.json runpod_ckpt.json colab_ckpt.json
+
+# 3) Export Mastercoin-Qt gpu_solution.json (or emit the CLI assemble command)
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint export-solution \
+  --checkpoint grind_checkpoint.json --out gpu_solution.json
+```
 
 Record:
 - `SOLVED_SEQUENCE` (`uint32`)
