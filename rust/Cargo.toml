@@ -8,6 +8,7 @@ members = [
     "crates/mastercoin-swap",
     "crates/mastercoin-escrow",
     "crates/mastercoin-shielded",
+    "crates/mastercoin-sponsor",
 ]
 
 [workspace.package]

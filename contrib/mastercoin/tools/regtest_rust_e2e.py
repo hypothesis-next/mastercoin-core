@@ -151,8 +151,9 @@ def main() -> int:
     proxy_bin = bin_dir / "mastercoin-proxy"
     tx_bin = bin_dir / "mastercoin-tx"
     issuer_bin = bin_dir / "mastercoin-issuer"
+    sponsor_bin = bin_dir / "mastercoin-sponsor"
 
-    for p in (omnicored, proxy_bin, tx_bin, issuer_bin):
+    for p in (omnicored, proxy_bin, tx_bin, issuer_bin, sponsor_bin):
         if not p.is_file():
             print(f"ERROR: required binary not found: {p}", file=sys.stderr)
             return 2
@@ -161,6 +162,7 @@ def main() -> int:
     rpc_port = pick_free_port()
     p2p_port = pick_free_port()
     proxy_port = pick_free_port()
+    sponsor_port = pick_free_port()
 
     rpc_user = "e2erpc"
     rpc_pass = "e2epass_regtest_only"
@@ -176,6 +178,7 @@ def main() -> int:
 
     node_proc = None
     proxy_proc = None
+    sponsor_proc = None
     try:
         # 1. Start non-custodial omnicored -regtest
         print(f"[1/7] Starting omnicored -regtest on 127.0.0.1:{rpc_port} (datadir={tmpdir})")
@@ -408,12 +411,163 @@ def main() -> int:
             ]
         )
         assert report_res["property_id"] == prop_id, report_res
+
+        # 8. Live 2-phase non-custodial mastercoin-sponsor gasless relay + Web UI check!
         print(
-            f"PASS: All 7 live regtest e2e stages passed "
-            f"(property #{prop_id}, user=3.75, issuer=1.25, fee-sponsor verified)."
+            f"[8/8] Verifying mastercoin-sponsor non-custodial gasless relay & Web UI on 127.0.0.1:{sponsor_port}"
+        )
+        # Mint 1.00000000 more RegtestUSD to USER_ADDR so USER_ADDR gets a fresh 1,638-sat dust anchor
+        st, send_raw = rpc_call(
+            proxy_url, "getrawtransaction", [send_res["txid"], True], headers=ro_headers
+        )
+        assert st == 200, send_raw
+        # Output 2 of send_res is ISSUER_ADDR's BTC change (output 1 was ISSUER_ADDR's dust ref)
+        issuer_change_outputs = [
+            (v["n"], int(round(v["value"] * 100_000_000)))
+            for v in send_raw["result"]["vout"]
+            if v.get("scriptPubKey", {}).get("address") == ISSUER_ADDR
+        ]
+        ic_vout, ic_sats = max(issuer_change_outputs, key=lambda pair: pair[1])
+
+        mint2_res = run_cli(
+            [
+                str(issuer_bin),
+                "mint",
+                "--property",
+                str(prop_id),
+                "--amount",
+                "100000000",
+                "--to",
+                USER_ADDR,
+                "--utxo",
+                f"{send_res['txid']}:{ic_vout}:{ic_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+                "--broadcast",
+            ]
+        )
+        mint2_txid = mint2_res["txid"]
+        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+
+        st, mint2_raw = rpc_call(
+            proxy_url, "getrawtransaction", [mint2_txid, True], headers=ro_headers
+        )
+        assert st == 200, mint2_raw
+        u2_vout, u2_sats = find_output_by_value_or_index(mint2_raw["result"], USER_ADDR)
+        sp_vout, sp_sats = find_output_by_value_or_index(mint2_raw["result"], ISSUER_ADDR)
+
+        sponsor_proc = subprocess.Popen(
+            [
+                str(sponsor_bin),
+                "serve",
+                "--listen",
+                f"127.0.0.1:{sponsor_port}",
+                "--network",
+                "regtest",
+                "--sponsor-wif",
+                ISSUER_WIF,
+                "--utxo",
+                f"{mint2_txid}:{sp_vout}:{sp_sats}:p2pkh",
+                "--allow-property",
+                str(prop_id),
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        wait_for_http_200(f"http://127.0.0.1:{sponsor_port}/healthz")
+
+        # Verify Web UI HTML & live /api/v1/status telemetry
+        ui_st, ui_html = http_request(f"http://127.0.0.1:{sponsor_port}/")
+        assert ui_st == 200 and "Mastercoin Commerce" in ui_html
+        st_code, st_text = http_request(f"http://127.0.0.1:{sponsor_port}/api/v1/status")
+        st_json = json.loads(st_text)
+        assert st_code == 200 and st_json["live_property_name"] == "RegtestUSD", st_json
+
+        # Phase 1: Prepare gasless transfer of 0.75 RegtestUSD (USER_WIF never sent to relay!)
+        prep_st, prep_text = http_request(
+            f"http://127.0.0.1:{sponsor_port}/api/v1/sponsor/prepare",
+            method="POST",
+            body=json.dumps(
+                {
+                    "sender_address": USER_ADDR,
+                    "sender_txid": mint2_txid,
+                    "sender_vout": u2_vout,
+                    "sender_value_sats": u2_sats,
+                    "sender_kind": "p2pkh",
+                    "property_id": prop_id,
+                    "amount": 75000000,
+                    "recipient_address": ISSUER_ADDR,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert prep_st == 200, f"prepare failed: {prep_st} {prep_text}"
+        prep_json = json.loads(prep_text)
+
+        # User signs vin[0] locally offline via mastercoin-tx sign-input
+        user_sig = run_cli(
+            [
+                str(tx_bin),
+                "sign-input",
+                "--tx",
+                prep_json["unsigned_tx_hex"],
+                "--index",
+                "0",
+                "--kind",
+                "p2pkh",
+                "--wif",
+                USER_WIF,
+            ]
+        )
+
+        # Phase 2: Finalize & broadcast via mastercoin-sponsor -> mastercoin-proxy -> omnicored
+        fin_st, fin_text = http_request(
+            f"http://127.0.0.1:{sponsor_port}/api/v1/sponsor/finalize",
+            method="POST",
+            body=json.dumps(
+                {
+                    "lease_id": prep_json["lease_id"],
+                    "user_signed_tx_hex": user_sig["raw_tx_hex"],
+                    "broadcast": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert fin_st == 200, f"finalize failed: {fin_st} {fin_text}"
+        fin_json = json.loads(fin_text)
+        assert fin_json["broadcasted"] is True and fin_json["chained_change_vout"] == 1, fin_json
+
+        rpc_call(backend_url, "generatetoaddress", [1, ISSUER_ADDR], headers=backend_headers)
+        st, u_final = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers)
+        st2, i_final = rpc_call(proxy_url, "omni_getbalance", [ISSUER_ADDR, prop_id], headers=ro_headers)
+        # 3.75 + 1.00 - 0.75 = 4.00000000 user; 1.25 + 0.75 = 2.00000000 issuer
+        assert st == 200 and u_final["result"]["balance"] == "4.00000000", u_final
+        assert st2 == 200 and i_final["result"]["balance"] == "2.00000000", i_final
+
+        print(
+            f"PASS: All 8 live regtest e2e stages passed "
+            f"(property #{prop_id}, user=4.00, issuer=2.00, 2-phase gasless relay & UI verified)."
         )
         return 0
     finally:
+        if sponsor_proc is not None:
+            sponsor_proc.terminate()
+            try:
+                sponsor_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sponsor_proc.kill()
         if proxy_proc is not None:
             proxy_proc.terminate()
             try:

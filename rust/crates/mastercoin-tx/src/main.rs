@@ -5,7 +5,8 @@ use std::env;
 use std::process::ExitCode;
 
 use mastercoin_tx::{
-    build_simple_send, BuildSimpleSendRequest, SecretKey, SpendingKind, UtxoInput,
+    build_simple_send, sign_p2pkh_input, sign_p2sh_p2wpkh_input, BuildSimpleSendRequest, SecretKey,
+    SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::script::{omni_class_c_script, parse_omni_class_c_script};
@@ -326,6 +327,74 @@ fn cmd_decode_tx(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_sign_input(args: &[String]) -> Result<(), String> {
+    let mut tx_hex: Option<String> = None;
+    let mut index: usize = 0;
+    let mut kind = SpendingKind::P2pkh;
+    let mut sats: u64 = 0;
+    let mut wif: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tx" => {
+                i += 1;
+                tx_hex = Some(args.get(i).ok_or("missing --tx")?.clone());
+            }
+            "--index" => {
+                i += 1;
+                index = args
+                    .get(i)
+                    .ok_or("missing --index")?
+                    .parse()
+                    .map_err(|_| "invalid --index")?;
+            }
+            "--kind" => {
+                i += 1;
+                kind = SpendingKind::from_str_name(args.get(i).ok_or("missing --kind")?)?;
+            }
+            "--sats" => {
+                i += 1;
+                sats = args
+                    .get(i)
+                    .ok_or("missing --sats")?
+                    .parse()
+                    .map_err(|_| "invalid --sats")?;
+            }
+            "--wif" => {
+                i += 1;
+                wif = Some(args.get(i).ok_or("missing --wif")?.clone());
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let raw = hex::decode(&tx_hex.ok_or("--tx is required")?).map_err(|e| e.to_string())?;
+    let mut tx = Transaction::deserialize(&raw).map_err(|e| e.to_string())?;
+    if index >= tx.inputs.len() {
+        return Err(format!("input index {} out of range", index));
+    }
+    let sk = SecretKey::from_wif(&wif.ok_or("--wif is required")?)?;
+    match kind {
+        SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, index, &sk)?,
+        SpendingKind::P2shP2wpkh => {
+            if sats == 0 {
+                return Err("--sats is required for p2sh-p2wpkh signing".to_string());
+            }
+            sign_p2sh_p2wpkh_input(&mut tx, index, sats, &sk)?;
+        }
+    }
+    let signed_hex = hex::encode(&tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed_input\":{},\"raw_tx_hex\":\"{}\"}}",
+        tx.txid_hex(),
+        index,
+        signed_hex
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -336,6 +405,7 @@ fn main() -> ExitCode {
         "payload" => cmd_payload(&args[2..]),
         "estimate-fee" => cmd_estimate_fee(&args[2..]),
         "build-send" => cmd_build_send(&args[2..]),
+        "sign-input" => cmd_sign_input(&args[2..]),
         "decode-tx" => cmd_decode_tx(&args[2..]),
         "-h" | "--help" | "help" => {
             usage();

@@ -35,6 +35,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-sponsor"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-escrow",
+ "mastercoin-issuer",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-swap"
 version = "0.1.0"
 dependencies = [

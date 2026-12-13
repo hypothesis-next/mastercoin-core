@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mastercoin — Gasless Dollars, Protected Escrow &amp; Community Reserve</title>
+  <meta name="description" content="Send digital dollars on Bitcoin without holding BTC, pay strangers safely with 2-of-3 non-custodial escrow, and audit live community reserves." />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-header">
+      <div class="brand-group">
+        <h1>Mastercoin Commerce &amp; Community Dollar</h1>
+        <p class="brand-subtitle">Bitcoin-settled community dollars — zero BTC required for members, non-custodial 2-of-3 buyer protection.</p>
+      </div>
+      <div class="status-strip" id="relay-status-badge" aria-live="polite">
+        <span class="status-dot" id="relay-status-dot"></span>
+        <span id="relay-status-text">Connecting to fee-sponsor relay…</span>
+      </div>
+    </header>
+
+    <nav class="mode-nav" role="tablist" aria-label="Primary actions">
+      <button type="button" class="mode-tab" role="tab" id="tab-btn-gasless" aria-selected="true" aria-controls="panel-gasless">
+        1. Send Dollars (Zero BTC)
+      </button>
+      <button type="button" class="mode-tab" role="tab" id="tab-btn-escrow" aria-selected="false" aria-controls="panel-escrow">
+        2. Protected Escrow Checkout
+      </button>
+      <button type="button" class="mode-tab" role="tab" id="tab-btn-treasury" aria-selected="false" aria-controls="panel-treasury">
+        3. Community Reserve &amp; Fee Pool
+      </button>
+    </nav>
+
+    <main>
+      <!-- PANEL 1: GASLESS PAY -->
+      <section id="panel-gasless" class="panel-section" role="tabpanel" aria-labelledby="tab-btn-gasless">
+        <div class="two-col-layout">
+          <div class="surface-card">
+            <h2>Send Community Dollars without BTC</h2>
+            <p class="card-lead">
+              Your address signs <code>vin[0]</code> locally; the community fee-sponsor relay leases and co-signs <code>vin[1]</code> so you never manage Bitcoin gas.
+            </p>
+            <form id="gasless-form" class="field-stack">
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="gl-property">Asset (Whitelisted Property)</label>
+                  <select id="gl-property">
+                    <option value="3">Community USD (#3 · Divisible)</option>
+                    <option value="1">Mastercoin OMNI (#1 · Divisible)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="gl-amount">Amount (Whole Units)</label>
+                  <input id="gl-amount" type="number" step="0.01" min="0.01" value="25.00" required />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="gl-recipient">Recipient Address</label>
+                <input id="gl-recipient" class="mono-input" type="text" value="mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r" required />
+              </div>
+
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="gl-sender">Your Address (<code>vin[0]</code>)</label>
+                  <input id="gl-sender" class="mono-input" type="text" value="mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H" required />
+                </div>
+                <div class="field-group">
+                  <label for="gl-sender-kind">Input Script Type</label>
+                  <select id="gl-sender-kind">
+                    <option value="p2pkh">P2PKH (Legacy)</option>
+                    <option value="p2sh-p2wpkh">P2SH-P2WPKH (Wrapped SegWit)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="gl-utxo-txid">Your Dust Anchor TxID</label>
+                  <input id="gl-utxo-txid" class="mono-input" type="text" value="15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b15672a7d2acf359b" required />
+                </div>
+                <div class="field-group">
+                  <label for="gl-utxo-vout">Anchor Vout &amp; Sats</label>
+                  <input id="gl-utxo-vout" class="mono-input" type="text" value="1:1620" required />
+                </div>
+              </div>
+
+              <div class="fee-banner">
+                <span>Bitcoin Network Fee Paid by You</span>
+                <strong>$0.00 · Sponsored by Community Pool</strong>
+              </div>
+
+              <div class="btn-row">
+                <button type="submit" class="btn-primary" id="btn-prepare-gasless">Prepare Sponsored Transfer</button>
+              </div>
+            </form>
+            <div id="gl-error" class="error-box" hidden></div>
+          </div>
+
+          <div class="surface-card">
+            <h2>Non-Custodial Sponsorship Lease</h2>
+            <p class="card-lead">Inspect the exact unsigned Class C draft before your wallet signs <code>vin[0]</code>.</p>
+            <ul class="spec-list" id="gl-receipt-list">
+              <li class="spec-item"><span class="spec-label">Status</span><span class="spec-val" id="gl-st-state">Awaiting transfer details</span></li>
+              <li class="spec-item"><span class="spec-label">Lease ID</span><span class="spec-val" id="gl-st-lease">—</span></li>
+              <li class="spec-item"><span class="spec-label">Omni Payload</span><span class="spec-val" id="gl-st-payload">—</span></li>
+              <li class="spec-item"><span class="spec-label">Miner Fee Covered</span><span class="spec-val" id="gl-st-fee">—</span></li>
+              <li class="spec-item"><span class="spec-label">Net Sponsor Cost</span><span class="spec-val" id="gl-st-cost">—</span></li>
+              <li class="spec-item"><span class="spec-label">Lease Expires</span><span class="spec-val" id="gl-st-exp">—</span></li>
+            </ul>
+            <div class="code-drawer" id="gl-raw-hex">Unsigned Class C transaction hex will appear here once leased.</div>
+            <div class="honesty-note">
+              <strong>Zero-custody rule:</strong> The sponsor relay never receives your private key and rejects any modified output vector before co-signing <code>vin[1]</code>.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 2: PROTECTED 2-OF-3 ESCROW -->
+      <section id="panel-escrow" class="panel-section" role="tabpanel" aria-labelledby="tab-btn-escrow" hidden>
+        <div class="two-col-layout">
+          <div class="surface-card">
+            <h2>Create Protected Escrow Checkout</h2>
+            <p class="card-lead">
+              Funds lock in a canonical BIP-67 2-of-3 (or 3-of-5 panel) Bitcoin P2SH address. On happy delivery, buyer + seller settle directly and the agent never touches the trade.
+            </p>
+            <form id="escrow-form" class="field-stack">
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="es-topology">Protection Level</label>
+                  <select id="es-topology">
+                    <option value="2of3">Standard 2-of-3 (Buyer · Seller · 1 Agent)</option>
+                    <option value="3of5">High-Value 3-of-5 Panel (Buyer · Seller · 3 Agents)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="es-amount">Escrow Amount (cUSD #3)</label>
+                  <input id="es-amount" type="number" step="0.01" min="1" value="250.00" required />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="es-buyer-pk">Buyer Compressed Pubkey (33-byte hex)</label>
+                <input id="es-buyer-pk" class="mono-input" type="text" value="0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" required />
+              </div>
+
+              <div class="field-group">
+                <label for="es-seller-pk">Seller Compressed Pubkey (33-byte hex)</label>
+                <input id="es-seller-pk" class="mono-input" type="text" value="02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5" required />
+              </div>
+
+              <div class="field-group">
+                <label for="es-agent-pk">Arbitrator Agent Pubkey (from Marketplace AgentCard)</label>
+                <input id="es-agent-pk" class="mono-input" type="text" value="02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9" required />
+              </div>
+
+              <div class="field-row">
+                <div class="field-group">
+                  <label for="es-fee-bps">Agent Fee (bps, e.g. 50 = 0.50%)</label>
+                  <input id="es-fee-bps" type="number" min="0" max="1000" value="50" required />
+                </div>
+                <div class="field-group">
+                  <label for="es-locktime">Timeout Refund Block (<code>nLockTime</code>)</label>
+                  <input id="es-locktime" type="number" min="1" value="890000" required />
+                </div>
+              </div>
+
+              <div class="split-slider-wrap">
+                <label for="es-split-slider" style="font-size:0.8rem;color:var(--ink-secondary);font-weight:560;">
+                  Resolution Preview (Happy Release, Partial Dispute Split, or Timeout Refund)
+                </label>
+                <input id="es-split-slider" type="range" min="0" max="100" value="100" />
+                <div class="split-caption">
+                  <span id="es-buyer-pct">Buyer Refund: 0%</span>
+                  <span id="es-seller-pct">Seller Payout: 100%</span>
+                </div>
+              </div>
+
+              <div class="btn-row">
+                <button type="submit" class="btn-primary" id="btn-derive-escrow">Derive P2SH Escrow &amp; Settlement Draft</button>
+                <button type="button" class="btn-secondary" id="btn-timeout-refund">Preview Pre-Signed nLockTime Refund</button>
+              </div>
+            </form>
+            <div id="es-error" class="error-box" hidden></div>
+          </div>
+
+          <div class="surface-card">
+            <h2>Escrow Contract &amp; Settlement Packet</h2>
+            <p class="card-lead">Verifiable on-chain P2SH address and Class C settlement transaction.</p>
+            <ul class="spec-list">
+              <li class="spec-item"><span class="spec-label">Escrow P2SH Address</span><span class="spec-val" id="es-out-addr">—</span></li>
+              <li class="spec-item"><span class="spec-label">Quorum &amp; Script Size</span><span class="spec-val" id="es-out-quorum">—</span></li>
+              <li class="spec-item"><span class="spec-label">Settlement Mode</span><span class="spec-val" id="es-out-mode">—</span></li>
+              <li class="spec-item"><span class="spec-label">Omni Payload Type</span><span class="spec-val" id="es-out-payload">—</span></li>
+              <li class="spec-item"><span class="spec-label">LockTime / Sequence</span><span class="spec-val" id="es-out-lock">—</span></li>
+            </ul>
+            <div class="code-drawer" id="es-out-hex">Click "Derive P2SH Escrow" to generate the BIP-67 redeemScript and Class C settlement draft.</div>
+            <div class="honesty-note">
+              <strong>Reputational bond disclosure (COMMERCE-PRIMITIVES §1.5):</strong> Any fidelity bond advertised on an <code>AgentCard</code> is a public reputational signal only; Omni consensus does not slash agent bonds. Dead-agent recovery is enforced by the pre-signed Bitcoin <code>nLockTime</code> refund negotiated before funding.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 3: COMMUNITY TREASURY & FEE SPONSOR POOL -->
+      <section id="panel-treasury" class="panel-section" role="tabpanel" aria-labelledby="tab-btn-treasury" hidden>
+        <div class="metric-strip">
+          <div class="metric-tile">
+            <div class="metric-kicker">Fee-Sponsor Pool Available</div>
+            <div class="metric-figure" id="tr-pool-sats">— sats</div>
+          </div>
+          <div class="metric-tile">
+            <div class="metric-kicker">Gasless Transfers Sponsored</div>
+            <div class="metric-figure" id="tr-sponsored-count">0</div>
+          </div>
+          <div class="metric-tile">
+            <div class="metric-kicker">Per-Tx Sponsor Cap</div>
+            <div class="metric-figure" id="tr-max-cost">5,000 sats</div>
+          </div>
+        </div>
+
+        <div class="surface-card">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
+            <div>
+              <h2>Live Community Reserve &amp; Sponsorship Policy</h2>
+              <p class="card-lead" style="margin-bottom:0;">Public proof-of-reserve and fee-pool health served directly from <code>mastercoin-sponsor</code> and <code>mastercoin-proxy</code>.</p>
+            </div>
+            <button type="button" class="btn-secondary" id="btn-refresh-treasury">Refresh Live Status</button>
+          </div>
+
+          <div class="ledger-table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>Parameter / Reserve Bucket</th>
+                  <th>Current Value</th>
+                  <th>Enforcement Layer</th>
+                </tr>
+              </thead>
+              <tbody id="tr-table-body">
+                <tr>
+                  <td>Whitelisted Gasless Properties</td>
+                  <td class="mono-cell" id="tr-allowed-props">#1, #3</td>
+                  <td><code>SponsorPolicy::allowed_properties</code></td>
+                </tr>
+                <tr>
+                  <td>Sponsor Change Destination</td>
+                  <td class="mono-cell" id="tr-sponsor-addr">—</td>
+                  <td><code>vin[1]</code> auto-chained mempool change</td>
+                </tr>
+                <tr>
+                  <td>Available Pool UTXOs / Active Leases</td>
+                  <td class="mono-cell" id="tr-utxo-counts">—</td>
+                  <td>120s TTL lease pool with rollback</td>
+                </tr>
+                <tr>
+                  <td>Per-Member Rate Quota</td>
+                  <td class="mono-cell" id="tr-quota">20 txs / 3600s</td>
+                  <td>Sliding-window Sybil throttle</td>
+                </tr>
+                <tr>
+                  <td>Live Property Supply (via Proxy)</td>
+                  <td class="mono-cell" id="tr-live-supply">Connect upstream proxy to query</td>
+                  <td><code>mastercoin-issuer</code> compliance report</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
