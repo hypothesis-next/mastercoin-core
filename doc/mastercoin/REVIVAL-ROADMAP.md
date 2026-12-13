@@ -96,16 +96,25 @@ Core's `g_txindex`) and aborts at the block-250,000 checkpoint; fix in
 progress (Fast Lane job 20261211-1859); workaround is a full Bitcoin
 `-reindex`.
 
-## Phase 1 — Retire the dead-feature overhang
+## Phase 1 — Retire the dead-feature overhang (complete)
 
-4. **Sentinel cleanup, finished.** PR #13 replaced the block-999999
-   placeholders with INT_MAX on `maintained`. Remaining: formally retire
-   or re-scope the parked features that will never ship, in step with
-   upstream's coordinated disclosure timeline (Send-to-Many disclosure:
-   acknowledged by upstream 11 Dec 2026; upstream is weighing removal of
-   never-activated transaction types). Gate: no activation placeholder
-   remains that is not a real, dated intention. Owner: Muse + upstream
-   coordination (Antony).
+4. **Sentinel cleanup & formal disposition registry, finished.** PR #13
+   replaced the block-999999 placeholders with `NEVER_ACTIVATED_BLOCK`
+   (`INT_MAX`) on `maintained`. All 15 mainnet `NEVER_ACTIVATED_BLOCK`
+   gates now carry an explicit disposition enforced by
+   `contrib/mastercoin/tools/feature_gate_inventory.py --check
+   doc/mastercoin/FEATURE-GATES.md`:
+   - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
+     abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
+     ID 9 — permanently off on mainnet by principle: no trade tax).
+   - **Planned (13):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
+     `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
+     `FEATURE_DELEGATEDISSUANCE` (17), `FEATURE_NONFUNGIBLE_ISSUER`
+     (18), `FEATURE_NFTS` (20), `FEATURE_AMOUNTBOUNDS` (21),
+     `FEATURE_SEND_TO_MANY` (19 — public disclosure complete; gated on
+     `FEATURE_AMOUNTBOUNDS` and authority rotation), `FEATURE_STOV1`
+     (10), `FEATURE_FREEZENOTICE` (14), and `FEATURE_FREEDEX` (15).
+   Gate passed: zero unowned activation placeholders remain.
 
 ## Phase 2 — Transaction friction (no consensus changes)
 
@@ -142,12 +151,13 @@ feature-activation authority (see `doc/mastercoin/authority-rotation.md`).
    `muse/20261211-1310-whitepaper-audit`. Owner: Muse (tree audit).
    Gate: audit table published; each feature marked
    exists / partial / missing with file references.
-9. **Ship the two approved 11 Dec 2026: NFTs (transaction types 5/201)
-   and delegated issuance (types 73/74).** Behind clean, dated
-   activations on their own feature branches — never directly on
-   `maintained`. Send To Many is explicitly excluded pending upstream's
-   coordinated disclosure. Gate: per-feature design + activation
-   review by Antony.
+9. **Ship NFTs (transaction types 5/201), delegated issuance (types
+   73/74), and Send-to-Many (type 7, gated on `FEATURE_AMOUNTBOUNDS`).**
+   Behind clean, dated activations on their own feature branches — never
+   directly on `maintained`. Public disclosure for Send-to-Many is
+   complete; mainnet activation follows `AUTHORITY_ROTATION_BLOCK` and
+   `FEATURE_AMOUNTBOUNDS`. Gate: per-feature design + activation review
+   by Antony.
 
 ## Phase 4 — Privacy layer
 

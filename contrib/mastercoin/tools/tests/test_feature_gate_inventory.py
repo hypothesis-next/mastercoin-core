@@ -126,9 +126,32 @@ class TestParsers(unittest.TestCase):
         self.assertIsNone(by_param["NULLDATA_BLOCK"]["heights"]["regtest"])
         # FEATURE_WIDGET has no ActivateFeature case -> UNPARSED, not invented
         self.assertTrue(any(u["item"] == "FEATURE_WIDGET" for u in result["unparsed"]))
+        # MSC_WIDGET_BLOCK is NEVER on mainnet with no Phase 1 disposition -> flagged
+        self.assertEqual(by_param["MSC_WIDGET_BLOCK"]["disposition"]["status"], "UNDECIDED")
+        self.assertTrue(any(
+            u["item"] == "MSC_WIDGET_BLOCK" and "Phase 1 disposition" in u["reason"]
+            for u in result["unparsed"]
+        ))
+        # AUTHORITY_ROTATION_BLOCK is NEVER on mainnet and has an explicit PLANNED disposition
+        self.assertEqual(by_param["AUTHORITY_ROTATION_BLOCK"]["disposition"]["status"], "PLANNED")
         md = inv.render_markdown(result)
         self.assertIn("NEVER (INT_MAX)", md)
         self.assertIn("UNPARSED", md)
+        self.assertIn("Phase 1 — Mainnet `NEVER_ACTIVATED_BLOCK` Dispositions", md)
+
+    def test_live_repo_has_zero_unparsed_and_doc_in_sync(self):
+        repo_root = Path(__file__).resolve().parents[4]
+        result = inv.build_inventory(repo_root)
+        self.assertEqual(result["unparsed"], [])
+        by_param = {g["parameter"]: g for g in result["gates"]}
+        self.assertEqual(by_param["MSC_BET_BLOCK"]["disposition"]["status"], "RETIRED")
+        self.assertEqual(by_param["FEES_FEATURE_BLOCK"]["disposition"]["status"], "RETIRED")
+        self.assertEqual(by_param["MSC_SEND_TO_MANY_BLOCK"]["disposition"]["status"], "PLANNED")
+        rc = inv.main([
+            "--repo-root", str(repo_root),
+            "--check", str(repo_root / "doc/mastercoin/FEATURE-GATES.md"),
+        ])
+        self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

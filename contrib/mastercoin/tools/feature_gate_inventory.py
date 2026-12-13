@@ -170,7 +170,92 @@ def parse_activation_map(cpp_text):
     return mapping
 
 
-def build_inventory(repo_root):
+# Phase 1 disposition registry for mainnet NEVER_ACTIVATED_BLOCK gates.
+# Every gate whose mainnet height is NEVER_ACTIVATED_BLOCK must carry an
+# explicit disposition ("PLANNED" or "RETIRED"), target, and rationale so no
+# unowned activation placeholder can silently accumulate on `maintained`.
+MAINNET_NEVER_DISPOSITIONS = {
+    "AMOUNTBOUNDS_FEATURE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3 prereq",
+        "rationale": "Reject amounts > INT64_MAX in DEx sell offers and Send-to-Many (prereq for STM mainnet activation).",
+    },
+    "AUTHORITY_ROTATION_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3 prereq",
+        "rationale": "Height-gated rotation from legacy Omni Foundation multisigs to fork steward sets (doc/mastercoin/authority-rotation.md).",
+    },
+    "FEES_FEATURE_BLOCK": {
+        "status": "RETIRED",
+        "target": "Never (retired)",
+        "rationale": "Permanently off on mainnet by protocol principle: no protocol trade tax (doc/mastercoin/REVIVAL-ROADMAP.md).",
+    },
+    "FREEDEX_FEATURE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3/5",
+        "rationale": "Allow DEx BTC-pair trading of any token rather than OMNI only.",
+    },
+    "FREEZENOTICE_FEATURE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 5",
+        "rationale": "4,096-block (~4 week) notice period before issuers can freeze managed-property addresses.",
+    },
+    "MSC_BET_BLOCK": {
+        "status": "RETIRED",
+        "target": "Never (retired)",
+        "rationale": "Abandoned 2014 betting stub (NEVER on all networks; unimplemented).",
+    },
+    "MSC_DELEGATED_ISSUANCE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3",
+        "rationale": "Delegated issuance (Tx 73/74), approved 11 Dec 2026.",
+    },
+    "MSC_NFT_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3",
+        "rationale": "NFT RPC gate bundled with Phase 3 NFT activation.",
+    },
+    "MSC_NONFUNGIBLE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3",
+        "rationale": "Non-fungible tokens (Tx 5/201), approved 11 Dec 2026.",
+    },
+    "MSC_SEND_TO_MANY_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3",
+        "rationale": "Send-to-Many (Tx 7) batched transfers; public disclosure complete; gated on FEATURE_AMOUNTBOUNDS and authority rotation.",
+    },
+    "MSC_STOV1_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 3/5",
+        "rationale": "Cross-property Send-to-Owners v1 distributions.",
+    },
+    "NONFUNGIBLETOKEN_ISSUER_DATA": {
+        "status": "PLANNED",
+        "target": "Phase 3",
+        "rationale": "Restrict NFT issuer-data updates to the property issuer (companion to FEATURE_NONFUNGIBLE).",
+    },
+    "QSB_BLOCK": {
+        "status": "PLANNED",
+        "target": "QSB milestone (#41/#65)",
+        "rationale": "Quantum-Safe Bitcoin bare script spend authorization.",
+    },
+    "WITNESS_V0_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 2/3 L1 friction",
+        "rationale": "Native SegWit (bc1q) support to reduce L1 transaction vsize and fees.",
+    },
+    "WITNESS_V1_BLOCK": {
+        "status": "PLANNED",
+        "target": "Phase 2/3 L1 friction",
+        "rationale": "Taproot (bc1p) support to reduce L1 transaction vsize and fees.",
+    },
+}
+
+
+def build_inventory(repo_root, dispositions=None):
+    if dispositions is None:
+        dispositions = MAINNET_NEVER_DISPOSITIONS
     h_path = Path(repo_root) / "src/omnicore/rules.h"
     c_path = Path(repo_root) / "src/omnicore/rules.cpp"
     header = h_path.read_text(encoding="utf-8")
@@ -200,6 +285,29 @@ def build_inventory(repo_root):
             else:
                 heights[network] = a
         entry["heights"] = heights
+        mainnet_h = heights["mainnet"]
+        if mainnet_h is None:
+            entry["disposition"] = {"status": "UNPARSED", "target": "—", "rationale": ""}
+        elif not mainnet_h["never"]:
+            entry["disposition"] = {
+                "status": "ACTIVE",
+                "target": f"block {mainnet_h['value']}",
+                "rationale": "Live on mainnet.",
+            }
+        elif param in dispositions:
+            entry["disposition"] = dict(dispositions[param])
+        else:
+            entry["disposition"] = {
+                "status": "UNDECIDED",
+                "target": "—",
+                "rationale": "Missing Phase 1 disposition entry.",
+            }
+            unparsed.append({
+                "item": param,
+                "network": "mainnet",
+                "reason": "mainnet NEVER_ACTIVATED_BLOCK gate has no Phase 1 disposition",
+                "location": mainnet_h["location"],
+            })
         gates.append(entry)
 
     for const, feat in sorted(features.items()):
@@ -226,6 +334,18 @@ def _height_cell(h):
     return str(h["value"])
 
 
+def _disposition_cell(d):
+    if not d:
+        return "UNPARSED"
+    status = d["status"]
+    target = d.get("target")
+    if status == "ACTIVE":
+        return f"ACTIVE ({target})"
+    if status in ("PLANNED", "RETIRED"):
+        return f"{status} ({target})"
+    return status
+
+
 def render_markdown(inv):
     out = []
     out.append("# Mastercoin feature gates — generated inventory")
@@ -236,35 +356,52 @@ def render_markdown(inv):
     out.append("half of the operator-config inventory pattern adopted from Ductor PR #189 —")
     out.append("see doc/mastercoin/DUCTOR-ADOPTION.md).")
     out.append("")
-    out.append(f"Gate count: {inv['gate_count']}. `NEVER (INT_MAX)` means the gate is set to")
+    active_count = sum(1 for g in inv["gates"] if g["disposition"]["status"] == "ACTIVE")
+    planned_count = sum(1 for g in inv["gates"] if g["disposition"]["status"] == "PLANNED")
+    retired_count = sum(1 for g in inv["gates"] if g["disposition"]["status"] == "RETIRED")
+    out.append(
+        f"Gate count: {inv['gate_count']} "
+        f"(mainnet: {active_count} active, {planned_count} planned, {retired_count} retired). "
+        "`NEVER (INT_MAX)` means the gate is set to"
+    )
     out.append("`NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:")
     out.append("the feature cannot activate at any real block height there unless a feature-")
     out.append("activation transaction (or a code change) sets a real height.")
     out.append("")
-    out.append("| Gate (activation parameter) | Feature | Mainnet | Testnet | Regtest | Source |")
-    out.append("|---|---|---|---|---|---|")
+    out.append("| Gate (activation parameter) | Feature | Mainnet | Testnet | Regtest | Mainnet Disposition | Source |")
+    out.append("|---|---|---|---|---|---|---|")
     for g in inv["gates"]:
         feat = "—"
         if g["feature"]:
             feat = f"{g['feature']['constant']} ({g['feature']['id']})"
-        out.append("| {p} | {f} | {a} | {b} | {c} | {s} |".format(
+        out.append("| {p} | {f} | {a} | {b} | {c} | {d} | {s} |".format(
             p=g["parameter"], f=feat,
             a=_height_cell(g["heights"]["mainnet"]),
             b=_height_cell(g["heights"]["testnet"]),
             c=_height_cell(g["heights"]["regtest"]),
+            d=_disposition_cell(g["disposition"]),
             s=g["location"]))
+    out.append("")
+    out.append("## Phase 1 — Mainnet `NEVER_ACTIVATED_BLOCK` Dispositions")
+    out.append("")
+    out.append("| Gate | Status | Target | Rationale |")
+    out.append("|---|---|---|---|")
+    for g in inv["gates"]:
+        if g["heights"]["mainnet"] and g["heights"]["mainnet"]["never"]:
+            d = g["disposition"]
+            out.append(f"| {g['parameter']} | {d['status']} | {d['target']} | {d['rationale']} |")
     out.append("")
     out.append("## UNPARSED")
     out.append("")
     if inv["unparsed"]:
-        out.append("These definitions could not be parsed confidently and are listed")
-        out.append("rather than guessed:")
+        out.append("These definitions could not be parsed confidently (or lack a Phase 1")
+        out.append("disposition) and are listed rather than guessed:")
         out.append("")
         for u in inv["unparsed"]:
             net = f" ({u['network']})" if "network" in u else ""
             out.append(f"- `{u['item']}`{net}: {u['reason']} — {u['location']}")
     else:
-        out.append("None. Every gate definition was parsed confidently.")
+        out.append("None. Every gate definition was parsed confidently and has a Phase 1 disposition.")
     out.append("")
     return "\n".join(out)
 
