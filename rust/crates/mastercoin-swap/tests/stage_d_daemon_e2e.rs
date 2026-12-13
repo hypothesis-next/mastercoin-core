@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::Command;
 use std::thread;
 
-use mastercoin_swap::daemon::{MakerConfig, MakerSwapServer, TakerSwapClient};
+use mastercoin_swap::daemon::{compute_swap_id, MakerConfig, MakerSwapServer, TakerSwapClient};
 use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, generate_adaptor_secret, prove_cross_curve_dleq,
     DEFAULT_DLEQ_ROUNDS, U256,
@@ -151,7 +151,14 @@ fn test_stage_d_rejects_tampered_dleq_forged_sig_and_duplicate_swap_id() {
         prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS)
             .expect("prove dleq");
     let sighash = sha256(b"taproot-claim-sighash-adversarial");
-    let swap_id = sha256(b"adversarial-swap-id");
+    let swap_id = compute_swap_id(&t_secp, &t_ed, &sighash);
+
+    // 0. Mismatched swap_id (replay under fresh swap_id) MUST be rejected
+    let bogus_id = sha256(b"bogus-swap-id");
+    assert!(
+        taker.propose_swap(&bogus_id, &t_secp, &t_ed, &proof, &sighash).is_err(),
+        "mismatched swap_id must be rejected"
+    );
 
     // 1. Tamper 1 bit of DLEQ proof -> Maker MUST reject with 400 and never create a record
     let mut bad_proof = proof.clone();

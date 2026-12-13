@@ -185,15 +185,18 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "maker-serve" => {
             let bind = flag_value(rest, "--bind").unwrap_or_else(|| "127.0.0.1:18800".to_string());
-            let btc_sats: u64 = flag_value(rest, "--btc-sats")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(100_000);
-            let xmr_piconero: u64 = flag_value(rest, "--xmr-piconero")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(500_000_000_000);
-            let csv_blocks: u32 = flag_value(rest, "--csv-blocks")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(144);
+            let btc_sats: u64 = match flag_value(rest, "--btc-sats") {
+                Some(s) => s.parse().map_err(|_| "invalid --btc-sats integer")?,
+                None => 100_000,
+            };
+            let xmr_piconero: u64 = match flag_value(rest, "--xmr-piconero") {
+                Some(s) => s.parse().map_err(|_| "invalid --xmr-piconero integer")?,
+                None => 500_000_000_000,
+            };
+            let csv_blocks: u32 = match flag_value(rest, "--csv-blocks") {
+                Some(s) => s.parse().map_err(|_| "invalid --csv-blocks integer")?,
+                None => 144,
+            };
             let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref());
             let xmr_network = parse_xmr_net(flag_value(rest, "--xmr-network").as_deref());
             let context = flag_value(rest, "--context")
@@ -206,12 +209,20 @@ fn run(args: &[String]) -> Result<(), String> {
             fill_os_random(&mut seed2);
             fill_os_random(&mut seed3);
             let internal_sk = Scalar::from_be_bytes_mod_n(&seed1);
-            let refund_sk = Scalar::from_be_bytes_mod_n(&seed2);
+            let mut refund_sk = Scalar::from_be_bytes_mod_n(&seed2);
+            let refund_xonly = mul_g_ct(refund_sk).x_only_bytes();
             let xmr_view_pk = ed_point_to_bytes(ed_mul_g_ct(U256::from_be_bytes(&seed3)));
+            refund_sk.zeroize();
+            for buf in [&mut seed1, &mut seed2, &mut seed3] {
+                for b in buf.iter_mut() {
+                    unsafe { core::ptr::write_volatile(b, 0) };
+                }
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 
             let cfg = MakerConfig {
                 internal_sk,
-                refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+                refund_xonly,
                 xmr_view_pk,
                 btc_network,
                 xmr_network,

@@ -7,21 +7,24 @@
 //!                           Monero view pubkey, and `protocol_fee_msc: 0`.
 //! 2. `POST /swap/propose` — Taker submits `(T_secp, T_ed)` + 128-round
 //!                           `Mastercoin:CrossCurveDLEQ:v2` proof + Taproot sighash.
-//!                           Maker verifies DLEQ, derives deterministic P2TR + Monero
-//!                           lock descriptors, and returns a BIP-340 adaptor pre-signature.
-//! 3. `POST /swap/settle`  — Taker verifies pre-signature, completes the 64-byte BIP-340
-//!                           claim signature with secret `t`, and submits it; Maker verifies
-//!                           the BIP-340 signature and extracts the verified cross-curve
-//!                           Ed25519 adaptor scalar `t_ed` (`t_ed * G_ed == T_ed`).
+//!                           Maker verifies `swap_id == SHA256(T_secp || T_ed || sighash)`
+//!                           and DLEQ (outside the state lock), derives deterministic P2TR
+//!                           + Monero lock descriptors, and returns a BIP-340 adaptor
+//!                           pre-signature.
+//! 3. `POST /swap/settle`  — Taker independently re-derives the quoted P2TR + Monero lock
+//!                           addresses, verifies the Maker's pre-signature, completes the
+//!                           64-byte BIP-340 claim signature with secret `t`, and submits it;
+//!                           Maker verifies the BIP-340 signature and extracts the verified
+//!                           cross-curve Ed25519 adaptor scalar `t_ed` (`t_ed * G_ed == T_ed`).
 //! 4. `GET  /swap/status/<swap_id>` — Inspect swap session state (`proposed` / `claimed`).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
@@ -42,6 +45,46 @@ use crate::taproot_leg::{TaprootLockDescriptor, TaprootNetwork};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16_384;
 const MAX_HTTP_BODY_BYTES: usize = 128_000;
+const MAX_ACTIVE_SWAPS: usize = 256;
+const MAX_CONCURRENT_CONNS: usize = 16;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Deterministic swap identifier binding `(t_secp, t_ed, claim_sighash)` so a single
+/// DLEQ proof cannot be replayed under fresh `swap_id`s to exhaust Maker memory.
+pub fn compute_swap_id(t_secp: &[u8; 33], t_ed: &[u8; 32], claim_sighash: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(97);
+    preimage.extend_from_slice(t_secp);
+    preimage.extend_from_slice(t_ed);
+    preimage.extend_from_slice(claim_sighash);
+    sha256(&preimage)
+}
+
+/// Escape a string for safe embedding inside a JSON string literal.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Strict binary encoder for `CrossCurveDLEQProof`:
 /// `[rounds: u32 BE] || r_secp[rounds * 33] || r_ed[rounds * 32] || responses[rounds * 32]`.
@@ -134,12 +177,13 @@ fn btc_net_str(net: TaprootNetwork) -> &'static str {
     }
 }
 
-fn parse_btc_net_str(s: &str) -> TaprootNetwork {
+fn parse_btc_net_str(s: &str) -> Result<TaprootNetwork, SwapError> {
     match s {
-        "mainnet" => TaprootNetwork::Mainnet,
-        "testnet" => TaprootNetwork::Testnet,
-        "regtest" => TaprootNetwork::Regtest,
-        _ => TaprootNetwork::Signet,
+        "mainnet" => Ok(TaprootNetwork::Mainnet),
+        "testnet" => Ok(TaprootNetwork::Testnet),
+        "signet" => Ok(TaprootNetwork::Signet),
+        "regtest" => Ok(TaprootNetwork::Regtest),
+        other => Err(SwapError::Rpc(format!("unknown btc_network '{other}'"))),
     }
 }
 
@@ -151,15 +195,17 @@ fn xmr_net_str(net: MoneroNetwork) -> &'static str {
     }
 }
 
-fn parse_xmr_net_str(s: &str) -> MoneroNetwork {
+fn parse_xmr_net_str(s: &str) -> Result<MoneroNetwork, SwapError> {
     match s {
-        "mainnet" => MoneroNetwork::Mainnet,
-        "testnet" => MoneroNetwork::Testnet,
-        _ => MoneroNetwork::Stagenet,
+        "mainnet" => Ok(MoneroNetwork::Mainnet),
+        "testnet" => Ok(MoneroNetwork::Testnet),
+        "stagenet" => Ok(MoneroNetwork::Stagenet),
+        other => Err(SwapError::Rpc(format!("unknown xmr_network '{other}'"))),
     }
 }
 
 /// Configuration for a Stage D Atomic Swap Maker daemon.
+/// Zeroizes `internal_sk` on drop.
 #[derive(Clone)]
 pub struct MakerConfig {
     pub internal_sk: Scalar,
@@ -171,6 +217,12 @@ pub struct MakerConfig {
     pub xmr_amount_piconero: u64,
     pub csv_refund_blocks: u32,
     pub context: String,
+}
+
+impl Drop for MakerConfig {
+    fn drop(&mut self) {
+        self.internal_sk.zeroize();
+    }
 }
 
 impl MakerConfig {
@@ -250,6 +302,13 @@ impl MakerSwapState {
     }
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Running Stage D Maker HTTP/1.1 swap coordination daemon.
 pub struct MakerSwapServer {
     pub bind_addr: String,
@@ -274,17 +333,34 @@ impl MakerSwapServer {
         let bg_state = state.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                        handle_maker_http(&mut stream, &bg_state);
+                        let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
+                        if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNS {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            write_json(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":"too many concurrent connections"}"#,
+                            );
+                            continue;
+                        }
+                        let st_clone = bg_state.clone();
+                        let guard = ConnGuard(active_conns.clone());
+                        thread::spawn(move || {
+                            let _guard = guard;
+                            handle_maker_http(&mut stream, &st_clone);
+                        });
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::Interrupted =>
+                    {
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
@@ -322,11 +398,21 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
+fn write_error(stream: &mut TcpStream, status: &str, msg: &str) {
+    write_json(stream, status, &format!(r#"{{"error":"{}"}}"#, json_escape(msg)));
+}
+
 fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>) {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end;
     loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            write_error(stream, "408 Request Timeout", "header read timed out");
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         let Ok(n) = stream.read(&mut chunk) else {
             return;
         };
@@ -335,45 +421,73 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         raw.extend_from_slice(&chunk[..n]);
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HTTP_HEADER_BYTES {
+                write_error(stream, "431 Request Header Fields Too Large", "headers too large");
+                return;
+            }
             header_end = pos;
             break;
         }
         if raw.len() > MAX_HTTP_HEADER_BYTES {
-            write_json(stream, "431 Request Header Fields Too Large", r#"{"error":"headers too large"}"#);
+            write_error(stream, "431 Request Header Fields Too Large", "headers too large");
             return;
         }
     }
     let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let content_len = headers
-        .lines()
-        .find_map(|l| {
-            if l.to_ascii_lowercase().starts_with("content-length:") {
-                l.split_once(':')?.1.trim().parse::<usize>().ok()
-            } else {
-                None
+
+    // Strict Content-Length parsing: reject malformed or conflicting duplicate headers
+    let mut parsed_cl: Option<usize> = None;
+    for line in headers.lines().skip(1) {
+        if line.to_ascii_lowercase().starts_with("content-length:") {
+            let Some((_, v)) = line.split_once(':') else {
+                write_error(stream, "400 Bad Request", "malformed Content-Length");
+                return;
+            };
+            let Ok(cl) = v.trim().parse::<usize>() else {
+                write_error(stream, "400 Bad Request", "invalid Content-Length");
+                return;
+            };
+            if let Some(prev) = parsed_cl {
+                if prev != cl {
+                    write_error(stream, "400 Bad Request", "conflicting Content-Length");
+                    return;
+                }
             }
-        })
-        .unwrap_or(0);
+            parsed_cl = Some(cl);
+        }
+    }
+    let content_len = parsed_cl.unwrap_or(0);
     if content_len > MAX_HTTP_BODY_BYTES {
-        write_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+        write_error(stream, "413 Payload Too Large", "body too large");
         return;
     }
+
     let body_start = header_end + 4;
     while raw.len() - body_start < content_len {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            write_error(stream, "408 Request Timeout", "body read timed out");
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         let Ok(n) = stream.read(&mut chunk) else {
-            break;
+            write_error(stream, "400 Bad Request", "incomplete request body");
+            return;
         };
         if n == 0 {
-            break;
+            write_error(stream, "400 Bad Request", "truncated request body");
+            return;
         }
         raw.extend_from_slice(&chunk[..n]);
     }
-    let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
-        .to_string();
+    if raw.len() - body_start < content_len {
+        write_error(stream, "400 Bad Request", "truncated request body");
+        return;
+    }
+    let body = String::from_utf8_lossy(&raw[body_start..body_start + content_len]).to_string();
     let req_line = headers.lines().next().unwrap_or("");
 
     if req_line.starts_with("GET /swap/quote ") {
-        let st = state.lock().unwrap();
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = &st.config;
         let resp = format!(
             r#"{{"maker_internal_xonly":"{}","maker_refund_xonly":"{}","maker_xmr_view_pk":"{}","btc_network":"{}","xmr_network":"{}","btc_amount_sats":{},"xmr_amount_piconero":{},"csv_refund_blocks":{},"context":"{}","protocol_fee_msc":0}}"#,
@@ -385,7 +499,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             cfg.btc_amount_sats,
             cfg.xmr_amount_piconero,
             cfg.csv_refund_blocks,
-            cfg.context
+            json_escape(&cfg.context)
         );
         write_json(stream, "200 OK", &resp);
         return;
@@ -399,7 +513,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             extract_json_str(&body, "dleq_hex"),
             extract_json_str(&body, "claim_sighash"),
         ) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing propose fields"}"#);
+            write_error(stream, "400 Bad Request", "missing propose fields");
             return;
         };
 
@@ -410,11 +524,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             hex::decode(&dleq_hex),
             hex::decode(&sh_hex),
         ) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid hex in propose"}"#);
+            write_error(stream, "400 Bad Request", "invalid hex in propose");
             return;
         };
         if id_v.len() != 32 || ts_v.len() != 33 || te_v.len() != 32 || sh_v.len() != 32 {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid field lengths"}"#);
+            write_error(stream, "400 Bad Request", "invalid field lengths");
             return;
         }
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
@@ -422,34 +536,54 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let t_ed: [u8; 32] = te_v.try_into().unwrap();
         let claim_sighash: [u8; 32] = sh_v.try_into().unwrap();
 
+        // Bind swap_id deterministically to (t_secp, t_ed, claim_sighash)
+        if swap_id != compute_swap_id(&t_secp, &t_ed, &claim_sighash) {
+            write_error(stream, "400 Bad Request", "swap_id does not match (t_secp, t_ed, claim_sighash)");
+            return;
+        }
+
         let proof = match decode_dleq_proof(&dleq_v) {
             Ok(p) => p,
             Err(e) => {
-                write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#));
+                write_error(stream, "400 Bad Request", &e.to_string());
                 return;
             }
         };
 
-        let mut st = state.lock().unwrap();
-        if st.records.contains_key(&swap_id) {
-            write_json(stream, "409 Conflict", r#"{"error":"duplicate swap_id"}"#);
-            return;
-        }
+        // Snapshot context and check capacity/duplicate BEFORE releasing lock for heavy DLEQ verification
+        let context_bytes = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.records.contains_key(&swap_id) {
+                write_error(stream, "409 Conflict", "duplicate swap_id");
+                return;
+            }
+            if st.records.len() >= MAX_ACTIVE_SWAPS {
+                write_error(stream, "503 Service Unavailable", "maker active swap capacity reached");
+                return;
+            }
+            st.config.context.as_bytes().to_vec()
+        };
 
-        // Verify 128-round Mastercoin:CrossCurveDLEQ:v2 proof BEFORE creating any adaptor pre-signature!
-        if !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, st.config.context.as_bytes()) {
-            write_json(
-                stream,
-                "400 Bad Request",
-                r#"{"error":"invalid cross-curve DLEQ proof"}"#,
-            );
+        // Verify 128-round Mastercoin:CrossCurveDLEQ:v2 proof OUTSIDE the state mutex!
+        if !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &context_bytes) {
+            write_error(stream, "400 Bad Request", "invalid cross-curve DLEQ proof");
             return;
         }
 
         let Some(t_secp_pt) = parse_secp_compressed(&t_secp) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid t_secp point"}"#);
+            write_error(stream, "400 Bad Request", "invalid t_secp point");
             return;
         };
+
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.records.contains_key(&swap_id) {
+            write_error(stream, "409 Conflict", "duplicate swap_id");
+            return;
+        }
+        if st.records.len() >= MAX_ACTIVE_SWAPS {
+            write_error(stream, "503 Service Unavailable", "maker active swap capacity reached");
+            return;
+        }
 
         let internal_x = st.config.internal_xonly();
         let desc = match TaprootLockDescriptor::derive(
@@ -460,29 +594,34 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         ) {
             Ok(d) => d,
             Err(e) => {
-                write_json(stream, "500 Internal Server Error", &format!(r#"{{"error":"{e}"}}"#));
+                write_error(stream, "500 Internal Server Error", &e.to_string());
                 return;
             }
         };
-        let (tweaked_sk, tweaked_xonly) =
+        let (mut tweaked_sk, tweaked_xonly) =
             match taproot_tweak_seckey(st.config.internal_sk, Some(&desc.merkle_root)) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    write_json(stream, "500 Internal Server Error", &format!(r#"{{"error":"{e}"}}"#));
+                    write_error(stream, "500 Internal Server Error", &e);
                     return;
                 }
             };
         if tweaked_xonly != desc.output_xonly {
-            write_json(stream, "500 Internal Server Error", r#"{"error":"taproot tweak mismatch"}"#);
+            tweaked_sk.zeroize();
+            write_error(stream, "500 Internal Server Error", "taproot tweak mismatch");
             return;
         }
 
         let mut nonce_seed = [0u8; 32];
         fill_os_random(&mut nonce_seed);
-        let presig = match bip340_adaptor_presign(tweaked_sk, t_secp_pt, &claim_sighash, &nonce_seed) {
+        let presig_res = bip340_adaptor_presign(tweaked_sk, t_secp_pt, &claim_sighash, &nonce_seed);
+        tweaked_sk.zeroize();
+        zeroize_bytes(&mut nonce_seed);
+
+        let presig = match presig_res {
             Ok(p) => p,
             Err(e) => {
-                write_json(stream, "500 Internal Server Error", &format!(r#"{{"error":"{e}"}}"#));
+                write_error(stream, "500 Internal Server Error", &e);
                 return;
             }
         };
@@ -523,39 +662,42 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             extract_json_str(&body, "swap_id"),
             extract_json_str(&body, "bip340_sig"),
         ) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing settle fields"}"#);
+            write_error(stream, "400 Bad Request", "missing settle fields");
             return;
         };
         let (Ok(id_v), Ok(sig_v)) = (hex::decode(&id_hex), hex::decode(&sig_hex)) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid hex in settle"}"#);
+            write_error(stream, "400 Bad Request", "invalid hex in settle");
             return;
         };
         if id_v.len() != 32 || sig_v.len() != 64 {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid settle field lengths"}"#);
+            write_error(stream, "400 Bad Request", "invalid settle field lengths");
             return;
         }
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
         let sig: [u8; 64] = sig_v.try_into().unwrap();
 
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = st.records.get_mut(&swap_id) else {
-            write_json(stream, "404 Not Found", r#"{"error":"unknown swap_id"}"#);
+            write_error(stream, "404 Not Found", "unknown swap_id");
             return;
         };
         if !bip340_verify(&rec.btc_output_xonly, &rec.claim_sighash, &sig) {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid BIP-340 claim signature"}"#);
+            write_error(stream, "400 Bad Request", "invalid BIP-340 claim signature");
             return;
         }
-        let Ok(t_secp_scalar) = bip340_adaptor_extract(&rec.presig, &sig) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"adaptor extraction failed"}"#);
+        let Ok(mut t_secp_scalar) = bip340_adaptor_extract(&rec.presig, &sig) else {
+            write_error(stream, "400 Bad Request", "adaptor extraction failed");
             return;
         };
         // Map revealed secp256k1 scalar across curves and verify BOTH T_secp and T_ed!
-        if extract_cross_curve_scalar(t_secp_scalar, &rec.t_secp, &rec.t_ed).is_none() {
-            write_json(
+        let extracted_ok =
+            extract_cross_curve_scalar(t_secp_scalar, &rec.t_secp, &rec.t_ed).is_some();
+        t_secp_scalar.zeroize();
+        if !extracted_ok {
+            write_error(
                 stream,
                 "400 Bad Request",
-                r#"{"error":"extracted scalar failed cross-curve Ed25519 verification"}"#,
+                "extracted scalar failed cross-curve Ed25519 verification",
             );
             return;
         }
@@ -572,17 +714,17 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
     if let Some(rest) = req_line.strip_prefix("GET /swap/status/") {
         let id_hex = rest.split_whitespace().next().unwrap_or("");
         let Ok(id_v) = hex::decode(id_hex) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid swap_id hex"}"#);
+            write_error(stream, "400 Bad Request", "invalid swap_id hex");
             return;
         };
         if id_v.len() != 32 {
-            write_json(stream, "400 Bad Request", r#"{"error":"swap_id must be 32 bytes"}"#);
+            write_error(stream, "400 Bad Request", "swap_id must be 32 bytes");
             return;
         }
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
-        let st = state.lock().unwrap();
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = st.records.get(&swap_id) else {
-            write_json(stream, "404 Not Found", r#"{"error":"unknown swap_id"}"#);
+            write_error(stream, "404 Not Found", "unknown swap_id");
             return;
         };
         let status = if rec.claimed { "claimed" } else { "proposed" };
@@ -598,7 +740,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         return;
     }
 
-    write_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+    write_error(stream, "404 Not Found", "not found");
 }
 
 /// Zero-dependency HTTP/1.1 (+ optional SOCKS5/Tor) Taker client for `MakerSwapServer`.
@@ -640,10 +782,16 @@ impl TakerSwapClient {
         stream
             .write_all(req.as_bytes())
             .map_err(|e| SwapError::Rpc(format!("http write: {e}")))?;
+
+        let max_resp = (MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES) as u64;
         let mut raw = Vec::new();
         stream
+            .take(max_resp + 1)
             .read_to_end(&mut raw)
             .map_err(|e| SwapError::Rpc(format!("http read: {e}")))?;
+        if (raw.len() as u64) > max_resp {
+            return Err(SwapError::Rpc("HTTP response from maker exceeded size limit".to_string()));
+        }
         let text = String::from_utf8_lossy(&raw).to_string();
         let Some((hdr, resp_body)) = text.split_once("\r\n\r\n") else {
             return Err(SwapError::Rpc("malformed HTTP response from maker".to_string()));
@@ -663,23 +811,25 @@ impl TakerSwapClient {
         if code != 200 {
             return Err(SwapError::Rpc(format!("quote HTTP {code}: {body}")));
         }
+        let btc_net_s = extract_json_str(&body, "btc_network")
+            .ok_or_else(|| SwapError::Rpc("missing btc_network".to_string()))?;
+        let xmr_net_s = extract_json_str(&body, "xmr_network")
+            .ok_or_else(|| SwapError::Rpc("missing xmr_network".to_string()))?;
+        let csv_raw = extract_json_u64(&body, "csv_refund_blocks")
+            .ok_or_else(|| SwapError::Rpc("missing csv_refund_blocks".to_string()))?;
+        let csv_refund_blocks = u32::try_from(csv_raw)
+            .map_err(|_| SwapError::Rpc("csv_refund_blocks exceeds u32::MAX".to_string()))?;
         Ok(MakerQuote {
             maker_internal_xonly: parse_json_hex32(&body, "maker_internal_xonly")?,
             maker_refund_xonly: parse_json_hex32(&body, "maker_refund_xonly")?,
             maker_xmr_view_pk: parse_json_hex32(&body, "maker_xmr_view_pk")?,
-            btc_network: parse_btc_net_str(
-                &extract_json_str(&body, "btc_network").unwrap_or_default(),
-            ),
-            xmr_network: parse_xmr_net_str(
-                &extract_json_str(&body, "xmr_network").unwrap_or_default(),
-            ),
+            btc_network: parse_btc_net_str(&btc_net_s)?,
+            xmr_network: parse_xmr_net_str(&xmr_net_s)?,
             btc_amount_sats: extract_json_u64(&body, "btc_amount_sats")
                 .ok_or_else(|| SwapError::Rpc("missing btc_amount_sats".to_string()))?,
             xmr_amount_piconero: extract_json_u64(&body, "xmr_amount_piconero")
                 .ok_or_else(|| SwapError::Rpc("missing xmr_amount_piconero".to_string()))?,
-            csv_refund_blocks: extract_json_u64(&body, "csv_refund_blocks")
-                .ok_or_else(|| SwapError::Rpc("missing csv_refund_blocks".to_string()))?
-                as u32,
+            csv_refund_blocks,
             context: extract_json_str(&body, "context")
                 .ok_or_else(|| SwapError::Rpc("missing context".to_string()))?,
         })
@@ -714,7 +864,8 @@ impl TakerSwapClient {
             return Err(SwapError::Rpc("presig_r must be 33 bytes".to_string()));
         }
         let s_hat = parse_json_hex32(&body, "presig_s_hat")?;
-        let negated_t = body.contains(r#""presig_negated_t":true"#);
+        let negated_t = extract_json_bool(&body, "presig_negated_t")
+            .ok_or_else(|| SwapError::Rpc("missing or invalid presig_negated_t".to_string()))?;
         Ok(SwapProposalResponse {
             swap_id: parse_json_hex32(&body, "swap_id")?,
             btc_p2tr_address: extract_json_str(&body, "btc_p2tr_address")
@@ -745,15 +896,19 @@ impl TakerSwapClient {
         if code != 200 {
             return Err(SwapError::Rpc(format!("settle HTTP {code}: {body}")));
         }
+        let verified = extract_json_bool(&body, "cross_curve_secret_verified").ok_or_else(|| {
+            SwapError::Rpc("missing or invalid cross_curve_secret_verified".to_string())
+        })?;
         Ok(SwapSettlementResponse {
             swap_id: parse_json_hex32(&body, "swap_id")?,
             status: extract_json_str(&body, "status").unwrap_or_default(),
-            cross_curve_secret_verified: body.contains(r#""cross_curve_secret_verified":true"#),
+            cross_curve_secret_verified: verified,
         })
     }
 
     /// Execute a full Stage D atomic swap negotiation against the Maker:
     /// `GET /swap/quote` -> 128-round DLEQ prove -> `POST /swap/propose` ->
+    /// independent Taproot + Monero lock descriptor re-derivation ->
     /// BIP-340 adaptor pre-signature verification -> adaptor completion -> `POST /swap/settle`.
     pub fn execute_full_negotiation(
         &self,
@@ -767,19 +922,43 @@ impl TakerSwapClient {
         assert_eq!(p_secp, t_secp);
         assert_eq!(p_ed, t_ed);
 
-        let mut id_preimage = Vec::with_capacity(97);
-        id_preimage.extend_from_slice(&t_secp);
-        id_preimage.extend_from_slice(&t_ed);
-        id_preimage.extend_from_slice(&claim_sighash);
-        let swap_id = sha256(&id_preimage);
-
+        let swap_id = compute_swap_id(&t_secp, &t_ed, &claim_sighash);
         let proposal = self.propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)?;
+
+        // Taker MUST independently re-derive BOTH lock descriptors from `quote` + `t_ed`
+        // before verifying the pre-signature or revealing `t`!
+        if proposal.swap_id != swap_id {
+            return Err(SwapError::Crypto("maker returned mismatched swap_id".to_string()));
+        }
+        let expected_desc = TaprootLockDescriptor::derive(
+            quote.btc_network,
+            quote.maker_internal_xonly,
+            quote.maker_refund_xonly,
+            quote.csv_refund_blocks,
+        )?;
+        if proposal.btc_output_xonly != expected_desc.output_xonly
+            || proposal.btc_p2tr_address != expected_desc.address
+        {
+            return Err(SwapError::Crypto(
+                "maker P2TR lock descriptor does not match quoted Taproot parameters".to_string(),
+            ));
+        }
+        let expected_xmr_addr = encode_monero_standard_address(
+            quote.xmr_network,
+            &t_ed,
+            &quote.maker_xmr_view_pk,
+        );
+        if proposal.xmr_lock_address != expected_xmr_addr {
+            return Err(SwapError::Crypto(
+                "maker Monero lock address does not match quoted view key + T_ed".to_string(),
+            ));
+        }
 
         // Taker MUST independently verify Maker's BIP-340 adaptor pre-signature before completing!
         let t_secp_pt = parse_secp_compressed(&t_secp)
             .ok_or_else(|| SwapError::Crypto("invalid local t_secp".to_string()))?;
         if !bip340_adaptor_preverify(
-            &proposal.btc_output_xonly,
+            &expected_desc.output_xonly,
             t_secp_pt,
             &claim_sighash,
             &proposal.presig,
@@ -801,24 +980,70 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let needle = format!(r#""{key}""#);
     let idx = json.find(&needle)?;
     let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
+    let after_colon = rest.trim_start().strip_prefix(':')?;
+    let after = after_colon.trim_start();
     if !after.starts_with('"') {
         return None;
     }
     let inner = &after[1..];
-    let end = inner.find('"')?;
-    Some(inner[..end].to_string())
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     let needle = format!(r#""{key}""#);
     let idx = json.find(&needle)?;
     let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
+    let after_colon = rest.trim_start().strip_prefix(':')?;
+    let after = after_colon.trim_start();
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    if let Some(next_ch) = after[digits.len()..].chars().next() {
+        if !matches!(next_ch, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n') {
+            return None;
+        }
+    }
     digits.parse::<u64>().ok()
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?;
+    let val = after_colon.trim_start();
+    if val.starts_with("true") {
+        let next = val[4..].chars().next();
+        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
+            return Some(true);
+        }
+    } else if val.starts_with("false") {
+        let next = val[5..].chars().next();
+        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
+            return Some(false);
+        }
+    }
+    None
 }
 
 fn parse_json_hex32(json: &str, key: &str) -> Result<[u8; 32], SwapError> {
