@@ -62,7 +62,7 @@ class TestMilestone8XMRAdaptorSwap(unittest.TestCase):
 
         # Valid Cross-Curve DLEQ (secp256k1 <-> Ed25519)
         t, _, _ = generate_adaptor_secret()
-        t_secp, t_ed, proof = prove_cross_curve_dleq(t, context=b"swap-ctx-1", rounds=64)
+        t_secp, t_ed, proof = prove_cross_curve_dleq(t, context=b"swap-ctx-1")
         self.assertTrue(verify_cross_curve_dleq(t_secp, t_ed, proof, context=b"swap-ctx-1"))
 
         # Wrong context must fail
@@ -81,7 +81,7 @@ class TestMilestone8XMRAdaptorSwap(unittest.TestCase):
 
         # 1. Generate cross-curve adaptor secret t and DLEQ proof (T_secp <-> T_ed)
         t, _, _ = generate_adaptor_secret()
-        t_secp, t_ed, dleq = prove_cross_curve_dleq(t, context=swap_id, rounds=64)
+        t_secp, t_ed, dleq = prove_cross_curve_dleq(t, context=swap_id)
 
         spec = XMRSwapSpec(
             swap_id=swap_id,
@@ -129,7 +129,7 @@ class TestMilestone8XMRAdaptorSwap(unittest.TestCase):
         # 4. Timeout refund scenario when counterparty never locks XMR
         swap_id_to = hashlib.sha256(b"xmr-usdt-swap-timeout").digest()
         t2, _, _ = generate_adaptor_secret()
-        t2_secp, t2_ed, dleq2 = prove_cross_curve_dleq(t2, context=swap_id_to, rounds=64)
+        t2_secp, t2_ed, dleq2 = prove_cross_curve_dleq(t2, context=swap_id_to)
         spec_to = XMRSwapSpec(
             swap_id=swap_id_to,
             l2_asset_id=1,                    # OMNI
@@ -145,7 +145,7 @@ class TestMilestone8XMRAdaptorSwap(unittest.TestCase):
         pre_sig2 = adaptor_pre_sign(maker.spend_sk, t2_secp, spec_to.claim_message())
         engine.lock_l2_escrow(spec_to, dleq2, pre_sig2)
 
-        ref_ctx = b"Mastercoin:XMRSwapRefund:v1" + swap_id_to + (65).to_bytes(8, "big")
+        ref_ctx = spec_to.refund_message()
         ref_sig = crypto.prove_schnorr(maker.spend_sk, ref_ctx)
 
         # Premature refund at epoch 50 must fail
@@ -297,7 +297,7 @@ class TestEd25519EncodingEdges(unittest.TestCase):
 
 
 class TestCrossCurveDLEQNegative(unittest.TestCase):
-    ROUNDS = 32  # verifier floor; keeps the negative suite fast
+    ROUNDS = 128  # fixed 128-round soundness (Issue #96)
 
     def _proof(self, t: int, context: bytes = b"neg-ctx"):
         return prove_cross_curve_dleq(t, context=context, rounds=self.ROUNDS)
@@ -422,7 +422,7 @@ class TestM8AuditFixes0524(unittest.TestCase):
     is the new part (the base raised a plain ValueError).
     """
 
-    ROUNDS = 32
+    ROUNDS = 128
 
     def setUp(self) -> None:
         self.sk = 123456789012345678901234567890
@@ -521,7 +521,7 @@ class TestM8AuditFixes0524(unittest.TestCase):
         engine = XMRMastercoinSwapEngine(initial_epoch=current_epoch)
         swap_id = hashlib.sha256(b"audit-fixes-swap").digest()
         t, _t_secp0, _t_ed0 = generate_adaptor_secret()
-        t_secp2, t_ed2, dleq = prove_cross_curve_dleq(t, context=swap_id, rounds=64)
+        t_secp2, t_ed2, dleq = prove_cross_curve_dleq(t, context=swap_id)
         spec = XMRSwapSpec(
             swap_id=swap_id,
             l2_asset_id=31,
@@ -557,7 +557,7 @@ class TestM8AuditFixes0524(unittest.TestCase):
         engine.lock_l2_escrow(spec, dleq, pre_sig)
         completed = adaptor_complete(pre_sig, t, spec.t_secp_bytes)
         engine.claim_l2_with_adaptor(spec.swap_id, completed)
-        ref_ctx = b"Mastercoin:XMRSwapRefund:v1" + spec.swap_id + (60).to_bytes(8, "big")
+        ref_ctx = spec.refund_message()
         ref_sig = crypto.prove_schnorr(maker.spend_sk, ref_ctx)
         engine.advance_epoch(10)
         with self.assertRaises(SwapAlreadySettledError):
@@ -566,7 +566,7 @@ class TestM8AuditFixes0524(unittest.TestCase):
     def test_f9_settle_by_refund_then_claim_attempt_errors(self) -> None:
         engine, maker, spec, dleq, pre_sig, t = self._engine_with_locked_swap()
         engine.lock_l2_escrow(spec, dleq, pre_sig)
-        ref_ctx = b"Mastercoin:XMRSwapRefund:v1" + spec.swap_id + (60).to_bytes(8, "big")
+        ref_ctx = spec.refund_message()
         ref_sig = crypto.prove_schnorr(maker.spend_sk, ref_ctx)
         engine.advance_epoch(10)
         engine.refund_maker_after_timeout(spec.swap_id, ref_sig)
@@ -588,6 +588,195 @@ class TestM8AuditFixes0524(unittest.TestCase):
             os.environ.pop("MASTERCOIN_POC_ENV", None)
             os.environ.pop("MASTERCOIN_ALLOW_LIVE_SECRETS", None)
             XMRMastercoinSwapEngine()  # default test environment is fine
+
+
+class TestIssue96SecurityFixes(unittest.TestCase):
+    """Fail-before / pass-after regression tests for Issue #96 (PR #54 post-merge review)."""
+
+    def setUp(self) -> None:
+        self.sk = 11223344556677889900112233445566778899
+        self.pk = crypto.point_to_bytes(crypto.mul_G(self.sk))
+        self.msg = b"issue96-regression-msg"
+        self.t, self.t_secp, self.t_ed = generate_adaptor_secret()
+
+    def test_issue96_1_negative_delta_dleq_and_extraction(self) -> None:
+        # Adversarial prover sets Delta = -1: T_secp = -G_secp, T_ed = -G_ed
+        # and computes s_i = k_i - b_i * 1 with k_i in [1, 2^250).
+        u = 1
+        t_secp_neg = crypto.point_to_bytes(crypto.mul_G(crypto.N - u))
+        t_ed_neg = ed_point_to_bytes(ed_mul_g(ED_L - u))
+        ctx = b"issue96-neg-delta"
+        rounds = 128
+        nonces = [100 + i * 7919 for i in range(rounds)]
+        r_secp = [crypto.point_to_bytes(crypto.mul_G(k)) for k in nonces]
+        r_ed = [ed_point_to_bytes(ed_mul_g(k)) for k in nonces]
+        shell = CrossCurveDLEQProof(rounds=rounds, r_secp=r_secp, r_ed=r_ed, responses=[])
+        bits = shell.challenge_bits(t_secp_neg, t_ed_neg, ctx)
+        responses = [nonces[i] if bits[i] == 0 else nonces[i] - u for i in range(rounds)]
+        proof = CrossCurveDLEQProof(rounds=rounds, r_secp=r_secp, r_ed=r_ed, responses=responses)
+        self.assertTrue(verify_cross_curve_dleq(t_secp_neg, t_ed_neg, proof, ctx))
+
+        # Now pre-sign locked to T_secp = -G and complete with t_secp = N - 1.
+        pre = adaptor_pre_sign(self.sk, t_secp_neg, self.msg)
+        r_final = crypto.point_add(crypto.bytes_to_point(pre.r_point), crypto.bytes_to_point(t_secp_neg))
+        completed = crypto.SchnorrProof(
+            r_point=crypto.point_to_bytes(r_final),
+            s=(pre.s_hat + (crypto.N - u)) % crypto.N,
+        )
+        self.assertTrue(verify_completed_adaptor_sig(self.pk, self.msg, completed))
+
+        # Extraction MUST succeed and recover signed -u, giving exact Ed25519 scalar ED_L - u.
+        delta = adaptor_extract(pre, completed, self.pk, self.msg, t_secp_neg, t_ed_neg)
+        self.assertEqual(delta, -u)
+        self.assertEqual(crypto.point_to_bytes(crypto.mul_G(delta)), t_secp_neg)
+        self.assertEqual(ed_point_to_bytes(ed_mul_g(delta)), t_ed_neg)
+
+    def test_issue96_2_fixed_rounds_rejects_prover_chosen(self) -> None:
+        from . import xmr_swap as xm
+
+        self.assertEqual(xm.DEFAULT_DLEQ_ROUNDS, 128)
+        for bad_rounds in (32, 64, 127, 129, 256):
+            with self.subTest(bad_rounds=bad_rounds):
+                with self.assertRaises(ValueError):
+                    prove_cross_curve_dleq(self.t, context=b"issue96-rounds", rounds=bad_rounds)
+
+        # Even a manually constructed 32-round or 64-round proof must be rejected by verifier.
+        t_secp, t_ed, proof128 = prove_cross_curve_dleq(self.t, context=b"issue96-rounds")
+        self.assertEqual(proof128.rounds, 128)
+        self.assertTrue(verify_cross_curve_dleq(t_secp, t_ed, proof128, context=b"issue96-rounds"))
+        for bad_r in (32, 64):
+            nonces = [1000 + i for i in range(bad_r)]
+            rs = [crypto.point_to_bytes(crypto.mul_G(k)) for k in nonces]
+            re = [ed_point_to_bytes(ed_mul_g(k)) for k in nonces]
+            sh = CrossCurveDLEQProof(rounds=bad_r, r_secp=rs, r_ed=re, responses=[])
+            bits = sh.challenge_bits(t_secp, t_ed, b"issue96-rounds")
+            resp = [nonces[i] if bits[i] == 0 else nonces[i] + self.t for i in range(bad_r)]
+            p_bad = CrossCurveDLEQProof(rounds=bad_r, r_secp=rs, r_ed=re, responses=resp)
+            self.assertFalse(verify_cross_curve_dleq(t_secp, t_ed, p_bad, context=b"issue96-rounds"))
+
+    def test_issue96_3_point_at_infinity_adaptor_and_schnorr_rejected(self) -> None:
+        inf = b"\x00" * 33
+        # Zero-lock pre-sign must raise ValueError.
+        with self.assertRaises(ValueError):
+            adaptor_pre_sign(self.sk, inf, self.msg)
+        # All-zero universal completed adaptor signature forgery must return False.
+        self.assertFalse(
+            verify_completed_adaptor_sig(inf, self.msg, crypto.SchnorrProof(r_point=inf, s=0))
+        )
+        # Out-of-range s >= N must return False.
+        pre = adaptor_pre_sign(self.sk, self.t_secp, self.msg)
+        comp = adaptor_complete(pre, self.t, self.t_secp)
+        self.assertFalse(
+            verify_completed_adaptor_sig(
+                self.pk, self.msg, crypto.SchnorrProof(r_point=comp.r_point, s=comp.s + crypto.N)
+            )
+        )
+        # Infinity in pre-verify (pub, T, or R) must return False.
+        self.assertFalse(adaptor_pre_verify(inf, self.t_secp, self.msg, pre))
+        self.assertFalse(adaptor_pre_verify(self.pk, inf, self.msg, pre))
+        self.assertFalse(
+            adaptor_pre_verify(self.pk, self.t_secp, self.msg, type(pre)(r_point=inf, s_hat=0))
+        )
+        # crypto.verify_schnorr must reject pub = None (infinity).
+        self.assertFalse(crypto.verify_schnorr(None, crypto.SchnorrProof(r_point=comp.r_point, s=0), self.msg))
+
+    def test_issue96_4_binds_maker_refund_and_taker_pq_view_pk(self) -> None:
+        maker, _msk, maker_addr = _make_pq_wallet("Maker-96", b"issue96-maker")
+        taker, _tsk, taker_addr = _make_pq_wallet("Taker-96", b"issue96-taker")
+        attacker, _ask, attacker_addr = _make_pq_wallet("Attacker-96", b"issue96-attacker")
+        swap_id = hashlib.sha256(b"issue96-binding-swap").digest()
+
+        spec_base = XMRSwapSpec(
+            swap_id=swap_id,
+            l2_asset_id=31,
+            l2_amount=1_000_000,
+            xmr_piconeros=2_000_000,
+            t_secp_bytes=self.t_secp,
+            t_ed_bytes=self.t_ed,
+            maker_pk=maker.address.spend_pk,
+            taker_address=taker_addr,
+            maker_refund_address=maker_addr,
+            refund_epoch=70,
+        )
+        # Swapping maker_refund_address must change claim_message and refund_message.
+        spec_evil_refund = XMRSwapSpec(
+            swap_id=swap_id,
+            l2_asset_id=31,
+            l2_amount=1_000_000,
+            xmr_piconeros=2_000_000,
+            t_secp_bytes=self.t_secp,
+            t_ed_bytes=self.t_ed,
+            maker_pk=maker.address.spend_pk,
+            taker_address=taker_addr,
+            maker_refund_address=attacker_addr,
+            refund_epoch=70,
+        )
+        self.assertNotEqual(spec_base.claim_message(), spec_evil_refund.claim_message())
+        self.assertNotEqual(spec_base.refund_message(), spec_evil_refund.refund_message())
+
+        # Corrupting taker_address.pq_view_pk must change claim_message.
+        corrupted_taker = HybridShieldedAddress(
+            spend_pk=taker_addr.spend_pk,
+            pq_view_pk=attacker_addr.pq_view_pk,
+        )
+        spec_evil_taker_pq = XMRSwapSpec(
+            swap_id=swap_id,
+            l2_asset_id=31,
+            l2_amount=1_000_000,
+            xmr_piconeros=2_000_000,
+            t_secp_bytes=self.t_secp,
+            t_ed_bytes=self.t_ed,
+            maker_pk=maker.address.spend_pk,
+            taker_address=corrupted_taker,
+            maker_refund_address=maker_addr,
+            refund_epoch=70,
+        )
+        self.assertNotEqual(spec_base.claim_message(), spec_evil_taker_pq.claim_message())
+
+        # swap_id length != 32 must be rejected.
+        with self.assertRaises(ValueError):
+            XMRSwapSpec(
+                swap_id=b"short",
+                l2_asset_id=31,
+                l2_amount=1_000_000,
+                xmr_piconeros=2_000_000,
+                t_secp_bytes=self.t_secp,
+                t_ed_bytes=self.t_ed,
+                maker_pk=maker.address.spend_pk,
+                taker_address=taker_addr,
+                maker_refund_address=maker_addr,
+                refund_epoch=70,
+            )
+
+    def test_issue96_5_mixed_order_ed25519_rejected(self) -> None:
+        # T_2 = (0, p - 1) has order 2; G_ed + T_2 has mixed order 2*L (not in prime-order subgroup).
+        t2 = (0, ED_P - 1, 1, 0)
+        mixed = ed_add(ED_G, t2)
+        mixed_enc = ed_point_to_bytes(mixed)
+        with self.assertRaises(ValueError):
+            ed_bytes_to_point(mixed_enc)
+
+    def test_issue96_6_f11_guard_blocks_stagenet_signet_true_and_direct_calls(self) -> None:
+        for env_patch in (
+            {"MASTERCOIN_POC_ENV": "stagenet"},
+            {"MASTERCOIN_POC_ENV": "signet"},
+            {"MASTERCOIN_ALLOW_LIVE_SECRETS": "true"},
+        ):
+            with self.subTest(env_patch=env_patch):
+                with mock.patch.dict(os.environ, env_patch):
+                    with self.assertRaises(RuntimeError):
+                        enforce_test_only_environment()
+                    with self.assertRaises(RuntimeError):
+                        adaptor_pre_sign(self.sk, self.t_secp, self.msg)
+                    with self.assertRaises(RuntimeError):
+                        prove_cross_curve_dleq(self.t, context=b"f11-test")
+
+    def test_issue96_7_adaptor_complete_rejects_t_ge_2_192(self) -> None:
+        t_high = (1 << 192) + 42
+        t_high_secp = crypto.point_to_bytes(crypto.mul_G(t_high))
+        pre = adaptor_pre_sign(self.sk, t_high_secp, self.msg)
+        with self.assertRaises(ValueError):
+            adaptor_complete(pre, t_high, t_high_secp)
 
 
 if __name__ == "__main__":

@@ -86,7 +86,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
             let (secret, t_secp, t_ed) = generate_adaptor_secret();
             let (p_secp, p_ed, proof) =
-                prove_cross_curve_dleq(secret, ctx.as_bytes(), DEFAULT_DLEQ_ROUNDS)
+                prove_cross_curve_dleq(&secret, ctx.as_bytes(), DEFAULT_DLEQ_ROUNDS)
                     .map_err(|e| e.to_string())?;
             assert_eq!(p_secp, t_secp);
             assert_eq!(p_ed, t_ed);

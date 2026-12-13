@@ -541,6 +541,8 @@ def prove_schnorr(secret: int, context: bytes) -> SchnorrProof:
 
 
 def verify_schnorr(pub: Point, proof: SchnorrProof, context: bytes) -> bool:
+    if pub is None or not is_on_curve(pub):
+        return False
     if not (0 <= proof.s < N):
         return False
     try:

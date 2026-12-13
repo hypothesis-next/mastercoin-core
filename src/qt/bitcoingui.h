@@ -141,6 +141,8 @@ private:
     QAction* historyAction = nullptr;
     QAction* quitAction = nullptr;
     QAction* toolboxAction = nullptr;
+    QAction* shieldedAction = nullptr;
+    QAction* commerceAction = nullptr;
     QAction* exchangeAction = nullptr;
     QAction* sendCoinsAction = nullptr;
     QAction* usedSendingAddressesAction = nullptr;
@@ -293,6 +295,10 @@ public Q_SLOTS:
     void gotoBitcoinHistoryTab();
     /** Switch to utility page */
     void gotoToolboxPage();
+    /** Switch to shielded layer page */
+    void gotoShieldedPage();
+    /** Switch to commerce & swap page */
+    void gotoCommercePage();
     /** Switch to exchange page */
     void gotoExchangePage();
     /** Switch to receive coins page */

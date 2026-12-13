@@ -409,6 +409,112 @@ class TestPrivacyFoundationV2(unittest.TestCase):
         assert dec_after
         self.assertEqual(dec_after[0], 75_000_000_000_000)
 
+    def test_p4_f7_v2_single_nullifier_across_ring_sizes_and_linear_rejected(self) -> None:
+        from .v2 import (
+            INPUT_PROOF_KIND_LINEAR,
+            INPUT_PROOF_KIND_TRIPTYCH,
+            parse_transfer_v2,
+        )
+
+        pool_id = b"\x88" * 32
+        ops = _make_operators(3)
+        pool = MultiAssetShieldedPool(
+            pool_id=pool_id, allowed_assets=[1], operators=ops, quorum=2
+        )
+        alice = ShieldedWallet("AliceF7", b"p4-f7-alice-seed")
+        bob = ShieldedWallet("BobF7", b"p4-f7-bob-seed")
+
+        n0 = pool.mint_pegin(1, alice.address, 500_000, "pegin:0")
+        pool.mint_pegin(1, bob.address, 100_000, "pegin:1")
+        pool.mint_pegin(1, bob.address, 200_000, "pegin:2")
+        pool.mint_pegin(1, bob.address, 300_000, "pegin:3")
+        dec0 = try_decrypt_envelope_asset(
+            alice.view_sk,
+            alice.spend_pk_pt,
+            crypto.bytes_to_point(n0.commitment),
+            crypto.bytes_to_point(n0.note_pk),
+            n0.envelope,
+        )
+        assert dec0
+        note_sk = (alice.spend_sk + dec0[4]) % crypto.N
+
+        # Build two transfers spending the SAME note: ring_size=3 (non-power-of-two)
+        # and ring_size=4 (power-of-two). Both MUST emit Triptych proofs with the
+        # EXACT SAME canonical nullifier J = sk^-1 * U.
+        _, p_out1, bl_out1, env_out1 = derive_stealth_output_asset(
+            bob.address, 500_000, 1, b"spend-n3"
+        )
+        tx_n3 = rust_prove_v2(
+            pool_id=pool_id,
+            ring_bytes=pool.ring_bytes(),
+            inputs=[
+                InputWitnessV2(
+                    secret_index=0,
+                    ring_size=3,
+                    amount=dec0[0],
+                    asset_id=1,
+                    blinding=dec0[2],
+                    note_sk=note_sk,
+                )
+            ],
+            outputs=[
+                OutputSpecV2(
+                    amount=500_000,
+                    asset_id=1,
+                    blinding=bl_out1,
+                    note_pk=crypto.point_to_bytes(p_out1),
+                    envelope=env_out1,
+                )
+            ],
+        )
+        _, p_out2, bl_out2, env_out2 = derive_stealth_output_asset(
+            bob.address, 500_000, 1, b"spend-n4"
+        )
+        tx_n4 = rust_prove_v2(
+            pool_id=pool_id,
+            ring_bytes=pool.ring_bytes(),
+            inputs=[
+                InputWitnessV2(
+                    secret_index=0,
+                    ring_size=4,
+                    amount=dec0[0],
+                    asset_id=1,
+                    blinding=dec0[2],
+                    note_sk=note_sk,
+                )
+            ],
+            outputs=[
+                OutputSpecV2(
+                    amount=500_000,
+                    asset_id=1,
+                    blinding=bl_out2,
+                    note_pk=crypto.point_to_bytes(p_out2),
+                    envelope=env_out2,
+                )
+            ],
+        )
+
+        p3 = parse_transfer_v2(tx_n3)
+        p4 = parse_transfer_v2(tx_n4)
+        self.assertEqual(p3.proof_kinds, [INPUT_PROOF_KIND_TRIPTYCH])
+        self.assertEqual(p4.proof_kinds, [INPUT_PROOF_KIND_TRIPTYCH])
+        self.assertEqual(p3.nullifiers, p4.nullifiers)
+
+        # Spending via ring_size=3 succeeds; attempting a second spend of the same note
+        # via ring_size=4 MUST fail as a double-spend!
+        res3 = pool.submit_transfer_v2(tx_n3)
+        self.assertTrue(res3["ok"])
+        with self.assertRaises(ValueError):
+            pool.submit_transfer_v2(tx_n4)
+
+        # Tampering proof kind byte from Triptych (1) -> Linear (0) MUST be rejected by pool
+        tampered = bytearray(tx_n4)
+        # Offset: 1 (ver) + 32 (pool_id) + 2 (n_in) + 4 (ring_size) + 33 (c_in) + 33 (nf) + 4 (rp_len) = 109
+        self.assertEqual(tampered[109], INPUT_PROOF_KIND_TRIPTYCH)
+        tampered[109] = INPUT_PROOF_KIND_LINEAR
+        with self.assertRaises(ValueError):
+            pool.submit_transfer_v2(bytes(tampered))
+
 
 if __name__ == "__main__":
     unittest.main()

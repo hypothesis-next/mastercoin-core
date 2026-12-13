@@ -120,6 +120,9 @@ CMutableTransaction ConstructTransaction(const UniValue& inputs_in, const UniVal
             if (!IsValidDestination(destination)) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Bitcoin address: ") + name_);
             }
+            if (std::holds_alternative<QSBHash>(destination)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Cannot pay directly to a QSB address without its full bare script: " + name_);
+            }
 
             if (!destinations.insert(destination).second) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid parameter, duplicated address: ") + name_);

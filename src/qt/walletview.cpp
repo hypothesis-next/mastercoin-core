@@ -8,6 +8,7 @@
 #include <qt/askpassphrasedialog.h>
 #include <qt/balancesdialog.h>
 #include <qt/clientmodel.h>
+#include <qt/commercedialog.h>
 #include <qt/guiutil.h>
 #include <qt/optionsmodel.h>
 #include <qt/overviewpage.h>
@@ -15,6 +16,7 @@
 #include <qt/receivecoinsdialog.h>
 #include <qt/sendcoinsdialog.h>
 #include <qt/sendmpdialog.h>
+#include <qt/shieldeddialog.h>
 #include <qt/lookupspdialog.h>
 #include <qt/lookuptxdialog.h>
 #include <qt/lookupaddressdialog.h>
@@ -75,8 +77,8 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     transactionsPage = new QWidget(this);
     QVBoxLayout *txvbox = new QVBoxLayout();
     txTabHolder = new QTabWidget();
-    txTabHolder->addTab(mpTXTab,tr("Omni Layer"));
-    txTabHolder->addTab(bitcoinTXTab,tr("Bitcoin"));
+    txTabHolder->addTab(mpTXTab, tr("Mastercoin"));
+    txTabHolder->addTab(bitcoinTXTab, tr("Bitcoin"));
     txvbox->addWidget(txTabHolder);
     transactionsPage->setLayout(txvbox);
 
@@ -99,7 +101,7 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     sendMPTab = new SendMPDialog(platformStyle);
     sendMPTab->setWalletModel(walletModel);
     sendTabHolder = new QTabWidget();
-    sendTabHolder->addTab(sendMPTab, tr("Omni Layer"));
+    sendTabHolder->addTab(sendMPTab, tr("Mastercoin"));
     sendTabHolder->addTab(sendCoinsTab, tr("Bitcoin"));
     svbox->addWidget(sendTabHolder);
     sendCoinsPage->setLayout(svbox);
@@ -114,9 +116,9 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     tradeHistoryTab = new TradeHistoryDialog(platformStyle);
     tradeHistoryTab->setWalletModel(walletModel);
     // exTabHolder->addTab(new QWidget(),tr("Trade Bitcoin/Mastercoin")); not yet implemented
-    exTabHolder->addTab(metaDExTab,tr("Trade Omni Layer Properties"));
-    exTabHolder->addTab(tradeHistoryTab,tr("Trade History"));
-    exTabHolder->addTab(cancelTab,tr("Cancel Orders"));
+    exTabHolder->addTab(metaDExTab, tr("Trade Mastercoin Properties"));
+    exTabHolder->addTab(tradeHistoryTab, tr("Trade History"));
+    exTabHolder->addTab(cancelTab, tr("Cancel Orders"));
     exvbox->addWidget(exTabHolder);
     exchangePage->setLayout(exvbox);
 
@@ -135,6 +137,9 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     tvbox->addWidget(tTabHolder);
     toolboxPage->setLayout(tvbox);
 
+    shieldedPage = new ShieldedDialog(this);
+    commercePage = new CommerceDialog(this);
+
     addWidget(overviewPage);
     addWidget(balancesPage);
     addWidget(transactionsPage);
@@ -142,6 +147,8 @@ WalletView::WalletView(WalletModel* wallet_model, const PlatformStyle* _platform
     addWidget(sendCoinsPage);
     addWidget(exchangePage);
     addWidget(toolboxPage);
+    addWidget(shieldedPage);
+    addWidget(commercePage);
 
     connect(overviewPage, &OverviewPage::transactionClicked, this, &WalletView::transactionClicked);
     // Clicking on a transaction on the overview pre-selects the transaction on the transaction history page
@@ -259,6 +266,16 @@ void WalletView::gotoExchangePage()
 void WalletView::gotoToolboxPage()
 {
     setCurrentWidget(toolboxPage);
+}
+
+void WalletView::gotoShieldedPage()
+{
+    setCurrentWidget(shieldedPage);
+}
+
+void WalletView::gotoCommercePage()
+{
+    setCurrentWidget(commercePage);
 }
 
 void WalletView::gotoSendCoinsPage(QString addr)

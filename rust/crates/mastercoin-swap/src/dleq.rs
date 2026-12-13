@@ -14,7 +14,58 @@ use std::sync::OnceLock;
 
 use mastercoin_wire::hash::sha256;
 
-use crate::secp340::{mul_g_ct, point_add, scalar_mul_public, AffinePoint, Scalar};
+use crate::secp340::{mul_g_ct, point_add, scalar_mul_public, AffinePoint, Scalar, N as SECP_N};
+
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Fill `buf` with OS CSPRNG bytes (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
+pub fn fill_os_random(buf: &mut [u8]) {
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        for chunk in buf.chunks_mut(u32::MAX as usize) {
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            assert!(status >= 0, "BCryptGenRandom failed with NTSTATUS 0x{:08x}", status as u32);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::fs::File;
+        use std::io::Read;
+        let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
+        f.read_exact(buf).expect("read /dev/urandom");
+    }
+}
 
 // ---------------------------------------------------------------------------
 // U256 (little-endian limbs) for cross-curve scalars in [0, 2^251)
@@ -65,6 +116,24 @@ impl U256 {
         out
     }
 
+    pub fn from_le_bytes(b: &[u8; 32]) -> Self {
+        U256([
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        ])
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&self.0[0].to_le_bytes());
+        out[8..16].copy_from_slice(&self.0[1].to_le_bytes());
+        out[16..24].copy_from_slice(&self.0[2].to_le_bytes());
+        out[24..32].copy_from_slice(&self.0[3].to_le_bytes());
+        out
+    }
+
     pub fn is_zero(self) -> bool {
         self.0 == [0, 0, 0, 0]
     }
@@ -84,21 +153,22 @@ impl U256 {
         (U256(out), carry != 0)
     }
 
-    pub fn sub(self, rhs: U256) -> (U256, bool) {
+    #[inline(always)]
+    pub fn sub_ct(self, rhs: U256) -> (U256, u64) {
         let mut out = [0u64; 4];
-        let mut borrow = 0u128;
+        let mut borrow = 0u64;
         for i in 0..4 {
-            let av = self.0[i] as u128;
-            let bv = (rhs.0[i] as u128) + borrow;
-            if av >= bv {
-                out[i] = (av - bv) as u64;
-                borrow = 0;
-            } else {
-                out[i] = ((1u128 << 64) + av - bv) as u64;
-                borrow = 1;
-            }
+            let (d1, b1) = self.0[i].overflowing_sub(rhs.0[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            out[i] = d2;
+            borrow = (b1 as u64) | (b2 as u64);
         }
-        (U256(out), borrow != 0)
+        (U256(out), borrow)
+    }
+
+    pub fn sub(self, rhs: U256) -> (U256, bool) {
+        let (out, b) = self.sub_ct(rhs);
+        (out, b != 0)
     }
 
     pub fn to_secp_scalar(self) -> Option<Scalar> {
@@ -252,8 +322,15 @@ impl EdFe {
         EdFe([v, 0, 0, 0])
     }
 
+    #[inline(always)]
+    pub fn ct_is_zero(self) -> u64 {
+        let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        let nz = (or_all | or_all.wrapping_neg()) >> 63;
+        nz ^ 1
+    }
+
     pub fn is_zero(self) -> bool {
-        self.0 == [0, 0, 0, 0]
+        self.ct_is_zero() == 1
     }
 
     pub fn is_odd(self) -> bool {
@@ -271,28 +348,20 @@ impl EdFe {
     }
 
     pub fn add(self, rhs: EdFe) -> EdFe {
-        let (mut out, _) = U256(self.0).add(U256(rhs.0));
-        if Self::cmp_p(&out.0) != std::cmp::Ordering::Less {
-            out = out.sub(U256(ED_P_LIMBS)).0;
-        }
-        EdFe(out.0)
+        let (sum, _) = U256(self.0).add(U256(rhs.0));
+        let (r, borrow) = sum.sub_ct(U256(ED_P_LIMBS));
+        ct_select_edfe(borrow ^ 1, EdFe(r.0), EdFe(sum.0))
     }
 
     pub fn sub(self, rhs: EdFe) -> EdFe {
-        let (d, borrow) = U256(self.0).sub(U256(rhs.0));
-        if borrow {
-            EdFe(d.add(U256(ED_P_LIMBS)).0 .0)
-        } else {
-            EdFe(d.0)
-        }
+        let (d, borrow) = U256(self.0).sub_ct(U256(rhs.0));
+        let (r, _) = d.add(U256(ED_P_LIMBS));
+        ct_select_edfe(borrow, EdFe(r.0), EdFe(d.0))
     }
 
     pub fn neg(self) -> EdFe {
-        if self.is_zero() {
-            EdFe::ZERO
-        } else {
-            EdFe(U256(ED_P_LIMBS).sub(U256(self.0)).0 .0)
-        }
+        let (r, _) = U256(ED_P_LIMBS).sub_ct(U256(self.0));
+        ct_select_edfe(self.ct_is_zero(), EdFe::ZERO, EdFe(r.0))
     }
 
     pub fn mul(self, rhs: EdFe) -> EdFe {
@@ -326,10 +395,19 @@ impl EdFe {
             out[i] = v as u64;
             c = v >> 64;
         }
-        while Self::cmp_p(&out) != std::cmp::Ordering::Less {
-            out = U256(out).sub(U256(ED_P_LIMBS)).0 .0;
+        let top_bits = ((c as u64) << 1) | (out[3] >> 63);
+        out[3] &= 0x7FFF_FFFF_FFFF_FFFF;
+        let mut c2 = 19u128 * (top_bits as u128);
+        for i in 0..4 {
+            let v = (out[i] as u128) + c2;
+            out[i] = v as u64;
+            c2 = v >> 64;
         }
-        EdFe(out)
+        let (r1, b1) = U256(out).sub_ct(U256(ED_P_LIMBS));
+        let out = ct_select_u256(b1 ^ 1, r1, U256(out));
+        let (r2, b2) = out.sub_ct(U256(ED_P_LIMBS));
+        let out = ct_select_u256(b2 ^ 1, r2, out);
+        EdFe(out.0)
     }
 
     pub fn sq(self) -> EdFe {
@@ -480,11 +558,59 @@ pub fn ed_equal(p: EdPoint, q: EdPoint) -> bool {
     ed_point_to_bytes(p) == ed_point_to_bytes(q)
 }
 
-fn ed_reduce_mod_l(mut v: U256) -> U256 {
-    while v >= ED_L {
-        v = v.sub(ED_L).0;
+const fn u256_shl(v: [u64; 4], s: u32) -> U256 {
+    if s == 0 {
+        return U256(v);
+    }
+    let inv = 64 - s;
+    U256([
+        v[0] << s,
+        (v[1] << s) | (v[0] >> inv),
+        (v[2] << s) | (v[1] >> inv),
+        (v[3] << s) | (v[2] >> inv),
+    ])
+}
+
+/// Branchless constant-time reduction of any 256-bit scalar mod L.
+pub fn ed_reduce_mod_l(k: U256) -> U256 {
+    const ED_L_8: U256 = u256_shl(ED_L.0, 3);
+    const ED_L_4: U256 = u256_shl(ED_L.0, 2);
+    const ED_L_2: U256 = u256_shl(ED_L.0, 1);
+    let mut v = k;
+    for mult in [ED_L_8, ED_L_4, ED_L_2, ED_L] {
+        let (r, borrow) = v.sub_ct(mult);
+        v = ct_select_u256(borrow ^ 1, r, v);
     }
     v
+}
+
+/// Constant-time modular addition `(a + b) mod ED_L` for Ed25519 / Monero scalars.
+pub fn ed_add_mod_l(a: U256, b: U256) -> U256 {
+    let a_red = ed_reduce_mod_l(a);
+    let b_red = ed_reduce_mod_l(b);
+    let (sum, carry) = a_red.add(b_red);
+    debug_assert!(!carry);
+    let (diff, borrow) = sum.sub_ct(ED_L);
+    ct_select_u256(borrow, sum, diff)
+}
+
+/// Unreduced variable-base scalar multiplication (used for prime-order subgroup check [L]P == O).
+fn ed_scalar_mul_unreduced(mut k: U256, p: EdPoint) -> EdPoint {
+    let mut res = EdPoint::IDENTITY;
+    let mut cur = p;
+    while !k.is_zero() {
+        if k.bit(0) == 1 {
+            res = ed_add(res, cur);
+        }
+        cur = ed_double(cur);
+        let mut limbs = k.0;
+        for i in 0..3 {
+            limbs[i] = (limbs[i] >> 1) | (limbs[i + 1] << 63);
+        }
+        limbs[3] >>= 1;
+        k = U256(limbs);
+    }
+    res
 }
 
 fn ed_g_pow2_table() -> &'static [EdPoint; 253] {
@@ -564,8 +690,10 @@ pub fn ed_bytes_to_point(b: &[u8]) -> Result<EdPoint, &'static str> {
         z: EdFe::ONE,
         t: x.mul(y),
     };
-    if ed_equal(ed_scalar_mul(U256::from_u64(8), pt), EdPoint::IDENTITY) {
-        return Err("Ed25519 point has small order");
+    if ed_equal(pt, EdPoint::IDENTITY)
+        || !ed_equal(ed_scalar_mul_unreduced(ED_L, pt), EdPoint::IDENTITY)
+    {
+        return Err("Ed25519 point not in prime-order subgroup");
     }
     Ok(pt)
 }
@@ -574,11 +702,18 @@ pub fn ed_bytes_to_point(b: &[u8]) -> Result<EdPoint, &'static str> {
 // Cross-Curve Adaptor Secret (192-bit) & `Mastercoin:CrossCurveDLEQ:v2`
 // ---------------------------------------------------------------------------
 pub const DLEQ_NONCE_LIMIT: U256 = U256([0, 0, 0, 1 << 58]);
-pub const DEFAULT_DLEQ_ROUNDS: u32 = 64;
+pub const REQUIRED_DLEQ_ROUNDS: u32 = 128;
+pub const DEFAULT_DLEQ_ROUNDS: u32 = REQUIRED_DLEQ_ROUNDS;
 const ADAPTOR_SECRET_LIMIT: U256 = U256([0, 0, 0, 1]); // 2^192
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AdaptorSecret(U256);
+
+impl Drop for AdaptorSecret {
+    fn drop(&mut self) {
+        zeroize_u64s(&mut self.0 .0);
+    }
+}
 
 impl AdaptorSecret {
     pub fn from_u256(v: U256) -> Option<Self> {
@@ -592,15 +727,15 @@ impl AdaptorSecret {
         Self::from_u256(U256::from_be_bytes(bytes))
     }
 
-    pub fn to_u256(self) -> U256 {
+    pub fn to_u256(&self) -> U256 {
         self.0
     }
 
-    pub fn to_be_bytes(self) -> [u8; 32] {
+    pub fn to_be_bytes(&self) -> [u8; 32] {
         self.0.to_be_bytes()
     }
 
-    pub fn to_secp_scalar(self) -> Scalar {
+    pub fn to_secp_scalar(&self) -> Scalar {
         self.0.to_secp_scalar().expect("adaptor secret < N")
     }
 }
@@ -611,29 +746,94 @@ impl fmt::Debug for AdaptorSecret {
     }
 }
 
-fn read_urandom(n: usize) -> Vec<u8> {
-    use std::fs::File;
-    use std::io::Read;
-    let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
-    let mut buf = vec![0u8; n];
-    f.read_exact(&mut buf).expect("read /dev/urandom");
-    buf
+/// Extracted cross-curve adaptor scalar supporting BOTH positive Delta in [1, 2^250 + 2^192)
+/// and negative Delta = -u (with u = N_secp - t_secp in [1, 2^250 + 2^192)) mapped to
+/// Ed25519 scalar L_ed - u (Issue #96 Finding 1).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtractedAdaptorScalar {
+    pub secp: Scalar,
+    pub ed: U256,
+    pub negative: bool,
+}
+
+impl Drop for ExtractedAdaptorScalar {
+    fn drop(&mut self) {
+        self.secp.zeroize();
+        zeroize_u64s(&mut self.ed.0);
+    }
+}
+
+impl fmt::Debug for ExtractedAdaptorScalar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractedAdaptorScalar")
+            .field("secp", &"[redacted]")
+            .field("ed", &"[redacted]")
+            .field("negative", &self.negative)
+            .finish()
+    }
+}
+
+/// Map a revealed secp256k1 adaptor scalar `t_secp` to the matching Ed25519 scalar across
+/// mismatched group orders `N_secp != L_ed`, handling negative Delta = -u explicitly and
+/// verifying against BOTH `t_secp_bytes` and `t_ed_bytes`.
+pub fn extract_cross_curve_scalar(
+    t_secp: Scalar,
+    t_secp_bytes: &[u8],
+    t_ed_bytes: &[u8],
+) -> Option<ExtractedAdaptorScalar> {
+    if t_secp.is_zero() {
+        return None;
+    }
+    let _ = secp_from_compressed(t_secp_bytes)?;
+    let _ = ed_bytes_to_point(t_ed_bytes).ok()?;
+    let (max_s, _) = DLEQ_NONCE_LIMIT.add(ADAPTOR_SECRET_LIMIT);
+    let t_u256 = U256::from_be_bytes(&t_secp.to_be_bytes());
+    let (ed_scalar, negative) = if t_u256 < max_s {
+        (t_u256, false)
+    } else {
+        let (u, borrow) = U256(SECP_N).sub(t_u256);
+        if borrow || u.is_zero() || u >= max_s {
+            return None;
+        }
+        let (ed_neg, ed_borrow) = ED_L.sub(u);
+        if ed_borrow {
+            return None;
+        }
+        (ed_neg, true)
+    };
+    if mul_g_ct(t_secp).to_compressed_bytes() != t_secp_bytes {
+        return None;
+    }
+    if ed_point_to_bytes(ed_mul_g_ct(ed_scalar)) != t_ed_bytes {
+        return None;
+    }
+    Some(ExtractedAdaptorScalar {
+        secp: t_secp,
+        ed: ed_scalar,
+        negative,
+    })
 }
 
 fn random_nonce_250() -> U256 {
-    let raw = read_urandom(32);
-    let mut b: [u8; 32] = raw.try_into().unwrap();
+    let mut b = [0u8; 32];
+    fill_os_random(&mut b);
     b[0] &= 0x03;
-    U256::from_be_bytes(&b)
+    let out = U256::from_be_bytes(&b);
+    zeroize_bytes(&mut b);
+    out
 }
 
 /// Generate a fresh 192-bit cross-curve adaptor secret `t` and `(T_secp_33B, T_ed_32B)`.
 pub fn generate_adaptor_secret() -> (AdaptorSecret, [u8; 33], [u8; 32]) {
+    let mut raw = [0u8; 24];
+    let mut b = [0u8; 32];
     loop {
-        let raw = read_urandom(24);
-        let mut b = [0u8; 32];
+        fill_os_random(&mut raw);
+        b[0..8].fill(0);
         b[8..32].copy_from_slice(&raw);
         if let Some(t) = AdaptorSecret::from_be_bytes(&b) {
+            zeroize_bytes(&mut raw);
+            zeroize_bytes(&mut b);
             let t_secp = mul_g_ct(t.to_secp_scalar()).to_compressed_bytes();
             let t_ed = ed_point_to_bytes(ed_mul_g_ct(t.to_u256()));
             return (t, t_secp, t_ed);
@@ -689,17 +889,17 @@ fn secp_from_compressed(b: &[u8]) -> Option<AffinePoint> {
 
 /// Prove that `T_secp = t*G_secp` and `T_ed = t*G_ed` share the exact same 192-bit secret `t`.
 pub fn prove_cross_curve_dleq(
-    t: AdaptorSecret,
+    t: &AdaptorSecret,
     context: &[u8],
     rounds: u32,
 ) -> Result<([u8; 33], [u8; 32], CrossCurveDLEQProof), &'static str> {
     if context.is_empty() {
         return Err("DLEQ context must be non-empty");
     }
-    if rounds < 32 {
-        return Err("DLEQ rounds must be >= 32");
+    if rounds != REQUIRED_DLEQ_ROUNDS {
+        return Err("DLEQ rounds is fixed at 128 (prover-chosen rounds rejected)");
     }
-    let nonces: Vec<U256> = (0..rounds).map(|_| random_nonce_250()).collect();
+    let mut nonces: Vec<U256> = (0..rounds).map(|_| random_nonce_250()).collect();
     let t_u = t.to_u256();
     let t_secp_bytes = mul_g_ct(t.to_secp_scalar()).to_compressed_bytes();
     let t_ed_bytes = ed_point_to_bytes(ed_mul_g_ct(t_u));
@@ -724,6 +924,9 @@ pub fn prove_cross_curve_dleq(
         debug_assert!(!carry);
         responses.push(ct_select_u256(bits[i] as u64, sum, *k));
     }
+    for n in nonces.iter_mut() {
+        zeroize_u64s(&mut n.0);
+    }
 
     Ok((
         t_secp_bytes,
@@ -745,16 +948,16 @@ pub fn verify_cross_curve_dleq(
     context: &[u8],
 ) -> bool {
     if context.is_empty()
-        || proof.rounds < 32
-        || proof.r_secp.len() != proof.rounds as usize
-        || proof.r_ed.len() != proof.rounds as usize
-        || proof.responses.len() != proof.rounds as usize
+        || proof.rounds != REQUIRED_DLEQ_ROUNDS
+        || proof.r_secp.len() != REQUIRED_DLEQ_ROUNDS as usize
+        || proof.r_ed.len() != REQUIRED_DLEQ_ROUNDS as usize
+        || proof.responses.len() != REQUIRED_DLEQ_ROUNDS as usize
     {
         return false;
     }
     let t_secp = match secp_from_compressed(t_secp_bytes) {
-        Some(p) => p,
-        None => return false,
+        Some(p) if p.is_on_curve() => p,
+        _ => return false,
     };
     let t_ed = match ed_bytes_to_point(t_ed_bytes) {
         Ok(p) => p,
@@ -764,14 +967,14 @@ pub fn verify_cross_curve_dleq(
     let bits = proof.challenge_bits(t_secp_bytes, t_ed_bytes, context);
     let (max_s, _) = DLEQ_NONCE_LIMIT.add(ADAPTOR_SECRET_LIMIT);
 
-    for i in 0..proof.rounds as usize {
+    for i in 0..REQUIRED_DLEQ_ROUNDS as usize {
         let s_i = proof.responses[i];
         if s_i >= max_s {
             return false;
         }
         let rs = match secp_from_compressed(&proof.r_secp[i]) {
-            Some(p) => p,
-            None => return false,
+            Some(p) if p.is_on_curve() => p,
+            _ => return false,
         };
         let re = match ed_bytes_to_point(&proof.r_ed[i]) {
             Ok(p) => p,
@@ -793,4 +996,68 @@ pub fn verify_cross_curve_dleq(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secp340::{bip340_adaptor_complete, bip340_adaptor_presign, bip340_adaptor_preverify};
+
+    #[test]
+    fn test_dleq_fixed_128_rounds_and_negative_delta_extraction() {
+        assert_eq!(DEFAULT_DLEQ_ROUNDS, 128);
+        let (secret, t_secp, t_ed) = generate_adaptor_secret();
+        for bad_rounds in [32u32, 64, 127, 129, 256] {
+            assert!(prove_cross_curve_dleq(&secret, b"ctx", bad_rounds).is_err());
+        }
+        let (_, _, proof) = prove_cross_curve_dleq(&secret, b"ctx", DEFAULT_DLEQ_ROUNDS).unwrap();
+        assert!(verify_cross_curve_dleq(&t_secp, &t_ed, &proof, b"ctx"));
+        let mut bad_p = proof.clone();
+        bad_p.rounds = 32;
+        bad_p.r_secp.truncate(32);
+        bad_p.r_ed.truncate(32);
+        bad_p.responses.truncate(32);
+        assert!(!verify_cross_curve_dleq(&t_secp, &t_ed, &bad_p, b"ctx"));
+
+        // Negative delta = -1: T_secp = -G_secp, T_ed = -G_ed
+        let u = U256::from_u64(1);
+        let t_secp_neg_sc = Scalar::ZERO.sub(Scalar::ONE);
+        let t_ed_neg_sc = ED_L.sub(u).0;
+        let t_secp_neg = mul_g_ct(t_secp_neg_sc).to_compressed_bytes();
+        let t_ed_neg = ed_point_to_bytes(ed_mul_g_ct(t_ed_neg_sc));
+        let extracted = extract_cross_curve_scalar(t_secp_neg_sc, &t_secp_neg, &t_ed_neg)
+            .expect("negative-delta extraction must map N-u to L-u");
+        assert!(extracted.negative);
+        assert_eq!(extracted.secp, t_secp_neg_sc);
+        assert_eq!(extracted.ed, t_ed_neg_sc);
+    }
+
+    #[test]
+    fn test_ed25519_rejects_mixed_order_point() {
+        let t2 = EdPoint {
+            x: EdFe::ZERO,
+            y: EdFe(ED_P_LIMBS).sub(EdFe::ONE),
+            z: EdFe::ONE,
+            t: EdFe::ZERO,
+        };
+        let mixed = ed_add(ed_basepoint(), t2);
+        let enc = ed_point_to_bytes(mixed);
+        assert!(ed_bytes_to_point(&enc).is_err());
+    }
+
+    #[test]
+    fn test_bip340_adaptor_rejects_infinity_and_off_curve() {
+        let sk = Scalar::from_u64(0x123456789);
+        let pk_x = mul_g_ct(sk).x_only_bytes();
+        let msg = [0xAAu8; 32];
+        let nonce_seed = [0xBBu8; 32];
+        assert!(bip340_adaptor_presign(sk, AffinePoint::INFINITY, &msg, &nonce_seed).is_err());
+        let t = Scalar::from_u64(777);
+        let t_pt = mul_g_ct(t);
+        let pre = bip340_adaptor_presign(sk, t_pt, &msg, &nonce_seed).unwrap();
+        assert!(!bip340_adaptor_preverify(&pk_x, AffinePoint::INFINITY, &msg, &pre));
+        assert!(bip340_adaptor_complete(&pre, t, AffinePoint::INFINITY).is_err());
+        assert!(bip340_adaptor_complete(&pre, Scalar::ZERO, t_pt).is_err());
+        assert!(bip340_adaptor_complete(&pre, Scalar::from_u64(778), t_pt).is_err());
+    }
 }

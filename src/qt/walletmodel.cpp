@@ -191,7 +191,14 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
             setAddress.insert(rcp.address);
             ++nAddresses;
 
-            CScript scriptPubKey = GetScriptForDestination(DecodeDestination(rcp.address.toStdString()));
+            const CTxDestination dest = DecodeDestination(rcp.address.toStdString());
+            if (std::holds_alternative<QSBHash>(dest)) {
+                return InvalidAddress;
+            }
+            CScript scriptPubKey = GetScriptForDestination(dest);
+            if (scriptPubKey.empty()) {
+                return InvalidAddress;
+            }
             CRecipient recipient = {scriptPubKey, rcp.amount, rcp.fSubtractFeeFromAmount};
             vecSend.push_back(recipient);
 

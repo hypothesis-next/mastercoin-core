@@ -3,7 +3,7 @@
 Group 1 (Python side): Merkle-tree state roots in the v2 pool and the
 minimal M2 pool consumer (`ShieldedPoolM2`). Rust-side Triptych wiring is
 covered by the poc-rs unit tests (test_v2_triptych_wired_for_power_of_two_rings,
-test_v2_linear_ring_fallback_for_non_power_of_two,
+test_v2_non_power_of_two_uses_padded_triptych_single_nullifier,
 test_m2_triptych_wired_for_power_of_two_decoy_ring).
 """
 

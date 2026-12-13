@@ -94,7 +94,12 @@ mod tests {
         .expect("funding tx");
         assert!(funded.built.signed);
         assert_eq!(funded.escrow_script.redeem_script.len(), 105);
-        assert_eq!(funded.escrow_outpoint.vout, 1);
+        // With buyer BTC change present, vout[0]=OP_RETURN, vout[1]=change, vout[2]=escrow P2SH
+        assert_eq!(funded.escrow_outpoint.vout, 2);
+        assert_eq!(
+            funded.built.tx.outputs[funded.escrow_outpoint.vout as usize].script_pubkey,
+            funded.escrow_script.script_pubkey
+        );
 
         // 2. Happy-path release: buyer + seller co-sign, agent never touches it
         let draft = build_release_tx(
@@ -468,5 +473,82 @@ mod tests {
         let mut bad_receipt = receipt.clone();
         bad_receipt.amount += 1;
         assert!(bad_receipt.verify_signatures().is_err());
+
+        // AgentCard None vs Some("") bond_address must produce distinct digests
+        let card_none = AgentCard::create_signed(&agent_sk, 50, None, "https://a".into()).unwrap();
+        let card_empty =
+            AgentCard::create_signed(&agent_sk, 50, Some(String::new()), "https://a".into())
+                .unwrap();
+        assert_ne!(card_none.signing_digest(), card_empty.signing_digest());
+
+        // Sybil TradeReceipt where buyer_pubkey == seller_pubkey must be rejected
+        let mut sybil_receipt = TradeReceipt::new(
+            [0xaa; 32],
+            [0xbb; 32],
+            1,
+            100_000_000,
+            buyer_sk.compressed_pubkey(),
+            buyer_sk.compressed_pubkey(),
+            agent_sk.compressed_pubkey(),
+            ReceiptOutcome::HappyPath,
+        );
+        assert!(sybil_receipt.sign_as_buyer(&buyer_sk).is_err());
+        assert!(sybil_receipt.is_quorum_attested().is_err());
+
+        // Off-curve compressed pubkey (0x02 || 0x00..00 -> y^2 = 7 has no root) rejected in EscrowTopology
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        let bad_topo = EscrowTopology::Standard2Of3 {
+            buyer: off_curve,
+            seller: seller_sk.compressed_pubkey(),
+            agent: agent_sk.compressed_pubkey(),
+        };
+        assert!(bad_topo.to_escrow_script(Network::Regtest).is_err());
+
+        // Unsigned funding input rejected; exact-amount no-change funding sets escrow_outpoint.vout == 1
+        let (terms, b_sk, _, _) = sample_terms_2of3();
+        let unsigned_utxo = UtxoInput {
+            outpoint: OutPoint {
+                txid: [0x91; 32],
+                vout: 0,
+            },
+            value_sats: 50_000,
+            kind: SpendingKind::P2pkh,
+            secret_key: None,
+        };
+        assert!(build_funding_tx(
+            &terms,
+            vec![unsigned_utxo],
+            vec![],
+            terms.buyer_address.clone(),
+            5,
+            Some(20_000),
+        )
+        .is_err());
+
+        let exact_utxo = UtxoInput {
+            outpoint: OutPoint {
+                txid: [0x92; 32],
+                vout: 0,
+            },
+            value_sats: 21_200, // 20_000 ref + ~1_100 fee -> remaining < 546 dust -> no change output!
+            kind: SpendingKind::P2pkh,
+            secret_key: Some(b_sk),
+        };
+        let funded_no_change = build_funding_tx(
+            &terms,
+            vec![exact_utxo],
+            vec![],
+            terms.buyer_address.clone(),
+            5,
+            Some(20_000),
+        )
+        .expect("no-change funding tx");
+        assert_eq!(funded_no_change.built.tx.outputs.len(), 2);
+        assert_eq!(funded_no_change.escrow_outpoint.vout, 1);
+        assert_eq!(
+            funded_no_change.built.tx.outputs[1].script_pubkey,
+            funded_no_change.escrow_script.script_pubkey
+        );
     }
 }

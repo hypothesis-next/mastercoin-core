@@ -118,6 +118,7 @@ def main() -> None:
     lines.append(rust_str("ED_ENC_Y_EQ_P", hx(ed_p.to_bytes(32, "little"))))
     # A y for which no x exists (scan small y with sign 0)
     y_nr = next(y for y in range(2, 500) if _ed_recover_x(y, 0) is None)
+    lines.append("#[allow(dead_code)]\n")
     lines.append(f"pub const ED_Y_NO_ROOT: u64 = {y_nr};\n")
     lines.append(rust_str("ED_ENC_NO_ROOT", hx(y_nr.to_bytes(32, "little"))))
     # Order-2 point: y = -1 mod p, x = 0, sign 0. Since the M8 audit F3
@@ -134,11 +135,10 @@ def main() -> None:
     t1 = int("1234567890abcdef1234567890abcdef1234567890abcdef", 16)
     assert 1 <= t1 < (1 << 192)
     dleq_cases = [
-        ("V1", t1, b"swap-ctx-1", 64),
-        ("V2", (1 << 192) - 1, hashlib.sha256(b"xmr-usdt-swap-001").digest(), 32),
-        # V3 used an empty context before the M8 audit F5 fix made the
-        # context mandatory; it now uses a named domain context.
-        ("V3", 1, b"m8-parity-v3-ctx", 300),
+        ("V1", t1, b"swap-ctx-1", 128),
+        ("V2", (1 << 192) - 1, hashlib.sha256(b"xmr-usdt-swap-001").digest(), 128),
+        # V3 uses a named domain context and fixed 128-round soundness (Issue #96).
+        ("V3", 1, b"m8-parity-v3-ctx", 128),
     ]
     for name, t, ctx, rounds in dleq_cases:
         feed = NonceFeed([nonce(i) for i in range(rounds)])
@@ -230,6 +230,7 @@ def main() -> None:
     lines.append(rust_str("SPEC_MAKER_X25519_PK", hx(maker_addr.pq_view_pk.x25519_pk)))
     lines.append(rust_str("SPEC_MAKER_MLKEM_EK", hx(maker_addr.pq_view_pk.mlkem768_ek)))
     lines.append(rust_str("SPEC_CLAIM_MESSAGE", hx(spec.claim_message())))
+    lines.append(rust_str("SPEC_REFUND_MESSAGE", hx(spec.refund_message())))
 
     # Adaptor case A2: pre-sign over the real claim message with t2.
     # The Rust A2 assertion uses adaptor_pre_sign_with_nonce with

@@ -1,0 +1,665 @@
+//! Production Rust Shielded Pool Server (`ShieldedPoolState` + `ShieldedPoolServer`).
+//!
+//! Zero-dependency HTTP/1.1 federation coordinator backed by crash-safe WAL persistence
+//! (`wal.rs`), single-nullifier Triptych-only M2 verification (`shielded_m2.rs`),
+//! incremental Merkle note tree (`merkle.rs`), 2-of-3 operator quorum checkpoints
+//! (`operator.rs`), and 48-byte pool-bound `MSC1` L1 `OP_RETURN` encoding.
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+use std::time::Duration;
+
+use mastercoin_wire::hex;
+
+use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
+use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
+use crate::secp256k1::AffinePoint;
+use crate::sha256::Sha256;
+use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
+use crate::shielded_v2::triptych_depth;
+use crate::wal::{append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate};
+use crate::zeroize::{ct_eq_bytes, SecretBytes};
+
+const WAL_REC_PEGIN: u8 = 0x01;
+const WAL_REC_TRANSFER_M2: u8 = 0x02;
+
+/// Stored shielded note entry inside the federation pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolNoteRecord {
+    pub commitment: [u8; 33],
+    pub note_pk: [u8; 33],
+    pub envelope_bytes: Vec<u8>,
+}
+
+/// Core deterministic state machine for the M2 shielded federation pool.
+pub struct ShieldedPoolState {
+    pub pool_id: [u8; 32],
+    pub allowed_assets: Vec<u32>,
+    pub decoy_ring_size: usize,
+    pub notes: Vec<PoolNoteRecord>,
+    pub nullifiers: BTreeSet<[u8; 33]>,
+    pub note_tree: IncrementalMerkleTree,
+    pub epoch: u32,
+    pub latest_checkpoint: Option<QuorumCheckpoint>,
+    pub wal_path: Option<PathBuf>,
+    /// Queued M2 transfers awaiting Fisher-Yates shuffled batch commit on `flush_epoch`.
+    pub pending_epoch_txs: Vec<Vec<u8>>,
+    pending_nullifiers: BTreeSet<[u8; 33]>,
+}
+
+impl ShieldedPoolState {
+    pub fn new(
+        pool_id: [u8; 32],
+        allowed_assets: Vec<u32>,
+        decoy_ring_size: usize,
+        wal_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        if triptych_depth(decoy_ring_size).is_none() {
+            return Err(format!(
+                "decoy_ring_size {} must be a power of two >= 2 (P4-F7)",
+                decoy_ring_size
+            ));
+        }
+        if allowed_assets.is_empty() {
+            return Err("allowed_assets must be non-empty".to_string());
+        }
+        Ok(Self {
+            pool_id,
+            allowed_assets,
+            decoy_ring_size,
+            notes: Vec::new(),
+            nullifiers: BTreeSet::new(),
+            note_tree: IncrementalMerkleTree::new(),
+            epoch: 0,
+            latest_checkpoint: None,
+            wal_path,
+            pending_epoch_txs: Vec::new(),
+            pending_nullifiers: BTreeSet::new(),
+        })
+    }
+
+    /// Compute the deterministic pool state root committing to `pool_id`,
+    /// incremental note Merkle root, and sorted nullifier set.
+    pub fn state_root(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"Mastercoin:PoolRoot:M2:Rust");
+        h.update(&self.pool_id);
+        h.update(&self.note_tree.root());
+        h.update(&(self.nullifiers.len() as u64).to_be_bytes());
+        for nf in &self.nullifiers {
+            h.update(nf);
+        }
+        h.finalize()
+    }
+
+    /// Return `(commitment, note_pk)` affine pairs for M2 verification.
+    pub fn ring_points(&self) -> Result<Vec<(AffinePoint, AffinePoint)>, String> {
+        let mut out = Vec::with_capacity(self.notes.len());
+        for n in &self.notes {
+            let c = AffinePoint::from_bytes(&n.commitment).map_err(|e| e.to_string())?;
+            let p = AffinePoint::from_bytes(&n.note_pk).map_err(|e| e.to_string())?;
+            out.push((c, p));
+        }
+        Ok(out)
+    }
+
+    /// Append a peg-in note (validates curve points, persists to WAL if configured).
+    pub fn peg_in(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+    ) -> Result<usize, String> {
+        self.apply_pegin_inner(commitment, note_pk, envelope_bytes, true)
+    }
+
+    fn apply_pegin_inner(
+        &mut self,
+        commitment: [u8; 33],
+        note_pk: [u8; 33],
+        envelope_bytes: Vec<u8>,
+        write_wal: bool,
+    ) -> Result<usize, String> {
+        let c = AffinePoint::from_bytes(&commitment).map_err(|e| format!("pegin commitment: {e}"))?;
+        let p = AffinePoint::from_bytes(&note_pk).map_err(|e| format!("pegin note_pk: {e}"))?;
+        if !c.is_on_curve() || !p.is_on_curve() {
+            return Err("pegin points must be on secp256k1".to_string());
+        }
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + 33 + 33 + 4 + envelope_bytes.len());
+                rec.push(WAL_REC_PEGIN);
+                rec.extend_from_slice(&commitment);
+                rec.extend_from_slice(&note_pk);
+                rec.extend_from_slice(&(envelope_bytes.len() as u32).to_be_bytes());
+                rec.extend_from_slice(&envelope_bytes);
+                append_wal_record(path, &rec)?;
+            }
+        }
+        let idx = self.notes.len();
+        self.note_tree.append(hash_note_leaf(&commitment, &note_pk));
+        self.notes.push(PoolNoteRecord {
+            commitment,
+            note_pk,
+            envelope_bytes,
+        });
+        Ok(idx)
+    }
+
+    /// Verify and commit a single-nullifier Triptych M2 shielded transfer immediately.
+    pub fn submit_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
+        self.apply_transfer_m2_inner(tx_bytes, true)
+    }
+
+    /// Queue a verified M2 shielded transfer into the pending epoch batch (not visible in
+    /// `/v2/notes` until `flush_epoch` shuffles and commits the batch, breaking timing correlation).
+    pub fn queue_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
+        let tx = ShieldedTransferM2::deserialize(tx_bytes)?;
+        for (i, inp) in tx.inputs.iter().enumerate() {
+            if inp.ring_indices.len() != self.decoy_ring_size {
+                return Err(format!(
+                    "input {} decoy ring size {} != pool decoy_ring_size {}",
+                    i,
+                    inp.ring_indices.len(),
+                    self.decoy_ring_size
+                ));
+            }
+            if self.nullifiers.contains(&inp.nullifier)
+                || self.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return Err(format!("input {} nullifier already spent or queued", i));
+            }
+        }
+        let ring_pts = self.ring_points()?;
+        verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
+        let digest = tx.digest(&ring_pts)?;
+        for inp in &tx.inputs {
+            self.pending_nullifiers.insert(inp.nullifier);
+        }
+        self.pending_epoch_txs.push(tx_bytes.to_vec());
+        Ok(digest)
+    }
+
+    fn apply_transfer_m2_inner(
+        &mut self,
+        tx_bytes: &[u8],
+        write_wal: bool,
+    ) -> Result<[u8; 32], String> {
+        let tx = ShieldedTransferM2::deserialize(tx_bytes)?;
+        for (i, inp) in tx.inputs.iter().enumerate() {
+            if inp.ring_indices.len() != self.decoy_ring_size {
+                return Err(format!(
+                    "input {} decoy ring size {} != pool decoy_ring_size {}",
+                    i,
+                    inp.ring_indices.len(),
+                    self.decoy_ring_size
+                ));
+            }
+            if self.nullifiers.contains(&inp.nullifier) {
+                return Err(format!("input {} nullifier already spent (double-spend rejected)", i));
+            }
+        }
+        let ring_pts = self.ring_points()?;
+        verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + tx_bytes.len());
+                rec.push(WAL_REC_TRANSFER_M2);
+                rec.extend_from_slice(tx_bytes);
+                append_wal_record(path, &rec)?;
+            }
+        }
+
+        let digest = tx.digest(&ring_pts)?;
+        for inp in &tx.inputs {
+            self.nullifiers.insert(inp.nullifier);
+        }
+        for out in &tx.outputs {
+            self.note_tree
+                .append(hash_note_leaf(&out.commitment, &out.note_pk));
+            self.notes.push(PoolNoteRecord {
+                commitment: out.commitment,
+                note_pk: out.note_pk,
+                envelope_bytes: out.envelope_bytes.clone(),
+            });
+        }
+        Ok(digest)
+    }
+
+    /// Shuffle and commit any queued epoch transfers (Fisher-Yates seeded from `/dev/urandom`),
+    /// advance the epoch, collect M-of-N operator signatures if a coordinator is attached,
+    /// and return `(QuorumCheckpoint, 48-byte MSC1 OP_RETURN payload)`.
+    pub fn flush_epoch(
+        &mut self,
+        coordinator: Option<&QuorumCoordinator>,
+    ) -> Result<(QuorumCheckpoint, [u8; 48]), String> {
+        let mut batch = std::mem::take(&mut self.pending_epoch_txs);
+        self.pending_nullifiers.clear();
+        if batch.len() > 1 {
+            // Cryptographic Fisher-Yates shuffle to break submission-time <-> output-index correlation
+            use std::fs::File;
+            if let Ok(mut f) = File::open("/dev/urandom") {
+                let mut rbuf = [0u8; 8];
+                for i in (1..batch.len()).rev() {
+                    if f.read_exact(&mut rbuf).is_ok() {
+                        let j = (u64::from_le_bytes(rbuf) as usize) % (i + 1);
+                        batch.swap(i, j);
+                    }
+                }
+            }
+        }
+        for tx_bytes in batch {
+            self.apply_transfer_m2_inner(&tx_bytes, true)?;
+        }
+
+        let next_epoch = self.epoch.saturating_add(1);
+        let root = self.state_root();
+        let cp = match coordinator {
+            Some(coord) => {
+                let (cp, _errs) = coord.collect_checkpoint(self.pool_id, next_epoch, root)?;
+                cp
+            }
+            None => QuorumCheckpoint {
+                pool_id: self.pool_id,
+                epoch: next_epoch,
+                state_root: root,
+                attestations: Default::default(),
+            },
+        };
+        let opreturn = encode_checkpoint_opreturn(&self.pool_id, next_epoch, &root);
+        self.epoch = next_epoch;
+        self.latest_checkpoint = Some(cp.clone());
+        Ok((cp, opreturn))
+    }
+
+    /// Reconstruct pool state deterministically from a WAL file (truncating any torn crash tail).
+    pub fn replay_from_wal(
+        pool_id: [u8; 32],
+        allowed_assets: Vec<u32>,
+        decoy_ring_size: usize,
+        wal_path: &Path,
+    ) -> Result<(Self, usize), String> {
+        let (records, torn_bytes) = recover_wal_truncate(wal_path)?;
+        let mut state = Self::new(
+            pool_id,
+            allowed_assets,
+            decoy_ring_size,
+            Some(wal_path.to_path_buf()),
+        )?;
+        for rec in records {
+            if rec.is_empty() {
+                return Err("empty WAL record".to_string());
+            }
+            match rec[0] {
+                WAL_REC_PEGIN => {
+                    if rec.len() < 1 + 33 + 33 + 4 {
+                        return Err("truncated WAL pegin record".to_string());
+                    }
+                    let commitment: [u8; 33] = rec[1..34].try_into().unwrap();
+                    let note_pk: [u8; 33] = rec[34..67].try_into().unwrap();
+                    let ev_len = u32::from_be_bytes(rec[67..71].try_into().unwrap()) as usize;
+                    if rec.len() != 71 + ev_len {
+                        return Err("WAL pegin length mismatch".to_string());
+                    }
+                    state.apply_pegin_inner(commitment, note_pk, rec[71..].to_vec(), false)?;
+                }
+                WAL_REC_TRANSFER_M2 => {
+                    state.apply_transfer_m2_inner(&rec[1..], false)?;
+                }
+                tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
+            }
+        }
+        Ok((state, torn_bytes))
+    }
+}
+
+/// Running multi-threaded zero-dependency Rust HTTP/1.1 Shielded Pool Server.
+pub struct ShieldedPoolServer {
+    pub bind_addr: String,
+    pub state: Arc<Mutex<ShieldedPoolState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ShieldedPoolServer {
+    pub fn start(
+        bind_addr: &str,
+        state: ShieldedPoolState,
+        admin_token: [u8; 32],
+        coordinator: Option<QuorumCoordinator>,
+    ) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
+        let actual_addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .to_string();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking: {e}"))?;
+
+        let shared_state = Arc::new(Mutex::new(state));
+        let bg_state = shared_state.clone();
+        let admin_secret = Arc::new(SecretBytes::new(admin_token));
+        let coord = Arc::new(coordinator);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        handle_pool_http(&mut stream, &bg_state, &admin_secret, coord.as_ref().as_ref());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            bind_addr: actual_addr,
+            state: shared_state,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ShieldedPoolServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end;
+    loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+        if raw.len() > 65_536 {
+            return None;
+        }
+    }
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let content_len = headers
+        .lines()
+        .find_map(|l| {
+            let lower = l.to_ascii_lowercase();
+            if lower.starts_with("content-length:") {
+                l.split_once(':')?.1.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if content_len > 2 * 1024 * 1024 {
+        return None;
+    }
+    let body_start = header_end + 4;
+    while raw.len() - body_start < content_len {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
+        .to_string();
+    Some((headers, body))
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn check_bearer(headers: &str, expected: &SecretBytes<32>) -> bool {
+    let presented = headers.lines().find_map(|line| {
+        if line.to_ascii_lowercase().starts_with("authorization:") {
+            let val = line.split_once(':')?.1.trim();
+            val.strip_prefix("Bearer ").map(|t| t.trim().to_string())
+        } else {
+            None
+        }
+    });
+    match presented.and_then(|h| hex::decode(&h).ok()) {
+        Some(b) => ct_eq_bytes(&b, expected.as_bytes()),
+        None => false,
+    }
+}
+
+fn handle_pool_http(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+    coordinator: Option<&QuorumCoordinator>,
+) {
+    let Some((headers, body)) = read_http_request(stream) else {
+        write_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
+        return;
+    };
+    let req_line = headers.lines().next().unwrap_or("");
+
+    if req_line.starts_with("GET /v2/status ") {
+        let st = state.lock().unwrap();
+        let assets: Vec<String> = st.allowed_assets.iter().map(|a| a.to_string()).collect();
+        let resp = format!(
+            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
+            hex::encode(&st.pool_id),
+            st.epoch,
+            st.notes.len(),
+            st.nullifiers.len(),
+            st.decoy_ring_size,
+            assets.join(","),
+            hex::encode(&st.state_root())
+        );
+        write_json(stream, "200 OK", &resp);
+        return;
+    }
+
+    if req_line.starts_with("GET /v2/notes ") {
+        let st = state.lock().unwrap();
+        let mut items = Vec::with_capacity(st.notes.len());
+        for (i, n) in st.notes.iter().enumerate() {
+            items.push(format!(
+                r#"{{"index":{},"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                i,
+                hex::encode(&n.commitment),
+                hex::encode(&n.note_pk),
+                hex::encode(&n.envelope_bytes)
+            ));
+        }
+        let nfs: Vec<String> = st
+            .nullifiers
+            .iter()
+            .map(|nf| format!(r#""{}""#, hex::encode(nf)))
+            .collect();
+        let resp = format!(
+            r#"{{"notes":[{}],"nullifiers":[{}]}}"#,
+            items.join(","),
+            nfs.join(",")
+        );
+        write_json(stream, "200 OK", &resp);
+        return;
+    }
+
+    if req_line.starts_with("GET /v2/checkpoint ") {
+        let st = state.lock().unwrap();
+        if let Some(ref cp) = st.latest_checkpoint {
+            let opret = encode_checkpoint_opreturn(&cp.pool_id, cp.epoch, &cp.state_root);
+            let mut att = Vec::new();
+            for (k, v) in &cp.attestations {
+                att.push(format!(r#""{}":"{}""#, k, hex::encode(v)));
+            }
+            let resp = format!(
+                r#"{{"pool_id":"{}","epoch":{},"state_root":"{}","opreturn_hex":"{}","attestations":{{{}}}}}"#,
+                hex::encode(&cp.pool_id),
+                cp.epoch,
+                hex::encode(&cp.state_root),
+                hex::encode(&opret),
+                att.join(",")
+            );
+            write_json(stream, "200 OK", &resp);
+        } else {
+            write_json(stream, "404 Not Found", r#"{"error":"no checkpoint yet"}"#);
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /v2/pegin ") {
+        if !check_bearer(&headers, admin_secret) {
+            write_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+            return;
+        }
+        let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
+            extract_json_str(&body, "commitment"),
+            extract_json_str(&body, "note_pk"),
+            extract_json_str(&body, "envelope_hex"),
+        ) else {
+            write_json(stream, "400 Bad Request", r#"{"error":"missing pegin fields"}"#);
+            return;
+        };
+        let (Ok(c_v), Ok(p_v), Ok(ev_v)) =
+            (hex::decode(&c_hex), hex::decode(&p_hex), hex::decode(&ev_hex))
+        else {
+            write_json(stream, "400 Bad Request", r#"{"error":"invalid hex"}"#);
+            return;
+        };
+        if c_v.len() != 33 || p_v.len() != 33 {
+            write_json(stream, "400 Bad Request", r#"{"error":"points must be 33 bytes"}"#);
+            return;
+        }
+        let mut st = state.lock().unwrap();
+        match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
+            Ok(idx) => {
+                let resp = format!(
+                    r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,
+                    idx,
+                    hex::encode(&st.state_root())
+                );
+                write_json(stream, "200 OK", &resp);
+            }
+            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /v2/transfer ") {
+        let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
+            write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
+            return;
+        };
+        let Ok(tx_bytes) = hex::decode(&tx_hex) else {
+            write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
+            return;
+        };
+        let mut st = state.lock().unwrap();
+        match st.submit_transfer_m2(&tx_bytes) {
+            Ok(digest) => {
+                let resp = format!(
+                    r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
+                    hex::encode(&digest),
+                    st.notes.len(),
+                    hex::encode(&st.state_root())
+                );
+                write_json(stream, "200 OK", &resp);
+            }
+            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /v2/epoch/submit ") {
+        let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
+            write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
+            return;
+        };
+        let Ok(tx_bytes) = hex::decode(&tx_hex) else {
+            write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
+            return;
+        };
+        let mut st = state.lock().unwrap();
+        match st.queue_transfer_m2(&tx_bytes) {
+            Ok(digest) => {
+                let resp = format!(
+                    r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
+                    hex::encode(&digest),
+                    st.pending_epoch_txs.len()
+                );
+                write_json(stream, "200 OK", &resp);
+            }
+            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /v2/epoch/flush ") {
+        if !check_bearer(&headers, admin_secret) {
+            write_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+            return;
+        }
+        let mut st = state.lock().unwrap();
+        match st.flush_epoch(coordinator) {
+            Ok((cp, opret)) => {
+                let resp = format!(
+                    r#"{{"ok":true,"epoch":{},"state_root":"{}","opreturn_hex":"{}","attestation_count":{}}}"#,
+                    cp.epoch,
+                    hex::encode(&cp.state_root),
+                    hex::encode(&opret),
+                    cp.attestations.len()
+                );
+                write_json(stream, "200 OK", &resp);
+            }
+            Err(e) => write_json(stream, "503 Service Unavailable", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    write_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}

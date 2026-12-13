@@ -508,6 +508,10 @@ def rust_verify_v2(
     return False, proc.stderr.decode("utf-8", errors="replace").strip()
 
 
+INPUT_PROOF_KIND_LINEAR = 0
+INPUT_PROOF_KIND_TRIPTYCH = 1
+
+
 @dataclass
 class ParsedTransferV2:
     version: int
@@ -515,10 +519,11 @@ class ParsedTransferV2:
     nullifiers: List[bytes]
     outputs: List[Tuple[bytes, bytes, bytes, Any]]  # (C, asset_tag, P, EncryptedEnvelope|HybridPQEnvelope)
     exits: List[ExitSpecV2]
+    proof_kinds: List[int] = field(default_factory=list)
 
 
 def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
-    """Parse public fields (nullifiers, outputs, envelopes, exits) of a ShieldedTransferV2."""
+    """Parse public fields (nullifiers, proof kinds, outputs, envelopes, exits) of a ShieldedTransferV2."""
     pos = 0
     version = data[pos]
     pos += 1
@@ -530,12 +535,17 @@ def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
     (num_inputs,) = struct.unpack_from(">H", data, pos)
     pos += 2
     nullifiers: List[bytes] = []
+    proof_kinds: List[int] = []
     for _ in range(num_inputs):
         pos += 4 + 33  # ring_size + c_in_blinded
         nf = data[pos : pos + 33]
         pos += 33
         (rp_len,) = struct.unpack_from(">I", data, pos)
-        pos += 4 + rp_len
+        pos += 4
+        if rp_len < 1 or pos + rp_len > len(data):
+            raise ValueError("Invalid v2 input proof length")
+        proof_kinds.append(data[pos])
+        pos += rp_len
         nullifiers.append(nf)
 
     (num_outputs,) = struct.unpack_from(">H", data, pos)
@@ -577,6 +587,7 @@ def parse_transfer_v2(data: bytes) -> ParsedTransferV2:
         nullifiers=nullifiers,
         outputs=outputs,
         exits=exits,
+        proof_kinds=proof_kinds,
     )
 
 
@@ -745,6 +756,11 @@ class MultiAssetShieldedPool:
         parsed = parse_transfer_v2(tx_bytes)
         if parsed.pool_id != self.pool_id:
             raise ValueError("pool_id mismatch")
+        for idx, kind in enumerate(parsed.proof_kinds):
+            if kind != INPUT_PROOF_KIND_TRIPTYCH:
+                raise ValueError(
+                    f"P4-F7: input {idx} uses retired non-Triptych proof kind {kind}"
+                )
         for nf in parsed.nullifiers:
             if nf in self.nullifiers:
                 raise ValueError("Double-spend rejected: nullifier already spent")
