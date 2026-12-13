@@ -807,9 +807,30 @@ static bool isBondPropertyDivisibleForPeg(uint32_t peggedPropertyId)
 
 static int64_t ParsePegAmountAllowZero(const UniValue& value, bool isDivisible)
 {
-    int64_t amount = mastercore::StrToInt64(value.get_str(), isDivisible);
+    const std::string& s = value.get_str();
+    if (s.empty()) {
+        throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+    }
+    int64_t amount = mastercore::StrToInt64(s, isDivisible);
     if (amount < 0) {
         throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+    }
+    if (amount == 0) {
+        // Distinguish explicit zero ("0", "0.0", "0.00000000") from StrToInt64 parse failure
+        bool hasDigit = false;
+        int dots = 0;
+        for (char c : s) {
+            if (c == '0') {
+                hasDigit = true;
+            } else if (c == '.' && isDivisible && dots == 0) {
+                ++dots;
+            } else {
+                throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+            }
+        }
+        if (!hasDigit) {
+            throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+        }
     }
     return amount;
 }
@@ -997,7 +1018,7 @@ static UniValue omni_createpayload_redeemrequest(const JSONRPCRequest& request)
        "\nCreates the Type 59 payload to queue pegged units in REDEEM_RESERVE for epoch settlement.\n",
        {
            {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the pegged property identifier\n"},
-           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount of pegged tokens to queue for redemption\n"},
+           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount of pegged tokens to queue for redemption (\"0\" cancels queued requests)\n"},
        },
        RPCResult{
            RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
@@ -1009,7 +1030,7 @@ static UniValue omni_createpayload_redeemrequest(const JSONRPCRequest& request)
     }.Check(request);
 
     uint32_t propertyId = ParsePropertyId(request.params[0]);
-    int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
+    int64_t amount = ParsePegAmountAllowZero(request.params[1], isPropertyDivisible(propertyId));
 
     std::vector<unsigned char> payload = CreatePayload_RedeemRequest(propertyId, static_cast<uint64_t>(amount));
     return HexStr(payload.begin(), payload.end());

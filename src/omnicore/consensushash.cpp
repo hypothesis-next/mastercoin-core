@@ -351,6 +351,7 @@ uint256 GetBalancesHash(const uint32_t hashPropertyId)
     for (std::unordered_map<std::string, CMPTally>::iterator uoit = mp_tally_map.begin(); uoit != mp_tally_map.end(); ++uoit) {
         tallyMapSorted.emplace(uoit->first, uoit->second);
     }
+    const bool includePeg = IsFeatureActivated(FEATURE_PEGGED, GetHeight());
     for (std::map<std::string, CMPTally>::iterator my_it = tallyMapSorted.begin(); my_it != tallyMapSorted.end(); ++my_it) {
         const std::string& address = my_it->first;
         CMPTally& tally = my_it->second;
@@ -358,7 +359,7 @@ uint256 GetBalancesHash(const uint32_t hashPropertyId)
         uint32_t propertyId = 0;
         while (0 != (propertyId = (tally.next()))) {
             if (propertyId != hashPropertyId) continue;
-            std::string dataStr = GenerateConsensusString(tally, address, propertyId);
+            std::string dataStr = GenerateConsensusString(tally, address, propertyId, includePeg);
             if (dataStr.empty()) continue;
             if (msc_debug_consensus_hash) PrintToLog("Adding data to balances hash: %s\n", dataStr);
             hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());

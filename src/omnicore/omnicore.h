@@ -249,6 +249,7 @@ void enableFreezing(uint32_t propertyId, int liveBlock);
 void disableFreezing(uint32_t propertyId);
 /** Checks whether a property has freezing enabled **/
 bool isFreezingEnabled(uint32_t propertyId, int block);
+bool isFreezingEnabledOrPending(uint32_t propertyId);
 /** Clears the freeze state in the event of a reorg **/
 void ClearFreezeState();
 /** Prints the freeze state **/

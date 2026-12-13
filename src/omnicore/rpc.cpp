@@ -196,7 +196,7 @@ bool BalanceToJSON(const std::string& address, uint32_t property, UniValue& bala
         if (nRedeemReserve > 0) balance_obj.pushKV("redeemreserve", FormatIndivisibleMP(nRedeemReserve));
     }
 
-    return (nAvailable || nReserved || nFrozen);
+    return (nAvailable || nReserved || nFrozen || nBondReserve || nRedeemReserve);
 }
 
 // display the non-fungible tokens owned by an address for a property
@@ -3383,9 +3383,12 @@ static UniValue omni_getpeginfo(const JSONRPCRequest& request)
         regimeStr = "IN_KIND_BACKED";
     } else {
         uint64_t covBps = 0;
+        const uint64_t evalPrice = PegConservativePrice(
+            sp.last_price, sp.pending_price, sp.pending_block,
+            sp.next_pending_price, sp.next_pending_block);
         if (supply > 0) {
-            if (sp.last_price > 0) {
-                PegCoverageBps(sp.bond_total, bondDivisible, sp.last_price, supply, pegDivisible, covBps);
+            if (evalPrice > 0) {
+                PegCoverageBps(sp.bond_total, bondDivisible, evalPrice, supply, pegDivisible, covBps);
             }
             covBpsVal = UniValue(covBps);
             regimeStr = PegRegimeToString(ComputePegRegime(

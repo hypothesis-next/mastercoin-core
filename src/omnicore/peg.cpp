@@ -16,7 +16,6 @@ namespace mastercore
 {
 
 std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_bond_tranches;
-std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_windfall_caps;
 std::map<PegRedeemKey, int64_t> g_peg_redeem_queue;
 std::map<std::pair<uint32_t, std::string>, PegWithdrawRequest> g_peg_withdraw_queue;
 std::map<uint32_t, PegOracleRound> g_peg_oracle_rounds;
@@ -30,18 +29,26 @@ int64_t GetPegBondTranche(uint32_t peggedPropertyId, const std::string& address)
 void ClearPegRuntimeState()
 {
     g_peg_bond_tranches.clear();
-    g_peg_windfall_caps.clear();
     g_peg_redeem_queue.clear();
     g_peg_withdraw_queue.clear();
     g_peg_oracle_rounds.clear();
 }
 
-uint64_t PegConservativePrice(uint64_t last_price, uint64_t pending_price, int32_t pending_block)
+uint64_t PegConservativePrice(
+    uint64_t last_price,
+    uint64_t pending_price,
+    int32_t pending_block,
+    uint64_t next_pending_price,
+    int32_t next_pending_block)
 {
-    if (pending_block > 0 && pending_price > 0 && last_price > 0) {
-        return std::min(last_price, pending_price);
+    uint64_t p = last_price;
+    if (pending_block > 0 && pending_price > 0) {
+        p = (p == 0) ? pending_price : std::min(p, pending_price);
     }
-    return last_price;
+    if (next_pending_block > 0 && next_pending_price > 0) {
+        p = (p == 0) ? next_pending_price : std::min(p, next_pending_price);
+    }
+    return p;
 }
 
 std::string PegRegimeToString(PegRegime regime)
@@ -315,13 +322,13 @@ bool PegWithinConfirmation10Pct(uint64_t candidate_price, uint64_t confirm_price
 bool PegCheckBackedSupplyTripwire(int64_t total_bond_supply, uint64_t active_backed_supply, bool is_bridge_bond)
 {
     if (total_bond_supply < 0) return false;
-    if (!is_bridge_bond && active_backed_supply == 0) {
+    if (!is_bridge_bond) {
         return true;
     }
     return static_cast<uint64_t>(total_bond_supply) <= active_backed_supply;
 }
 
-void ProcessPegEpochSettlement(int nBlock)
+void ProcessPegEpochSettlement(int nBlock, const uint256& blockHash)
 {
     if (pDbSpInfo == nullptr) return;
 
@@ -351,13 +358,16 @@ void ProcessPegEpochSettlement(int nBlock)
             const bool isEpochBoundary = (blocksSinceCreation % sp.epoch_blocks) == 0;
             const uint64_t currentEpoch = blocksSinceCreation / sp.epoch_blocks;
 
-            // 2. Promote pending price at first epoch boundary >= pending_block + epoch_blocks (§8.2)
+            // 2. Two-slot OSM promotion (§8.2): promote Slot 1 at first epoch boundary >= pending_block + epoch_blocks,
+            //    then shift Slot 2 (next_pending_*) into Slot 1 so continuous heartbeats never starve promotion.
             if (isEpochBoundary && sp.pending_block > 0 &&
                 nBlock >= sp.pending_block + static_cast<int32_t>(sp.epoch_blocks)) {
                 sp.last_price = sp.pending_price;
                 sp.last_attestation_block = sp.pending_block;
-                sp.pending_price = 0;
-                sp.pending_block = 0;
+                sp.pending_price = sp.next_pending_price;
+                sp.pending_block = sp.next_pending_block;
+                sp.next_pending_price = 0;
+                sp.next_pending_block = 0;
                 dirty = true;
             }
 
@@ -396,6 +406,18 @@ void ProcessPegEpochSettlement(int nBlock)
                         const int64_t supply = getTotalTokens(propId);
                         const int64_t bondBefore = sp.bond_total;
 
+                        // Pre-settlement excess for property-level STALE_EXIT windfall sink (§11.10)
+                        int64_t preExcess = 0;
+                        if (isStaleExit && hasBondSP && bondBefore > 0) {
+                            int64_t reqBefore = 0;
+                            if (PegComputePhaseBRequiredBond(
+                                    supply, sp.isDivisible(), sp.coverage_buffer_bps,
+                                    sp.last_price, bondSP.isDivisible(), reqBefore) &&
+                                bondBefore > reqBefore) {
+                                preExcess = bondBefore - reqBefore;
+                            }
+                        }
+
                         // Collect deterministic sorted list of depositors holding bond tranches
                         // specifically for this pegged property (propId), strictly isolated from
                         // any other pegged property sharing the same underlying bond_property.
@@ -405,33 +427,6 @@ void ProcessPegEpochSettlement(int nBlock)
                             if (kv.first.first == propId && kv.second > 0) {
                                 bondHolders[kv.first.second] = kv.second;
                                 trancheTotal += kv.second;
-                            }
-                        }
-
-                        // §11.10 STALE_EXIT windfall sink: snapshot each depositor's pre-settlement
-                        // withdrawable excess cap monotonically so concentrated haircut windfall
-                        // remains permanent backing and cannot be extracted via Type 60 by the
-                        // issuer or any confederate depositor.
-                        if (isStaleExit && hasBondSP && bondBefore > 0) {
-                            int64_t reqBond = 0;
-                            const bool reqOk = PegComputePhaseBRequiredBond(
-                                supply, sp.isDivisible(), sp.coverage_buffer_bps,
-                                sp.last_price, bondSP.isDivisible(), reqBond);
-                            const int64_t excessTotal = (reqOk && bondBefore > reqBond) ? (bondBefore - reqBond) : 0;
-                            for (const auto& bh : bondHolders) {
-                                int64_t newCap = 0;
-                                if (excessTotal > 0) {
-                                    if (!PegMulDivFloor(excessTotal, bh.second, bondBefore, newCap)) {
-                                        newCap = 0;
-                                    }
-                                }
-                                const auto capKey = std::make_pair(propId, bh.first);
-                                auto capIt = g_peg_windfall_caps.find(capKey);
-                                if (capIt != g_peg_windfall_caps.end()) {
-                                    capIt->second = std::min(capIt->second, newCap);
-                                } else {
-                                    g_peg_windfall_caps.emplace(capKey, newCap);
-                                }
                             }
                         }
 
@@ -447,8 +442,17 @@ void ProcessPegEpochSettlement(int nBlock)
                             bool parOk = false;
                             if (sp.peg_mode == PEG_MODE_PHASE_A) {
                                 parOk = PegPhaseAPar(reqAmt, sp.ratio_num, sp.ratio_den, par);
+                                // Saturate on INT64_MAX overflow (never burn tokens for 0 when par > INT64_MAX)
+                                if (!parOk && sp.ratio_num > 0 && sp.ratio_den > 0) {
+                                    par = std::numeric_limits<int64_t>::max();
+                                    parOk = true;
+                                }
                             } else if (hasBondSP) {
                                 parOk = PegPhaseBPar(reqAmt, sp.isDivisible(), sp.last_price, bondSP.isDivisible(), par);
+                                if (!parOk && sp.last_price > 0) {
+                                    par = std::numeric_limits<int64_t>::max();
+                                    parOk = true;
+                                }
                             }
                             if (!parOk) par = 0;
 
@@ -469,30 +473,82 @@ void ProcessPegEpochSettlement(int nBlock)
                             assert(update_tally_map(key.address, propId, -reqAmt, REDEEM_RESERVE));
                             totalBurned += reqAmt;
 
-                            // Credit bond payout directly to redeemer's BALANCE (freeze-proof §4.1)
+                            // Credit bond payout directly to redeemer's BALANCE (freeze-proof §4.1),
+                            // debiting depositor tranches pro-rata so lexicographical order never
+                            // drains one depositor ahead of others.
                             if (pay > 0) {
                                 int64_t rem = pay;
-                                for (auto& bh : bondHolders) {
-                                    if (rem <= 0) break;
-                                    if (bh.second <= 0) continue;
-                                    int64_t take = std::min(bh.second, rem);
-                                    auto trancheIt = g_peg_bond_tranches.find(std::make_pair(propId, bh.first));
-                                    assert(trancheIt != g_peg_bond_tranches.end() && trancheIt->second >= take);
-                                    trancheIt->second -= take;
-                                    if (trancheIt->second == 0) {
-                                        g_peg_bond_tranches.erase(trancheIt);
+                                int64_t remainingPool = 0;
+                                for (const auto& bh : bondHolders) {
+                                    if (bh.second > 0) remainingPool += bh.second;
+                                }
+                                if (remainingPool > 0) {
+                                    // Pass 1: pro-rata floor share from each depositor
+                                    for (auto& bh : bondHolders) {
+                                        if (rem <= 0) break;
+                                        if (bh.second <= 0) continue;
+                                        int64_t share = 0;
+                                        if (!PegMulDivFloor(pay, bh.second, remainingPool, share)) {
+                                            share = 0;
+                                        }
+                                        int64_t take = std::min({bh.second, rem, share});
+                                        if (take <= 0) continue;
+                                        auto trancheIt = g_peg_bond_tranches.find(std::make_pair(propId, bh.first));
+                                        assert(trancheIt != g_peg_bond_tranches.end() && trancheIt->second >= take);
+                                        trancheIt->second -= take;
+                                        if (trancheIt->second == 0) {
+                                            g_peg_bond_tranches.erase(trancheIt);
+                                        }
+                                        assert(update_tally_map(bh.first, sp.bond_property, -take, BOND_RESERVE));
+                                        bh.second -= take;
+                                        rem -= take;
                                     }
-                                    assert(update_tally_map(bh.first, sp.bond_property, -take, BOND_RESERVE));
-                                    bh.second -= take;
-                                    rem -= take;
+                                    // Pass 2: settle any small floor remainder deterministically
+                                    for (auto& bh : bondHolders) {
+                                        if (rem <= 0) break;
+                                        if (bh.second <= 0) continue;
+                                        int64_t take = std::min(bh.second, rem);
+                                        auto trancheIt = g_peg_bond_tranches.find(std::make_pair(propId, bh.first));
+                                        assert(trancheIt != g_peg_bond_tranches.end() && trancheIt->second >= take);
+                                        trancheIt->second -= take;
+                                        if (trancheIt->second == 0) {
+                                            g_peg_bond_tranches.erase(trancheIt);
+                                        }
+                                        assert(update_tally_map(bh.first, sp.bond_property, -take, BOND_RESERVE));
+                                        bh.second -= take;
+                                        rem -= take;
+                                    }
                                 }
                                 assert(rem == 0);
                                 assert(update_tally_map(key.address, sp.bond_property, pay, BALANCE));
                                 totalPaid += pay;
                             }
 
-                            // §6.1 rule 6: at most 1 bond base-unit of floor-rounding dust per settled request
-                            if (sp.rounding_dust_bound < std::numeric_limits<int64_t>::max()) {
+                            // §6.1 rule 6: only accrue rounding dust bound when pay > 0 and floor division
+                            // left a non-zero remainder (prevents zero-payout dust griefing and exact-ratio lockup).
+                            bool hadRoundingRemainder = false;
+                            if (pay > 0 && supply > 0) {
+                                int64_t proRataShare = 0;
+                                if (PegMulDivFloor(bondBefore, reqAmt, supply, proRataShare) && pay == proRataShare) {
+                                    unsigned __int128 prod = static_cast<unsigned __int128>(static_cast<uint64_t>(bondBefore)) *
+                                                             static_cast<unsigned __int128>(static_cast<uint64_t>(reqAmt));
+                                    hadRoundingRemainder = (prod % static_cast<uint64_t>(supply)) != 0;
+                                } else if (sp.peg_mode == PEG_MODE_PHASE_A && sp.ratio_den > 0) {
+                                    unsigned __int128 prod = static_cast<unsigned __int128>(static_cast<uint64_t>(reqAmt)) *
+                                                             static_cast<unsigned __int128>(sp.ratio_num);
+                                    hadRoundingRemainder = (prod % sp.ratio_den) != 0;
+                                } else if (sp.peg_mode == PEG_MODE_PHASE_B && hasBondSP && sp.last_price > 0) {
+                                    unsigned __int128 num = static_cast<unsigned __int128>(static_cast<uint64_t>(reqAmt));
+                                    if (sp.isDivisible() == bondSP.isDivisible()) {
+                                        num *= PEG_PRICE_SCALE;
+                                    } else if (!sp.isDivisible() && bondSP.isDivisible()) {
+                                        num *= PEG_PRICE_SCALE;
+                                        num *= PEG_PRICE_SCALE;
+                                    }
+                                    hadRoundingRemainder = (num % sp.last_price) != 0;
+                                }
+                            }
+                            if (hadRoundingRemainder && sp.rounding_dust_bound < std::numeric_limits<int64_t>::max()) {
                                 sp.rounding_dust_bound += 1;
                             }
                         }
@@ -503,12 +559,42 @@ void ProcessPegEpochSettlement(int nBlock)
                         } else {
                             sp.num_tokens = 0;
                         }
+
+                        // §11.10 property-level STALE_EXIT windfall sink: any increase in excess
+                        // collateral created by STALE_EXIT settlement becomes permanently sunk
+                        // backing (excluded from both Type 58 issuance and Type 60 withdrawal).
+                        if (isStaleExit && hasBondSP && totalBurned > 0) {
+                            const int64_t supplyAfter = (supply >= totalBurned) ? (supply - totalBurned) : 0;
+                            int64_t postExcess = 0;
+                            if (supplyAfter == 0) {
+                                postExcess = sp.bond_total;
+                            } else {
+                                int64_t reqAfter = 0;
+                                if (PegComputePhaseBRequiredBond(
+                                        supplyAfter, sp.isDivisible(), sp.coverage_buffer_bps,
+                                        sp.last_price, bondSP.isDivisible(), reqAfter) &&
+                                    sp.bond_total > reqAfter) {
+                                    postExcess = sp.bond_total - reqAfter;
+                                }
+                            }
+                            if (postExcess > preExcess) {
+                                const int64_t deltaWindfall = postExcess - preExcess;
+                                if (sp.sunk_windfall_bond > std::numeric_limits<int64_t>::max() - deltaWindfall) {
+                                    sp.sunk_windfall_bond = std::numeric_limits<int64_t>::max();
+                                } else {
+                                    sp.sunk_windfall_bond += deltaWindfall;
+                                }
+                            }
+                        }
                         dirty = true;
                     }
                 }
             }
 
             if (dirty) {
+                if (!blockHash.IsNull()) {
+                    sp.update_block = blockHash;
+                }
                 pDbSpInfo->updateSP(propId, sp, nBlock);
             }
         }

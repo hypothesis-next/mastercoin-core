@@ -320,7 +320,7 @@ void COmniValidationInterface::BeginProcessTx(const CBlockIndex* pindex)
     CheckLiveActivations(pindex->nHeight);
     eraseExpiredCrowdsale(pindex);
     if (IsFeatureActivated(FEATURE_PEGGED, pindex->nHeight)) {
-        ProcessPegEpochSettlement(pindex->nHeight);
+        ProcessPegEpochSettlement(pindex->nHeight, pindex->GetBlockHash());
     }
 }
 

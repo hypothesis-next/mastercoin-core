@@ -197,13 +197,6 @@ static int write_peg_state(std::ofstream& file, CHash256& hasher)
         file << lineOut << std::endl;
     }
 
-    for (const auto& kv : g_peg_windfall_caps) {
-        if (kv.second < 0) continue;
-        std::string lineOut = strprintf("C,%u,%s,%d", kv.first.first, kv.first.second, kv.second);
-        hasher.Write((unsigned char*)lineOut.c_str(), lineOut.length());
-        file << lineOut << std::endl;
-    }
-
     for (const auto& kv : g_peg_redeem_queue) {
         if (kv.second <= 0) continue;
         std::string lineOut = strprintf("R,%u,%u,%s,%d", kv.first.property_id, kv.first.epoch, kv.first.address, kv.second);
@@ -463,15 +456,6 @@ static int input_peg_state_string(const std::string& s)
             const int64_t amount = boost::lexical_cast<int64_t>(vstr[3]);
             if (amount <= 0) return -1;
             if (!g_peg_bond_tranches.emplace(std::make_pair(propertyId, address), amount).second) return -1;
-            return 0;
-        }
-        if (vstr[0] == "C") {
-            if (vstr.size() != 4 || vstr[2].empty()) return -1;
-            const uint32_t propertyId = boost::lexical_cast<uint32_t>(vstr[1]);
-            const std::string& address = vstr[2];
-            const int64_t cap = boost::lexical_cast<int64_t>(vstr[3]);
-            if (cap < 0) return -1;
-            if (!g_peg_windfall_caps.emplace(std::make_pair(propertyId, address), cap).second) return -1;
             return 0;
         }
         if (vstr[0] == "R") {

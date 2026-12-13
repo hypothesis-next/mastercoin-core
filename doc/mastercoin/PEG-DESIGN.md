@@ -950,7 +950,7 @@ document states the required wording for any user-facing material:
 9. **Upgrade cost.** The DB format bump (§9.2) charges every node a
    reindex. There is no way to add Entry state without it in this
    codebase's serialisation scheme; the cost is accepted and disclosed.
-10. **STALE_EXIT's clawback bound & per-depositor windfall sink (Item 1).**
+10. **STALE_EXIT's clawback bound & property-level windfall sink (Item 1).**
     The escalation trades a 100% hostage problem for a bounded one. A
     colluding issuer and `n − t + 1` oracles who cut the feed ahead of a
     crash and play dead for 1440 blocks would otherwise salvage up to
@@ -958,21 +958,21 @@ document states the required wording for any user-facing material:
     buffer, 0% whenever the peg was already at or below 100% — by settling
     panicked holders at the stale par and reviving the feed afterwards to
     reclaim the concentrated buffer. **Normative mitigation — the
-    per-depositor windfall sink:** whenever an epoch settles under
-    STALE_EXIT, compute the pre-settlement total withdrawable excess
-    `E_total = max(0, bond_total − required_bond(supply, last_price,
-    coverage_buffer_bps))` and snapshot a monotonic withdrawable cap for
-    **every** depositor `d` holding a tranche in `BOND_RESERVE` for that
-    peg: `cap[d] = min(existing_cap[d], floor(E_total × tranche[d] /
-    bond_total))` (128-bit floor, guaranteeing `Σ cap[d] ≤ E_total`).
-    Subsequent fresh Type 57 deposits `Δ` by `d` increment `cap[d] += Δ`
-    (genuine post-episode capital remains withdrawable); Type 60 execute
-    clamps `payout ≤ cap[d]` and decrements `cap[d] -= payout`. Any bond
-    concentrated by STALE_EXIT haircuts therefore stays permanently locked
-    as backing in `BOND_RESERVE` and can never be withdrawn as profit by
-    the issuer or any confederate depositor, while genuine pre-episode
-    excess and fresh deposits remain honestly withdrawable so an honest
-    issuer hit by a real outage is not ruined.
+    property-level windfall sink (`sunk_windfall_bond`):** whenever an epoch
+    settles under STALE_EXIT, compute pre-settlement excess `pre_excess =
+    max(0, bond_before − required_bond(supply_before, last_price))` and
+    post-settlement excess `post_excess = max(0, bond_after −
+    required_bond(supply_after, last_price))` (or `bond_after` if
+    `supply_after == 0`), and monotonically increment `Entry.sunk_windfall_bond
+    += max(0, post_excess − pre_excess)`. Both **Type 58 issuance** and
+    **Type 60 withdrawal** evaluate against `effective_bond = max(0,
+    bond_total − sunk_windfall_bond)` (while Type 59 redemptions still draw
+    from full `bond_total`). Concentrated haircut windfall therefore stays
+    permanently locked as backing — blocking both direct Type 60 withdrawal
+    and Type 58 mint-and-redeem extraction by the issuer or any confederate
+    depositor — while genuine pre-episode excess and fresh Type 57 deposits
+    remain honestly withdrawable so an honest issuer hit by a real outage
+    is not ruined.
 11. **Bridge backing is attested, not measured (Item 4).** §8.5 routes
     the backing fact through t-of-n attestation: a colluding t-of-n plus
     the bridge issuer can sign a false `backed_supply`. Two bounds keep

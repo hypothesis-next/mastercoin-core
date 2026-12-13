@@ -395,6 +395,12 @@ bool mastercore::isFreezingEnabled(uint32_t propertyId, int block)
     return it != setFreezingEnabledProperties.end() && it->first == propertyId && block >= it->second;
 }
 
+bool mastercore::isFreezingEnabledOrPending(uint32_t propertyId)
+{
+    auto it = setFreezingEnabledProperties.lower_bound(std::make_pair(propertyId, 0));
+    return it != setFreezingEnabledProperties.end() && it->first == propertyId;
+}
+
 void mastercore::freezeAddress(const std::string& address, uint32_t propertyId)
 {
     setFrozenAddresses.insert(std::make_pair(address, propertyId));
