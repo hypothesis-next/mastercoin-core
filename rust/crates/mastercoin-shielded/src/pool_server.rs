@@ -321,6 +321,17 @@ impl ShieldedPoolState {
     }
 }
 
+/// Privacy-hardening policy governing shuffled epoch batching on [`ShieldedPoolServer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EpochFlushPolicy {
+    /// Minimum number of queued transfers required before an epoch flush proceeds
+    /// (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor.
+    pub min_batch_size: usize,
+    /// If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever
+    /// at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing.
+    pub flush_interval_secs: u64,
+}
+
 /// Running multi-threaded zero-dependency Rust HTTP/1.1 Shielded Pool Server.
 pub struct ShieldedPoolServer {
     pub bind_addr: String,
@@ -335,6 +346,22 @@ impl ShieldedPoolServer {
         state: ShieldedPoolState,
         admin_token: [u8; 32],
         coordinator: Option<QuorumCoordinator>,
+    ) -> Result<Self, String> {
+        Self::start_with_policy(
+            bind_addr,
+            state,
+            admin_token,
+            coordinator,
+            EpochFlushPolicy::default(),
+        )
+    }
+
+    pub fn start_with_policy(
+        bind_addr: &str,
+        state: ShieldedPoolState,
+        admin_token: [u8; 32],
+        coordinator: Option<QuorumCoordinator>,
+        policy: EpochFlushPolicy,
     ) -> Result<Self, String> {
         let listener =
             TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
@@ -354,14 +381,35 @@ impl ShieldedPoolServer {
         let stop_bg = stop.clone();
 
         let handle = thread::spawn(move || {
+            let mut last_auto_flush = std::time::Instant::now();
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                        handle_pool_http(&mut stream, &bg_state, &admin_secret, coord.as_ref().as_ref());
+                        handle_pool_http(
+                            &mut stream,
+                            &bg_state,
+                            &admin_secret,
+                            coord.as_ref().as_ref(),
+                            policy,
+                        );
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        if policy.flush_interval_secs > 0
+                            && last_auto_flush.elapsed()
+                                >= Duration::from_secs(policy.flush_interval_secs)
+                        {
+                            let min_needed = policy.min_batch_size.max(1);
+                            let mut st = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.pending_epoch_txs.len() >= min_needed {
+                                let _ = st.flush_epoch(coord.as_ref().as_ref());
+                                last_auto_flush = std::time::Instant::now();
+                            }
+                        }
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
@@ -465,6 +513,7 @@ fn handle_pool_http(
     state: &Arc<Mutex<ShieldedPoolState>>,
     admin_secret: &SecretBytes<32>,
     coordinator: Option<&QuorumCoordinator>,
+    policy: EpochFlushPolicy,
 ) {
     let Some((headers, body)) = read_http_request(stream) else {
         write_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
@@ -473,15 +522,18 @@ fn handle_pool_http(
     let req_line = headers.lines().next().unwrap_or("");
 
     if req_line.starts_with("GET /v2/status ") {
-        let st = state.lock().unwrap();
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
         let assets: Vec<String> = st.allowed_assets.iter().map(|a| a.to_string()).collect();
         let resp = format!(
-            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
+            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
             hex::encode(&st.pool_id),
             st.epoch,
             st.notes.len(),
             st.nullifiers.len(),
             st.decoy_ring_size,
+            st.pending_epoch_txs.len(),
+            policy.min_batch_size,
+            policy.flush_interval_secs,
             assets.join(","),
             hex::encode(&st.state_root())
         );
@@ -490,7 +542,7 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("GET /v2/notes ") {
-        let st = state.lock().unwrap();
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
         let mut items = Vec::with_capacity(st.notes.len());
         for (i, n) in st.notes.iter().enumerate() {
             items.push(format!(
@@ -516,7 +568,7 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("GET /v2/checkpoint ") {
-        let st = state.lock().unwrap();
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref cp) = st.latest_checkpoint {
             let opret = encode_checkpoint_opreturn(&cp.pool_id, cp.epoch, &cp.state_root);
             let mut att = Vec::new();
@@ -561,7 +613,7 @@ fn handle_pool_http(
             write_json(stream, "400 Bad Request", r#"{"error":"points must be 33 bytes"}"#);
             return;
         }
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
             Ok(idx) => {
                 let resp = format!(
@@ -585,7 +637,7 @@ fn handle_pool_http(
             write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
             return;
         };
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         match st.submit_transfer_m2(&tx_bytes) {
             Ok(digest) => {
                 let resp = format!(
@@ -610,7 +662,7 @@ fn handle_pool_http(
             write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
             return;
         };
-        let mut st = state.lock().unwrap();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         match st.queue_transfer_m2(&tx_bytes) {
             Ok(digest) => {
                 let resp = format!(
@@ -630,7 +682,17 @@ fn handle_pool_http(
             write_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
             return;
         }
-        let mut st = state.lock().unwrap();
+        let force = extract_json_bool(&body, "force").unwrap_or(false);
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !force && policy.min_batch_size > 0 && st.pending_epoch_txs.len() < policy.min_batch_size {
+            let resp = format!(
+                r#"{{"error":"pending batch ({}) below min_batch_size ({})"}}"#,
+                st.pending_epoch_txs.len(),
+                policy.min_batch_size
+            );
+            write_json(stream, "409 Conflict", &resp);
+            return;
+        }
         match st.flush_epoch(coordinator) {
             Ok((cp, opret)) => {
                 let resp = format!(
@@ -662,4 +724,24 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let inner = &after[1..];
     let end = inner.find('"')?;
     Some(inner[..end].to_string())
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?;
+    let val = after_colon.trim_start();
+    if val.starts_with("true") {
+        let next = val[4..].chars().next();
+        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
+            return Some(true);
+        }
+    } else if val.starts_with("false") {
+        let next = val[5..].chars().next();
+        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
+            return Some(false);
+        }
+    }
+    None
 }

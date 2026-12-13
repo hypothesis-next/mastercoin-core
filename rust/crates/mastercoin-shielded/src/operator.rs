@@ -283,11 +283,13 @@ pub struct OperatorEndpoint {
     pub bearer_token_hex: String,
 }
 
-/// Collects and verifies M-of-N checkpoint signatures from isolated Rust operator daemons.
+/// Collects and verifies M-of-N checkpoint signatures from isolated Rust operator daemons
+/// (optionally routed over an RFC 1928 SOCKS5/Tor proxy for `.onion` hidden operators).
 pub struct QuorumCoordinator {
     pub endpoints: Vec<OperatorEndpoint>,
     pub quorum: usize,
     pub timeout_ms: u64,
+    pub socks5_proxy: Option<String>,
 }
 
 impl QuorumCoordinator {
@@ -296,7 +298,13 @@ impl QuorumCoordinator {
             endpoints,
             quorum,
             timeout_ms: 3_000,
+            socks5_proxy: None,
         }
+    }
+
+    pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.socks5_proxy = Some(proxy.into());
+        self
     }
 
     pub fn collect_checkpoint(
@@ -317,7 +325,13 @@ impl QuorumCoordinator {
 
         for ep in &self.endpoints {
             pubkeys.insert(ep.operator_id.clone(), ep.pubkey_bytes);
-            match post_sign_request(&ep.addr, &ep.bearer_token_hex, &body, self.timeout_ms) {
+            match post_sign_request(
+                &ep.addr,
+                self.socks5_proxy.as_deref(),
+                &ep.bearer_token_hex,
+                &body,
+                self.timeout_ms,
+            ) {
                 Ok(sig_hex) => match hex::decode(&sig_hex) {
                     Ok(sig_bytes) => {
                         attestations.insert(ep.operator_id.clone(), sig_bytes);
@@ -348,14 +362,13 @@ impl QuorumCoordinator {
 
 fn post_sign_request(
     addr: &str,
+    socks5_proxy: Option<&str>,
     bearer_hex: &str,
     body: &str,
     timeout_ms: u64,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
-    let timeout = Duration::from_millis(timeout_ms);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let timeout_secs = timeout_ms.div_ceil(1_000).max(1);
+    let mut stream = crate::wallet_daemon::connect_tcp_or_socks5(addr, socks5_proxy, timeout_secs)?;
     let req = format!(
         "POST /sign/checkpoint HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_hex}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -363,10 +376,15 @@ fn post_sign_request(
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write: {e}"))?;
+    const MAX_OP_RESP_BYTES: u64 = 65_536;
     let mut resp = Vec::new();
     stream
+        .take(MAX_OP_RESP_BYTES + 1)
         .read_to_end(&mut resp)
         .map_err(|e| format!("read: {e}"))?;
+    if (resp.len() as u64) > MAX_OP_RESP_BYTES {
+        return Err("operator HTTP response exceeded 64 KiB limit".to_string());
+    }
     let resp_str = String::from_utf8(resp).map_err(|e| format!("utf8: {e}"))?;
     let (headers, resp_body) = resp_str
         .split_once("\r\n\r\n")

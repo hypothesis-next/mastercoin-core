@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::operator::{OperatorEndpoint, QuorumCoordinator};
-use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
+use mastercoin_shielded::pool_server::{EpochFlushPolicy, ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::secp256k1::AffinePoint;
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_wire::hex;
@@ -22,6 +22,7 @@ USAGE:\n\
   mastercoin-shielded-pool --bind <127.0.0.1:port> --admin-token-hex <64hex>\n\
                            [--pool-id-hex <64hex>] [--assets 1,31] [--ring-size 16] [--wal <path>]\n\
                            [--operator <id>,<host:port>,<66hex_pubkey>,<64hex_token>]... [--quorum <M>]\n\
+                           [--socks5 <127.0.0.1:9050>] [--min-batch-size <N>] [--flush-interval-secs <S>]\n\
   mastercoin-shielded-pool --help\n"
 }
 
@@ -33,6 +34,9 @@ struct ParsedArgs {
     ring_size: Option<String>,
     wal: Option<String>,
     quorum: Option<String>,
+    socks5: Option<String>,
+    min_batch_size: Option<String>,
+    flush_interval_secs: Option<String>,
     operators: Vec<String>,
 }
 
@@ -53,6 +57,9 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         ring_size: None,
         wal: None,
         quorum: None,
+        socks5: None,
+        min_batch_size: None,
+        flush_interval_secs: None,
         operators: Vec::new(),
     };
     let mut i = 1;
@@ -94,6 +101,18 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--quorum" => {
                 let v = next_val(&mut i, "--quorum")?;
                 set_once(&mut out.quorum, "--quorum", v)?;
+            }
+            "--socks5" => {
+                let v = next_val(&mut i, "--socks5")?;
+                set_once(&mut out.socks5, "--socks5", v)?;
+            }
+            "--min-batch-size" => {
+                let v = next_val(&mut i, "--min-batch-size")?;
+                set_once(&mut out.min_batch_size, "--min-batch-size", v)?;
+            }
+            "--flush-interval-secs" => {
+                let v = next_val(&mut i, "--flush-interval-secs")?;
+                set_once(&mut out.flush_interval_secs, "--flush-interval-secs", v)?;
             }
             "--operator" => {
                 let v = next_val(&mut i, "--operator")?;
@@ -255,10 +274,45 @@ fn main() -> ExitCode {
         None => 16,
     };
 
+    let min_batch_size: usize = match parsed.min_batch_size {
+        Some(s) => match s.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("error: invalid --min-batch-size integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 0,
+    };
+    let flush_interval_secs: u64 = match parsed.flush_interval_secs {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("error: invalid --flush-interval-secs integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 0,
+    };
+    let socks5_proxy = match parsed.socks5 {
+        Some(proxy) => {
+            if let Err(e) = validate_host_port(&proxy) {
+                eprintln!("error: invalid --socks5: {e}");
+                return ExitCode::FAILURE;
+            }
+            Some(proxy)
+        }
+        None => None,
+    };
+
     // Parse optional repeatable --operator specs & --quorum threshold
     let coordinator = if parsed.operators.is_empty() {
         if parsed.quorum.is_some() {
             eprintln!("error: --quorum requires at least one --operator");
+            return ExitCode::FAILURE;
+        }
+        if socks5_proxy.is_some() {
+            eprintln!("error: --socks5 requires at least one --operator");
             return ExitCode::FAILURE;
         }
         None
@@ -305,7 +359,11 @@ fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        Some(QuorumCoordinator::new(endpoints, quorum))
+        let mut coord = QuorumCoordinator::new(endpoints, quorum);
+        if let Some(proxy) = socks5_proxy {
+            coord = coord.with_socks5_proxy(proxy);
+        }
+        Some(coord)
     };
 
     let wal_path = parsed.wal.map(PathBuf::from);
@@ -337,21 +395,33 @@ fn main() -> ExitCode {
         }
     };
 
+    let policy = EpochFlushPolicy {
+        min_batch_size,
+        flush_interval_secs,
+    };
     let op_count = coordinator.as_ref().map(|c| c.endpoints.len()).unwrap_or(0);
     let quorum_m = coordinator.as_ref().map(|c| c.quorum).unwrap_or(0);
-    let server = match ShieldedPoolServer::start(&bind, state, admin_token, coordinator) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let tor_enabled = coordinator
+        .as_ref()
+        .and_then(|c| c.socks5_proxy.as_ref())
+        .is_some();
+    let server =
+        match ShieldedPoolServer::start_with_policy(&bind, state, admin_token, coordinator, policy) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     println!(
-        "{{\"status\":\"listening\",\"bind\":\"{}\",\"pool_id\":\"{}\",\"operators\":{},\"quorum\":{}}}",
+        "{{\"status\":\"listening\",\"bind\":\"{}\",\"pool_id\":\"{}\",\"operators\":{},\"quorum\":{},\"tor_socks5\":{},\"min_batch_size\":{},\"flush_interval_secs\":{}}}",
         server.bind_addr,
         hex::encode(&pool_id),
         op_count,
-        quorum_m
+        quorum_m,
+        tor_enabled,
+        min_batch_size,
+        flush_interval_secs
     );
     loop {
         thread::sleep(Duration::from_secs(60));
