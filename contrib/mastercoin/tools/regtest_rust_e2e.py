@@ -210,8 +210,9 @@ def main() -> int:
     tx_bin = bin_dir / "mastercoin-tx"
     issuer_bin = bin_dir / "mastercoin-issuer"
     sponsor_bin = bin_dir / "mastercoin-sponsor"
+    indexer_bin = bin_dir / "mastercoin-indexer"
 
-    for p in (omnicored, proxy_bin, tx_bin, issuer_bin, sponsor_bin):
+    for p in (omnicored, proxy_bin, tx_bin, issuer_bin, sponsor_bin, indexer_bin):
         if not p.is_file():
             print(f"ERROR: required binary not found: {p}", file=sys.stderr)
             return 2
@@ -245,7 +246,7 @@ def main() -> int:
     )
     try:
         # 1. Start non-custodial omnicored -regtest
-        print(f"[1/11] Starting omnicored -regtest on 127.0.0.1:{rpc_port} (datadir={tmpdir})")
+        print(f"[1/12] Starting omnicored -regtest on 127.0.0.1:{rpc_port} (datadir={tmpdir})")
         node_log_path = tmpdir / "omnicored.stderr.log"
         node_log_fh = open(node_log_path, "wb")
         log_handles.append(node_log_fh)
@@ -286,7 +287,7 @@ def main() -> int:
         rpc_auth_file = tmpdir / "backend.rpcauth"
         rpc_auth_file.write_text(f"{rpc_user}:{rpc_pass}\n", encoding="utf-8")
 
-        print(f"[2/11] Starting mastercoin-proxy on 127.0.0.1:{proxy_port}")
+        print(f"[2/12] Starting mastercoin-proxy on 127.0.0.1:{proxy_port}")
         proxy_log_path = tmpdir / "proxy.stderr.log"
         proxy_log_fh = open(proxy_log_path, "wb")
         log_handles.append(proxy_log_fh)
@@ -320,7 +321,7 @@ def main() -> int:
         )
 
         # 3. Verify proxy security live against omnicored
-        print("[3/11] Verifying mastercoin-proxy auth & allowlist against live omnicored")
+        print("[3/12] Verifying mastercoin-proxy auth & allowlist against live omnicored")
         st, _ = rpc_call(proxy_url, "omni_getinfo", [])
         assert st == 401, f"expected 401 without key, got {st}"
 
@@ -336,7 +337,7 @@ def main() -> int:
         assert st == 200 and "result" in info, f"omni_getinfo failed: {st} {info}"
 
         # 4. Mine 101 regtest blocks to ISSUER_ADDR (zero wallet needed)
-        print(f"[4/11] Mining 101 regtest blocks to {ISSUER_ADDR}")
+        print(f"[4/12] Mining 101 regtest blocks to {ISSUER_ADDR}")
         mine_blocks(backend_url, backend_headers, 101, ISSUER_ADDR)
 
         st, blk1_hash = rpc_call(proxy_url, "getblockhash", [1], headers=ro_headers)
@@ -349,7 +350,7 @@ def main() -> int:
         assert coinbase_sats == 5_000_000_000, f"unexpected coinbase sats: {coinbase_sats}"
 
         # 5. mastercoin-issuer issue-managed (Type 54) -> broadcast via proxy -> mine 1 block
-        print("[5/11] Issuing managed divisible property via mastercoin-issuer -> mastercoin-proxy")
+        print("[5/12] Issuing managed divisible property via mastercoin-issuer -> mastercoin-proxy")
         issue_res = run_cli(
             [
                 str(issuer_bin),
@@ -400,7 +401,7 @@ def main() -> int:
         issuer_vout, issuer_sats = find_output_by_value_or_index(issue_raw["result"], ISSUER_ADDR)
 
         # 6. mastercoin-issuer mint (Type 55 Grant) -> USER_ADDR -> broadcast via proxy -> mine 1 block
-        print(f"[6/11] Minting 5.00000000 RegtestUSD (#{prop_id}) to {USER_ADDR}")
+        print(f"[6/12] Minting 5.00000000 RegtestUSD (#{prop_id}) to {USER_ADDR}")
         mint_res = run_cli(
             [
                 str(issuer_bin),
@@ -441,7 +442,7 @@ def main() -> int:
 
         # 7. mastercoin-tx build-send (Type 0 SimpleSend) with --fee-utxo sponsor rule!
         print(
-            f"[7/11] Sending 1.25000000 RegtestUSD from {USER_ADDR} -> {ISSUER_ADDR} "
+            f"[7/12] Sending 1.25000000 RegtestUSD from {USER_ADDR} -> {ISSUER_ADDR} "
             "using mastercoin-tx --fee-utxo sponsor + verifying mastercoin-issuer report"
         )
         send_res = run_cli(
@@ -494,7 +495,7 @@ def main() -> int:
 
         # 8. Live 2-phase non-custodial mastercoin-sponsor gasless relay + Web UI check!
         print(
-            f"[8/11] Verifying mastercoin-sponsor non-custodial gasless relay & Web UI on 127.0.0.1:{sponsor_port}"
+            f"[8/12] Verifying mastercoin-sponsor non-custodial gasless relay & Web UI on 127.0.0.1:{sponsor_port}"
         )
         # Mint 1.00000000 more RegtestUSD to USER_ADDR so USER_ADDR gets a fresh 1,638-sat dust anchor
         st, send_raw = rpc_call(
@@ -645,7 +646,7 @@ def main() -> int:
 
         # 9. Live Gasless MetaDEx Orderbook Quote + Swap Match + Dust-Anchor Preservation!
         print(
-            "[9/11] Verifying live MetaDEx orderbook quote (/api/v1/dex/quote) "
+            "[9/12] Verifying live MetaDEx orderbook quote (/api/v1/dex/quote) "
             "& zero-BTC gasless Type 25 MetaDEx swap"
         )
         sponsor_proc.terminate()
@@ -981,7 +982,7 @@ def main() -> int:
         # 10. Phase 3 live verification: Native SegWit (bcrt1q) + FEATURE_AMOUNTBOUNDS (21)
         #     + Send-to-Many (Type 7) 3-recipient batch + Delegated Issuance (Type 73 AddDelegate + delegate mint)
         print(
-            "[10/11] Verifying Phase 3 live on regtest: Native SegWit (bcrt1q) + FEATURE_AMOUNTBOUNDS (21) "
+            "[10/12] Verifying Phase 3 live on regtest: Native SegWit (bcrt1q) + FEATURE_AMOUNTBOUNDS (21) "
             "+ Send-to-Many (Type 7) + Delegated Issuance (Type 73)"
         )
         issuer_addrs = run_cli([str(tx_bin), "derive-address", "--wif", ISSUER_WIF, "--network", "regtest"])
@@ -1210,7 +1211,7 @@ def main() -> int:
 
         # 11. Live Taproot (WITNESS_V1_BLOCK: bcrt1p) key-path Schnorr SimpleSend + Send-to-Many (Type 7)
         print(
-            "[11/11] Verifying Phase 3 Taproot (bcrt1p) live on regtest: BIP-350 Bech32m + BIP-341 key-path Schnorr Send-to-Many"
+            "[11/12] Verifying Phase 3 Taproot (bcrt1p) live on regtest: BIP-350 Bech32m + BIP-341 key-path Schnorr Send-to-Many"
         )
         issuer_p2tr = issuer_addrs["p2tr"]
         user_p2tr = user_addrs["p2tr"]
@@ -1295,11 +1296,34 @@ def main() -> int:
         assert st2 == 200 and b_utr_after["result"]["balance"] == "0.12000000", b_utr_after
         assert st3 == 200 and b_upw_after2["result"]["balance"] == "0.88000000", b_upw_after2
 
+        # 12. Step 15 standalone Rust L1 indexer differential parity check against live omnicored
         print(
-            f"PASS: All 11 live regtest e2e stages passed "
-            f"(#{prop_id} <-> #{eur_prop_id} gasless MetaDEx swap + Phase 3 Native SegWit bcrt1q, "
-            f"Taproot bcrt1p key-path Schnorr, Send-to-Many Type 7, Delegated Issuance Type 73, "
-            f"and mastercoin-issuer batch-pay verified live on L1)."
+            "[12/12] Running mastercoin-indexer sync --verify-omnicored (100% willet-for-willet parity vs omnicored)"
+        )
+        idx_res = run_cli(
+            [
+                str(indexer_bin),
+                "sync",
+                "--rpc",
+                f"127.0.0.1:{rpc_port}",
+                "--rpc-user",
+                rpc_user,
+                "--rpc-pass",
+                rpc_pass,
+                "--network",
+                "regtest",
+                "--verify-omnicored",
+            ]
+        )
+        assert idx_res["ok"] is True, idx_res
+        assert idx_res["verified_balances"] >= 7, idx_res
+        assert idx_res["txs_seen"] >= 15 and idx_res["txs_seen"] == idx_res["txs_valid"], idx_res
+
+        print(
+            f"PASS: All 12 live regtest e2e stages passed "
+            f"(mastercoin-indexer verified {idx_res['verified_balances']} balances across "
+            f"Legacy, bcrt1q, and bcrt1p with 100% willet-for-willet parity vs omnicored; "
+            f"state_hash={idx_res['state_hash'][:16]}...)."
         )
         return 0
     finally:

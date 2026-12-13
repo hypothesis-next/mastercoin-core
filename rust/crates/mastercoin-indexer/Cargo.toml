@@ -1,0 +1,10 @@
+[package]
+name = "mastercoin-indexer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone std-only Rust L1 Omni/Mastercoin indexer talking to unmodified bitcoind/omnicored via RPC"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }

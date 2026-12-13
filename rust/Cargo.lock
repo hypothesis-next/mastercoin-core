@@ -15,6 +15,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-indexer"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-issuer"
 version = "0.1.0"
 dependencies = [

@@ -11,6 +11,7 @@ members = [
     "crates/mastercoin-sponsor",
     "crates/mastercoin-desktop",
     "crates/mastercoin-mcp",
+    "crates/mastercoin-indexer",
 ]
 
 [workspace.package]

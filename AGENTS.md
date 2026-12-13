@@ -94,7 +94,7 @@ cargo test --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 #    issuer + tx + gasless sponsor + MetaDEx swap, ~10s, stdlib Python):
 cargo build --release --manifest-path rust/Cargo.toml \
   --bin mastercoin-proxy --bin mastercoin-tx \
-  --bin mastercoin-issuer --bin mastercoin-sponsor
+  --bin mastercoin-issuer --bin mastercoin-sponsor --bin mastercoin-indexer
 python3 contrib/mastercoin/tools/regtest_rust_e2e.py
 ```
 
