@@ -14,10 +14,34 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <random>
+#include <cstring>
 #include <set>
+#include <stdexcept>
 
 namespace {
+
+uint256 Uint256FromU64(uint64_t v)
+{
+    uint256 out;
+    out.SetNull();
+    unsigned char* p = out.begin();
+    for (int i = 0; i < 8; ++i) {
+        p[i] = static_cast<unsigned char>((v >> (8 * i)) & 0xFF);
+    }
+    return out;
+}
+
+void DeriveDeterministicTestBytes(uint32_t round, uint32_t idx, unsigned char out[32])
+{
+    static const unsigned char kTag[] = "QSB-ASSEMBLER-TEST-v1";
+    unsigned char buf[8];
+    std::memcpy(buf, &round, 4);
+    std::memcpy(buf + 4, &idx, 4);
+    CSHA256()
+        .Write(kTag, sizeof(kTag) - 1)
+        .Write(buf, sizeof(buf))
+        .Finalize(out);
+}
 
 /**
  * Encode a minimal 9-byte DER signature.
@@ -80,17 +104,9 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
     size_t num_valid_r = 0;
     const int* valid_r = GetValidSmallRValues(num_valid_r);
 
-    // Initialize RNG
-    std::mt19937_64 rng;
-    if (seed_rng) {
-        rng.seed(42); // Deterministic for testing
-    } else {
-        std::random_device rd;
-        std::seed_seq seed{rd(), rd(), rd(), rd()};
-        rng.seed(seed);
-    }
-
-    // Generate HORS key material for each round
+    // Generate HORS key material for each round using Bitcoin Core's CSPRNG
+    // (GetStrongRandBytes) in production. Deterministic SHA-256 KDF is used
+    // only when seed_rng == true in unit tests.
     for (int round = 0; round < 2; ++round) {
         HORSKeyMaterial& keys = material.rounds[round];
         keys.num_keys = config.n;
@@ -99,22 +115,22 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
         keys.dummy_sigs.reserve(config.n);
 
         for (int i = 0; i < config.n; ++i) {
-            // Generate preimage (32 random bytes)
             std::vector<unsigned char> preimage(32);
-            for (int j = 0; j < 32; ++j) {
-                preimage[j] = static_cast<unsigned char>(rng() & 0xFF);
+            if (seed_rng) {
+                DeriveDeterministicTestBytes(static_cast<uint32_t>(round), static_cast<uint32_t>(i), preimage.data());
+            } else {
+                GetStrongRandBytes(preimage);
             }
-            keys.preimages.push_back(preimage);
 
             // Compute commitment: Hash160(preimage) = RIPEMD160(SHA256(preimage))
             uint160 commitment = Hash160(preimage);
             std::vector<unsigned char> commitment_bytes(commitment.begin(), commitment.end());
+            keys.preimages.push_back(std::move(preimage));
             keys.commitments.push_back(std::move(commitment_bytes));
 
             // Generate dummy signature (minimal 9-byte DER).
             // Use unique (r, s) pairs per round+index, cycling through the
-            // ON-CURVE small r values only. Match upstream: r cycles through
-            // valid_r, s increments when r wraps.
+            // ON-CURVE small r values only.
             int pair_idx = i + round * config.n;
             int r_val = valid_r[pair_idx % num_valid_r];
             int s_val = 1 + (pair_idx / (int)num_valid_r) % 127;
@@ -122,11 +138,11 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
             keys.dummy_sigs.push_back(EncodeMinimalDER(r_val, s_val, 0x03));
         }
 
-        // Generate scriptcode_midstate (random 32 bytes)
-        // In production, this is computed from the actual transaction
         keys.scriptcode_midstate.resize(32);
-        for (int j = 0; j < 32; ++j) {
-            keys.scriptcode_midstate[j] = static_cast<unsigned char>(rng() & 0xFF);
+        if (seed_rng) {
+            DeriveDeterministicTestBytes(static_cast<uint32_t>(round), 0xFFFFFFFFu, keys.scriptcode_midstate.data());
+        } else {
+            GetStrongRandBytes(keys.scriptcode_midstate);
         }
     }
 
@@ -137,15 +153,15 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
     material.sig_r1 = EncodeMinimalDER(valid_r[1 % num_valid_r], 99, 0x01);
     material.sig_r2 = EncodeMinimalDER(valid_r[2 % num_valid_r], 100, 0x01);
 
-    // Initialize r/s/k values for GPU search
-    material.pin_r = uint256S(std::to_string(valid_r[0]));
-    material.pin_s = uint256S("42");
+    // Initialize exact r/s/k values matching the DER bytes above
+    material.pin_r = Uint256FromU64(static_cast<uint64_t>(valid_r[0]));
+    material.pin_s = Uint256FromU64(42);
     material.pin_k = GetRandHash();
-    material.r1_r = uint256S(std::to_string(valid_r[1 % num_valid_r]));
-    material.r1_s = uint256S("99");
+    material.r1_r = Uint256FromU64(static_cast<uint64_t>(valid_r[1 % num_valid_r]));
+    material.r1_s = Uint256FromU64(99);
     material.r1_k = GetRandHash();
-    material.r2_r = uint256S(std::to_string(valid_r[2 % num_valid_r]));
-    material.r2_s = uint256S("100");
+    material.r2_r = Uint256FromU64(static_cast<uint64_t>(valid_r[2 % num_valid_r]));
+    material.r2_s = Uint256FromU64(100);
     material.r2_k = GetRandHash();
 
     return material;
@@ -155,8 +171,24 @@ CScript QSBScriptAssembler::Assemble(
     const QSBScriptMaterial& material,
     const QSBConfig& config)
 {
-    assert(QSBConfig::IsSingleHash(config.hash_mode) &&
-           "sha256_double is not supported by the model-driven emitter");
+    if (!QSBConfig::IsSingleHash(config.hash_mode)) {
+        return CScript();
+    }
+    if (!material.IsValid()) {
+        return CScript();
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (static_cast<int>(material.rounds[r].commitments.size()) != config.n ||
+            static_cast<int>(material.rounds[r].dummy_sigs.size()) != config.n) {
+            return CScript();
+        }
+        for (int p = 0; p < config.n; ++p) {
+            if (material.rounds[r].commitments[p].size() != 20 ||
+                material.rounds[r].dummy_sigs[p].size() != 9) {
+                return CScript();
+            }
+        }
+    }
 
     CScript script;
     QSBStackModel model;
@@ -237,7 +269,6 @@ std::vector<int> QSBScriptAssembler::BuildRoundSection(
     bool terminal)
 {
     const int R = round_idx;
-    const int t_signed = (R == 0) ? config.t1_signed : config.t2_signed;
     const int t_total = (R == 0) ? config.T1Total() : config.T2Total();
 
     // Canonical identity subset: slot i consumes pool index i. The LOCKING
@@ -325,8 +356,9 @@ std::vector<int> QSBScriptAssembler::BuildRoundSectionWithSubset(
         PushNumber(script, A);
         script << OP_ROLL;
 
-        // push_number(san) OP_MIN: clamp against the deepest remaining dummy.
-        int san = model.DeepestDummy(R);
+        // push_number(san) OP_MIN: clamp against the deepest remaining dummy
+        // (post-pop OP_ROLL depth, since IV is still on top when measured).
+        int san = std::max(0, model.DeepestDummy(R) - 1);
         PushNumber(script, san);
         script << OP_MIN;
 
@@ -379,7 +411,7 @@ std::vector<int> QSBScriptAssembler::BuildRoundSectionWithSubset(
         PushNumber(script, A);
         script << OP_ROLL;
 
-        int san = model.DeepestDummy(R);
+        int san = std::max(0, model.DeepestDummy(R) - 1);
         PushNumber(script, san);
         script << OP_MIN;
 
@@ -496,46 +528,21 @@ std::map<int, std::vector<int>> QSBScriptAssembler::ComputeWitnessIndices(
     const std::vector<int>& r1 = subsets.count(0) ? subsets.at(0) : std::vector<int>();
     const std::vector<int>& r2 = subsets.count(1) ? subsets.at(1) : std::vector<int>();
 
-    // Replay each round with the CALLER'S subset. Witness index values depend
-    // on which pool dummies get consumed (their depths differ), so the
-    // caller's targets must be used during the model replay — remapping
-    // canonical-slot idxvals is not equivalent.
-    {
-        QSBStackModel m = model;
-        out[0] = BuildRoundSectionWithSubset(
-            probe, m, probe_material.rounds[0], probe_material.sig_r1,
-            0, config, /*terminal=*/false, r1);
-    }
-    {
-        out[1] = BuildRoundSectionWithSubset(
-            probe, model, probe_material.rounds[1], probe_material.sig_r2,
-            1, config, /*terminal=*/true, r2);
-    }
+    // Replay Round 0 then Round 1 on the SAME model (matching Assemble()).
+    out[0] = BuildRoundSectionWithSubset(
+        probe, model, probe_material.rounds[0], probe_material.sig_r1,
+        0, config, /*terminal=*/false, r1);
+    out[1] = BuildRoundSectionWithSubset(
+        probe, model, probe_material.rounds[1], probe_material.sig_r2,
+        1, config, /*terminal=*/true, r2);
 
     return out;
 }
 
 CScript& QSBScriptAssembler::PushData(CScript& script, const std::vector<unsigned char>& data)
 {
-    size_t len = data.size();
-
-    if (len <= 75) {
-        script << static_cast<opcodetype>(len);
-    } else if (len <= 255) {
-        script << OP_PUSHDATA1;
-        script << static_cast<unsigned char>(len);
-    } else if (len <= 65535) {
-        script << OP_PUSHDATA2;
-        script << static_cast<unsigned char>(len & 0xFF);
-        script << static_cast<unsigned char>((len >> 8) & 0xFF);
-    } else {
-        script << OP_PUSHDATA4;
-        script << static_cast<unsigned char>(len & 0xFF);
-        script << static_cast<unsigned char>((len >> 8) & 0xFF);
-        script << static_cast<unsigned char>((len >> 16) & 0xFF);
-        script << static_cast<unsigned char>((len >> 24) & 0xFF);
-    }
-
+    // CScript::operator<<(const std::vector<unsigned char>&) already emits
+    // minimal pushdata framing (direct length / OP_PUSHDATA1 / 2 / 4).
     script << data;
     return script;
 }
@@ -555,30 +562,32 @@ CScript& QSBScriptAssembler::PushNumber(CScript& script, int n)
 
 int QSBScriptAssembler::CountOpcodes(const CScript& script)
 {
-    // Match Bitcoin Core's opcode-budget rule (EvalScript nOpCount):
-    //   - every non-push opcode > OP_16 counts (OP_16 itself does NOT);
-    //   - each CHECKMULTISIG/CHECKMULTISIGVERIFY additionally counts
-    //     nKeysCount = M-value + 1 (the pubkeys) + 1 (the OP itself... the
-    //     +1 comes from the extra dummy-consumed sig check) — implemented
-    //     as nKeysCount + 1 per Core's `nOpCount += nKeysCount` where
-    //     nKeysCount already includes the M-value parse.
+    // Exact Bitcoin Core consensus opcode-budget rule (EvalScript nOpCount):
+    //   - every non-push opcode > OP_16 increments nOpCount by 1;
+    //   - OP_CHECKMULTISIG / OP_CHECKMULTISIGVERIFY additionally add nKeysCount
+    //     from the immediately preceding push integer.
     int count = 0;
+    int prev_push_int = -1;
     auto it = script.begin();
     opcodetype opcode;
     std::vector<unsigned char> data;
     while (script.GetOp(it, opcode, data)) {
-        if (opcode > OP_16 && opcode <= OP_NOP10) {
+        if (opcode > OP_16) {
             ++count;
+            if (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY) {
+                if (prev_push_int >= 0) {
+                    count += prev_push_int;
+                }
+            }
         }
-        if (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY) {
-            // The M-value push precedes the opcode; Core reads it from the
-            // stack (stacktop). We approximate conservatively with the
-            // largest plausible M for this script: t_total + 1 pubkeys means
-            // nKeysCount = t_total + 1.
-            // NOTE: exact accounting needs the runtime stack value; callers
-            // needing an exact budget check should rely on consensus
-            // verification instead of this static helper.
-            count += 2; // conservative floor: M push + dummy handling
+        if (opcode == OP_0) {
+            prev_push_int = 0;
+        } else if (opcode >= OP_1 && opcode <= OP_16) {
+            prev_push_int = static_cast<int>(opcode) - static_cast<int>(OP_1) + 1;
+        } else if (opcode == 0x01 && data.size() == 1 && data[0] >= 1 && data[0] <= 20) {
+            prev_push_int = data[0];
+        } else {
+            prev_push_int = -1;
         }
     }
     return count;

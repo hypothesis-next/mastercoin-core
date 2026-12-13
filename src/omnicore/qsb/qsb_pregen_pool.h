@@ -62,10 +62,11 @@ struct QSBPoolConfig {
 
 //! A single pre-generated entry in the pool
 struct QSBPoolEntry {
-    HORSKeyMaterial keys;    //!< Complete HORS key material
-    std::string entry_id;    //!< Unique identifier (hex of first preimage)
-    int64_t created_time;    //!< Unix timestamp when generated
-    int64_t acquired_time;   //!< Unix timestamp when acquired (0 if unused)
+    HORSKeyMaterial keys;         //!< Round 0 HORS key material
+    HORSKeyMaterial round2_keys;  //!< Round 1 HORS key material
+    std::string entry_id;         //!< Public unique identifier (Hash160 hex of commitments, never a secret preimage)
+    int64_t created_time;         //!< Unix timestamp when generated
+    int64_t acquired_time;        //!< Unix timestamp when acquired (0 if unused)
 
     QSBPoolEntry() : created_time(0), acquired_time(0) {}
 
@@ -143,7 +144,7 @@ public:
      * Useful during wallet initialization.
      *
      * @param[in] timeout_ms  Maximum time to wait (0 = no wait)
-     * @return true if pool has >= min_size entries, false on timeout
+     * @return true if pool has >= min_size entries, false on timeout or stop
      */
     bool WaitForFill(uint64_t timeout_ms = 5000);
 
@@ -161,13 +162,16 @@ public:
 private:
     /**
      * Generate a single HORS key material entry.
-     * Called by the worker thread to refill the pool.
+     * Uses Bitcoin Core's CSPRNG (GetStrongRandBytes) when seed_entropy == 0.
+     * Non-zero seed_entropy is strictly for deterministic tests and uses
+     * domain-separated SHA-256 counter derivation.
      *
-     * @param[in] seed_entropy  Optional entropy source (wallet-derived)
+     * @param[in] seed_entropy  0 for CSPRNG (production); non-zero for deterministic tests
      * @param[in] num_keys      Number of HORS keys to generate
-     * @return Complete key material for one QSB entry
+     * @param[in] domain_seq    Monotonic domain sequence to prevent key reuse across rounds/entries
+     * @return Complete key material for one QSB round
      */
-    static HORSKeyMaterial GenerateHORSKeyMaterial(uint64_t seed_entropy, int num_keys);
+    static HORSKeyMaterial GenerateHORSKeyMaterial(uint64_t seed_entropy, int num_keys, uint64_t domain_seq = 0);
 
     /**
      * Background worker thread function.
@@ -183,10 +187,12 @@ private:
     std::deque<QSBPoolEntry> m_pool;
     std::condition_variable m_cv;
 
-    //! Worker thread
+    //! Worker thread & lifecycle synchronization
+    std::mutex m_lifecycle_mutex;
     std::thread m_worker;
     std::atomic<bool> m_running;
     std::atomic<bool> m_stop_requested;
+    std::atomic<uint64_t> m_gen_seq{0};
 
     //! Statistics
     std::atomic<size_t> m_total_generated;

@@ -14,6 +14,7 @@
 #include <chainparams.h>
 #include <hash.h>
 #include <interfaces/wallet.h>
+#include <key_io.h>
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/walletutils.h>
 #include <script/standard.h>
@@ -24,15 +25,18 @@
 #include <wallet/wallet.h>
 #endif
 
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 
 // Static constexpr member definitions
 constexpr int QSBWallet::DEFAULT_MIN_POOL_SIZE;
 constexpr int QSBWallet::DEFAULT_MAX_POOL_SIZE;
 constexpr int QSBWallet::DEFAULT_HORS_NUM_KEYS;
+constexpr size_t QSBWallet::MAX_PENDING_MATERIAL;
 
 // ---------------------------------------------------------------------------
 // Construction / Initialization
@@ -46,8 +50,8 @@ QSBWallet::QSBWallet()
     pool_config.hors_num_keys = DEFAULT_HORS_NUM_KEYS;
 
     m_pool = std::make_unique<QSBPreGenPool>(pool_config);
-    m_client = std::make_unique<QSBMorpheusClient>();
     m_transport = std::make_unique<QSBLumerinTransport>();
+    m_client = std::make_unique<QSBMorpheusClient>();
 }
 
 QSBWallet::~QSBWallet()
@@ -57,7 +61,8 @@ QSBWallet::~QSBWallet()
 
 void QSBWallet::Initialize()
 {
-    if (m_initialized) {
+    bool expected = false;
+    if (!m_initialized.compare_exchange_strong(expected, true)) {
         return;
     }
 
@@ -66,18 +71,23 @@ void QSBWallet::Initialize()
 
     // Start the pre-gen pool worker thread
     m_pool->Start();
-
-    m_initialized = true;
 }
 
 void QSBWallet::Shutdown()
 {
-    if (!m_initialized) {
+    if (!m_initialized.exchange(false)) {
         return;
     }
 
-    m_pool->Stop();
-    m_initialized = false;
+    if (m_pool) {
+        m_pool->Stop();
+    }
+    // Wipe in-RAM secret HORS preimages on shutdown (HORSKeyMaterial::~HORSKeyMaterial cleanses).
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        m_pending_material.clear();
+        m_material_store.clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -86,7 +96,7 @@ void QSBWallet::Shutdown()
 
 bool QSBWallet::AcquireReadyOutput(QSBPoolEntry& entry)
 {
-    if (!m_initialized) {
+    if (!m_initialized.load()) {
         return false;
     }
 
@@ -95,7 +105,7 @@ bool QSBWallet::AcquireReadyOutput(QSBPoolEntry& entry)
 
 bool QSBWallet::AcquireReadyOutputBlocking(QSBPoolEntry& entry, int timeout_ms)
 {
-    if (!m_initialized) {
+    if (!m_initialized.load()) {
         return false;
     }
 
@@ -115,56 +125,40 @@ void QSBWallet::GetPoolStatus(int& ready_count, int& target_count, bool& is_runn
 
 std::string QSBWallet::EncodeAddress(const CScript& script, const CChainParams& params)
 {
-    // Extract the script data for Bech32 encoding
-    std::vector<unsigned char> data;
-    data.reserve(script.size());
-    for (auto it = script.begin(); it != script.end(); ++it) {
-        data.push_back(static_cast<unsigned char>(*it));
+    // Derive consensus QSBHash via ExtractDestination() and encode using
+    // BIP 173 5-bit conversion (ConvertBits<8,5,true>) — never pass raw 8-bit
+    // script bytes to bech32::Encode().
+    CTxDestination dest;
+    if (!ExtractDestination(script, dest) || !std::holds_alternative<QSBHash>(dest)) {
+        return "";
     }
+    const QSBHash& qsbHash = std::get<QSBHash>(dest);
 
-    // Get the Bech32 HRP based on network
-    std::string hrp;
+    std::string hrp = "qs";
     const std::string& net = params.NetworkIDString();
-    if (net == "main") {
-        hrp = "qs";
-    } else if (net == "test" || net == "signet") {
+    if (net == "test" || net == "signet") {
         hrp = "qst";
     } else if (net == "regtest") {
         hrp = "qsrt";
-    } else {
-        hrp = "qs";  // Default to mainnet
     }
 
+    std::vector<unsigned char> data = {0}; // version 0
+    ConvertBits<8, 5, true>([&](unsigned char c) { data.push_back(c); }, qsbHash.begin(), qsbHash.end());
     return bech32::Encode(bech32::Encoding::BECH32, hrp, data);
 }
 
 bool QSBWallet::DecodeAddress(const std::string& addr, CScript& script, std::string& error)
 {
+    script.clear();
     if (addr.empty()) {
         error = "Empty address";
         return false;
     }
-
-    // Decode Bech32
-    const auto result = bech32::Decode(addr);
-    if (result.encoding != bech32::Encoding::BECH32 || result.hrp.empty()) {
-        error = "Invalid Bech32 encoding";
-        return false;
-    }
-
-    // Verify HRP is a QSB prefix
-    if (result.hrp != "qs" && result.hrp != "qst" && result.hrp != "qsrt") {
-        error = "Invalid QSB address prefix: " + result.hrp;
-        return false;
-    }
-
-    // Convert to script
-    script.clear();
-    for (uint8_t c : result.data) {
-        script << static_cast<opcodetype>(c);
-    }
-
-    return true;
+    // A QSB Bech32 address (qs1/qst1/qsrt1...) carries only the 20-byte QSBHash,
+    // not the ~9.78 KB bare scriptPubKey. Use DecodeDestination() + key_io to
+    // validate QSBHash addresses and fundqsbaddress to fund pending material.
+    error = "QSB Bech32 addresses encode a 20-byte QSBHash and cannot reconstruct a bare scriptPubKey";
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -173,33 +167,51 @@ bool QSBWallet::DecodeAddress(const std::string& addr, CScript& script, std::str
 
 bool QSBWallet::CreateQSBJob(const QSBPoolEntry& entry, const QSBJobConfig& config, QSBJob& job)
 {
-    if (!m_initialized) {
+    if (!m_initialized.load()) {
         return false;
     }
 
-    // Validate key material
     QSBVerifyError verr;
     if (!ValidateKeyMaterial(entry.keys, verr)) {
         return false;
     }
 
-    // Build all jobs (pinning + digest for each round)
     std::vector<QSBJob> jobs = BuildQSBJobs(entry.keys, config);
     if (jobs.empty()) {
         return false;
     }
 
-    // Return the first job (pinning job)
     job = jobs[0];
     return true;
 }
 
 bool QSBWallet::VerifyResult(const QSBJob& job, const MorpheusJobResult& result, const HORSKeyMaterial& keys)
 {
+    // Always re-verify locally rather than trusting result.verified.
+    QSBVerifyError err;
     if (job.type == "qsb_pinning") {
-        return result.verified;
+        QSBHashMode mode = QSBHashMode::SHA256;
+        if (job.payload.isObject() && job.payload.exists("params") && job.payload["params"].isObject()) {
+            const UniValue& params = job.payload["params"];
+            if (params.exists("target") && params["target"].isStr() &&
+                params["target"].get_str().find("ripemd160") != std::string::npos) {
+                mode = QSBHashMode::RIPEMD160;
+            }
+        }
+        return VerifyPinningResult(result.pinning, keys.scriptcode_midstate, err, mode);
     } else if (job.type == "qsb_digest") {
-        return result.verified;
+        int expected_subset = 9;
+        if (job.payload.isObject() && job.payload.exists("params") && job.payload["params"].isObject()) {
+            const UniValue& params = job.payload["params"];
+            if (params.exists("subset_size") && params["subset_size"].isNum()) {
+                expected_subset = params["subset_size"].getInt<int>();
+            }
+            if (params.exists("round") && params["round"].isNum() &&
+                result.digest.round != params["round"].getInt<int>()) {
+                return false;
+            }
+        }
+        return VerifyDigestResult(result.digest, keys, expected_subset, err);
     }
 
     return false;
@@ -211,34 +223,30 @@ bool QSBWallet::VerifyResult(const QSBJob& job, const MorpheusJobResult& result,
 
 bool QSBWallet::AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script, QSBScriptMaterial* out_material)
 {
-    // Based on Avihu Levy's QSBScriptBuilder from:
-    // https://github.com/avihu28/Quantum-Safe-Bitcoin-Transactions
-    //
-    // Produces the ~9,650-byte bare scriptPubKey containing:
-    //   - PIN_PATTERN (5 ops)
-    //   - ROUND 1: 150 HORS commitments + dummy sigs + selections + puzzle
-    //   - ROUND 2: 150 HORS commitments + dummy sigs + selections + puzzle
-    //
-    // Config A: n=150, t1_signed=8, t1_bonus=1, t2_signed=8, t2_bonus=0
+    // Config A: n=150, t1_signed=8, t1_bonus=1, t2_signed=7, t2_bonus=2, SHA256
     QSBConfig config = QSBConfig::ConfigA();
     QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, false);
 
-    // Override round 0 with pool-provided HORS material if available.
-    if (!entry.keys.commitments.empty() && !entry.keys.preimages.empty()) {
+    // Use pool-provided CSPRNG HORS material for BOTH rounds when present.
+    if (static_cast<int>(entry.keys.commitments.size()) == config.n &&
+        static_cast<int>(entry.keys.preimages.size()) == config.n &&
+        static_cast<int>(entry.keys.dummy_sigs.size()) == config.n) {
         material.rounds[0] = entry.keys;
     }
+    if (static_cast<int>(entry.round2_keys.commitments.size()) == config.n &&
+        static_cast<int>(entry.round2_keys.preimages.size()) == config.n &&
+        static_cast<int>(entry.round2_keys.dummy_sigs.size()) == config.n) {
+        material.rounds[1] = entry.round2_keys;
+    }
 
-    // Assemble the full script
     script = QSBScriptAssembler::Assemble(material, config);
 
-    // Hand the exact material used back to the caller (pending-material path).
     if (out_material) {
         *out_material = material;
     }
 
-    if (script.size() < 1000) {
+    if (script.size() < 5000 || script.size() > 10000) {
         script.clear();
-        script << OP_RETURN << std::vector<unsigned char>{'Q','S','B','_','E','R','R','O','R'};
         return false;
     }
 
@@ -247,11 +255,17 @@ bool QSBWallet::AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script, QS
 
 bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms)
 {
-    if (!m_initialized) {
+    if (!m_initialized.load()) {
         return false;
     }
 
-    // Acquire key material from pool
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        if (m_pending_material.size() >= MAX_PENDING_MATERIAL) {
+            return false;
+        }
+    }
+
     QSBPoolEntry entry;
     bool acquired = false;
 
@@ -265,7 +279,6 @@ bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms
         return false;
     }
 
-    // Assemble the output script (production implementation)
     QSBScriptMaterial material;
     if (!AssembleQSBOutput(entry, script, &material)) {
         return false;
@@ -276,21 +289,22 @@ bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms
     }
 
     // Derive QSB ID through consensus ExtractDestination() so the returned
-    // address is guaranteed to match Solver() / QSBHash derivation (including
-    // full-script Hash160 when PR #97 is active).
+    // address always matches Solver() / QSBHash derivation.
     CTxDestination dest;
     if (!ExtractDestination(script, dest) || !std::holds_alternative<QSBHash>(dest)) {
         return false;
     }
     qsbId = static_cast<uint160>(std::get<QSBHash>(dest));
 
-    // Keep the material pending until funding registers the outpoint.
-    // `material` is the exact Config-A material the script was built from.
     PendingMaterial pm;
     pm.material = std::move(material);
     pm.script = script;
+    pm.in_flight = false;
     {
         std::lock_guard<std::mutex> lock(m_material_mutex);
+        if (m_pending_material.size() >= MAX_PENDING_MATERIAL) {
+            return false;
+        }
         m_pending_material[qsbId] = std::move(pm);
     }
 
@@ -303,13 +317,37 @@ bool QSBWallet::TakePendingMaterial(const uint160& qsbId,
 {
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_pending_material.find(qsbId);
-    if (it == m_pending_material.end()) {
+    if (it == m_pending_material.end() || it->second.in_flight) {
         return false;
     }
     material = std::move(it->second.material);
     script = std::move(it->second.script);
     m_pending_material.erase(it);
     return true;
+}
+
+bool QSBWallet::ReservePendingMaterial(const uint160& qsbId,
+                                        QSBScriptMaterial& material,
+                                        CScript& script)
+{
+    std::lock_guard<std::mutex> lock(m_material_mutex);
+    auto it = m_pending_material.find(qsbId);
+    if (it == m_pending_material.end() || it->second.in_flight) {
+        return false;
+    }
+    it->second.in_flight = true;
+    material = it->second.material;
+    script = it->second.script;
+    return true;
+}
+
+void QSBWallet::ReleasePendingMaterial(const uint160& qsbId)
+{
+    std::lock_guard<std::mutex> lock(m_material_mutex);
+    auto it = m_pending_material.find(qsbId);
+    if (it != m_pending_material.end()) {
+        it->second.in_flight = false;
+    }
 }
 
 bool QSBWallet::PeekPendingMaterial(const uint160& qsbId,
@@ -331,11 +369,13 @@ static std::string OutpointKey(const COutPoint& op)
     return op.hash.ToString() + ":" + std::to_string(op.n);
 }
 
-bool QSBWallet::RegisterFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount)
+bool QSBWallet::CommitReservedMaterial(const uint160& qsbId,
+                                        const COutPoint& outpoint,
+                                        CAmount amount)
 {
     std::lock_guard<std::mutex> lock(m_material_mutex);
     auto it = m_pending_material.find(qsbId);
-    if (it == m_pending_material.end()) {
+    if (it == m_pending_material.end() || !it->second.in_flight) {
         return false;
     }
     PendingMaterial pm = std::move(it->second);
@@ -346,6 +386,27 @@ bool QSBWallet::RegisterFunding(const uint160& qsbId, const COutPoint& outpoint,
     sm.config = QSBConfig::ConfigA();
     sm.script = std::move(pm.script);
     sm.amount = amount;
+    sm.spend_built = false;
+    m_material_store[OutpointKey(outpoint)] = std::move(sm);
+    return true;
+}
+
+bool QSBWallet::RegisterFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount)
+{
+    std::lock_guard<std::mutex> lock(m_material_mutex);
+    auto it = m_pending_material.find(qsbId);
+    if (it == m_pending_material.end() || it->second.in_flight) {
+        return false;
+    }
+    PendingMaterial pm = std::move(it->second);
+    m_pending_material.erase(it);
+
+    StoredMaterial sm;
+    sm.material = std::move(pm.material);
+    sm.config = QSBConfig::ConfigA();
+    sm.script = std::move(pm.script);
+    sm.amount = amount;
+    sm.spend_built = false;
     m_material_store[OutpointKey(outpoint)] = std::move(sm);
     return true;
 }
@@ -366,6 +427,7 @@ void QSBWallet::StoreMaterial(const COutPoint& outpoint,
     sm.config = config;
     sm.script = script;
     sm.amount = amount;
+    sm.spend_built = false;
     m_material_store[OutpointKey(outpoint)] = std::move(sm);
 }
 
@@ -378,9 +440,13 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
                                    const std::vector<int>& r2_indices,
                                    CMutableTransaction& outTx,
                                    std::string& outError,
-                                   const std::optional<COutPoint>& helperOutpoint)
+                                   const std::optional<COutPoint>& helperOutpoint,
+                                   uint32_t qsbSequence,
+                                   CAmount feeSat,
+                                   bool allowReuse,
+                                   bool requireSolvedPuzzles)
 {
-    if (!m_initialized) {
+    if (!m_initialized.load()) {
         outError = "QSB wallet not initialized";
         return false;
     }
@@ -389,14 +455,21 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
         return false;
     }
 
-    // Snapshot stored material under lock so BuildSpendTx runs without holding it
+    const std::string key = OutpointKey(qsbOutpoint);
+
+    // Snapshot stored material under lock and enforce HORS one-time spend protection
     StoredMaterial sm;
     {
         std::lock_guard<std::mutex> lock(m_material_mutex);
-        std::string key = OutpointKey(qsbOutpoint);
         auto it = m_material_store.find(key);
         if (it == m_material_store.end()) {
             outError = "No QSB material found for outpoint " + key;
+            return false;
+        }
+        if (it->second.spend_built && !allowReuse) {
+            outError = "QSB one-time HORS material for outpoint " + key +
+                       " was already used to build a spend transaction; refusing to reuse "
+                       "(pass allow_reuse=true only if the prior spend was never broadcast)";
             return false;
         }
         sm = it->second;
@@ -419,22 +492,21 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
     // Build spend params
     QSBSpendParams params;
     params.locktime = locktime;
+    params.helper_sequence = 0xfffffffe;
+    params.qsb_sequence = qsbSequence;
     params.round1_indices = r1_indices;
     params.round2_indices = r2_indices;
     params.funding_outpoint = qsbOutpoint;
     params.funding_amount = sm.amount;
+    params.require_solved_puzzles = requireSolvedPuzzles;
 
-    // Resolve the helper input (Config A input index 0). Explicit caller
-    // selection wins; otherwise pick a real unspent wallet UTXO that is not
-    // the QSB output itself. The helper value contributes to the total input
-    // (the destination receives helper + QSB minus fee).
     interfaces::Wallet* activeWallet = iWallet ? iWallet : m_wallet;
     COutPoint helperPoint;
     CAmount helperAmount = 0;
     if (helperOutpoint.has_value()) {
         helperPoint = *helperOutpoint;
         if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
-            outError = "helper outpoint not found or already spent: " + OutpointKey(helperPoint);
+            outError = "helper outpoint not found, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
             return false;
         }
         if (helperPoint == qsbOutpoint) {
@@ -442,21 +514,32 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
             return false;
         }
     } else if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount)) {
-        outError = "no available helper UTXO in wallet: fund a P2PKH/P2SH-wrapped "
-                   "output or pass helper_txid/helper_vout explicitly";
+        outError = "no available helper UTXO in wallet: fund a wallet output "
+                   "or pass helper_txid/helper_vout explicitly";
         return false;
     }
     params.helper_outpoint = helperPoint;
     params.helper_amount = helperAmount;
 
-    // Build the spending transaction
+    // Default fee: ~1,550 vB Config A spend at 20 sat/vB = 31,000 sats (or caller-supplied)
+    const CAmount effectiveFee = (feeSat > 0) ? feeSat : 31000;
+
     std::string buildError;
     outTx = QSBSpendBuilder::BuildSpendTx(
-        sm.material, sm.config, params, destScript, omniPayload, 5000, &buildError);
-    if (!buildError.empty()) {
-        outError = buildError;
+        sm.material, sm.config, params, destScript, omniPayload, effectiveFee, &buildError);
+    if (!buildError.empty() || outTx.vin.empty()) {
+        outError = buildError.empty() ? "QSB spend transaction assembly failed" : buildError;
         outTx = CMutableTransaction();
         return false;
+    }
+
+    // Mark HORS one-time material as spent once a spend tx has been constructed
+    {
+        std::lock_guard<std::mutex> lock(m_material_mutex);
+        auto it = m_material_store.find(key);
+        if (it != m_material_store.end()) {
+            it->second.spend_built = true;
+        }
     }
 
     return true;
@@ -480,9 +563,10 @@ bool QSBWallet::SelectHelperUTXO(interfaces::Wallet* iWallet,
     std::map<uint256, interfaces::WalletTxStatus> tx_status;
     const std::vector<interfaces::WalletTx> transactions = iWallet->getWalletTxsDetails(tx_status);
 
-    // Deterministic choice: largest value wins. Skip the QSB outpoint itself,
-    // spent/locked outputs, and anything not spendable by this wallet.
-    CAmount best = 0;
+    // Deterministic choice: SMALLEST spendable value wins so we never
+    // unnecessarily sweep the wallet's largest UTXO into a QSB spend.
+    CAmount best = std::numeric_limits<CAmount>::max();
+    bool found_helper = false;
     for (const auto& wtx : transactions) {
         if (!wtx.tx) continue;
         const uint256& txid = wtx.tx->GetHash();
@@ -496,6 +580,7 @@ bool QSBWallet::SelectHelperUTXO(interfaces::Wallet* iWallet,
         for (unsigned int n = 0; n < wtx.tx->vout.size(); ++n) {
             const CTxOut& txOut = wtx.tx->vout[n];
             if (COutPoint(txid, n) == qsbOutpoint) continue;
+            if (txOut.nValue <= 0) continue;
             if (iWallet->isSpent(txid, n)) continue;
             if (iWallet->isLockedCoin(COutPoint(txid, n))) continue;
             if (iWallet->txoutIsMine(txOut) != wallet::ISMINE_SPENDABLE) continue;
@@ -503,14 +588,15 @@ bool QSBWallet::SelectHelperUTXO(interfaces::Wallet* iWallet,
             CTxDestination dest;
             if (!mastercore::CheckInput(txOut, nHeight, dest)) continue;
 
-            if (txOut.nValue > best) {
+            if (txOut.nValue < best) {
                 best = txOut.nValue;
                 helperOut = COutPoint(txid, n);
+                found_helper = true;
             }
         }
     }
 
-    if (best == 0) {
+    if (!found_helper) {
         return false;
     }
     helperAmount = best;
@@ -543,7 +629,13 @@ bool QSBWallet::GetUTXOValue(interfaces::Wallet* iWallet,
     }
     if (it == transactions.end() || outpoint.n >= it->tx->vout.size()) return false;
 
+    auto status = tx_status.find(outpoint.hash);
+    if (status == tx_status.end() || !status->second.is_trusted) return false;
+    if (status->second.is_abandoned || status->second.depth_in_main_chain < 0) return false;
+    if (status->second.blocks_to_maturity > 0) return false;
+
     const CTxOut& txOut = it->tx->vout[outpoint.n];
+    if (txOut.nValue <= 0) return false;
     if (iWallet->txoutIsMine(txOut) != wallet::ISMINE_SPENDABLE) return false;
 
     amount = txOut.nValue;
@@ -563,7 +655,7 @@ bool QSBWallet::GetUTXOValue(interfaces::Wallet* iWallet,
 #ifdef ENABLE_WALLET
 namespace {
 struct QSBWalletEntry {
-    std::unique_ptr<QSBWallet> qsb;
+    std::shared_ptr<QSBWallet> qsb;
     boost::signals2::connection unload_conn;
 };
 
@@ -571,18 +663,18 @@ std::mutex g_qsb_wallets_mutex;
 std::unordered_map<const wallet::CWallet*, QSBWalletEntry> g_qsb_wallets;
 } // namespace
 
-QSBWallet& GetOrCreateQSBWallet(wallet::CWallet& wallet)
+std::shared_ptr<QSBWallet> GetOrCreateQSBWallet(wallet::CWallet& wallet)
 {
     std::lock_guard<std::mutex> lock(g_qsb_wallets_mutex);
     auto it = g_qsb_wallets.find(&wallet);
     if (it != g_qsb_wallets.end()) {
-        return *(it->second.qsb);
+        return it->second.qsb;
     }
 
     QSBWalletEntry entry;
-    entry.qsb = std::make_unique<QSBWallet>();
+    entry.qsb = std::make_shared<QSBWallet>();
     entry.qsb->Initialize();
-    QSBWallet& ref = *entry.qsb;
+    std::shared_ptr<QSBWallet> ret = entry.qsb;
 
     wallet::CWallet* wallet_ptr = &wallet;
     entry.unload_conn = wallet.NotifyUnload.connect([wallet_ptr]() {
@@ -602,7 +694,7 @@ QSBWallet& GetOrCreateQSBWallet(wallet::CWallet& wallet)
     });
 
     g_qsb_wallets.emplace(&wallet, std::move(entry));
-    return ref;
+    return ret;
 }
 
 void ShutdownAllQSBWallets()

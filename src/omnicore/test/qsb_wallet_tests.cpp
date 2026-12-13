@@ -940,7 +940,7 @@ BOOST_AUTO_TEST_CASE(spend_builder_builds_valid_tx_structure)
 {
     QSBConfig config = QSBConfig::Test();
     QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
-    
+
     QSBSpendParams params;
     params.locktime = 12345;
     params.round1_indices = {0, 1};  // t1=2 for test config
@@ -949,26 +949,35 @@ BOOST_AUTO_TEST_CASE(spend_builder_builds_valid_tx_structure)
     params.funding_amount = 50000;
     params.helper_outpoint = COutPoint(uint256S("feed"), 0);
     params.helper_amount = 30000;
-    
+
     CScript dest = CScript() << OP_DUP << OP_HASH160
                               << std::vector<unsigned char>(20, 0xaa)
                               << OP_EQUALVERIFY << OP_CHECKSIG;
-    
+
+    // Default (require_solved_puzzles = true) must fail closed on unsolved locktime
+    std::string err;
+    CMutableTransaction closed_tx = QSBSpendBuilder::BuildSpendTx(
+        material, config, params, dest, {}, 5000, &err);
+    BOOST_CHECK(closed_tx.vin.empty());
+    BOOST_CHECK(err.find("puzzle EC recovery failed") != std::string::npos);
+
+    // Explicit template mode (require_solved_puzzles = false) builds structural tx
+    params.require_solved_puzzles = false;
     CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
         material, config, params, dest, {}, 5000);
-    
+
     // Verify transaction structure
     BOOST_CHECK_EQUAL(tx.nVersion, 1);
     BOOST_CHECK_EQUAL(tx.nLockTime, 12345u);
-    
+
     // 2 inputs: helper + QSB
-    BOOST_CHECK_EQUAL(tx.vin.size(), 2u);
+    BOOST_REQUIRE_EQUAL(tx.vin.size(), 2u);
     BOOST_CHECK_EQUAL(tx.vin[0].prevout.hash, uint256S("feed"));
     BOOST_CHECK_EQUAL(tx.vin[1].prevout.hash, uint256S("abcd"));
     BOOST_CHECK(!tx.vin[0].prevout.IsNull());
 
     // 1 output (no Omni payload)
-    BOOST_CHECK_EQUAL(tx.vout.size(), 1u);
+    BOOST_REQUIRE_EQUAL(tx.vout.size(), 1u);
     BOOST_CHECK_EQUAL(tx.vout[0].nValue, 75000);  // (30000 helper + 50000) - 5000 fee
 }
 
@@ -1023,14 +1032,14 @@ BOOST_AUTO_TEST_CASE(spend_builder_rejects_fee_exceeding_total)
 
     BOOST_CHECK(tx.vin.empty());
     BOOST_CHECK(!error.empty());
-    BOOST_CHECK(error.find("fee exceeds total input") != std::string::npos);
+    BOOST_CHECK(error.find("fee equals or exceeds total input") != std::string::npos);
 }
 
-BOOST_AUTO_TEST_CASE(spend_builder_builds_tx_with_omni_payload)
+BOOST_AUTO_TEST_CASE(spend_builder_rejects_omni_payload_sighash_single_precondition)
 {
     QSBConfig config = QSBConfig::Test();
     QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
-    
+
     QSBSpendParams params;
     params.locktime = 99999;
     params.round1_indices = {0, 1};
@@ -1039,22 +1048,19 @@ BOOST_AUTO_TEST_CASE(spend_builder_builds_tx_with_omni_payload)
     params.funding_amount = 100000;
     params.helper_outpoint = COutPoint(uint256S("feed"), 2);
     params.helper_amount = 20000;
-    
+    params.require_solved_puzzles = false;
+
     CScript dest = CScript() << OP_TRUE;
     std::vector<unsigned char> omni = {'o','m','n','i'};
-    
+
+    std::string error;
     CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
-        material, config, params, dest, omni, 1000);
-    
-    // 2 outputs: OP_RETURN + destination
-    BOOST_CHECK_EQUAL(tx.vout.size(), 2u);
-    
-    // First output is OP_RETURN with Omni payload
-    BOOST_CHECK_EQUAL(tx.vout[0].nValue, 0);
-    BOOST_CHECK(tx.vout[0].scriptPubKey[0] == OP_RETURN);
-    
-    // Second output is destination with correct value
-    BOOST_CHECK_EQUAL(tx.vout[1].nValue, 119000);  // (20000 helper + 100000) - 1000 fee
+        material, config, params, dest, omni, 1000, &error);
+
+    // 2 outputs with QSB at input 1 violates SIGHASH_SINGLE bug precondition (1 < 2)
+    BOOST_CHECK(tx.vin.empty());
+    BOOST_CHECK(tx.vout.empty());
+    BOOST_CHECK(error.find("SIGHASH_SINGLE bug precondition failed") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(spend_builder_script_sig_construction)
@@ -1226,31 +1232,52 @@ BOOST_AUTO_TEST_CASE(ec_recovery_dummy_pubkeys_are_unique)
 
 BOOST_AUTO_TEST_CASE(ec_recovery_is_valid_der_sig_puzzle)
 {
-    // Valid DER-like sig_puzzle should pass
-    std::vector<unsigned char> valid_der = {0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01,
-                                             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                             0x00, 0x00, 0x00, 0x00};
-    BOOST_CHECK(QSBSpendBuilder::IsValidDERSigPuzzle(valid_der));
-    
-    // Easy mode: byte[0] >> 4 == 3 → passes (0x3X)
-    std::vector<unsigned char> easy = {0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                        0x00, 0x00, 0x00, 0x00};
-    BOOST_CHECK(QSBSpendBuilder::IsValidDERSigPuzzle(easy));
-    
-    // Non-DER: byte[0] = 0x00 → fails
-    std::vector<unsigned char> bad = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                       0x00, 0x00, 0x00, 0x00};
+    // Complete strict BIP 66 low-S DER + 1-byte sighash (20 bytes total, matching RIPEMD160)
+    // 0x30 0x11 0x02 0x07 <7B R> 0x02 0x06 <6B S> <1B sighash=0x01>
+    std::vector<unsigned char> valid_der20 = {
+        0x30, 0x11,
+        0x02, 0x07, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x02, 0x06, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+        0x01
+    };
+    BOOST_CHECK_EQUAL(valid_der20.size(), 20u);
+    BOOST_CHECK(QSBSpendBuilder::IsValidDERSigPuzzle(valid_der20));
+
+    // Complete strict BIP 66 low-S DER + 1-byte sighash (32 bytes total, matching SHA256)
+    // 0x30 0x1d 0x02 0x0d <13B R> 0x02 0x0c <12B S> <1B sighash=0x01>
+    std::vector<unsigned char> valid_der32 = {
+        0x30, 0x1d,
+        0x02, 0x0d, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+        0x02, 0x0c, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+        0x01
+    };
+    BOOST_CHECK_EQUAL(valid_der32.size(), 32u);
+    BOOST_CHECK(QSBSpendBuilder::IsValidDERSigPuzzle(valid_der32));
+
+    // Trailing junk bytes after short DER must be rejected by strict BIP 66
+    std::vector<unsigned char> trailing_junk = {
+        0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    };
+    BOOST_CHECK(!QSBSpendBuilder::IsValidDERSigPuzzle(trailing_junk));
+
+    // Non-DER 0x3a prefix must be rejected (no "easy mode")
+    std::vector<unsigned char> bad_prefix(20, 0x00);
+    bad_prefix[0] = 0x3a;
+    BOOST_CHECK(!QSBSpendBuilder::IsValidDERSigPuzzle(bad_prefix));
+
+    // Zero bytes must fail
+    std::vector<unsigned char> bad(20, 0x00);
     BOOST_CHECK(!QSBSpendBuilder::IsValidDERSigPuzzle(bad));
 }
 
 BOOST_AUTO_TEST_CASE(ec_recovery_build_spend_tx_populates_script_sig)
 {
-    // Full integration: BuildSpendTx should now populate scriptSig via EC recovery
+    // Full integration: BuildSpendTx in template mode populates scriptSig via EC recovery
     QSBConfig config = QSBConfig::Test();
     QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
-    
+
     QSBSpendParams params;
     params.locktime = 42;
     params.round1_indices = {0, 1};
@@ -1259,14 +1286,14 @@ BOOST_AUTO_TEST_CASE(ec_recovery_build_spend_tx_populates_script_sig)
     params.funding_amount = 50000;
     params.helper_outpoint = COutPoint(uint256S("feed"), 0);
     params.helper_amount = 20000;
-    
+    params.require_solved_puzzles = false;
+
     CScript dest = CScript() << OP_TRUE;
-    
+
     CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
         material, config, params, dest, {}, 5000);
-    
-    // scriptSig on QSB input (index 1) should now be non-empty
-    // (EC recovery runs and populates it)
+
+    BOOST_REQUIRE_EQUAL(tx.vin.size(), 2u);
     BOOST_CHECK_GT(tx.vin[1].scriptSig.size(), 0u);
 }
 
@@ -1315,18 +1342,10 @@ BOOST_AUTO_TEST_CASE(ec_recovery_round_sighash_varies_with_indices)
 // VerifyScript Roundtrip (Segment 7 — End-to-End Validation)
 // ===========================================================================
 
-// NOTE: CHECKSIGVERIFY failure is EXPECTED in this unit test.
-// We use synthetic signatures from GenerateMaterial() (minimal DER with
-// dummy r/s values like r=pin_r, s=42).  In a real spend the GPU pinning
-// search produces valid nSequence/nLockTime values that make the 20-byte
-// puzzle hash a valid minimal DER signature — that is outside unit-test scope.
-//
-// This test verifies:
-//   1. Sighash computation with FindAndDelete (same codepath as script engine)
-//   2. Witness stack ordering (R2 → R1 → Pin, no redeem-script push for bare)
-//   3. EC recovery wiring (RecoverPubkey / RecoverQSBPubkey / RecoverDummyPubkey)
-//   4. Transaction structure (version, locktime, inputs, outputs, Omni OP_RETURN)
-//   5. VerifyScript does NOT crash — reaches CHECKSIGVERIFY and fails gracefully
+// NOTE: CHECKSIGVERIFY failure is EXPECTED in this unit test because locktime=42
+// is not a 2^46 GPU-solved DER puzzle. In template mode (require_solved_puzzles=false)
+// BuildSpendTx still recovers real key_nonce values so the first CHECKSIGVERIFY passes
+// and the puzzle CHECKSIGVERIFY fails gracefully.
 BOOST_AUTO_TEST_CASE(spender_synthetic_sig_fails_checksigverify_as_expected)
 {
     QSBConfig config = QSBConfig::Test();  // n=10, t1=2, t2=2
@@ -1334,7 +1353,6 @@ BOOST_AUTO_TEST_CASE(spender_synthetic_sig_fails_checksigverify_as_expected)
     CScript full_script = QSBScriptAssembler::Assemble(material, config);
     BOOST_REQUIRE(full_script.size() > 100);
 
-    // Simulate funding: create a fake "funding tx" with the QSB script as output
     CMutableTransaction funding_tx;
     funding_tx.nVersion = 1;
     funding_tx.vin.resize(1);
@@ -1345,7 +1363,6 @@ BOOST_AUTO_TEST_CASE(spender_synthetic_sig_fails_checksigverify_as_expected)
     funding_tx.vout.push_back(funding_out);
     CTransaction funding(funding_tx);
 
-    // Build spend params (synthetic — indices within [0, n))
     QSBSpendParams params;
     params.locktime = 42;
     params.round1_indices = {0, 1};
@@ -1354,26 +1371,21 @@ BOOST_AUTO_TEST_CASE(spender_synthetic_sig_fails_checksigverify_as_expected)
     params.funding_amount = 100000;
     params.helper_outpoint = COutPoint(funding.GetHash(), 1);
     params.helper_amount = 30000;
+    params.require_solved_puzzles = false;
 
     CScript dest = CScript() << OP_TRUE;
     CMutableTransaction spend_tx = QSBSpendBuilder::BuildSpendTx(
         material, config, params, dest);
 
-    // --- Structural checks (always pass, even with synthetic sigs) ---
     BOOST_REQUIRE_GT(spend_tx.vin.size(), 1u);
-    BOOST_CHECK_GT(spend_tx.vin[1].scriptSig.size(), 100u);  // well-formed scriptSig
+    BOOST_CHECK_GT(spend_tx.vin[1].scriptSig.size(), 100u);
     BOOST_CHECK_EQUAL(spend_tx.nVersion, 1);
     BOOST_CHECK_EQUAL(spend_tx.nLockTime, 42u);
-
-    // Helper input at idx 0, QSB input at idx 1
     BOOST_CHECK_EQUAL(spend_tx.vin[0].nSequence, 0xfffffffeu);
     BOOST_CHECK_EQUAL(spend_tx.vin[1].nSequence, 0xfffffffeu);
-
-    // One output (dest) — no Omni payload in this variant
     BOOST_CHECK_EQUAL(spend_tx.vout.size(), 1u);
-    BOOST_CHECK_EQUAL(spend_tx.vout[0].nValue, 125000);  // (30000 helper + 100000) - 5000 fee
+    BOOST_CHECK_EQUAL(spend_tx.vout[0].nValue, 125000);
 
-    // --- VerifyScript: expect CHECKSIGVERIFY failure (synthetic sigs) ---
     unsigned int flags = SCRIPT_VERIFY_NONE;
     MutableTransactionSignatureChecker checker(&spend_tx, 1, params.funding_amount, MissingDataBehavior::FAIL);
     ScriptError serror;
@@ -1381,16 +1393,189 @@ BOOST_AUTO_TEST_CASE(spender_synthetic_sig_fails_checksigverify_as_expected)
     bool ok = VerifyScript(
         spend_tx.vin[1].scriptSig,
         full_script,
-        nullptr,  // no witness (bare script)
+        nullptr,
         flags,
         checker,
         &serror);
 
-    // Synthetic sigs → CHECKSIGVERIFY must fail (not a crash, not a parse error)
     BOOST_CHECK(!ok);
     BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_CHECKSIGVERIFY);
-    BOOST_TEST_MESSAGE("VerifyScript correctly rejects synthetic sigs: "
-                       << ScriptErrorString(serror));
+}
+
+// Positive full-Config-A consensus VerifyScript test:
+// Exercises the exact production Config A script (n=150, 201/201 consensus ops,
+// <= 10,000 B, <= 1,000 stack limit) with non-canonical out-of-order subsets
+// hitting both boundary indices (0 and 149). Every real ECDSA check — pin_sig,
+// sig_r1, sig_r2, and all 18 SIGHASH_SINGLE dummy signatures (21 total) — plus
+// all 15 HORS OP_HASH160/OP_EQUALVERIFY checks execute through Bitcoin Core's
+// real MutableTransactionSignatureChecker and VerifyScript interpreter. Only
+// the 3 2^46 PoW sig_puzzle checks (SHA256(key_nonce)) are stubbed in the
+// test checker while verifying they are actually reached and hashed cleanly.
+BOOST_AUTO_TEST_CASE(config_a_full_consensus_verifyscript_passes)
+{
+    QSBConfig config = QSBConfig::ConfigA();
+    QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, /*deterministic=*/true);
+    CScript full_script = QSBScriptAssembler::Assemble(material, config);
+
+    BOOST_REQUIRE(!full_script.empty());
+    BOOST_CHECK_LE(full_script.size(), static_cast<size_t>(MAX_SCRIPT_SIZE));
+    BOOST_CHECK_EQUAL(QSBScriptAssembler::CountOpcodes(full_script), 201);
+
+    // Non-canonical out-of-order subsets exercising boundary indices 149 and 0
+    // (proves OP_MIN clamp `DeepestDummy(R) - 1` permits index 149 and
+    // cross-round QSBStackModel threading works across Round 0 -> Round 1).
+    QSBSpendParams params;
+    params.locktime = 700000;
+    params.round1_indices = {149, 0, 148, 73, 12, 99, 1, 42, 147};
+    params.round2_indices = {149, 148, 0, 5, 88, 130, 17, 64, 146};
+    params.funding_outpoint = COutPoint(uint256S("000000000000000000000000000000000000000000000000000000000000cafe"), 0);
+    params.funding_amount = 1000000;
+    params.helper_outpoint = COutPoint(uint256S("000000000000000000000000000000000000000000000000000000000000beef"), 0);
+    params.helper_amount = 50000;
+    params.require_solved_puzzles = false;
+
+    CScript dest = CScript() << OP_DUP << OP_HASH160
+                              << std::vector<unsigned char>(20, 0x33)
+                              << OP_EQUALVERIFY << OP_CHECKSIG;
+
+    std::string build_err;
+    CMutableTransaction spend_tx = QSBSpendBuilder::BuildSpendTx(
+        material, config, params, dest, {}, 31000, &build_err);
+    BOOST_REQUIRE_MESSAGE(spend_tx.vin.size() == 2u, "BuildSpendTx failed: " + build_err);
+
+    // Compute the exact 3 SHA256(key_nonce) puzzle hashes produced by the script
+    CTransaction ctx_tx(spend_tx);
+    auto recover_kn_hash = [&](const uint256& sh, const std::vector<unsigned char>& sig) {
+        CPubKey pk;
+        for (int recid = 0; recid < 4; ++recid) {
+            if (QSBSpendBuilder::RecoverPubkey(sh, sig, recid, pk)) break;
+        }
+        BOOST_REQUIRE(pk.IsFullyValid());
+        std::vector<unsigned char> raw(pk.begin(), pk.end());
+        return ComputeSHA256(raw);
+    };
+    const std::vector<unsigned char> h_pin = recover_kn_hash(
+        QSBSpendBuilder::ComputePinningSighash(ctx_tx, full_script, material.pin_sig, 1),
+        material.pin_sig);
+    const std::vector<unsigned char> h_r1 = recover_kn_hash(
+        QSBSpendBuilder::ComputeRoundSighash(ctx_tx, full_script, material.sig_r1, material.rounds[0].dummy_sigs, params.round1_indices, 1),
+        material.sig_r1);
+    const std::vector<unsigned char> h_r2 = recover_kn_hash(
+        QSBSpendBuilder::ComputeRoundSighash(ctx_tx, full_script, material.sig_r2, material.rounds[1].dummy_sigs, params.round2_indices, 1),
+        material.sig_r2);
+
+    struct QSBPartialPuzzleChecker : public MutableTransactionSignatureChecker {
+        std::vector<std::vector<unsigned char>> allowed_puzzles;
+        mutable int puzzle_checks{0};
+        mutable int real_ecdsa_checks{0};
+        mutable bool all_real_sigs_bip66_low_s{true};
+
+        QSBPartialPuzzleChecker(const CMutableTransaction* txIn, unsigned int nIn, CAmount amountIn,
+                                std::vector<std::vector<unsigned char>> puzzles)
+            : MutableTransactionSignatureChecker(txIn, nIn, amountIn, MissingDataBehavior::FAIL),
+              allowed_puzzles(std::move(puzzles)) {}
+
+        bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig,
+                                 const std::vector<unsigned char>& vchPubKey,
+                                 const CScript& scriptCode,
+                                 SigVersion sigversion) const override
+        {
+            for (const auto& p : allowed_puzzles) {
+                if (scriptSig == p) {
+                    ++puzzle_checks;
+                    return true;
+                }
+            }
+            if (!QSBSpendBuilder::IsValidDERSigPuzzle(scriptSig)) {
+                all_real_sigs_bip66_low_s = false;
+            }
+            ++real_ecdsa_checks;
+            return MutableTransactionSignatureChecker::CheckECDSASignature(
+                scriptSig, vchPubKey, scriptCode, sigversion);
+        }
+    };
+
+    QSBPartialPuzzleChecker checker(&spend_tx, 1, params.funding_amount, {h_pin, h_r1, h_r2});
+    ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+    const unsigned int flags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_NULLDUMMY | SCRIPT_VERIFY_MINIMALDATA;
+    bool ok = VerifyScript(spend_tx.vin[1].scriptSig, full_script, nullptr, flags, checker, &serror);
+
+    BOOST_CHECK_MESSAGE(ok, std::string("Full Config A VerifyScript failed: ") + ScriptErrorString(serror));
+    BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
+    BOOST_CHECK_EQUAL(checker.puzzle_checks, 3);
+    BOOST_CHECK_EQUAL(checker.real_ecdsa_checks, 21); // pin_sig + (sig_r1 + 9 dummies) + (sig_r2 + 9 dummies)
+    BOOST_CHECK(checker.all_real_sigs_bip66_low_s);
+}
+
+// Verify strict BIP 66 + LOW_S ECDSA recovery across all 4 recids (including odd-Y recid=1)
+// directly through Bitcoin Core's VerifyScript with full consensus + low-S flags.
+BOOST_AUTO_TEST_CASE(qsb_bip66_low_s_recid_verifyscript)
+{
+    // Strict 32-byte BIP 66 low-S DER signature + SIGHASH_ALL (0x01)
+    std::vector<unsigned char> sig_puzzle = {
+        0x30, 0x1d,
+        0x02, 0x0d, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+        0x02, 0x0c, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0,
+        0x01
+    };
+    BOOST_REQUIRE(QSBSpendBuilder::IsValidDERSigPuzzle(sig_puzzle));
+
+    CScript spk = CScript() << sig_puzzle << OP_SWAP << OP_CHECKSIG;
+    CMutableTransaction mtx;
+    mtx.nVersion = 1;
+    mtx.vin.emplace_back(COutPoint(uint256S("0000000000000000000000000000000000000000000000000000000000001234"), 0));
+    mtx.vout.emplace_back(50000, CScript() << OP_TRUE);
+    CTransaction ctx(mtx);
+
+    CScript sc(spk);
+    CScript pat;
+    pat << sig_puzzle;
+    FindAndDelete(sc, pat);
+    uint256 z = SignatureHash(sc, ctx, 0, SIGHASH_ALL, 0, SigVersion::BASE, nullptr);
+
+    // Explicitly verify BOTH even-Y (recid 0) and odd-Y (recid 1) recovered pubkeys pass full VerifyScript
+    for (int recid : {0, 1}) {
+        CPubKey recovered;
+        BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(z, sig_puzzle, recid, recovered));
+        BOOST_CHECK(recovered.IsFullyValid());
+        std::vector<unsigned char> pub_bytes(recovered.begin(), recovered.end());
+        CScript sig_script = CScript() << pub_bytes;
+
+        MutableTransactionSignatureChecker checker(&mtx, 0, 50000, MissingDataBehavior::FAIL);
+        ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+        const unsigned int strict_flags =
+            SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S |
+            SCRIPT_VERIFY_NULLDUMMY | SCRIPT_VERIFY_MINIMALDATA;
+        bool ok = VerifyScript(sig_script, spk, nullptr, strict_flags, checker, &serror);
+        BOOST_CHECK_MESSAGE(ok, std::string("recid=") + std::to_string(recid) + " failed: " + ScriptErrorString(serror));
+        BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
+    }
+}
+
+// Verify QSBWallet::EncodeAddress uses valid BIP 173 5-bit conversion and DecodeAddress fails clearly.
+BOOST_AUTO_TEST_CASE(wallet_encode_decode_address_hardened)
+{
+    SelectParams(CBaseChainParams::REGTEST);
+    QSBConfig config = QSBConfig::ConfigA();
+    QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
+    CScript script = QSBScriptAssembler::Assemble(material, config);
+
+    const std::string addr = QSBWallet::EncodeAddress(script, Params());
+    BOOST_CHECK(addr.rfind("qsrt1", 0) == 0);
+    std::string decode_err;
+    CTxDestination dest = DecodeDestination(addr, decode_err);
+    BOOST_CHECK(decode_err.empty());
+    BOOST_CHECK(std::holds_alternative<QSBHash>(dest));
+
+    CScript out_script;
+    std::string err;
+    BOOST_CHECK(!QSBWallet::DecodeAddress(addr, out_script, err));
+    BOOST_CHECK(out_script.empty());
+    BOOST_CHECK(!err.empty());
+
+    // Non-QSB script must return empty string (no OOB CHARSET read)
+    BOOST_CHECK(QSBWallet::EncodeAddress(CScript() << OP_RETURN << std::vector<unsigned char>(40, 0xFF), Params()).empty());
+    SelectParams(CBaseChainParams::MAIN);
 }
 
 // ===========================================================================

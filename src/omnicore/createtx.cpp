@@ -80,6 +80,9 @@ TxBuilder& TxBuilder::addChange(const CTxDestination& destination, const CCoinsV
         return *this;
     }
 
+    if (std::holds_alternative<QSBHash>(destination)) {
+        throw std::invalid_argument("QSB addresses cannot be used as change outputs without their full bare script");
+    }
     CScript scriptPubKey = GetScriptForDestination(destination);
     if (scriptPubKey.empty()) {
         return *this;
@@ -136,6 +139,9 @@ OmniTxBuilder& OmniTxBuilder::addInputs(const std::vector<PrevTxsEntry>& prevTxs
 OmniTxBuilder& OmniTxBuilder::addReference(const std::string& destination, int64_t value)
 {
     CTxDestination dest = DecodeDestination(destination);
+    if (std::holds_alternative<QSBHash>(dest)) {
+        throw std::invalid_argument("QSB addresses cannot be used as Omni reference outputs without their full bare script");
+    }
     CScript scriptPubKey = GetScriptForDestination(dest);
     if (scriptPubKey.empty()) {
         return *this;

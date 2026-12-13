@@ -190,6 +190,10 @@ static bool getScriptFromDescriptor(const std::string& descriptor, CScript& scri
             script = scripts.at(1);
         }
 
+        if (script.empty()) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Descriptor expands to an empty scriptPubKey");
+        }
+
         return true;
     } else {
         return false;

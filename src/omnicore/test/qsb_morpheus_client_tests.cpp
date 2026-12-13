@@ -280,4 +280,78 @@ BOOST_AUTO_TEST_CASE(e2e_stub_digest_with_mock_transport)
     BOOST_CHECK_EQUAL(static_cast<int>(results[0].status), static_cast<int>(QSBJobStatus::VERIFIED));
 }
 
+BOOST_AUTO_TEST_CASE(adversarial_provider_json_and_round_mismatch)
+{
+    // 1. uint32_t >= 2^31 must parse without signed overflow
+    UniValue high_u32(UniValue::VOBJ);
+    UniValue sol(UniValue::VOBJ);
+    sol.pushKV("sequence", static_cast<uint64_t>(0xfffffffeU));
+    sol.pushKV("locktime", static_cast<uint64_t>(0x80000001U));
+    sol.pushKV("recovered_pubkey", "0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+    sol.pushKV("ripemd160_hash", "0x" + std::string(64, 'a'));
+    high_u32.pushKV("solution", sol);
+    QSBPinningResult parsed = QSBMorpheusClient::ParsePinningResult(high_u32);
+    BOOST_CHECK_EQUAL(parsed.sequence, 0xfffffffeU);
+    BOOST_CHECK_EQUAL(parsed.locktime, 0x80000001U);
+
+    // 2. Negative locktime, non-object solution, non-hex strings must throw
+    UniValue neg_lt(UniValue::VOBJ);
+    UniValue neg_sol = sol;
+    neg_sol.pushKV("locktime", -1);
+    neg_lt.pushKV("solution", neg_sol);
+    BOOST_CHECK_THROW(QSBMorpheusClient::ParsePinningResult(neg_lt), std::runtime_error);
+
+    UniValue bad_sol(UniValue::VOBJ);
+    bad_sol.pushKV("solution", "not-an-object");
+    BOOST_CHECK_THROW(QSBMorpheusClient::ParsePinningResult(bad_sol), std::runtime_error);
+    BOOST_CHECK_THROW(QSBMorpheusClient::ParseDigestResult(bad_sol), std::runtime_error);
+
+    UniValue bad_hex(UniValue::VOBJ);
+    UniValue bad_hex_sol = sol;
+    bad_hex_sol.pushKV("recovered_pubkey", "0xZZZZ");
+    bad_hex.pushKV("solution", bad_hex_sol);
+    BOOST_CHECK_THROW(QSBMorpheusClient::ParsePinningResult(bad_hex), std::runtime_error);
+
+    // 3. Oversized digest array must be rejected
+    UniValue huge_digest(UniValue::VOBJ);
+    UniValue huge_sol(UniValue::VOBJ);
+    huge_sol.pushKV("round", 1);
+    UniValue big_idx(UniValue::VARR);
+    UniValue big_pre(UniValue::VARR);
+    for (int i = 0; i < 300; ++i) {
+        big_idx.push_back(i);
+        big_pre.push_back("0x" + std::string(64, '0'));
+    }
+    huge_sol.pushKV("subset_indices", big_idx);
+    huge_sol.pushKV("preimages", big_pre);
+    huge_digest.pushKV("solution", huge_sol);
+    BOOST_CHECK_THROW(QSBMorpheusClient::ParseDigestResult(huge_digest), std::runtime_error);
+
+    // 4. Round mismatch between job payload (round 2) and provider response (round 1) must fail
+    auto jobs = BuildQSBJobs(keys, config);
+    jobs[2].job_id = "round2-job";
+    UniValue wrong_round(UniValue::VOBJ);
+    UniValue wr_sol(UniValue::VOBJ);
+    wr_sol.pushKV("round", 1);
+    UniValue idxs(UniValue::VARR), pres(UniValue::VARR);
+    for (int i = 0; i < 9; ++i) {
+        idxs.push_back(i);
+        pres.push_back("0x" + HexStr(keys.preimages[i]));
+    }
+    wr_sol.pushKV("subset_indices", idxs);
+    wr_sol.pushKV("preimages", pres);
+    wrong_round.pushKV("solution", wr_sol);
+
+    client.SetTransport(
+        [](const UniValue&) -> std::string { return "round2-job"; },
+        [&wrong_round](const std::string&) -> UniValue { return wrong_round; });
+    auto res = client.AwaitResults({jobs[2]}, keys, 9, 2, 0);
+    BOOST_REQUIRE_EQUAL(res.size(), 1u);
+    BOOST_CHECK(!res[0].verified);
+    BOOST_CHECK_EQUAL(res[0].error.code, "ROUND_MISMATCH");
+
+    // 5. Null transport callback rejected
+    BOOST_CHECK_THROW(client.SetTransport(nullptr, nullptr), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

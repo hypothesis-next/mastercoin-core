@@ -7,10 +7,33 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha256.h>
 #include <hash.h>
+#include <pubkey.h>
 
 #include <algorithm>
 #include <cstring>
 #include <set>
+
+namespace {
+
+//! secp256k1 group order N as a 256-bit big-endian integer.
+static const unsigned char SECP256K1_N_BE[32] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B,
+    0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41
+};
+
+static bool IsNonZeroLessThanN(const unsigned char scalar[32])
+{
+    bool nonzero = false;
+    for (int i = 0; i < 32; ++i) {
+        if (scalar[i] != 0) nonzero = true;
+    }
+    if (!nonzero) return false;
+    return std::memcmp(scalar, SECP256K1_N_BE, 32) < 0;
+}
+
+} // anonymous namespace
 
 // ---------------------------------------------------------------------------
 // Hash utilities
@@ -46,28 +69,15 @@ std::vector<unsigned char> ComputeSHA256(const std::vector<unsigned char>& data)
 // ---------------------------------------------------------------------------
 
 /**
- * Strict DER signature encoding check.
- *
- * Validates that a byte sequence conforms to BIP66 strict DER encoding.
- * This is a self-contained implementation mirroring the logic in
- * src/script/interpreter.cpp IsValidSignatureEncoding().
+ * Strict BIP 66 DER signature encoding + range + low-S check (raw DER,
+ * without trailing sighash byte).
  *
  * Format: 0x30 [total-len] 0x02 [R-len] [R] 0x02 [S-len] [S]
- *
- * Rules:
- *   - Minimum 8 bytes (empty R and S), maximum 72 bytes
- *   - Leading byte is 0x30 (compound type)
- *   - Total length byte matches actual remaining length
- *   - R and S are each prefixed with 0x02 (integer type)
- *   - R and S lengths are non-zero
- *   - R and S have no unnecessary leading zeros
- *   - R and S are not negative (high bit of first byte must be 0)
  */
 bool IsValidDERSignature(const std::vector<unsigned char>& sig)
 {
     // Minimum DER sig: 30 06 02 01 [R] 02 01 [S] = 8 bytes
-    // Maximum DER sig: 30 44 02 20 [32-byte R] 02 20 [32-byte S] = 70 bytes
-    // With sighash appended it can be 73, but here we check raw DER only
+    // Maximum DER sig: 30 46 02 21 00 [32-byte R] 02 21 00 [32-byte S] = 72 bytes
     if (sig.size() < 8 || sig.size() > 72) {
         return false;
     }
@@ -86,34 +96,39 @@ bool IsValidDERSignature(const std::vector<unsigned char>& sig)
     if (sig[2] != 0x02) {
         return false;
     }
-    unsigned int lenR = sig[3];
-    if (lenR == 0) {
+    const size_t lenR = sig[3];
+    if (lenR == 0 || lenR > 33) {
         return false;
     }
-    if (lenR > sig.size() - 7) {
-        return false; // Not enough room for S
+    if (lenR + 6 > sig.size()) {
+        return false; // Not enough room for S header + at least 1 byte
     }
 
+    const unsigned char* rPtr = &sig[4];
+
     // R must not be negative
-    if (sig[4] & 0x80) {
+    if (rPtr[0] & 0x80) {
         return false;
     }
 
     // R must not have unnecessary leading zeros
-    if (lenR > 1 && sig[4] == 0x00 && !(sig[5] & 0x80)) {
+    if (lenR > 1 && rPtr[0] == 0x00 && !(rPtr[1] & 0x80)) {
+        return false;
+    }
+    if (lenR == 33 && rPtr[0] != 0x00) {
         return false;
     }
 
     // Extract S
-    unsigned int sOffset = 4 + lenR;
+    const size_t sOffset = 4 + lenR;
     if (sOffset + 2 > sig.size()) {
         return false;
     }
     if (sig[sOffset] != 0x02) {
         return false;
     }
-    unsigned int lenS = sig[sOffset + 1];
-    if (lenS == 0) {
+    const size_t lenS = sig[sOffset + 1];
+    if (lenS == 0 || lenS > 33) {
         return false;
     }
 
@@ -122,19 +137,42 @@ bool IsValidDERSignature(const std::vector<unsigned char>& sig)
         return false;
     }
 
-    unsigned int sDataOffset = sOffset + 2;
+    const unsigned char* sPtr = &sig[sOffset + 2];
 
     // S must not be negative
-    if (sig[sDataOffset] & 0x80) {
+    if (sPtr[0] & 0x80) {
         return false;
     }
 
     // S must not have unnecessary leading zeros
-    if (lenS > 1 && sig[sDataOffset] == 0x00 && !(sig[sDataOffset + 1] & 0x80)) {
+    if (lenS > 1 && sPtr[0] == 0x00 && !(sPtr[1] & 0x80)) {
+        return false;
+    }
+    if (lenS == 33 && sPtr[0] != 0x00) {
         return false;
     }
 
-    return true;
+    // Canonical 32-byte big-endian (r, s) must satisfy 0 < r < N and 0 < s < N.
+    unsigned char r32[32] = {};
+    if (lenR <= 32) {
+        std::memcpy(r32 + (32 - lenR), rPtr, lenR);
+    } else {
+        std::memcpy(r32, rPtr + 1, 32);
+    }
+
+    unsigned char s32[32] = {};
+    if (lenS <= 32) {
+        std::memcpy(s32 + (32 - lenS), sPtr, lenS);
+    } else {
+        std::memcpy(s32, sPtr + 1, 32);
+    }
+
+    if (!IsNonZeroLessThanN(r32) || !IsNonZeroLessThanN(s32)) {
+        return false;
+    }
+
+    // Enforce low-S (SCRIPT_VERIFY_LOW_S).
+    return CPubKey::CheckLowS(sig);
 }
 
 // ---------------------------------------------------------------------------
@@ -143,14 +181,16 @@ bool IsValidDERSignature(const std::vector<unsigned char>& sig)
 
 bool IsValidCompressedPubKey(const std::vector<unsigned char>& pubkey)
 {
-    // Compressed pubkey: exactly 33 bytes, prefix 0x02 or 0x03
-    if (pubkey.size() != 33) {
+    // Compressed pubkey: exactly 33 bytes, prefix 0x02 or 0x03, and a valid
+    // point on secp256k1 (rejects off-curve 33-byte arrays).
+    if (pubkey.size() != CPubKey::COMPRESSED_SIZE) {
         return false;
     }
     if (pubkey[0] != 0x02 && pubkey[0] != 0x03) {
         return false;
     }
-    return true;
+    CPubKey pk(pubkey);
+    return pk.IsFullyValid();
 }
 
 // ---------------------------------------------------------------------------
@@ -163,21 +203,17 @@ bool VerifyPinningResult(
     QSBVerifyError& error,
     QSBHashMode hash_mode)
 {
-    // 1. Validate recovered pubkey is a valid compressed public key
+    // 1. Validate recovered pubkey is a valid compressed secp256k1 public key
     if (!IsValidCompressedPubKey(result.recovered_pubkey)) {
         error.code = "INVALID_PUBKEY";
-        error.message = "Recovered pubkey is not a valid 33-byte compressed public key";
+        error.message = "Recovered pubkey is not a valid 33-byte compressed secp256k1 public key";
         return false;
     }
 
     // 2. Verify HASH(recovered_pubkey) matches the claimed hash, where HASH
     //    is the lock's own puzzle hash op for the configured mode
-    //    (RIPEMD160 or SHA256 — PR#6 hash-mode fix). SHA256_DOUBLE is not
+    //    (RIPEMD160 for Config Ar; SHA256 for Config A). SHA256_DOUBLE is not
     //    supported by the model-driven emitter.
-    //
-    //    The pinning puzzle requires finding a (sequence, locktime) pair such that
-    //    the implicit ECDSA pubkey recovery from the sighash produces a pubkey
-    //    whose puzzle hash satisfies the DER-valid constraint.
     if (hash_mode == QSBHashMode::SHA256_DOUBLE) {
         error.code = "UNSUPPORTED_HASH_MODE";
         error.message = "sha256_double pinning is not supported";
@@ -187,9 +223,7 @@ bool VerifyPinningResult(
         (hash_mode == QSBHashMode::SHA256)
             ? ComputeSHA256(result.recovered_pubkey)
             : ComputeRIPEMD160(result.recovered_pubkey);
-    //
-    //    The provider returns the recovered pubkey and its puzzle hash. We
-    //    verify the hash is correctly computed.
+
     const size_t expected_size =
         (hash_mode == QSBHashMode::SHA256) ? 32 : 20;
     if (result.ripemd160_hash.size() != expected_size) {
@@ -206,77 +240,33 @@ bool VerifyPinningResult(
         return false;
     }
 
-    // 3. Verify the RIPEMD160 hash is a valid DER-encoded signature
-    //
-    //    The QSB pinning puzzle requires that RIPEMD160(pubkey) happens to be
-    //    a valid DER-encoded signature (or prefix thereof). This is the core
-    //    proof-of-work: finding a pubkey whose hash looks like a DER signature.
-    //
-    //    The puzzle hash must parse as a valid DER structure.
-    //    Since the hash is shorter than a full ECDSA signature (typically
-    //    70-72 bytes), we check that the first bytes form a valid DER prefix:
-    //      0x30 [len] 0x02 [R-len] [R bytes...]
-    //
-    //    NOTE: This is a PREFIX CHECK ONLY — we validate the DER structure fits
-    //    within the hash length, not that it's a complete signature. Full
-    //    signature validation happens during transaction assembly (sighash
-    //    verification). This is the "DER-valid puzzle hash" target from the
-    //    spec, applied to both hash modes.
-    const size_t hash_len = result.ripemd160_hash.size();
-    if (hash_len < 4) {
+    // 3. Verify the puzzle hash is a complete strict BIP 66 DER signature
+    //    (low-S, non-zero r,s < N) followed by the 1-byte sighash type.
+    //    In QSB Bitcoin Script, HASH(key_nonce) is passed directly as <sig_puzzle>
+    //    to OP_CHECKSIG, so all (hash_len - 1) leading bytes MUST be a full
+    //    strict DER signature (a 5-byte prefix check is insufficient).
+    if (result.ripemd160_hash.size() < 9) {
         error.code = "DER_TOO_SHORT";
-        error.message = "Puzzle hash too short for DER prefix check";
+        error.message = "Puzzle hash too short for DER signature + sighash byte";
         return false;
     }
 
-    // Check DER prefix structure in the hash:
-    //   Byte 0: 0x30 (SEQUENCE tag)
-    //   Byte 1: length byte (must fit within hash_len - 2 bytes)
-    //   Byte 2: 0x02 (INTEGER tag for R)
-    //   Byte 3: R length (must be > 0 and fit within remaining bytes)
     if (result.ripemd160_hash[0] != 0x30) {
         error.code = "DER_BAD_TAG";
         error.message = "Puzzle hash byte 0 is not 0x30 (SEQUENCE)";
         return false;
     }
 
-    unsigned char total_len = result.ripemd160_hash[1];
-    if (total_len > hash_len - 2) { // tag + length byte consumed
-        error.code = "DER_BAD_LENGTH";
-        error.message = "DER total length exceeds available bytes in puzzle hash";
+    std::vector<unsigned char> der_without_hashtype(
+        result.ripemd160_hash.begin(),
+        result.ripemd160_hash.end() - 1);
+    if (!IsValidDERSignature(der_without_hashtype)) {
+        error.code = "DER_INVALID";
+        error.message = "Puzzle hash is not a complete strict BIP 66 low-S DER signature + sighash byte";
         return false;
     }
 
-    if (result.ripemd160_hash[2] != 0x02) {
-        error.code = "DER_BAD_R_TAG";
-        error.message = "Puzzle hash byte 2 is not 0x02 (INTEGER for R)";
-        return false;
-    }
-
-    unsigned char r_len = result.ripemd160_hash[3];
-    if (r_len == 0 || r_len > total_len - 2) {
-        error.code = "DER_BAD_R_LEN";
-        error.message = "DER R-length is zero or exceeds total length";
-        return false;
-    }
-
-    // R must not be negative (high bit of first R byte must be 0)
-    if (4 < result.ripemd160_hash.size() && (result.ripemd160_hash[4] & 0x80)) {
-        error.code = "DER_R_NEGATIVE";
-        error.message = "DER R value is negative (high bit set)";
-        return false;
-    }
-
-    // 4. Verify scriptcode midstate consistency
-    //
-    //    The scriptcode_midstate is the SHA-256 internal state after hashing
-    //    the fixed script prefix. The provider used this to compute sighashes
-    //    efficiently. We verify it's the expected 32 bytes.
-    //
-    //    NOTE: Full sighash recomputation (midstate + sequence + locktime →
-    //    sighash → pubkey recovery → RIPEMD160) requires the secp256k1 recovery
-    //    API and is planned for Stage 3 Segment 4 (integration test).
-    //    For now we verify the algebraic constraints on the result.
+    // 4. Verify scriptcode midstate size
     if (scriptcode_midstate.size() != 32) {
         error.code = "INVALID_MIDSTATE";
         error.message = "scriptcode_midstate must be exactly 32 bytes";
@@ -303,8 +293,20 @@ bool VerifyDigestResult(
         return false;
     }
 
+    if (expected_subset_size <= 0) {
+        error.code = "INVALID_SUBSET_SIZE";
+        error.message = "Expected subset size must be positive";
+        return false;
+    }
+
+    if (keys.num_keys <= 0 || keys.num_keys != static_cast<int>(keys.commitments.size())) {
+        error.code = "INVALID_KEY_MATERIAL";
+        error.message = "HORS key material num_keys does not match commitments count";
+        return false;
+    }
+
     // 2. Validate subset size
-    if ((int)result.subset_indices.size() != expected_subset_size) {
+    if (static_cast<int>(result.subset_indices.size()) != expected_subset_size) {
         error.code = "WRONG_SUBSET_SIZE";
         error.message = "Expected " + std::to_string(expected_subset_size)
                       + " subset indices, got " + std::to_string(result.subset_indices.size());
@@ -335,15 +337,8 @@ bool VerifyDigestResult(
         }
     }
 
-    // 5. Verify each preimage hashes to the corresponding commitment
-    //
-    //    For each (index, preimage) pair:
-    //      Hash160(preimage) must equal commitments[index]
-    //
-    //    This is the core HORS verification: the provider found preimages
-    //    whose hashes match the public commitments at the required indices.
-    //    The subset of indices is determined by the sighash of the transaction
-    //    (which the provider computed via GPU brute-force).
+    // 5. Verify each preimage hashes to the corresponding commitment:
+    //      Hash160(preimage[i]) == commitments[subset_indices[i]]
     for (size_t i = 0; i < result.subset_indices.size(); ++i) {
         int idx = result.subset_indices[i];
 
@@ -357,7 +352,7 @@ bool VerifyDigestResult(
         }
 
         // Commitment must exist and be 20 bytes
-        if (idx >= (int)keys.commitments.size() || keys.commitments[idx].size() != 20) {
+        if (idx >= static_cast<int>(keys.commitments.size()) || keys.commitments[idx].size() != 20) {
             error.code = "MISSING_COMMITMENT";
             error.message = "No valid 20-byte commitment at index " + std::to_string(idx);
             return false;

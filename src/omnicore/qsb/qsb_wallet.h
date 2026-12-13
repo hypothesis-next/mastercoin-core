@@ -196,24 +196,42 @@ public:
      */
     bool CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms = 0);
 
+    //! Maximum pending unfunded QSB addresses retained in RAM per wallet (DoS bound)
+    static constexpr size_t MAX_PENDING_MATERIAL = 256;
+
     /**
      * Take the pending material for a QSB address created via
      * CreateQSBAddress. Pending material is keyed by QSB ID and consumed
      * (removed) on take — one funding per address.
-     *
-     * @param[in]  qsbId    The QSB identifier returned by CreateQSBAddress
-     * @param[out] material The full script material for that address
-     * @param[out] script   The assembled bare scriptPubKey
-     * @return true if pending material exists for this QSB ID
      */
     bool TakePendingMaterial(const uint160& qsbId,
                              QSBScriptMaterial& material,
                              CScript& script);
 
     /**
-     * Non-destructive read of pending material for a QSB address. Does not
-     * consume the entry — used by fundqsbaddress to probe before building
-     * the funding transaction so failed attempts never lose the material.
+     * Atomically reserve pending material as in-flight before constructing/
+     * broadcasting a funding transaction (prevents races with registerqsbfunding).
+     */
+    bool ReservePendingMaterial(const uint160& qsbId,
+                                QSBScriptMaterial& material,
+                                CScript& script);
+
+    /**
+     * Release an in-flight reservation after a failed pre-broadcast check
+     * so the user can retry funding without losing one-time QSB material.
+     */
+    void ReleasePendingMaterial(const uint160& qsbId);
+
+    /**
+     * Finalize a reserved pending entry into the spend-side material store
+     * keyed by the actual broadcast funding outpoint.
+     */
+    bool CommitReservedMaterial(const uint160& qsbId,
+                                const COutPoint& outpoint,
+                                CAmount amount);
+
+    /**
+     * Non-destructive read of pending material for a QSB address.
      */
     bool PeekPendingMaterial(const uint160& qsbId,
                              QSBScriptMaterial& material,
@@ -221,13 +239,7 @@ public:
 
     /**
      * Register the funding outpoint for a QSB address: move pending material
-     * into the spend-side material store keyed by the ACTUAL funding outpoint
-     * (bridging estimate→broadcast drift per SOP-041 §6 gotcha 5).
-     *
-     * @param[in] qsbId     The QSB identifier
-     * @param[in] outpoint  The actual funding outpoint (post-broadcast)
-     * @param[in] amount    Funded amount (satoshis)
-     * @return true if pending material existed and was registered
+     * into the spend-side material store keyed by the ACTUAL funding outpoint.
      */
     bool RegisterFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount);
 
@@ -235,16 +247,6 @@ public:
     // Spend Side (Segment 7)
     // =================================================================
 
-    /**
-     * Store QSB material for a funded outpoint.
-     * Called after the QSB address receives funds so we can spend later.
-     *
-     * @param[in] outpoint  The outpoint funding the QSB script
-     * @param[in] material  Full QSB script material (both rounds)
-     * @param[in] config    The config used to generate the script
-     * @param[in] script    The assembled redeem script
-     * @param[in] amount    The funded amount
-     */
     void StoreMaterial(const COutPoint& outpoint,
                        const QSBScriptMaterial& material,
                        const QSBConfig& config,
@@ -254,19 +256,9 @@ public:
     /**
      * Create a spending transaction for a QSB UTXO.
      *
-     * @param[in]  qsbOutpoint  The funded QSB outpoint
-     * @param[in]  destScript   Destination scriptPubKey
-     * @param[in]  omniPayload  Optional Omni OP_RETURN payload
-     * @param[in]  locktime     nLockTime from GPU pinning search
-     * @param[in]  r1_indices   Round 1 selected HORS indices
-     * @param[in]  r2_indices   Round 2 selected HORS indices
-     * @param[in]  helperOutpoint Optional explicit helper UTXO (Config A input 0).
-     *                            When absent, a real unspent wallet UTXO is selected
-     *                            automatically. A real helper is REQUIRED for a
-     *                            relayable spend.
-     * @param[out] outTx        The constructed spending transaction
-     * @param[out] outError     Error message on failure
-     * @return true on success
+     * Enforces HORS one-time spend protection (refusing a second spend of the
+     * same outpoint unless allowReuse is explicitly true) and fails closed on
+     * unsolved EC puzzles unless requireSolvedPuzzles is false.
      */
     bool CreateQSBSpendTx(interfaces::Wallet* iWallet,
                            const COutPoint& qsbOutpoint,
@@ -277,7 +269,11 @@ public:
                            const std::vector<int>& r2_indices,
                            CMutableTransaction& outTx,
                            std::string& outError,
-                           const std::optional<COutPoint>& helperOutpoint = std::nullopt);
+                           const std::optional<COutPoint>& helperOutpoint = std::nullopt,
+                           uint32_t qsbSequence = 0xfffffffe,
+                           CAmount feeSat = 0,
+                           bool allowReuse = false,
+                           bool requireSolvedPuzzles = true);
 
     /**
      * Stored material for a funded QSB outpoint.
@@ -286,25 +282,27 @@ public:
         QSBScriptMaterial material;
         QSBConfig config;
         CScript script;
-        CAmount amount;
+        CAmount amount{0};
+        bool spend_built{false};
     };
 
 private:
     std::unique_ptr<QSBPreGenPool> m_pool;
-    std::unique_ptr<QSBMorpheusClient> m_client;
+    // IMPORTANT: m_transport MUST be declared before m_client so m_client
+    // (whose lambdas capture m_transport) is destroyed first.
     std::unique_ptr<QSBLumerinTransport> m_transport;
+    std::unique_ptr<QSBMorpheusClient> m_client;
 
     //! Wallet interface for helper-UTXO selection (optional fallback)
     interfaces::Wallet* m_wallet = nullptr;
 
-    /** Select a real unspent wallet UTXO as the helper input (Config A input 0).
-     *  Skips the QSB outpoint itself. Returns false if none available. */
+    /** Select the smallest real unspent wallet UTXO suitable as the helper input (Config A input 0). */
     bool SelectHelperUTXO(interfaces::Wallet* iWallet,
                           const COutPoint& qsbOutpoint,
                           COutPoint& helperOut,
                           CAmount& helperAmount);
 
-    /** Look up the value of a UTXO available to this wallet. */
+    /** Look up the value of a trusted, mature, unspent wallet UTXO. */
     bool GetUTXOValue(interfaces::Wallet* iWallet,
                       const COutPoint& outpoint,
                       CAmount& amount) const;
@@ -316,18 +314,17 @@ private:
     mutable std::mutex m_material_mutex;
 
     //! Material store: outpoint → stored material for spending
-    //! Key: txid:vout as string for simplicity
     std::map<std::string, StoredMaterial> m_material_store;
 
     //! Pending material: QSB ID → material created but not yet funded.
-    //! Consumed by TakePendingMaterial / RegisterFunding.
     struct PendingMaterial {
         QSBScriptMaterial material;
         CScript script;
+        bool in_flight{false};
     };
     std::map<uint160, PendingMaterial> m_pending_material;
 
-    bool m_initialized = false;
+    std::atomic<bool> m_initialized{false};
 };
 
 #ifdef ENABLE_WALLET
@@ -336,10 +333,11 @@ class CWallet;
 } // namespace wallet
 
 /**
- * Return (and lazily initialize) the QSBWallet associated with `wallet`,
- * hooking wallet.NotifyUnload so unloading shuts down its background pool.
+ * Return (and lazily initialize) a shared_ptr to the QSBWallet associated with
+ * `wallet`, hooking wallet.NotifyUnload cleanly. Returns nullptr if `wallet`
+ * is already unloading (prevents use-after-free and late NotifyUnload slots).
  */
-QSBWallet& GetOrCreateQSBWallet(wallet::CWallet& wallet);
+std::shared_ptr<QSBWallet> GetOrCreateQSBWallet(wallet::CWallet& wallet);
 
 /**
  * Stop and release all QSBWallet instances (called during node shutdown).

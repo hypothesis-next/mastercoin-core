@@ -115,16 +115,16 @@ BOOST_AUTO_TEST_CASE(pinning_job_structure)
     BOOST_CHECK_EQUAL(job["type"].get_str(), "qsb_pinning");
     BOOST_CHECK_EQUAL(job["version"].getInt<int>(), 1);
 
-    // params
+    // params (Config_A uses SHA256 pinning puzzle)
     const UniValue& params = job["params"];
     BOOST_CHECK(params["scriptcode_midstate"].get_str().substr(0, 2) == "0x");
     BOOST_CHECK_EQUAL(params["scriptcode_midstate"].get_str().size(), 66); // "0x" + 64 hex chars
-    BOOST_CHECK_EQUAL(params["target"].get_str(), "der_valid_ripemd160");
+    BOOST_CHECK_EQUAL(params["target"].get_str(), "der_valid_sha256");
     BOOST_CHECK_EQUAL(params["sighash_type"].get_str(), "SIGHASH_ALL");
 
     // verification
     const UniValue& verif = job["verification"];
-    BOOST_CHECK_EQUAL(verif["method"].get_str(), "local_ripemd160_der_check");
+    BOOST_CHECK_EQUAL(verif["method"].get_str(), "local_sha256_der_check");
     BOOST_CHECK_EQUAL(verif["expected_probability"].get_str(), "2^-46");
 
     // payment
@@ -135,6 +135,34 @@ BOOST_AUTO_TEST_CASE(pinning_job_structure)
     // metadata
     const UniValue& metadata = job["metadata"];
     BOOST_CHECK_EQUAL(metadata["qsb_config"].get_str(), "Config_A");
+}
+
+BOOST_AUTO_TEST_CASE(pinning_job_config_ar_uses_ripemd160_and_never_leaks_preimages)
+{
+    QSBJobConfig ar_cfg = config;
+    ar_cfg.qsb_config = "Config_Ar";
+    UniValue job = BuildPinningJob(keys, ar_cfg);
+    BOOST_CHECK_EQUAL(job["params"]["target"].get_str(), "der_valid_ripemd160");
+    BOOST_CHECK_EQUAL(job["verification"]["method"].get_str(), "local_ripemd160_der_check");
+
+    // Reject inverted search range and zero timeout_blocks
+    QSBJobConfig bad_range = config;
+    bad_range.search_range_start = 500;
+    bad_range.search_range_end = 100;
+    BOOST_CHECK_THROW(BuildPinningJob(keys, bad_range), std::invalid_argument);
+
+    QSBJobConfig bad_timeout = config;
+    bad_timeout.timeout_blocks = 0;
+    BOOST_CHECK_THROW(BuildPinningJob(keys, bad_timeout), std::invalid_argument);
+
+    // Ensure no secret preimage hex ever appears in any serialized job payload
+    auto all_jobs = BuildQSBJobs(keys, config);
+    for (const auto& j : all_jobs) {
+        const std::string json = j.payload.write();
+        for (int i = 0; i < 10; ++i) {
+            BOOST_CHECK(json.find(HexStr(keys.preimages[i])) == std::string::npos);
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(pinning_job_midstate_hex)

@@ -36,28 +36,34 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
 
         self.wait_until(lambda: wallet.qsbpoolstatus()["ready"] >= 2, timeout=30)
 
-        # 2. createqsbaddress returns a valid qsrt1... address & ~9.6 KB Config A bare script
+        # 2. createqsbaddress returns a valid qsrt1... address, ~9.78 KB Config A bare script, and RAM-only warning
+        assert_raises_rpc_error(-8, "Unsupported QSB config", wallet.createqsbaddress, "Config_Invalid")
         created = wallet.createqsbaddress()
         qsb_addr = created["address"]
         qsb_script_hex = created["scriptPubKey"]
         assert qsb_addr.startswith("qsrt1"), f"Unexpected QSB address prefix: {qsb_addr}"
         assert 5000 <= created["script_size"] <= 10000, f"Unexpected script size: {created['script_size']}"
         assert_equal(created["status"], "ready")
+        assert "warnings" in created and len(created["warnings"]) > 0
 
         # decodescript recognizes the Config A scriptPubKey and resolves the same qsrt1 address
         decoded_script = node.decodescript(qsb_script_hex)
         assert_equal(decoded_script["type"], "qsb_bare")
         assert_equal(decoded_script["address"], qsb_addr)
 
-        # 3. fundqsbaddress edge cases: non-QSB address, zero/negative amount, insufficient funds
+        # 3. fundqsbaddress edge cases: non-QSB address, zero/dust amount, insufficient funds
         assert_raises_rpc_error(-5, "not a QSB address", wallet.fundqsbaddress, miner_addr, 1.0)
         assert_raises_rpc_error(-3, "Invalid amount", wallet.fundqsbaddress, qsb_addr, 0)
+        assert_raises_rpc_error(-8, "dust", wallet.fundqsbaddress, qsb_addr, 0.000001)
         assert_raises_rpc_error(-6, "Insufficient funds", wallet.fundqsbaddress, qsb_addr, 999999.0)
 
         # Pending material must remain intact after failed fund attempts, so real funding succeeds
         funded = wallet.fundqsbaddress(qsb_addr, 1.0)
         assert_equal(funded["status"], "success")
         assert_equal(funded["script_size"], created["script_size"])
+        assert_equal(float(funded["amount"]), 1.0)
+        assert float(funded["fee"]) > 0
+        assert "warnings" in funded and len(funded["warnings"]) > 0
         fund_txid = funded["txid"]
         fund_vout = funded["vout"]
 
@@ -102,7 +108,8 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(reg["status"], "registered")
         assert_equal(reg["outpoint"], f"{ext_txid}:{ext_vout}")
 
-        # 5. createqsbspend: validates index counts, destination, helper args, and builds spend tx
+        # 5. createqsbspend: validates index counts, bounds, uniqueness, locktime, fail-closed puzzle default,
+        #    helper signing, and one-time HORS reuse protection
         dest_addr = wallet.getnewaddress()
 
         # Wrong round index counts fail cleanly
@@ -115,7 +122,44 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             dest_addr,
             700000,
             [0, 1],
-            [0, 1, 2, 3, 4, 5, 6, 7],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        )
+
+        # Out-of-range and duplicate HORS indices must fail cleanly without crashing
+        assert_raises_rpc_error(
+            -1,
+            "out of range",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 999],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        )
+        assert_raises_rpc_error(
+            -1,
+            "duplicate",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 7],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        )
+
+        # Negative / >uint32 locktime rejected
+        assert_raises_rpc_error(
+            -8,
+            "locktime",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            -1,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
         )
 
         # Destination cannot be a QSB address
@@ -128,7 +172,22 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             qsb_addr2,
             700000,
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
-            [0, 1, 2, 3, 4, 5, 6, 7],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        )
+
+        # Passing only helper_txid without helper_vout must be rejected
+        assert_raises_rpc_error(
+            -8,
+            "must be provided together",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            fund_txid,
         )
 
         # Passing an Omni OP_RETURN payload creates 2 outputs, which violates the SIGHASH_SINGLE
@@ -145,10 +204,18 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             omni_payload,
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
         )
 
-        # Valid Config A index counts (9 for round 1, 9 for round 2) with auto-selected real helper UTXO
-        spend = wallet.createqsbspend(
+        # Default (allow_unsolved_template=False) fails closed when locktime does not solve the DER puzzle
+        assert_raises_rpc_error(
+            -1,
+            "puzzle EC recovery failed",
+            wallet.createqsbspend,
             fund_txid,
             fund_vout,
             dest_addr,
@@ -156,19 +223,74 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
         )
+
+        # Explicit allow_unsolved_template=True builds spend tx AND signs helper vin[0] with wallet
+        spend = wallet.createqsbspend(
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700000,
+            [149, 0, 148, 73, 12, 99, 1, 42, 147],
+            [149, 148, 0, 5, 88, 130, 17, 64, 146],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
+        )
         assert_equal(spend["status"], "success")
+        assert_equal(spend["helper_signed"], True)
         assert spend["size"] > 500
         decoded_spend = node.decoderawtransaction(spend["rawtx"])
         assert_equal(len(decoded_spend["vin"]), 2)
-        # Input 0 must be a real non-null helper UTXO distinct from the QSB UTXO
         helper_in = decoded_spend["vin"][0]
         qsb_in = decoded_spend["vin"][1]
         assert helper_in["txid"] != "0" * 64
         assert (helper_in["txid"], helper_in["vout"]) != (fund_txid, fund_vout)
+        # Helper input must carry a wallet signature (txinwitness for bech32 or non-empty scriptSig)
+        assert len(helper_in.get("txinwitness", [])) > 0 or len(helper_in["scriptSig"]["hex"]) > 0
         assert_equal(qsb_in["txid"], fund_txid)
         assert_equal(qsb_in["vout"], fund_vout)
         assert_equal(len(decoded_spend["vout"]), 1)
         assert_equal(decoded_spend["vout"][0]["scriptPubKey"]["address"], dest_addr)
+
+        # Second createqsbspend on the same HORS key material must be refused unless allow_reuse=True
+        assert_raises_rpc_error(
+            -1,
+            "already used",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700001,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            False,
+            True,
+        )
+
+        # With allow_reuse=True, rebuilding is explicitly permitted
+        spend_reuse = wallet.createqsbspend(
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700001,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            None,
+            None,
+            0xfffffffe,
+            True,
+            True,
+        )
+        assert_equal(spend_reuse["status"], "success")
+        assert_equal(spend_reuse["helper_signed"], True)
 
         # Also test createqsbspend on the registerqsbfunding outpoint with an explicit helper_txid/helper_vout
         utxos = wallet.listunspent()
@@ -183,8 +305,12 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             "",
             explicit_helper["txid"],
             explicit_helper["vout"],
+            0xfffffffe,
+            False,
+            True,
         )
         assert_equal(spend2["status"], "success")
+        assert_equal(spend2["helper_signed"], True)
         decoded_spend2 = node.decoderawtransaction(spend2["rawtx"])
         assert_equal(decoded_spend2["vin"][0]["txid"], explicit_helper["txid"])
         assert_equal(decoded_spend2["vin"][0]["vout"], explicit_helper["vout"])

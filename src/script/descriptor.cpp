@@ -1406,6 +1406,10 @@ std::unique_ptr<DescriptorImpl> ParseScript(uint32_t& key_exp_index, Span<const 
             error = "Address is not valid";
             return nullptr;
         }
+        if (std::holds_alternative<QSBHash>(dest) || GetScriptForDestination(dest).empty()) {
+            error = "QSB addresses cannot be used in addr() descriptors without their full bare script";
+            return nullptr;
+        }
         return std::make_unique<AddressDescriptor>(std::move(dest));
     } else if (Func("addr", expr)) {
         error = "Can only have addr() at top level";

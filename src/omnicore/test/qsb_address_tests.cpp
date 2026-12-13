@@ -6,6 +6,8 @@
 #include <chainparams.h>
 #include <key_io.h>
 #include <rpc/util.h>
+#include <script/descriptor.h>
+#include <script/signingprovider.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
@@ -196,6 +198,20 @@ BOOST_AUTO_TEST_CASE(qsb_destination_describe_and_empty_script)
     BOOST_CHECK_EQUAL(described["isscript"].get_bool(), false);
     BOOST_CHECK_EQUAL(described["iswitness"].get_bool(), false);
     BOOST_CHECK_EQUAL(described["qsb_hash"].get_str(), HexStr(hash));
+
+    SelectParams(CBaseChainParams::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(qsb_descriptor_addr_rejected)
+{
+    SelectParams(CBaseChainParams::REGTEST);
+    const std::string qsb_addr = EncodeDestination(MakeTestQSBHash(0x55));
+    FlatSigningProvider provider;
+    std::string error;
+    auto desc = Parse("addr(" + qsb_addr + ")", provider, error, /*require_checksum=*/false);
+    BOOST_CHECK(!desc);
+    BOOST_CHECK(!error.empty());
+    BOOST_CHECK(error.find("QSB") != std::string::npos);
 
     SelectParams(CBaseChainParams::MAIN);
 }
