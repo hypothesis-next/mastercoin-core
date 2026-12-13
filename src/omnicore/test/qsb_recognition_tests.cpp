@@ -132,7 +132,9 @@ BOOST_AUTO_TEST_CASE(qsb_rejects_if_branch_spoof_and_parse_errors)
     // Truncated trailing push (GetOp error) must be rejected
     CScript truncated = victim;
     truncated.push_back(0x40); // claims 64 bytes
-    truncated.insert(truncated.end(), 10, 0xaa);
+    for (int i = 0; i < 10; ++i) {
+        truncated.push_back(0xaa);
+    }
     BOOST_CHECK_EQUAL(Solver(truncated, solutions), TxoutType::NONSTANDARD);
     BOOST_CHECK(!SafeSolver(truncated, omniType, solutions));
 
