@@ -159,8 +159,8 @@ bool ShieldedDialog::encodeUnifiedAddress(const QString& spendPkHex,
     std::vector<unsigned char> five_bit;
     five_bit.reserve((payload.size() * 8 + 4) / 5);
     ConvertBits<8, 5, true>([&](unsigned char v) { five_bit.push_back(v); }, payload.begin(), payload.end());
-    std::string encoded = "mscs1";
-    encoded.reserve(5 + five_bit.size());
+    std::string encoded = "msc1";
+    encoded.reserve(4 + five_bit.size());
     for (unsigned char v : five_bit) {
         encoded.push_back(kShieldedBech32Alphabet[v & 31]);
     }
@@ -176,7 +176,7 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
 {
     const QString trimmed = input.trimmed();
     if (trimmed.isEmpty()) {
-        errOut = QObject::tr("Enter a recipient shielded address (mscs1...).");
+        errOut = QObject::tr("Enter a recipient shielded address (msc1...).");
         return false;
     }
 
@@ -219,8 +219,8 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
         errOut = QObject::tr("Shielded address must not mix uppercase and lowercase characters.");
         return false;
     }
-    if (lower.rfind("mscs1", 0) != 0 || lower.size() <= 5) {
-        errOut = QObject::tr("Shielded address must start with 'mscs1...'.");
+    if (lower.rfind("msc1", 0) != 0 || lower.size() <= 4) {
+        errOut = QObject::tr("Shielded address must start with 'msc1...'.");
         return false;
     }
 
@@ -234,8 +234,8 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
     }();
 
     std::vector<unsigned char> five_bit;
-    five_bit.reserve(lower.size() - 5);
-    for (size_t i = 5; i < lower.size(); ++i) {
+    five_bit.reserve(lower.size() - 4);
+    for (size_t i = 4; i < lower.size(); ++i) {
         const unsigned char ch = static_cast<unsigned char>(lower[i]);
         if (ch >= 128 || rev[ch] < 0) {
             errOut = QObject::tr("Shielded address contains invalid character.");
@@ -341,16 +341,16 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     mainLayout->addWidget(connGroup);
 
     // 2. Hybrid PQ Shielded Address Group
-    auto* addrGroup = new QGroupBox(tr("Receiving Shielded Address (Hybrid Post-Quantum mscs1...)"), content);
+    auto* addrGroup = new QGroupBox(tr("Receiving Shielded Address (Hybrid Post-Quantum msc1...)"), content);
     auto* addrLayout = new QVBoxLayout(addrGroup);
     m_addressDisplay = new QPlainTextEdit(addrGroup);
     m_addressDisplay->setReadOnly(true);
     m_addressDisplay->setMaximumHeight(90);
-    m_addressDisplay->setPlaceholderText(tr("Click Refresh to load your unified mscs1... Hybrid PQ shielded address..."));
+    m_addressDisplay->setPlaceholderText(tr("Click Refresh to load your unified msc1... Hybrid PQ shielded address..."));
     addrLayout->addWidget(m_addressDisplay);
 
     auto* addrBtnRow = new QHBoxLayout();
-    m_copyAddrBtn = new QPushButton(tr("Copy Shielded Address (mscs1...)"), addrGroup);
+    m_copyAddrBtn = new QPushButton(tr("Copy Shielded Address (msc1...)"), addrGroup);
     m_copyAddrBtn->setEnabled(false);
     addrBtnRow->addWidget(m_copyAddrBtn);
     addrBtnRow->addStretch();
@@ -378,7 +378,7 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
 
     m_recipientJsonEdit = new QPlainTextEdit(sendGroup);
     m_recipientJsonEdit->setMaximumHeight(72);
-    m_recipientJsonEdit->setPlaceholderText(tr("Paste recipient's unified shielded address (mscs1...)"));
+    m_recipientJsonEdit->setPlaceholderText(tr("Paste recipient's unified shielded address (msc1...)"));
     sendLayout->addRow(tr("Recipient Address:"), m_recipientJsonEdit);
 
     m_assetIdSpin = new QSpinBox(sendGroup);
@@ -628,7 +628,7 @@ void ShieldedDialog::onCopyAddressClicked()
 {
     if (!m_lastUnifiedAddress.isEmpty()) {
         GUIUtil::setClipboard(m_lastUnifiedAddress);
-        setStatus(tr("Unified shielded address (mscs1...) copied to clipboard."));
+        setStatus(tr("Unified shielded address (msc1...) copied to clipboard."));
     }
 }
 

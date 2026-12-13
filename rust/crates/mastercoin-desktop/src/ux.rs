@@ -548,8 +548,6 @@ pub fn audit_qsb_wizard_bundle(bundle_json: &str, provider: &str) -> Result<Stri
 }
 
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const MAX_MSC1_RAW_BYTES: usize = 4096;
 
 /// Standard RFC 4648 Base64 encoder (used for HTTP Basic auth to local RPC).
 pub fn encode_b64_standard(bytes: &[u8]) -> String {
@@ -573,165 +571,6 @@ pub fn encode_b64_standard(bytes: &[u8]) -> String {
         }
     }
     out
-}
-
-fn encode_b64url(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_URL[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(B64_URL[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64_URL[((triple >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64_URL[(triple & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn decode_b64url(s: &str) -> Result<Vec<u8>, String> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > ((MAX_MSC1_RAW_BYTES + 2) / 3) * 4 {
-        return Err("invalid msc1 payload length".to_string());
-    }
-    let val = |c: u8| -> Result<u32, String> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'-' => Ok(62),
-            b'_' => Ok(63),
-            _ => Err("invalid character in msc1 address".to_string()),
-        }
-    };
-    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
-    let mut i = 0;
-    while i < bytes.len() {
-        let rem = bytes.len() - i;
-        if rem == 1 {
-            return Err("truncated msc1 base64url tail".to_string());
-        }
-        let v0 = val(bytes[i])?;
-        let v1 = val(bytes[i + 1])?;
-        out.push(((v0 << 2) | (v1 >> 4)) as u8);
-        if rem >= 3 {
-            let v2 = val(bytes[i + 2])?;
-            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
-            if rem >= 4 {
-                let v3 = val(bytes[i + 3])?;
-                out.push((((v2 & 0x03) << 6) | v3) as u8);
-            }
-        }
-        i += 4;
-    }
-    Ok(out)
-}
-
-fn hex_decode_strict(s: &str, label: &str) -> Result<Vec<u8>, String> {
-    let t = s.trim();
-    if t.is_empty() || (t.len() % 2) != 0 {
-        return Err(format!("{} must be non-empty even-length hex", label));
-    }
-    let b = t.as_bytes();
-    let mut out = Vec::with_capacity(b.len() / 2);
-    let nib = |c: u8| -> Result<u8, String> {
-        match c {
-            b'0'..=b'9' => Ok(c - b'0'),
-            b'a'..=b'f' => Ok(c - b'a' + 10),
-            b'A'..=b'F' => Ok(c - b'A' + 10),
-            _ => Err(format!("invalid hex in {}", label)),
-        }
-    };
-    for pair in b.chunks_exact(2) {
-        out.push((nib(pair[0])? << 4) | nib(pair[1])?);
-    }
-    Ok(out)
-}
-
-fn hex_encode_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
-}
-
-/// Encodes a Shielded Hybrid-PQ address into a compact single-string `msc1:<base64url>` format.
-/// Wire layout: `[0x01, u16_be(spend_len), spend, u16_be(x25519_len), x25519, u16_be(mlkem_len), mlkem]`.
-pub fn encode_msc1_shielded_address(
-    spend_pk_hex: &str,
-    x25519_pk_hex: &str,
-    mlkem768_ek_hex: &str,
-) -> Result<String, String> {
-    let sp = hex_decode_strict(spend_pk_hex, "spend_pk")?;
-    let xp = hex_decode_strict(x25519_pk_hex, "x25519_pk")?;
-    let mk = hex_decode_strict(mlkem768_ek_hex, "mlkem768_ek")?;
-    let total = 1 + 2 + sp.len() + 2 + xp.len() + 2 + mk.len();
-    if total > MAX_MSC1_RAW_BYTES {
-        return Err("shielded address exceeds maximum size".to_string());
-    }
-    let mut raw = Vec::with_capacity(total);
-    raw.push(0x01);
-    for part in [&sp, &xp, &mk] {
-        raw.extend_from_slice(&(part.len() as u16).to_be_bytes());
-        raw.extend_from_slice(part);
-    }
-    Ok(format!("msc1:{}", encode_b64url(&raw)))
-}
-
-/// Decodes either a single-string `msc1:<base64url>` address OR a legacy Shielded JSON object
-/// into `(spend_pk_hex, x25519_pk_hex, mlkem768_ek_hex)`.
-pub fn decode_shielded_recipient(input: &str) -> Result<(String, String, String), String> {
-    let trimmed = input.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("msc1:")
-        .or_else(|| trimmed.strip_prefix("MSC1:"))
-    {
-        let raw = decode_b64url(rest.trim())?;
-        if raw.len() < 7 || raw[0] != 0x01 {
-            return Err("invalid or unsupported msc1 address version".to_string());
-        }
-        let mut pos = 1usize;
-        let mut take_part = |label: &str| -> Result<String, String> {
-            if pos + 2 > raw.len() {
-                return Err(format!("truncated {} length in msc1 address", label));
-            }
-            let len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
-            pos += 2;
-            if len == 0 || pos + len > raw.len() {
-                return Err(format!("truncated {} bytes in msc1 address", label));
-            }
-            let hex = hex_encode_lower(&raw[pos..pos + len]);
-            pos += len;
-            Ok(hex)
-        };
-        let sp = take_part("spend_pk")?;
-        let xp = take_part("x25519_pk")?;
-        let mk = take_part("mlkem768_ek")?;
-        if pos != raw.len() {
-            return Err("trailing bytes in msc1 address".to_string());
-        }
-        return Ok((sp, xp, mk));
-    }
-
-    // Legacy JSON fallback: {"spend_pk":"...","x25519_pk":"...","mlkem768_ek":"..."}
-    let sp = extract_json_str(trimmed, "spend_pk")
-        .ok_or_else(|| "expected msc1:... address or Shielded JSON with spend_pk".to_string())?;
-    let xp = extract_json_str(trimmed, "x25519_pk")
-        .ok_or_else(|| "missing x25519_pk in Shielded JSON".to_string())?;
-    let mk = extract_json_str(trimmed, "mlkem768_ek")
-        .ok_or_else(|| "missing mlkem768_ek in Shielded JSON".to_string())?;
-    let _ = hex_decode_strict(&sp, "spend_pk")?;
-    let _ = hex_decode_strict(&xp, "x25519_pk")?;
-    let _ = hex_decode_strict(&mk, "mlkem768_ek")?;
-    Ok((sp, xp, mk))
 }
 
 /// Validates a comma-separated or JSON array string of exactly 9 distinct HORS indices in `[0, 149]`.
@@ -906,30 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn msc1_shielded_address_roundtrip_and_legacy_json_fallback() {
-        let sp = "02".to_string() + &"ab".repeat(32);
-        let xp = "cd".repeat(32);
-        let mk = "ef".repeat(64);
-        let msc1 = encode_msc1_shielded_address(&sp, &xp, &mk).unwrap();
-        assert!(msc1.starts_with("msc1:"));
-        assert!(!msc1.contains('{'));
-
-        let (sp2, xp2, mk2) = decode_shielded_recipient(&msc1).unwrap();
-        assert_eq!(sp2, sp);
-        assert_eq!(xp2, xp);
-        assert_eq!(mk2, mk);
-
-        let legacy = format!(
-            "{{\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\",\"mlkem768_ek\":\"{}\"}}",
-            sp, xp, mk
-        );
-        let (sp3, xp3, mk3) = decode_shielded_recipient(&legacy).unwrap();
-        assert_eq!((&sp3, &xp3, &mk3), (&sp, &xp, &mk));
-
-        assert!(decode_shielded_recipient("msc1:AAAA").is_err());
-        assert!(decode_shielded_recipient("msc1:!!!").is_err());
-        assert!(encode_msc1_shielded_address("nothex", &xp, &mk).is_err());
-
+    fn hors_indices_validation_enforces_nine_distinct_in_range() {
         let idx = parse_and_validate_hors_indices("[0, 1, 2, 3, 4, 5, 6, 7, 149]", "r1").unwrap();
         assert_eq!(idx, vec![0, 1, 2, 3, 4, 5, 6, 7, 149]);
         assert!(parse_and_validate_hors_indices("[0,0,1,2,3,4,5,6,7]", "r1").is_err());

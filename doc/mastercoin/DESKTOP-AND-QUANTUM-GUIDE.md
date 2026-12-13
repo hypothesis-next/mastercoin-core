@@ -21,7 +21,7 @@ Mastercoin Core gives you full control over **privacy**, **fees**, and **quantum
 
 Every person in Mastercoin can have up to three single-string address rails (no JSON needed):
 1. **Public L1 (`1...` / `3...` / `bc1...`)** — standard Bitcoin/Mastercoin address.
-2. **Shielded Hybrid-PQ (`mscs1...`)** — single-string checksummed unified address encoding `(spend_pk, x25519_pk, mlkem768_ek)` for private, post-quantum encrypted transfers.
+2. **Shielded Hybrid-PQ (`msc1...`)** — universal single-string checksummed unified address encoding `(spend_pk, x25519_pk, mlkem768_ek)` for private, post-quantum encrypted transfers across Mastercoin Desktop, Mastercoin-Qt, and CLI.
 3. **Quantum-Safe L1 (`qs1...` / `qst1...` + shareable `qsb1...` / `qsbt1...` payment code)** — QSB Config A bare-script address & checksummed payment code.
 
 In **Mastercoin Desktop → Contacts**, save all three rails under one name (e.g. *Alice* or *David*). When you pick that contact in **Send Studio**, the app automatically fills the right address for whichever rail you choose — and you can copy/share a `.msc-contact.json` card in one click.

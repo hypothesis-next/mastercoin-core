@@ -17,8 +17,8 @@ USAGE:\n\
   mastercoin-shielded-bridge watch  --omni-rpc <host:port> --pool <host:port> --pool-admin-token <64hex>\n\
                                     --peg-address <l1_addr> [--state-file <path>] [--assets 0,1,31]\n\
                                     [--min-conf 1] [--start-height <H>] [--poll-secs 10] [--once]\n\
-                                    [--btc-deposit <l1_addr>=<mscs1...>]...\n\
-                                    [--omni-intent <sender_l1_addr>=<mscs1...>]...\n\
+                                    [--btc-deposit <l1_addr>=<msc1...>]...\n\
+                                    [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge --help\n\n\
 NOTES:\n\
@@ -46,18 +46,18 @@ fn flag_vals(args: &[String], name: &str) -> Vec<String> {
 }
 
 fn parse_intent_pair(spec: &str, flag_name: &str) -> Result<(String, HybridShieldedAddress), String> {
-    let Some((l1_addr, mscs1)) = spec.split_once('=') else {
+    let Some((l1_addr, msc1)) = spec.split_once('=') else {
         return Err(format!(
-            "invalid {flag_name} '{spec}': expected '<l1_address>=<mscs1...>'"
+            "invalid {flag_name} '{spec}': expected '<l1_address>=<msc1...>'"
         ));
     };
     let l1_addr = l1_addr.trim();
-    let mscs1 = mscs1.trim();
+    let msc1 = msc1.trim();
     if l1_addr.is_empty() {
         return Err(format!("empty L1 address in {flag_name}"));
     }
-    let shielded = HybridShieldedAddress::decode_unified(mscs1)
-        .map_err(|e| format!("invalid mscs1... address in {flag_name}: {e}"))?;
+    let shielded = HybridShieldedAddress::decode_unified(msc1)
+        .map_err(|e| format!("invalid msc1... address in {flag_name}: {e}"))?;
     Ok((l1_addr.to_string(), shielded))
 }
 

@@ -281,17 +281,18 @@ void URITests::uriTests()
     QVERIFY(solLock == 42U);
     QVERIFY(solSeq == 0xfffffffeU);
 
-    // Mastercoin Shielded Unified Address (mscs1...) — cross-language parity with Rust wallet_daemon.rs
+    // Mastercoin Shielded Unified Address (msc1...) — cross-language parity with Rust wallet_daemon.rs
     const QString spendHex = QStringLiteral("02") + QString(64, '2');
     const QString x25519Hex = QString(64, '3');
     const QString mlkemHex = QString(2368, '4');
     QString unifiedAddr, uErr;
     QVERIFY(ShieldedDialog::encodeUnifiedAddress(spendHex, x25519Hex, mlkemHex, unifiedAddr, uErr));
-    QVERIFY(unifiedAddr.size() == 2012);
-    QVERIFY(unifiedAddr.startsWith(QStringLiteral("mscs1qypzyg3zyg3zyg3zyg3zyg3zyg3")));
+    QVERIFY(unifiedAddr.size() == 2011);
+    QVERIFY(unifiedAddr.startsWith(QStringLiteral("msc1qypzyg3zyg3zyg3zyg3zyg3zyg3")));
     QVERIFY(unifiedAddr.endsWith(QStringLiteral("yg3zyg3zyg3zyg3zyg3zyg3zyhnqzn9g")));
     QVERIFY(!unifiedAddr.contains('{'));
     QVERIFY(!unifiedAddr.contains('"'));
+    QVERIFY(!unifiedAddr.contains(':'));
 
     // Decode lowercase, uppercase, and backward-compatible legacy JSON
     QString decSpend, decX, decKem;
@@ -319,7 +320,9 @@ void URITests::uriTests()
     mixedCase[0] = QLatin1Char('M');
     QVERIFY(!ShieldedDialog::decodeRecipientAddress(mixedCase, decSpend, decX, decKem, uErr));
 
-    QVERIFY(!ShieldedDialog::decodeRecipientAddress(QStringLiteral("qsb1") + unifiedAddr.mid(5), decSpend, decX, decKem, uErr));
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(QStringLiteral("qsb1") + unifiedAddr.mid(4), decSpend, decX, decKem, uErr));
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(QStringLiteral("mscs1") + unifiedAddr.mid(4), decSpend, decX, decKem, uErr));
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(QStringLiteral("msc1:") + unifiedAddr.mid(4), decSpend, decX, decKem, uErr));
     QVERIFY(!ShieldedDialog::decodeRecipientAddress(unifiedAddr.left(100), decSpend, decX, decKem, uErr));
 
     const QString badSpendPrefix = QStringLiteral("04") + QString(64, '2');

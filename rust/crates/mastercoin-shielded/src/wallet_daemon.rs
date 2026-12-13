@@ -50,7 +50,7 @@ pub struct HybridShieldedAddress {
 }
 
 const BECH32_ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-const SHIELDED_ADDR_HRP: &str = "mscs";
+const SHIELDED_ADDR_HRP: &str = "msc";
 const SHIELDED_ADDR_VERSION: u8 = 1;
 const SHIELDED_ADDR_DOMAIN: &[u8] = b"Mastercoin:ShieldedAddr:v1:";
 const MLKEM768_EK_BYTES: usize = 1184;
@@ -112,7 +112,7 @@ fn decode_bech32_alphabet_bytes(data: &str) -> Result<Vec<u8>, String> {
 }
 
 impl HybridShieldedAddress {
-    /// Encode this Hybrid PQ receiving address as a single checksummed `mscs1...` string (zero JSON).
+    /// Encode this Hybrid PQ receiving address as a single checksummed `msc1...` string (zero JSON).
     pub fn encode_unified(&self) -> Result<String, String> {
         if self.spend_pk[0] != 0x02 && self.spend_pk[0] != 0x03 {
             return Err("spend_pk must be a 33-byte compressed secp256k1 point".into());
@@ -138,7 +138,7 @@ impl HybridShieldedAddress {
         Ok(format!("{SHIELDED_ADDR_HRP}1{}", encode_bech32_alphabet_bytes(&wire)))
     }
 
-    /// Decode and verify a checksummed `mscs1...` unified Hybrid PQ shielded address.
+    /// Decode and verify a checksummed `msc1...` unified Hybrid PQ shielded address.
     pub fn decode_unified(raw: &str) -> Result<Self, String> {
         let s = raw.trim();
         if s.len() > 2200 {
@@ -150,8 +150,8 @@ impl HybridShieldedAddress {
             return Err("shielded address must not mix uppercase and lowercase".into());
         }
         let lower = s.to_ascii_lowercase();
-        let Some(data_part) = lower.strip_prefix("mscs1") else {
-            return Err("shielded address must start with 'mscs1'".into());
+        let Some(data_part) = lower.strip_prefix("msc1") else {
+            return Err("shielded address must start with 'msc1'".into());
         };
         let wire = decode_bech32_alphabet_bytes(data_part)?;
         if wire.len() != SHIELDED_ADDR_PAYLOAD_BYTES + 4 {
@@ -1510,9 +1510,10 @@ mod unified_addr_tests {
     fn unified_address_roundtrip_and_case_handling() {
         let addr = sample_addr();
         let encoded = addr.encode_unified().expect("encode");
-        assert!(encoded.starts_with("mscs1"));
-        assert_eq!(encoded.len(), 2012);
-        assert!(encoded.starts_with("mscs1qypzyg3zyg3zyg3zyg3zyg3zyg3"));
+        assert!(encoded.starts_with("msc1"));
+        assert!(!encoded.starts_with("msc1:"));
+        assert_eq!(encoded.len(), 2011);
+        assert!(encoded.starts_with("msc1qypzyg3zyg3zyg3zyg3zyg3zyg3"));
         assert!(encoded.ends_with("yg3zyg3zyg3zyg3zyg3zyg3zyhnqzn9g"));
         assert!(!encoded.contains('{'));
         assert!(!encoded.contains('"'));
@@ -1539,9 +1540,14 @@ mod unified_addr_tests {
         mixed[0] = b'M';
         assert!(HybridShieldedAddress::decode_unified(&String::from_utf8(mixed).unwrap()).is_err());
 
-        // Wrong prefix must be rejected
-        let wrong_hrp = encoded.replacen("mscs1", "qsb1", 1);
-        assert!(HybridShieldedAddress::decode_unified(&wrong_hrp).is_err());
+        // Wrong prefixes (including old mscs1 and colon msc1:) must be rejected
+        for wrong in [
+            encoded.replacen("msc1", "qsb1", 1),
+            encoded.replacen("msc1", "mscs1", 1),
+            encoded.replacen("msc1", "msc1:", 1),
+        ] {
+            assert!(HybridShieldedAddress::decode_unified(&wrong).is_err());
+        }
 
         // Truncated must be rejected
         assert!(HybridShieldedAddress::decode_unified(&encoded[..100]).is_err());

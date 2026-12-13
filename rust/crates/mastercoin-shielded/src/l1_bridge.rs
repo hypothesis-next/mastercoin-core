@@ -485,7 +485,7 @@ impl L1BridgeWatcher {
     }
 
     /// Register a dedicated L1 Bitcoin / Signet sBTC deposit address (e.g. `tb1q...` or `qsbt1...`)
-    /// mapped to a recipient's `HybridShieldedAddress` (`mscs1...`) for native `BTC_ASSET_ID = 0` peg-ins.
+    /// mapped to a recipient's `HybridShieldedAddress` (`msc1...`) for native `BTC_ASSET_ID = 0` peg-ins.
     /// Any confirmed non-coinbase L1 transaction (including QSB Config A spends!) paying
     /// `l1_deposit_address` automatically mints a Hybrid PQ shielded sBTC note for `shielded_dest`.
     pub fn register_btc_deposit_address(

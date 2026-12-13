@@ -40,7 +40,7 @@ public:
 
     /**
      * Encodes a Hybrid PQ shielded address (33B spend_pk, 32B x25519_pk, 1184B mlkem768_ek)
-     * into a single checksummed, JSON-free `mscs1...` unified address string.
+     * into a single checksummed, JSON-free `msc1...` unified address string.
      */
     static bool encodeUnifiedAddress(const QString& spendPkHex,
                                      const QString& x25519PkHex,
@@ -49,7 +49,7 @@ public:
                                      QString& errOut);
 
     /**
-     * Decodes a recipient shielded address (either the checksummed `mscs1...` unified
+     * Decodes a recipient shielded address (either the checksummed `msc1...` unified
      * string or backward-compatible legacy JSON) into validated hex key components.
      */
     static bool decodeRecipientAddress(const QString& input,

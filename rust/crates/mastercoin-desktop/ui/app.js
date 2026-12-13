@@ -178,18 +178,13 @@
 
   function isShieldedAddr(s) {
     const t = (s || "").trim();
-    return (
-      t.startsWith("mscs1") ||
-      t.startsWith("MSCS1") ||
-      t.startsWith("msc1:") ||
-      t.startsWith("MSC1:")
-    );
+    return (t.startsWith("msc1") || t.startsWith("MSC1")) && !t.startsWith("msc1:") && !t.startsWith("MSC1:");
   }
 
   function buildShieldedSendPayload(destText, assetId, amount, memo, batched) {
     const trimmed = (destText || "").trim();
-    if (!trimmed) return { error: "Enter a recipient mscs1... Shielded address (zero JSON)." };
-    if (trimmed.startsWith("mscs1") || trimmed.startsWith("MSCS1")) {
+    if (!trimmed) return { error: "Enter a recipient msc1... Shielded address (zero JSON)." };
+    if (isShieldedAddr(trimmed)) {
       return {
         payload: {
           address: trimmed,
@@ -200,21 +195,10 @@
         },
       };
     }
-    if (trimmed.startsWith("msc1:") || trimmed.startsWith("MSC1:")) {
-      return {
-        payload: {
-          recipient: trimmed,
-          asset_id: assetId,
-          amount,
-          memo: memo || "",
-          batched: !!batched,
-        },
-      };
-    }
     try {
       const recip = JSON.parse(trimmed);
       if (!recip || typeof recip !== "object" || Array.isArray(recip)) {
-        return { error: "Recipient must be a single-string mscs1... Shielded address (or legacy JSON)." };
+        return { error: "Recipient must be a single-string msc1... Shielded address (or legacy JSON)." };
       }
       return {
         payload: {
@@ -228,17 +212,17 @@
         },
       };
     } catch (_) {
-      return { error: "Shielded rail requires a single-string mscs1... address (or legacy msc1:/JSON)." };
+      return { error: "Shielded rail requires a universal msc1... address (or legacy Shielded JSON)." };
     }
   }
 
-  let autoShieldTargetMscs1 = "";
+  let autoShieldTargetMsc1 = "";
   function updateQsbAutoShieldBanner() {
     const dest = $("qsb-live-dest") ? $("qsb-live-dest").value.trim() : "";
     const box = $("qsb-auto-shield-box");
     if (!box) return;
     if (isShieldedAddr(dest)) {
-      autoShieldTargetMscs1 = dest;
+      autoShieldTargetMsc1 = dest;
       box.style.display = "block";
     } else {
       box.style.display = "none";
@@ -285,7 +269,7 @@
       }
       switchView("quantum-wizard");
       $("out-studio-send").textContent = isShieldedAddr(dest)
-        ? "Detected mscs1... Shielded recipient — opened 2-Hop Private QSB Auto-Shield Bridge in Quantum Spend Wizard."
+        ? "Detected msc1... Shielded recipient — opened 2-Hop Private QSB Auto-Shield Bridge in Quantum Spend Wizard."
         : "Opened the 1-Click Quantum-Safe Spend Wizard.";
     } else {
       $("out-studio-send").textContent = pretty({
@@ -348,7 +332,7 @@
     if (isShieldedAddr(destination)) {
       updateQsbAutoShieldBanner();
       $("out-qsb-live").textContent =
-        "Shielded mscs1... recipient detected! Enter your Signet Shielded Bridge deposit address in the Auto-Shield panel above and click 'Hop 1: Export QSB -> Bridge Bundle'.";
+        "Shielded msc1... recipient detected! Enter your Signet Shielded Bridge deposit address in the Auto-Shield panel above and click 'Hop 1: Export QSB -> Bridge Bundle'.";
       return;
     }
     $("out-qsb-live").textContent = "Exporting & zero-secret auditing public GPU grind bundle…";
@@ -381,9 +365,9 @@
   }
   if ($("btn-qsb-hop2-shielded")) {
     $("btn-qsb-hop2-shielded").addEventListener("click", () => {
-      const target = autoShieldTargetMscs1 || $("qsb-live-dest").value.trim();
+      const target = autoShieldTargetMsc1 || $("qsb-live-dest").value.trim();
       if (!isShieldedAddr(target)) {
-        $("out-qsb-live").textContent = "Paste the recipient's mscs1... Shielded address first.";
+        $("out-qsb-live").textContent = "Paste the recipient's msc1... Shielded address first.";
         return;
       }
       currentMode = "shielded_pq";
@@ -694,7 +678,6 @@
     if (!data || typeof data !== "object") return "";
     if (typeof data.unified_address === "string" && data.unified_address) return data.unified_address;
     if (typeof data.address === "string" && data.address) return data.address;
-    if (typeof data.msc1_address === "string" && data.msc1_address) return data.msc1_address;
     return "";
   }
   async function refreshShielded() {
@@ -721,7 +704,7 @@
         }
       }
       if (!lastMsc1Address) {
-        $("out-sh-state").textContent = "Connect mastercoin-shielded to copy your mscs1... address.";
+        $("out-sh-state").textContent = "Connect mastercoin-shielded to copy your msc1... address.";
         return;
       }
       try {

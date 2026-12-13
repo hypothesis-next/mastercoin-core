@@ -32,9 +32,8 @@ use mastercoin_wire::hex;
 pub mod supervisor;
 pub mod ux;
 use crate::ux::{
-    audit_qsb_wizard_bundle, compute_estimate, decode_shielded_recipient, encode_b64_standard,
-    encode_msc1_shielded_address, extract_json_str, parse_and_validate_hors_indices,
-    parse_contact_json, parse_estimate_json, ContactBook,
+    audit_qsb_wizard_bundle, compute_estimate, encode_b64_standard, extract_json_str,
+    parse_and_validate_hors_indices, parse_contact_json, parse_estimate_json, ContactBook,
 };
 
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -446,7 +445,7 @@ fn handle_connection(
         // L1 Mastercoin read-only proxy bridge
         ("POST", "/api/v1/l1/rpc") => handle_l1_rpc(&mut stream, cfg, body),
 
-        // Phase 4 Shielded Wallet daemon bridge (token kept server-side; msc1:... single-string + epoch batching)
+        // Phase 4 Shielded Wallet daemon bridge (token kept server-side; universal msc1... + epoch batching)
         ("GET", "/api/v1/shielded/address") => handle_shielded_address(&mut stream, cfg),
         ("GET", "/api/v1/shielded/balance") => {
             proxy_shielded(&mut stream, cfg, "GET", "/wallet/balance", None)
@@ -1564,29 +1563,40 @@ fn raw_field_value<'a>(fields: &'a [JsonField<'a>], key: &str) -> Option<&'a str
 
 fn is_shielded_unified_addr(raw: &str) -> bool {
     let s = raw.trim();
-    s.starts_with("mscs1")
-        || s.starts_with("MSCS1")
-        || s.starts_with("msc1:")
-        || s.starts_with("MSC1:")
+    (s.starts_with("msc1") || s.starts_with("MSC1"))
+        && !s.starts_with("msc1:")
+        && !s.starts_with("MSC1:")
 }
 
-fn validate_mscs1_syntax(raw: &str) -> Result<(), String> {
+fn validate_msc1_syntax(raw: &str) -> Result<(), String> {
     let s = raw.trim();
-    if s.len() <= 5 || s.len() > 2200 {
-        return Err("mscs1... shielded address has invalid length".to_string());
+    if s.starts_with("msc1:") || s.starts_with("MSC1:") {
+        return Err(
+            "legacy desktop 'msc1:' format is no longer supported; use the universal checksummed 'msc1...' unified address"
+                .to_string(),
+        );
+    }
+    if s.starts_with("mscs1") || s.starts_with("MSCS1") {
+        return Err(
+            "legacy 'mscs1...' prefix is deprecated; use the universal checksummed 'msc1...' unified address"
+                .to_string(),
+        );
+    }
+    if s.len() <= 4 || s.len() > 2200 {
+        return Err("msc1... shielded address has invalid length".to_string());
     }
     let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
     let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
     if has_lower && has_upper {
-        return Err("mscs1... shielded address must not mix uppercase and lowercase".to_string());
+        return Err("msc1... shielded address must not mix uppercase and lowercase".to_string());
     }
     let lower = s.to_ascii_lowercase();
-    let Some(data) = lower.strip_prefix("mscs1") else {
-        return Err("shielded unified address must start with 'mscs1'".to_string());
+    let Some(data) = lower.strip_prefix("msc1") else {
+        return Err("shielded unified address must start with 'msc1'".to_string());
     };
     const BECH32_CHARS: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     if !data.bytes().all(|b| BECH32_CHARS.contains(&b)) {
-        return Err("mscs1... shielded address contains invalid Bech32 characters".to_string());
+        return Err("msc1... shielded address contains invalid Bech32 characters".to_string());
     }
     Ok(())
 }
@@ -1604,31 +1614,17 @@ fn handle_shielded_address(stream: &mut TcpStream, cfg: &DesktopConfig) -> Resul
     match http_forward(cfg.shielded_addr, "GET", "/wallet/address", &headers, None) {
         Ok((status, resp_body)) => {
             if status == 200 {
-                let existing_mscs1 = extract_json_str(&resp_body, "address")
-                    .filter(|a| a.starts_with("mscs1") || a.starts_with("MSCS1"));
-                let msc1_fallback = if let (Some(sp), Some(xp), Some(mk)) = (
-                    extract_json_str(&resp_body, "spend_pk"),
-                    extract_json_str(&resp_body, "x25519_pk"),
-                    extract_json_str(&resp_body, "mlkem768_ek"),
+                let existing_msc1 = extract_json_str(&resp_body, "address")
+                    .filter(|a| is_shielded_unified_addr(a));
+                if let (Some(addr), Some(prefix)) = (
+                    existing_msc1.as_deref(),
+                    resp_body.trim_end().strip_suffix('}'),
                 ) {
-                    encode_msc1_shielded_address(&sp, &xp, &mk).ok()
-                } else {
-                    None
-                };
-                let preferred = existing_mscs1.as_deref().or(msc1_fallback.as_deref());
-                if let (Some(pref), Some(prefix)) = (preferred, resp_body.trim_end().strip_suffix('}')) {
-                    let mut enriched = format!(
-                        "{},\"unified_address\":\"{}\"",
+                    let enriched = format!(
+                        "{},\"unified_address\":\"{}\"}}",
                         prefix,
-                        crate::ux::escape_json(pref)
+                        crate::ux::escape_json(addr)
                     );
-                    if let Some(ref msc1) = msc1_fallback {
-                        enriched.push_str(&format!(
-                            ",\"msc1_address\":\"{}\"",
-                            crate::ux::escape_json(msc1)
-                        ));
-                    }
-                    enriched.push('}');
                     return write_http(stream, status, "application/json", enriched.as_bytes());
                 }
             }
@@ -1638,9 +1634,9 @@ fn handle_shielded_address(stream: &mut TcpStream, cfg: &DesktopConfig) -> Resul
     }
 }
 
-/// Normalizes `POST /api/v1/shielded/send`: accepts canonical single-string `"address":"mscs1..."`
-/// or `"recipient":"mscs1..."` (with `msc1:...` and legacy JSON fallback) OR direct
-/// `{spend_pk, x25519_pk, mlkem768_ek}` fields, and preserves shuffled epoch batching (`batched: true`).
+/// Normalizes `POST /api/v1/shielded/send`: accepts the universal checksummed single-string
+/// `"address":"msc1..."` (or `"recipient":"msc1..."`) OR direct `{spend_pk, x25519_pk, mlkem768_ek}`
+/// fields, and preserves shuffled epoch batching (`batched: true`).
 pub fn normalize_shielded_send_body(body: &str) -> Result<String, String> {
     let fields = parse_top_level_json_object(body)?;
     let single_addr = take_unique_str(&fields, "address")?
@@ -1661,23 +1657,10 @@ pub fn normalize_shielded_send_body(body: &str) -> Result<String, String> {
             },
             None => true,
         };
-        if trimmed.starts_with("mscs1") || trimmed.starts_with("MSCS1") {
-            validate_mscs1_syntax(trimmed)?;
-            return Ok(format!(
-                "{{\"address\":\"{}\",\"asset_id\":{},\"amount\":{},\"memo\":\"{}\",\"batched\":{}}}",
-                crate::ux::escape_json(trimmed),
-                asset_id,
-                amount,
-                crate::ux::escape_json(memo),
-                batched
-            ));
-        }
-        let (sp, xp, mk) = decode_shielded_recipient(trimmed)?;
+        validate_msc1_syntax(trimmed)?;
         return Ok(format!(
-            "{{\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\",\"mlkem768_ek\":\"{}\",\"asset_id\":{},\"amount\":{},\"memo\":\"{}\",\"batched\":{}}}",
-            crate::ux::escape_json(&sp),
-            crate::ux::escape_json(&xp),
-            crate::ux::escape_json(&mk),
+            "{{\"address\":\"{}\",\"asset_id\":{},\"amount\":{},\"memo\":\"{}\",\"batched\":{}}}",
+            crate::ux::escape_json(trimmed),
             asset_id,
             amount,
             crate::ux::escape_json(memo),
@@ -1804,7 +1787,7 @@ fn handle_qsb_export_grind(
     };
     if is_shielded_unified_addr(dest) {
         let body = format!(
-            "{{\"ok\":false,\"requires_shielded_bridge\":true,\"shielded_recipient\":\"{}\",\"error\":\"Bitcoin L1 QSB cannot pay a shielded mscs1... address directly. Route Hop 1 to your Signet Shielded Bridge deposit address (tb1q.../qsbt1...), then execute Hop 2 (Shielded PQ send) to this mscs1... recipient.\"}}",
+            "{{\"ok\":false,\"requires_shielded_bridge\":true,\"shielded_recipient\":\"{}\",\"error\":\"Bitcoin L1 QSB cannot pay a shielded msc1... address directly. Route Hop 1 to your Signet Shielded Bridge deposit address (tb1q.../qsbt1...), then execute Hop 2 (Shielded PQ send) to this msc1... recipient.\"}}",
             crate::ux::escape_json(dest)
         );
         return write_http(stream, 400, "application/json", body.as_bytes());
@@ -1873,7 +1856,7 @@ fn handle_qsb_spend(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> 
     };
     if is_shielded_unified_addr(dest) {
         let body = format!(
-            "{{\"ok\":false,\"requires_shielded_bridge\":true,\"shielded_recipient\":\"{}\",\"error\":\"Bitcoin L1 QSB cannot pay a shielded mscs1... address directly. Route Hop 1 to your Signet Shielded Bridge deposit address (tb1q.../qsbt1...), then execute Hop 2 (Shielded PQ send) to this mscs1... recipient.\"}}",
+            "{{\"ok\":false,\"requires_shielded_bridge\":true,\"shielded_recipient\":\"{}\",\"error\":\"Bitcoin L1 QSB cannot pay a shielded msc1... address directly. Route Hop 1 to your Signet Shielded Bridge deposit address (tb1q.../qsbt1...), then execute Hop 2 (Shielded PQ send) to this msc1... recipient.\"}}",
             crate::ux::escape_json(dest)
         );
         return write_http(stream, 400, "application/json", body.as_bytes());
@@ -3547,8 +3530,7 @@ mod tests {
         let sp = "02".to_string() + &"ab".repeat(32);
         let xp = "cd".repeat(32);
         let mk = "ef".repeat(64);
-        let expected_msc1 = encode_msc1_shielded_address(&sp, &xp, &mk).unwrap();
-        let canonical_mscs1 = "mscs1qypzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3";
+        let canonical_msc1 = "msc1qypzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3";
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mock_addr = listener.local_addr().unwrap();
@@ -3564,20 +3546,15 @@ mod tests {
                     let body = if req.starts_with("GET /wallet/address") {
                         format!(
                             "{{\"address\":\"{}\",\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\",\"mlkem768_ek\":\"{}\"}}",
-                            canonical_mscs1, sp_c, xp_c, mk_c
+                            canonical_msc1, sp_c, xp_c, mk_c
                         )
                     } else if req.starts_with("POST /wallet/send") {
-                        let ok_unified = req.contains(canonical_mscs1)
-                            && req.contains("\"address\":\"mscs1")
-                            && req.contains("\"batched\":true");
-                        let ok_legacy_msc1 = req.contains(&sp_c)
-                            && req.contains(&xp_c)
-                            && req.contains(&mk_c)
+                        let ok_unified = req.contains(canonical_msc1)
+                            && req.contains("\"address\":\"msc1")
+                            && !req.contains("\"address\":\"msc1:")
                             && req.contains("\"batched\":true");
                         if ok_unified {
                             r#"{"ok":true,"tx_hash":"cafef00d"}"#.to_string()
-                        } else if ok_legacy_msc1 {
-                            r#"{"ok":true,"tx_hash":"deadbeef"}"#.to_string()
                         } else {
                             r#"{"ok":false,"error":"decoded mismatch"}"#.to_string()
                         }
@@ -3600,36 +3577,59 @@ mod tests {
         cfg.shielded_token_hex = Some("aa".repeat(32));
         let mut srv = spawn_desktop_server(cfg).unwrap();
 
-        // GET /api/v1/shielded/address surfaces canonical mscs1... unified_address (Desktop <-> Qt parity)
+        // GET /api/v1/shielded/address surfaces universal msc1... unified_address (Desktop <-> Qt parity)
+        // and must NOT emit any desktop-only msc1_address format.
         let (st, addr_resp) =
             http_forward(srv.listen_addr, "GET", "/api/v1/shielded/address", &[], None).unwrap();
         assert_eq!(st, 200);
         assert!(
-            addr_resp.contains(&format!("\"unified_address\":\"{}\"", canonical_mscs1)),
+            addr_resp.contains(&format!("\"unified_address\":\"{}\"", canonical_msc1)),
             "got: {addr_resp}"
         );
-        assert!(addr_resp.contains(&expected_msc1), "got: {addr_resp}");
+        assert!(
+            !addr_resp.contains("\"msc1_address\""),
+            "desktop-only msc1_address must not be emitted: {addr_resp}"
+        );
 
-        // POST /api/v1/shielded/send forwards canonical mscs1... directly and preserves batched=true
-        let mscs1_send = format!(
+        // POST /api/v1/shielded/send forwards universal msc1... via "address" and preserves batched=true
+        let msc1_send = format!(
             "{{\"address\":\"{}\",\"asset_id\":1,\"amount\":100000000,\"memo\":\"private\"}}",
-            canonical_mscs1
+            canonical_msc1
         );
         let (st, send_resp) = http_forward(
             srv.listen_addr,
             "POST",
             "/api/v1/shielded/send",
             &[],
-            Some(&mscs1_send),
+            Some(&msc1_send),
         )
         .unwrap();
         assert_eq!(st, 200);
         assert!(send_resp.contains("cafef00d"), "got: {send_resp}");
 
-        // Malformed mixed-case or invalid-charset mscs1... rejected with 400
+        // Also works via "recipient" alias with universal msc1...
+        let recip_send = format!(
+            "{{\"recipient\":\"{}\",\"asset_id\":1,\"amount\":100000000,\"memo\":\"hi\"}}",
+            canonical_msc1
+        );
+        let (st, send_resp) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/send",
+            &[],
+            Some(&recip_send),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(send_resp.contains("cafef00d"), "got: {send_resp}");
+
+        // Deprecated mscs1..., removed desktop-only msc1:..., mixed-case, and invalid-charset rejected with 400
         for bad in [
-            r#"{"address":"mscs1AbCdEf","asset_id":1,"amount":100}"#,
-            r#"{"address":"mscs1notbech32!","asset_id":1,"amount":100}"#,
+            r#"{"address":"mscs1qypzyg3zyg3zyg3zyg3zyg3","asset_id":1,"amount":100}"#,
+            r#"{"address":"msc1:eyJzcGVuZF9wayI6IjAyIn0","asset_id":1,"amount":100}"#,
+            r#"{"recipient":"msc1:eyJzcGVuZF9wayI6IjAyIn0","asset_id":1,"amount":100}"#,
+            r#"{"address":"msc1AbCdEf","asset_id":1,"amount":100}"#,
+            r#"{"address":"msc1notbech32!","asset_id":1,"amount":100}"#,
         ] {
             let (st, _) = http_forward(
                 srv.listen_addr,
@@ -3641,22 +3641,6 @@ mod tests {
             .unwrap();
             assert_eq!(st, 400, "expected 400 for {bad}");
         }
-
-        // POST /api/v1/shielded/send also accepts legacy single-string msc1:... fallback
-        let send_body = format!(
-            "{{\"recipient\":\"{}\",\"asset_id\":1,\"amount\":100000000,\"memo\":\"hi\"}}",
-            expected_msc1
-        );
-        let (st, send_resp) = http_forward(
-            srv.listen_addr,
-            "POST",
-            "/api/v1/shielded/send",
-            &[],
-            Some(&send_body),
-        )
-        .unwrap();
-        assert_eq!(st, 200);
-        assert!(send_resp.contains("deadbeef"), "got: {send_resp}");
 
         srv.stop();
     }
@@ -3763,9 +3747,9 @@ mod tests {
         assert_eq!(st, 200);
         assert!(f_body.contains(&txid));
 
-        // Direct L1 QSB export-grind or spend to shielded mscs1... MUST be blocked with bridge guidance
+        // Direct L1 QSB export-grind or spend to shielded msc1... MUST be blocked with bridge guidance
         let shielded_dest_exp = format!(
-            r#"{{"txid":"{}","vout":0,"destination":"mscs1qypzyg3zyg3zyg3zyg3zyg3","provider":"runpod"}}"#,
+            r#"{{"txid":"{}","vout":0,"destination":"msc1qypzyg3zyg3zyg3zyg3zyg3","provider":"runpod"}}"#,
             txid
         );
         let (st, sh_exp_body) = http_forward(
@@ -3780,7 +3764,7 @@ mod tests {
         assert!(sh_exp_body.contains("\"requires_shielded_bridge\":true"), "got: {sh_exp_body}");
 
         let shielded_dest_spend = format!(
-            r#"{{"txid":"{}","vout":0,"destination":"mscs1qypzyg3zyg3zyg3zyg3zyg3","locktime":500,"round1_indices":[0,1,2,3,4,5,6,7,8],"round2_indices":[10,11,12,13,14,15,16,17,18]}}"#,
+            r#"{{"txid":"{}","vout":0,"destination":"msc1qypzyg3zyg3zyg3zyg3zyg3","locktime":500,"round1_indices":[0,1,2,3,4,5,6,7,8],"round2_indices":[10,11,12,13,14,15,16,17,18]}}"#,
             txid
         );
         let (st, sh_sp_body) = http_forward(

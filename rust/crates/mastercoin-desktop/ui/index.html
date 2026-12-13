@@ -147,8 +147,8 @@
               </label>
             </div>
             <label class="field">
-              <span>Destination Address (<code>mscs1...</code> Shielded, <code>qsbt1...</code> QSB, or L1)</span>
-              <textarea id="send-dest" rows="2" placeholder="Paste mscs1... unified Shielded address, qsbt1... QSB payment code, or Bitcoin/Mastercoin L1 address..."></textarea>
+              <span>Destination Address (<code>msc1...</code> Shielded, <code>qsbt1...</code> QSB, or L1)</span>
+              <textarea id="send-dest" rows="2" placeholder="Paste msc1... unified Shielded address, qsbt1... QSB payment code, or Bitcoin/Mastercoin L1 address..."></textarea>
             </label>
             <div class="row">
               <label class="field grow">
@@ -262,21 +262,21 @@
               <input id="qsb-live-vout" type="number" min="0" value="0" />
             </label>
             <label class="field grow">
-              <span>Recipient Destination (<code>tb1q...</code> / <code>qsbt1...</code> — or paste <code>mscs1...</code> for Auto-Shield Bridge)</span>
-              <input id="qsb-live-dest" type="text" placeholder="Antony's tb1q…, qsbt1…, or mscs1… Shielded address" />
+              <span>Recipient Destination (<code>tb1q...</code> / <code>qsbt1...</code> — or paste <code>msc1...</code> for Auto-Shield Bridge)</span>
+              <input id="qsb-live-dest" type="text" placeholder="Antony's tb1q…, qsbt1…, or msc1… Shielded address" />
             </label>
             <button class="btn" id="btn-qsb-export" type="button" style="align-self: flex-end;">Export &amp; Audit GPU Bundle</button>
           </div>
           <div id="qsb-auto-shield-box" class="guard-bar" style="display:none;">
-            <strong>Private QSB Auto-Shield Route Detected (<code>mscs1...</code> recipient):</strong>
-            <p class="muted" style="margin:6px 0 8px;">Bitcoin L1 QSB transactions cannot pay a Shielded <code>mscs1...</code> address directly. Route in 2 safe hops: <strong>Hop 1</strong> sends your QSB UTXO to your Signet Shielded Bridge deposit address, then <strong>Hop 2</strong> sends privately inside the Shielded Pool to the recipient's <code>mscs1...</code> address.</p>
+            <strong>Private QSB Auto-Shield Route Detected (<code>msc1...</code> recipient):</strong>
+            <p class="muted" style="margin:6px 0 8px;">Bitcoin L1 QSB transactions cannot pay a Shielded <code>msc1...</code> address directly. Route in 2 safe hops: <strong>Hop 1</strong> sends your QSB UTXO to your Signet Shielded Bridge deposit address, then <strong>Hop 2</strong> sends privately inside the Shielded Pool to the recipient's <code>msc1...</code> address.</p>
             <div class="row">
               <label class="field grow">
                 <span>Hop 1 · Signet Shielded Bridge Deposit Address (<code>tb1q...</code> / <code>qsbt1...</code>)</span>
                 <input id="qsb-bridge-deposit" type="text" placeholder="Paste Signet Shielded Bridge deposit address" />
               </label>
               <button class="btn" id="btn-qsb-hop1-export" type="button" style="align-self: flex-end;">Hop 1: Export QSB → Bridge Bundle</button>
-              <button class="btn secondary" id="btn-qsb-hop2-shielded" type="button" style="align-self: flex-end;">Hop 2: Open Private Send to <code>mscs1...</code></button>
+              <button class="btn secondary" id="btn-qsb-hop2-shielded" type="button" style="align-self: flex-end;">Hop 2: Open Private Send to <code>msc1...</code></button>
             </div>
           </div>
           <pre class="out" id="out-qsb-live">Start with --qsb-rpc-addr 127.0.0.1:38332 --qsb-rpc-wallet qsb_signet for 1-click QSB wallet actions.</pre>
@@ -380,8 +380,8 @@
               <input id="ct-l1" type="text" placeholder="1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P" />
             </label>
             <label class="field">
-              <span>Shielded Hybrid-PQ Address (<code>mscs1...</code> unified address)</span>
-              <textarea id="ct-shielded" rows="2" placeholder='mscs1... (single copy-paste string — interoperable with Mastercoin-Qt)'></textarea>
+              <span>Shielded Hybrid-PQ Address (<code>msc1...</code> unified address)</span>
+              <textarea id="ct-shielded" rows="2" placeholder='msc1... (single copy-paste string — interoperable with Mastercoin-Qt)'></textarea>
             </label>
             <label class="field">
               <span>Quantum-Safe L1 Address (qs1... / qsbt1...)</span>
@@ -454,7 +454,7 @@
             <div class="row">
               <button class="btn" id="btn-sh-sync" type="button">Sync Pool</button>
               <button class="btn secondary" id="btn-sh-refresh" type="button">Refresh</button>
-              <button class="btn secondary" id="btn-sh-copy-msc1" type="button">Copy <code>mscs1...</code> Address</button>
+              <button class="btn secondary" id="btn-sh-copy-msc1" type="button">Copy <code>msc1...</code> Address</button>
               <button class="btn secondary" id="btn-sh-cover" type="button">Send Cover Traffic</button>
               <button class="btn secondary" id="btn-sh-audit" type="button">Export Auditor View Key</button>
             </div>
@@ -464,8 +464,8 @@
           <article class="card">
             <h3>Direct Shielded Send (0 vB on L1)</h3>
             <label class="field">
-              <span>Recipient Shielded Address (<code>mscs1...</code> — zero JSON)</span>
-              <textarea id="sh-recipient" rows="3" placeholder='mscs1... (single copy-paste unified address — or legacy msc1:/JSON)'></textarea>
+              <span>Recipient Shielded Address (<code>msc1...</code> — zero JSON)</span>
+              <textarea id="sh-recipient" rows="3" placeholder='msc1... (single copy-paste unified address — or legacy Shielded JSON)'></textarea>
             </label>
             <div class="row">
               <label class="field grow">
@@ -511,8 +511,8 @@
             <h3>Private Merchant Checkout (0 vB L1)</h3>
             <p class="muted">Hides buyer, merchant, amount, asset, invoice memo, and submission timing. Encrypted inside ML-KEM-768 + X25519 stealth notes.</p>
             <label class="field">
-              <span>Merchant Shielded Address (<code>mscs1...</code> — zero JSON)</span>
-              <textarea id="cm-priv-recipient" rows="3" placeholder='mscs1... (single copy-paste unified address — or legacy msc1:/JSON)'></textarea>
+              <span>Merchant Shielded Address (<code>msc1...</code> — zero JSON)</span>
+              <textarea id="cm-priv-recipient" rows="3" placeholder='msc1... (single copy-paste unified address — or legacy Shielded JSON)'></textarea>
             </label>
             <div class="row">
               <label class="field grow">

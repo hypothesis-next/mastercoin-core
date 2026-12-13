@@ -120,9 +120,9 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
     let mut david = ShieldedWallet::from_seed(&sha256(b"david-signet-sbtc"), pool.bind_addr.clone());
     let mut antony =
         ShieldedWallet::from_seed(&sha256(b"antony-signet-sbtc"), pool.bind_addr.clone());
-    let antony_mscs1 = antony.address().encode_unified().unwrap();
-    assert!(antony_mscs1.starts_with("mscs1"));
-    let decoded_antony = HybridShieldedAddress::decode_unified(&antony_mscs1).unwrap();
+    let antony_msc1 = antony.address().encode_unified().unwrap();
+    assert!(antony_msc1.starts_with("msc1"));
+    let decoded_antony = HybridShieldedAddress::decode_unified(&antony_msc1).unwrap();
 
     let decoy1 = ShieldedWallet::from_seed(&sha256(b"decoy-sbtc-1"), pool.bind_addr.clone());
     let decoy2 = ShieldedWallet::from_seed(&sha256(b"decoy-sbtc-2"), pool.bind_addr.clone());
