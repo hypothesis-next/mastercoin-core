@@ -87,7 +87,28 @@
     }
   }
 
-  // Panel 1: Gasless Prepare
+  // Panel 1: Gasless Prepare (Single Type 0 or Batch Type 7 Send-to-Many)
+  const glMode = document.getElementById("gl-mode");
+  const glSingleFields = document.getElementById("gl-single-fields");
+  const glBatchFields = document.getElementById("gl-batch-fields");
+  const glRecipientInput = document.getElementById("gl-recipient");
+  const glAmountInput = document.getElementById("gl-amount");
+  const glSubmitBtn = document.getElementById("btn-prepare-gasless");
+  if (glMode && glSingleFields && glBatchFields) {
+    glMode.addEventListener("change", () => {
+      const isBatch = glMode.value === "batch";
+      glSingleFields.hidden = isBatch;
+      glBatchFields.hidden = !isBatch;
+      if (glRecipientInput) glRecipientInput.required = !isBatch;
+      if (glAmountInput) glAmountInput.required = !isBatch;
+      if (glSubmitBtn) {
+        glSubmitBtn.textContent = isBatch
+          ? "Prepare Sponsored Batch Payout (Type 7)"
+          : "Prepare Sponsored Transfer";
+      }
+    });
+  }
+
   const glForm = document.getElementById("gasless-form");
   if (glForm) {
     glForm.addEventListener("submit", async (ev) => {
@@ -95,10 +116,8 @@
       const errBox = document.getElementById("gl-error");
       errBox.hidden = true;
 
+      const isBatch = glMode && glMode.value === "batch";
       const propId = parseInt(document.getElementById("gl-property").value, 10);
-      const amountFloat = parseFloat(document.getElementById("gl-amount").value);
-      const willets = Math.round(amountFloat * 1e8);
-      const recipient = document.getElementById("gl-recipient").value.trim();
       const sender = document.getElementById("gl-sender").value.trim();
       const kind = document.getElementById("gl-sender-kind").value;
       const txid = document.getElementById("gl-utxo-txid").value.trim();
@@ -110,10 +129,46 @@
       const sats = parseInt(voutParts[1] || "1620", 10);
 
       try {
-        const resp = await fetch("/api/v1/sponsor/prepare", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+        let endpoint = "/api/v1/sponsor/prepare";
+        let payloadBody;
+        if (isBatch) {
+          endpoint = "/api/v1/sponsor/prepare-batch";
+          const rawLines = (
+            document.getElementById("gl-batch-recipients").value || ""
+          )
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          if (rawLines.length === 0 || rawLines.length > 7) {
+            throw new Error("Batch payout requires 1 to 7 recipient lines (address:whole_units)");
+          }
+          const recipients = rawLines.map((line, idx) => {
+            const sep = line.indexOf(":");
+            if (sep <= 0) {
+              throw new Error("Invalid recipient line #" + (idx + 1) + " (expected address:amount)");
+            }
+            const addr = line.slice(0, sep).trim();
+            const amtFloat = parseFloat(line.slice(sep + 1).trim());
+            const willets = Math.round(amtFloat * 1e8);
+            if (!Number.isFinite(willets) || willets <= 0) {
+              throw new Error("Invalid amount on line #" + (idx + 1));
+            }
+            return { address: addr, amount: willets };
+          });
+          payloadBody = {
+            sender_address: sender,
+            sender_txid: txid,
+            sender_vout: vout,
+            sender_value_sats: sats,
+            sender_kind: kind,
+            property_id: propId,
+            recipients,
+          };
+        } else {
+          const amountFloat = parseFloat(document.getElementById("gl-amount").value);
+          const willets = Math.round(amountFloat * 1e8);
+          const recipient = document.getElementById("gl-recipient").value.trim();
+          payloadBody = {
             sender_address: sender,
             sender_txid: txid,
             sender_vout: vout,
@@ -122,7 +177,13 @@
             property_id: propId,
             amount: willets,
             recipient_address: recipient,
-          }),
+          };
+        }
+
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payloadBody),
         });
         const data = await resp.json();
         if (!resp.ok || data.error) {
@@ -130,7 +191,12 @@
         }
         setText("gl-st-state", "Sponsor UTXO Leased — Ready for vin[0] signature");
         setText("gl-st-lease", data.lease_id);
-        setText("gl-st-payload", data.payload_hex + " (Type 0 SimpleSend)");
+        setText(
+          "gl-st-payload",
+          isBatch
+            ? data.payload_hex + " (Type 7 Send-to-Many · " + data.recipients + " recipients)"
+            : data.payload_hex + " (Type 0 SimpleSend)"
+        );
         setText("gl-st-fee", data.fee_sats + " sats ($0.00 to sender)");
         setText("gl-st-cost", data.sponsor_cost_sats + " sats");
         setText(

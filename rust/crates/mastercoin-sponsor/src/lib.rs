@@ -19,8 +19,9 @@ pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap
 pub use policy::{SenderQuotaTracker, SponsorPolicy};
 pub use pool::{SponsorLease, SponsorPool, SponsorUtxo};
 pub use relay::{
-    verify_unchanged_skeleton, verify_user_vin0_signature, FinalizeRequest, FinalizeResponse,
-    GaslessRelay, PrepareRequest, PrepareResponse, PrepareSwapRequest,
+    verify_unchanged_skeleton, verify_user_vin0_signature, BatchRecipientSpec, FinalizeRequest,
+    FinalizeResponse, GaslessRelay, PrepareBatchRequest, PrepareRequest, PrepareResponse,
+    PrepareSwapRequest,
 };
 pub use server::{spawn_sponsor_server, RunningSponsorServer};
 
@@ -666,5 +667,159 @@ mod tests {
         // Real 100,000-sat sponsor UTXO is intact in SponsorPool (zero phantom outpoint chained!)
         let (avail, active, sats, txs, _) = live_relay.pool_snapshot();
         assert_eq!((avail, active, sats, txs), (1, 0, 100_000, 0));
+    }
+
+    #[test]
+    fn gasless_p2wpkh_batch_payout_and_http_endpoint() {
+        use mastercoin_tx::sighash::sign_p2wpkh_input;
+        use mastercoin_wire::OmniPayload;
+
+        let sponsor_sk = test_key(95);
+        let sponsor_utxo = SponsorUtxo {
+            outpoint: OutPoint {
+                txid: [0x66; 32],
+                vout: 0,
+            },
+            value_sats: 200_000,
+            kind: SpendingKind::P2wpkh,
+        };
+        let relay = Arc::new(
+            GaslessRelay::new(
+                Network::Regtest,
+                sponsor_sk,
+                SpendingKind::P2wpkh,
+                vec![sponsor_utxo],
+                SponsorPolicy {
+                    allowed_properties: vec![3],
+                    fee_rate_sat_vb: 5,
+                    max_sponsor_cost_sats: 15_000,
+                    max_txs_per_sender: 5,
+                    window_secs: 3600,
+                    lease_ttl_secs: 120,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let mut srv = spawn_sponsor_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&relay))
+            .expect("spawn sponsor server");
+
+        let user_sk = test_key(12);
+        let user_addr = Address::p2wpkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+        let r1 = Address::p2wpkh_from_pubkey(&test_key(13).compressed_pubkey(), Network::Regtest);
+        let r2 = Address::p2sh_p2wpkh_from_pubkey(&test_key(14).compressed_pubkey(), Network::Regtest);
+        let r3 = Address::p2pkh_from_pubkey(&test_key(15).compressed_pubkey(), Network::Regtest);
+
+        // 1. Live HTTP POST /api/v1/sponsor/prepare-batch with native SegWit P2WPKH sender
+        let req_body = format!(
+            "{{\"sender_address\":\"{}\",\"sender_txid\":\"{}\",\"sender_vout\":0,\"sender_value_sats\":882,\"sender_kind\":\"p2wpkh\",\"property_id\":3,\"recipients\":[{{\"address\":\"{}\",\"amount\":10000000}},{{\"address\":\"{}\",\"amount\":20000000}},{{\"address\":\"{}\",\"amount\":30000000}}]}}",
+            user_addr.encode(),
+            "22".repeat(32),
+            r1.encode(),
+            r2.encode(),
+            r3.encode()
+        );
+        let http_req = format!(
+            "POST /api/v1/sponsor/prepare-batch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            req_body.len(),
+            req_body
+        );
+        let mut s = TcpStream::connect(srv.listen_addr).unwrap();
+        s.write_all(http_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {}", resp);
+        assert!(resp.contains("\"recipients\":3"), "missing recipients count: {}", resp);
+
+        let body_part = resp.split("\r\n\r\n").nth(1).unwrap();
+        let lease_id = body_part
+            .split("\"lease_id\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let unsigned_hex = body_part
+            .split("\"unsigned_tx_hex\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+
+        // User signs vin[0] locally with BIP-143 native P2WPKH
+        let mut tx = Transaction::deserialize(&hex::decode(unsigned_hex).unwrap()).unwrap();
+        assert_eq!(tx.outputs.len(), 5); // OP_RETURN + 3 recipients + sponsor change
+        sign_p2wpkh_input(&mut tx, 0, 882, &user_sk).unwrap();
+
+        let fin = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: lease_id.to_string(),
+                    user_signed_tx_hex: hex::encode(&tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_010,
+            )
+            .expect("finalize gasless P2WPKH batch payout");
+        assert_eq!(fin.chained_change_vout, Some(4));
+
+        let final_tx = Transaction::deserialize(&hex::decode(&fin.raw_tx_hex).unwrap()).unwrap();
+        assert!(final_tx.inputs[0].script_sig.is_empty());
+        assert_eq!(final_tx.inputs[0].witness.len(), 2);
+        assert!(final_tx.inputs[1].script_sig.is_empty());
+        assert_eq!(final_tx.inputs[1].witness.len(), 2);
+        let (_, payload) =
+            mastercoin_wire::script::extract_tx_omni_class_c_payload(&final_tx).unwrap();
+        assert_eq!(
+            OmniPayload::decode(&payload).unwrap(),
+            OmniPayload::SendToMany {
+                property_id: 3,
+                outputs: vec![(1, 10_000_000), (2, 20_000_000), (3, 30_000_000)],
+            }
+        );
+
+        // 2. Adversarial rejections: Testnet tb1q on Regtest relay, 8 recipients, 0 amount
+        let tb1q = Address::p2wpkh_from_pubkey(&test_key(16).compressed_pubkey(), Network::Testnet);
+        assert!(relay
+            .prepare_batch(
+                &PrepareBatchRequest {
+                    sender_address: user_addr.encode(),
+                    sender_txid: "23".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 882,
+                    sender_kind: SpendingKind::P2wpkh,
+                    property_id: 3,
+                    recipients: vec![BatchRecipientSpec {
+                        address: tb1q.encode(),
+                        amount: 100,
+                    }],
+                },
+                1_700_000_020,
+            )
+            .is_err());
+
+        let eight_recips: Vec<BatchRecipientSpec> = (0..8)
+            .map(|_| BatchRecipientSpec {
+                address: r1.encode(),
+                amount: 100,
+            })
+            .collect();
+        assert!(relay
+            .prepare_batch(
+                &PrepareBatchRequest {
+                    sender_address: user_addr.encode(),
+                    sender_txid: "24".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 882,
+                    sender_kind: SpendingKind::P2wpkh,
+                    property_id: 3,
+                    recipients: eight_recips,
+                },
+                1_700_000_021,
+            )
+            .is_err());
+
+        srv.stop();
     }
 }

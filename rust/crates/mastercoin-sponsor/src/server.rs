@@ -19,7 +19,10 @@ use mastercoin_tx::SpendingKind;
 use mastercoin_wire::{hex, Address, OutPoint};
 
 use crate::dex::{parse_orderbook_json, simulate_metadex_swap};
-use crate::relay::{FinalizeRequest, GaslessRelay, PrepareRequest, PrepareSwapRequest};
+use crate::relay::{
+    BatchRecipientSpec, FinalizeRequest, GaslessRelay, PrepareBatchRequest, PrepareRequest,
+    PrepareSwapRequest,
+};
 
 const UI_INDEX_HTML: &str = include_str!("../../../../contrib/mastercoin/ui/index.html");
 const UI_STYLES_CSS: &str = include_str!("../../../../contrib/mastercoin/ui/styles.css");
@@ -241,6 +244,28 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                         res.lease_id,
                         res.unsigned_tx_hex,
                         res.payload_hex,
+                        res.fee_sats,
+                        res.sponsor_cost_sats,
+                        res.expires_at_unix
+                    );
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, 422, &e),
+            }
+        }
+        ("POST", "/api/v1/sponsor/prepare-batch") => {
+            let req = match parse_prepare_batch_json(body) {
+                Ok(r) => r,
+                Err(e) => return write_json_error(&mut stream, 400, &e),
+            };
+            match relay.prepare_batch(&req, GaslessRelay::now_unix()) {
+                Ok(res) => {
+                    let j = format!(
+                        "{{\"lease_id\":\"{}\",\"unsigned_tx_hex\":\"{}\",\"payload_hex\":\"{}\",\"recipients\":{},\"fee_sats\":{},\"sponsor_cost_sats\":{},\"expires_at_unix\":{}}}",
+                        res.lease_id,
+                        res.unsigned_tx_hex,
+                        res.payload_hex,
+                        req.recipients.len(),
                         res.fee_sats,
                         res.sponsor_cost_sats,
                         res.expires_at_unix
@@ -612,6 +637,85 @@ fn parse_prepare_json(body: &str) -> Result<PrepareRequest, String> {
         property_id,
         amount,
         recipient_address,
+    })
+}
+
+fn parse_prepare_batch_json(body: &str) -> Result<PrepareBatchRequest, String> {
+    let sender_address =
+        extract_json_str(body, "sender_address").ok_or("missing sender_address")?;
+    let sender_txid = extract_json_str(body, "sender_txid").ok_or("missing sender_txid")?;
+    let sender_vout = extract_json_u64(body, "sender_vout").ok_or("missing sender_vout")? as u32;
+    let sender_value_sats =
+        extract_json_u64(body, "sender_value_sats").ok_or("missing sender_value_sats")?;
+    let kind_str = extract_json_str(body, "sender_kind").unwrap_or_else(|| "p2pkh".to_string());
+    let sender_kind = SpendingKind::from_str_name(&kind_str)?;
+    let property_id = extract_json_u64(body, "property_id").ok_or("missing property_id")? as u32;
+
+    let arr_rest = extract_json_raw(body, "recipients")
+        .ok_or("missing recipients array")?
+        .strip_prefix('[')
+        .ok_or("recipients must be a JSON array")?;
+
+    let mut recipients = Vec::new();
+    let mut in_str = false;
+    let mut escape = false;
+    let mut depth: usize = 0;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, ch) in arr_rest.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    return Err("malformed recipients JSON object".to_string());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = obj_start.take() {
+                        let obj = &arr_rest[start..=idx];
+                        let address = extract_json_str(obj, "address")
+                            .ok_or("missing recipients[].address")?;
+                        let amount = extract_json_u64(obj, "amount")
+                            .ok_or("missing recipients[].amount")?;
+                        recipients.push(BatchRecipientSpec { address, amount });
+                        if recipients.len() > 8 {
+                            return Err("too many recipients in batch request (max 7)".to_string());
+                        }
+                    }
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    if depth != 0 || in_str {
+        return Err("unterminated recipients JSON array".to_string());
+    }
+
+    Ok(PrepareBatchRequest {
+        sender_address,
+        sender_txid,
+        sender_vout,
+        sender_value_sats,
+        sender_kind,
+        property_id,
+        recipients,
     })
 }
 

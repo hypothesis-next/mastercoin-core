@@ -1105,11 +1105,11 @@ def main() -> int:
         assert st3 == 200 and b_u["result"]["balance"] == "3.15000000", b_u
         assert st4 == 200 and b_i["result"]["balance"] == "3.10000000", b_i
 
-        # 10d. Delegated Issuance (Type 73 AddDelegate) + live delegate mint by USER_ADDR to USER_P2WPKH
+        # 10d. Delegated Issuance (Type 73 AddDelegate via mastercoin-issuer) + live delegate mint by USER_ADDR to USER_P2WPKH
         add_del = run_cli(
             [
-                str(tx_bin),
-                "build-add-delegate",
+                str(issuer_bin),
+                "add-delegate",
                 "--property",
                 str(prop_id),
                 "--delegate",
@@ -1120,13 +1120,14 @@ def main() -> int:
                 ISSUER_ADDR,
                 "--rate",
                 "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+                "--broadcast",
             ]
         )
-        assert add_del["signed"] is True, add_del
-        st, ad_bcast = rpc_call(
-            proxy_url, "sendrawtransaction", [add_del["raw_tx_hex"]], headers=rw_headers
-        )
-        assert st == 200 and ad_bcast.get("result") == add_del["txid"], ad_bcast
+        assert add_del["signed"] is True and add_del["broadcast"]["http_status"] == 200, add_del
         mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
 
         st, ad_raw = rpc_call(
@@ -1169,10 +1170,48 @@ def main() -> int:
         )
         assert st == 200 and b_upw_after["result"]["balance"] == "0.75000000", b_upw_after
 
+        # 10e. Live mastercoin-issuer batch-pay (Type 7 SendToMany) from Native SegWit bcrt1q
+        st, stm_raw = rpc_call(
+            proxy_url, "getrawtransaction", [stm_tx["txid"], True], headers=ro_headers
+        )
+        assert st == 200, stm_raw
+        ipw_chg_vout, ipw_chg_sats = find_output_by_value_or_index(stm_raw["result"], issuer_p2wpkh)
+
+        issuer_batch = run_cli(
+            [
+                str(issuer_bin),
+                "batch-pay",
+                "--property",
+                str(prop_id),
+                "--pay",
+                f"{user_p2wpkh}:10000000",
+                "--pay",
+                f"{USER_ADDR}:10000000",
+                "--utxo",
+                f"{stm_tx['txid']}:{ipw_chg_vout}:{ipw_chg_sats}:p2wpkh:{ISSUER_WIF}",
+                "--change",
+                issuer_p2wpkh,
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+                "--broadcast",
+            ]
+        )
+        assert issuer_batch["signed"] is True and issuer_batch["broadcast"]["http_status"] == 200, issuer_batch
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
+
+        st, b_ipw_final = rpc_call(proxy_url, "omni_getbalance", [issuer_p2wpkh, prop_id], headers=ro_headers)
+        st2, b_upw_final = rpc_call(proxy_url, "omni_getbalance", [user_p2wpkh, prop_id], headers=ro_headers)
+        assert st == 200 and b_ipw_final["result"]["balance"] == "0.30000000", b_ipw_final
+        assert st2 == 200 and b_upw_final["result"]["balance"] == "0.85000000", b_upw_final
+
         print(
             f"PASS: All 10 live regtest e2e stages passed "
             f"(#{prop_id} <-> #{eur_prop_id} gasless MetaDEx swap + Phase 3 Native SegWit bcrt1q, "
-            f"Send-to-Many Type 7, and Delegated Issuance Type 73 verified live on L1)."
+            f"Send-to-Many Type 7, Delegated Issuance Type 73, and mastercoin-issuer batch-pay verified live on L1)."
         )
         return 0
     finally:

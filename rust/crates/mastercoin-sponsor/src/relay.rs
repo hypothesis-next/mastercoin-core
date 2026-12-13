@@ -18,7 +18,8 @@ use mastercoin_tx::sighash::{
     sign_p2wpkh_input, SIGHASH_ALL,
 };
 use mastercoin_tx::{
-    build_class_c_tx, verify_ecdsa_der, BuildClassCRequest, SecretKey, SpendingKind, UtxoInput,
+    build_class_c_tx, build_send_to_many, verify_ecdsa_der, BuildClassCRequest,
+    BuildSendToManyRequest, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::hash160;
@@ -43,6 +44,23 @@ pub struct PrepareRequest {
     pub property_id: u32,
     pub amount: u64,
     pub recipient_address: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchRecipientSpec {
+    pub address: String,
+    pub amount: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrepareBatchRequest {
+    pub sender_address: String,
+    pub sender_txid: String,
+    pub sender_vout: u32,
+    pub sender_value_sats: u64,
+    pub sender_kind: SpendingKind,
+    pub property_id: u32,
+    pub recipients: Vec<BatchRecipientSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +309,182 @@ impl GaslessRelay {
             req.sender_value_sats,
             req.property_id,
             req.amount,
+            sponsor_utxo,
+            built.tx,
+            fee_sats,
+            built.change_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        );
+
+        Ok(PrepareResponse {
+            lease_id: lease.lease_id,
+            unsigned_tx_hex,
+            payload_hex,
+            fee_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        })
+    }
+
+    /// Phase 1 (Send-to-Many Type 7): Validate property whitelist, recipient count (1..=7,
+    /// matching Bitcoin Core's 83-byte `MAX_OP_RETURN_RELAY`), `FEATURE_AMOUNTBOUNDS`
+    /// (`1..=i64::MAX` per leg and total), dust anchor ceiling, and sender quota; lease a
+    /// sponsor UTXO; and return an unsigned Class C Type 7 `SendToMany` draft.
+    pub fn prepare_batch(
+        &self,
+        req: &PrepareBatchRequest,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, String> {
+        if !self.policy.is_property_allowed(req.property_id) {
+            return Err(format!(
+                "property {} is not whitelisted for gasless fee sponsorship",
+                req.property_id
+            ));
+        }
+        if req.recipients.is_empty() || req.recipients.len() > 7 {
+            return Err(format!(
+                "gasless batch payout requires 1..=7 recipients (standard 83B OP_RETURN relay limit, got {})",
+                req.recipients.len()
+            ));
+        }
+
+        let sender_addr = Address::parse(&req.sender_address)
+            .map_err(|e| format!("invalid sender_address: {}", e))?;
+        let addr_matches_net = |a: &Address| {
+            if a.is_witness() {
+                a.network == self.network
+            } else {
+                (a.network == Network::Mainnet) == (self.network == Network::Mainnet)
+            }
+        };
+        if !addr_matches_net(&sender_addr) {
+            return Err("sender_address must match relay network".to_string());
+        }
+
+        let mut parsed_recipients: Vec<SendToManyRecipient> = Vec::with_capacity(req.recipients.len());
+        let mut total_amount: u64 = 0;
+        let mut max_recip_dust: u64 = 0;
+        for (idx, r) in req.recipients.iter().enumerate() {
+            let addr = Address::parse(&r.address)
+                .map_err(|e| format!("invalid recipients[{}].address: {}", idx, e))?;
+            if !addr_matches_net(&addr) {
+                return Err(format!("recipients[{}].address must match relay network", idx));
+            }
+            if r.amount == 0 || r.amount > MAX_OMNI_AMOUNT {
+                return Err(format!(
+                    "recipients[{}].amount must be in 1..=MAX_INT_8_BYTES (i64::MAX)",
+                    idx
+                ));
+            }
+            total_amount = total_amount
+                .checked_add(r.amount)
+                .filter(|&sum| sum <= MAX_OMNI_AMOUNT)
+                .ok_or_else(|| "batch total amount exceeds MAX_INT_8_BYTES (i64::MAX)".to_string())?;
+            let r_dust =
+                omni_dust_threshold(&addr.script_pubkey(), DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+            if r_dust > max_recip_dust {
+                max_recip_dust = r_dust;
+            }
+            parsed_recipients.push(SendToManyRecipient {
+                address: addr,
+                amount: r.amount,
+                reference_amount_sats: None,
+            });
+        }
+
+        let sender_min_dust = omni_dust_threshold(
+            &sender_addr.script_pubkey(),
+            DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        );
+        if req.sender_value_sats < sender_min_dust {
+            return Err(format!(
+                "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
+                req.sender_value_sats, sender_min_dust
+            ));
+        }
+        let max_anchor = sender_min_dust.max(max_recip_dust) + MAX_USER_ANCHOR_EXCESS_SATS;
+        if req.sender_value_sats > max_anchor {
+            return Err(format!(
+                "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
+                req.sender_value_sats, max_anchor
+            ));
+        }
+
+        let sender_outpoint = OutPoint::from_display_hex(&req.sender_txid, req.sender_vout)
+            .map_err(|e| format!("invalid sender outpoint: {}", e))?;
+
+        if let Some(client) = &self.proxy_client {
+            verify_sender_utxo_onchain(
+                client,
+                &req.sender_txid,
+                req.sender_vout,
+                req.sender_value_sats,
+                &sender_addr,
+            )?;
+        }
+
+        let mut guard = self.inner.lock().unwrap();
+        guard.quotas.check_and_record(
+            &req.sender_address,
+            now_unix,
+            self.policy.max_txs_per_sender,
+            self.policy.window_secs,
+        )?;
+
+        let sponsor_utxo = guard
+            .pool
+            .acquire_utxo(now_unix, self.policy.max_sponsor_cost_sats)?;
+
+        let build_res = build_send_to_many(&BuildSendToManyRequest {
+            property_id: req.property_id,
+            recipients: parsed_recipients,
+            sender_inputs: vec![UtxoInput {
+                outpoint: sender_outpoint,
+                value_sats: req.sender_value_sats,
+                kind: req.sender_kind,
+                secret_key: None,
+            }],
+            fee_inputs: vec![UtxoInput {
+                outpoint: sponsor_utxo.outpoint.clone(),
+                value_sats: sponsor_utxo.value_sats,
+                kind: sponsor_utxo.kind,
+                secret_key: None,
+            }],
+            change_address: self.sponsor_change_address.clone(),
+            fee_rate_sat_vb: self.policy.fee_rate_sat_vb,
+            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+            allow_large_op_return: false,
+        });
+
+        let built = match build_res {
+            Ok(b) => b,
+            Err(e) => {
+                guard.pool.return_utxo(sponsor_utxo);
+                return Err(e);
+            }
+        };
+
+        let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
+        if sponsor_cost_sats > self.policy.max_sponsor_cost_sats {
+            guard.pool.return_utxo(sponsor_utxo);
+            return Err(format!(
+                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat",
+                sponsor_cost_sats, self.policy.max_sponsor_cost_sats
+            ));
+        }
+
+        let expires_at_unix = now_unix + self.policy.lease_ttl_secs;
+        let unsigned_tx_hex = hex::encode(&built.tx.serialize());
+        let payload_hex = built.payload_hex.clone();
+        let fee_sats = built.fee_sats;
+
+        let lease = guard.pool.insert_lease(
+            sender_addr,
+            req.sender_kind,
+            req.sender_value_sats,
+            req.property_id,
+            total_amount,
             sponsor_utxo,
             built.tx,
             fee_sats,

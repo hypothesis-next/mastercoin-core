@@ -50,21 +50,37 @@
             <form id="gasless-form" class="field-stack">
               <div class="field-row">
                 <div class="field-group">
+                  <label for="gl-mode">Transfer Mode</label>
+                  <select id="gl-mode">
+                    <option value="single">Single Transfer (Type 0 SimpleSend)</option>
+                    <option value="batch">Batch Payout (Type 7 Send-to-Many · up to 7)</option>
+                  </select>
+                </div>
+                <div class="field-group">
                   <label for="gl-property">Asset (Whitelisted Property)</label>
                   <select id="gl-property">
                     <option value="3">Community USD (#3 · Divisible)</option>
                     <option value="1">Mastercoin OMNI (#1 · Divisible)</option>
                   </select>
                 </div>
-                <div class="field-group">
-                  <label for="gl-amount">Amount (Whole Units)</label>
-                  <input id="gl-amount" type="number" step="0.01" min="0.01" value="25.00" required />
+              </div>
+
+              <div id="gl-single-fields" class="field-stack">
+                <div class="field-row">
+                  <div class="field-group">
+                    <label for="gl-recipient">Recipient Address</label>
+                    <input id="gl-recipient" class="mono-input" type="text" value="mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r" required />
+                  </div>
+                  <div class="field-group">
+                    <label for="gl-amount">Amount (Whole Units)</label>
+                    <input id="gl-amount" type="number" step="0.01" min="0.01" value="25.00" required />
+                  </div>
                 </div>
               </div>
 
-              <div class="field-group">
-                <label for="gl-recipient">Recipient Address</label>
-                <input id="gl-recipient" class="mono-input" type="text" value="mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r" required />
+              <div id="gl-batch-fields" class="field-group" hidden>
+                <label for="gl-batch-recipients">Batch Recipients (1–7 lines, <code>address:whole_units</code>)</label>
+                <textarea id="gl-batch-recipients" class="mono-input" rows="4" placeholder="mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r:10.00&#10;bcrt1q...:5.50"></textarea>
               </div>
 
               <div class="field-row">
@@ -75,8 +91,9 @@
                 <div class="field-group">
                   <label for="gl-sender-kind">Input Script Type</label>
                   <select id="gl-sender-kind">
-                    <option value="p2pkh">P2PKH (Legacy)</option>
-                    <option value="p2sh-p2wpkh">P2SH-P2WPKH (Wrapped SegWit)</option>
+                    <option value="p2pkh">P2PKH (Legacy · 1,638 sat anchor)</option>
+                    <option value="p2sh-p2wpkh">P2SH-P2WPKH (Wrapped SegWit · 1,620 sat anchor)</option>
+                    <option value="p2wpkh">P2WPKH (Native SegWit bc1q/bcrt1q · 882 sat anchor)</option>
                   </select>
                 </div>
               </div>
@@ -325,6 +342,7 @@
                   <select id="sw-sender-kind">
                     <option value="p2pkh">P2PKH (Legacy · 1,638 sat anchor)</option>
                     <option value="p2sh-p2wpkh">P2SH-P2WPKH (Wrapped SegWit · 1,620 sat anchor)</option>
+                    <option value="p2wpkh">P2WPKH (Native SegWit bc1q/bcrt1q · 882 sat anchor)</option>
                   </select>
                 </div>
               </div>

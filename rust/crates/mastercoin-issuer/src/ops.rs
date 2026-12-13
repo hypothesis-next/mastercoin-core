@@ -5,7 +5,8 @@
 //! `--fee-utxo` sponsorship, and 3x Omni dust discipline.
 
 use mastercoin_tx::{
-    build_checkpoint_tx_funded, build_class_c_tx, BuildClassCRequest, BuiltTransaction, UtxoInput,
+    build_checkpoint_tx_funded, build_class_c_tx, build_send_to_many, BuildClassCRequest,
+    BuildSendToManyRequest, BuiltTransaction, SendToManyRecipient, UtxoInput,
 };
 use mastercoin_wire::dust::DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
 use mastercoin_wire::{Address, OmniPayload, MAX_PEG_ORACLES};
@@ -281,6 +282,29 @@ pub fn remove_delegate(
     )
 }
 
+/// Type 7 (`FEATURE_SEND_TO_MANY`): Batch payout to multiple recipients in a single
+/// Bitcoin transaction (`vout[0]` = OP_RETURN, `vout[1..=N]` = recipients, `vout[N+1]` = optional change).
+pub fn batch_send_to_many(
+    property_id: u32,
+    recipients: Vec<SendToManyRecipient>,
+    allow_large_op_return: bool,
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    if property_id == 0 {
+        return Err("property_id must be > 0".to_string());
+    }
+    build_send_to_many(&BuildSendToManyRequest {
+        property_id,
+        recipients,
+        sender_inputs: funding.issuer_inputs.clone(),
+        fee_inputs: funding.fee_inputs.clone(),
+        change_address: funding.change_address.clone(),
+        fee_rate_sat_vb: funding.fee_rate_sat_vb,
+        min_relay_fee_sat_kvb: funding.min_relay_fee_sat_kvb,
+        allow_large_op_return,
+    })
+}
+
 /// Anchor a 40-byte `MSC1` shielded-pool state-root checkpoint on Bitcoin L1
 /// (forwarding optional `funding.fee_inputs` sponsor UTXOs).
 pub fn anchor_shielded_checkpoint(
@@ -480,4 +504,82 @@ pub fn update_oracle_set(
         None,
         funding,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_tx::{SecretKey, SpendingKind};
+    use mastercoin_wire::{hex, Network, OutPoint};
+
+    fn sk(seed: u8) -> SecretKey {
+        let mut raw = [0u8; 32];
+        raw[31] = seed;
+        SecretKey::from_bytes(raw, Network::Regtest).unwrap()
+    }
+
+    #[test]
+    fn test_issuer_batch_send_to_many_and_delegates() {
+        let issuer_sk = sk(41);
+        let issuer_addr =
+            Address::p2wpkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Regtest);
+        let del_addr =
+            Address::p2wpkh_from_pubkey(&sk(42).compressed_pubkey(), Network::Regtest);
+        let r1 = Address::p2wpkh_from_pubkey(&sk(43).compressed_pubkey(), Network::Regtest);
+        let r2 = Address::p2pkh_from_pubkey(&sk(44).compressed_pubkey(), Network::Regtest);
+
+        let funding = IssuerFunding::new(
+            vec![UtxoInput {
+                outpoint: OutPoint::from_display_hex(&"ab".repeat(32), 0).unwrap(),
+                value_sats: 100_000,
+                kind: SpendingKind::P2wpkh,
+                secret_key: Some(issuer_sk),
+            }],
+            vec![],
+            issuer_addr,
+            5,
+        );
+
+        let add_tx = add_delegate(3, del_addr.clone(), &funding).expect("add_delegate");
+        assert!(add_tx.signed);
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&add_tx.payload_hex).unwrap()).unwrap(),
+            OmniPayload::AddDelegate { property_id: 3 }
+        );
+
+        let rem_tx = remove_delegate(3, del_addr, &funding).expect("remove_delegate");
+        assert!(rem_tx.signed);
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&rem_tx.payload_hex).unwrap()).unwrap(),
+            OmniPayload::RemoveDelegate { property_id: 3 }
+        );
+
+        let batch = batch_send_to_many(
+            3,
+            vec![
+                SendToManyRecipient {
+                    address: r1,
+                    amount: 50_000_000,
+                    reference_amount_sats: None,
+                },
+                SendToManyRecipient {
+                    address: r2,
+                    amount: 25_000_000,
+                    reference_amount_sats: None,
+                },
+            ],
+            false,
+            &funding,
+        )
+        .expect("batch_send_to_many");
+        assert!(batch.signed);
+        assert_eq!(batch.tx.outputs.len(), 4);
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&batch.payload_hex).unwrap()).unwrap(),
+            OmniPayload::SendToMany {
+                property_id: 3,
+                outputs: vec![(1, 50_000_000), (2, 25_000_000)],
+            }
+        );
+    }
 }

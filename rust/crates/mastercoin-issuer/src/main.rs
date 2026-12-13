@@ -6,10 +6,11 @@ use std::process::ExitCode;
 
 use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::{
-    burn_revoke, enable_freezing, fetch_compliance_report, freeze_address, issue_managed_property,
-    mint_grant, unfreeze_address, IssuerFunding, ProxyRpcClient,
+    add_delegate, batch_send_to_many, burn_revoke, enable_freezing, fetch_compliance_report,
+    freeze_address, issue_managed_property, mint_grant, remove_delegate, unfreeze_address,
+    IssuerFunding, ProxyRpcClient,
 };
-use mastercoin_tx::{BuiltTransaction, SecretKey, SpendingKind, UtxoInput};
+use mastercoin_tx::{BuiltTransaction, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput};
 use mastercoin_wire::{hex, Address, OutPoint};
 
 fn usage() {
@@ -24,9 +25,12 @@ Usage:
   mastercoin-issuer burn --property <id> --amount <willets> [--memo <text>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer freeze --property <id> --target <addr> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer unfreeze --property <id> --target <addr> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer add-delegate --property <id> --delegate <addr> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer remove-delegate --property <id> --delegate <addr> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer batch-pay --property <id> --pay <addr:willets> [--pay <addr:willets> ...] [--allow-large-op-return] <funding-flags> [<broadcast-flags>]
 
 Funding flags:
-  --utxo <txid:vout:sats:kind[:wif]>       Issuer UTXO (repeatable)
+  --utxo <txid:vout:sats:kind[:wif]>       Issuer UTXO (repeatable; kind: p2wpkh|p2sh-p2wpkh|p2pkh)
   --fee-utxo <txid:vout:sats:kind[:wif]>   Optional fee-sponsor UTXO (repeatable)
   --change <address>                       Change address
   --rate <sat/vB>                          Target fee rate (default: 10)
@@ -115,7 +119,10 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
     let mut property_id: Option<u32> = None;
     let mut amount: Option<u64> = None;
     let mut to_addr: Option<Address> = None;
+    let mut delegate_addr: Option<Address> = None;
     let mut target_addr: Option<String> = None;
+    let mut batch_recipients: Vec<SendToManyRecipient> = Vec::new();
+    let mut allow_large_op_return = false;
     let mut memo = String::new();
     let mut name = String::new();
     let mut category = String::new();
@@ -162,6 +169,30 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
                         .map_err(|e| e.to_string())?,
                 );
             }
+            "--delegate" => {
+                i += 1;
+                delegate_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --delegate")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--pay" => {
+                i += 1;
+                let spec = args.get(i).ok_or("missing --pay")?;
+                let (addr_str, amt_str) = spec
+                    .split_once(':')
+                    .ok_or_else(|| format!("invalid --pay '{}' (expected addr:willets)", spec))?;
+                let address = Address::parse(addr_str).map_err(|e| e.to_string())?;
+                let amt = amt_str
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --pay amount '{}'", amt_str))?;
+                batch_recipients.push(SendToManyRecipient {
+                    address,
+                    amount: amt,
+                    reference_amount_sats: None,
+                });
+            }
+            "--allow-large-op-return" => allow_large_op_return = true,
             "--target" => {
                 i += 1;
                 target_addr = Some(args.get(i).ok_or("missing --target")?.clone());
@@ -299,6 +330,22 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
         "unfreeze" => unfreeze_address(
             property_id.ok_or("--property is required")?,
             &target_addr.ok_or("--target is required")?,
+            &common.funding,
+        )?,
+        "add-delegate" => add_delegate(
+            property_id.ok_or("--property is required")?,
+            delegate_addr.ok_or("--delegate is required")?,
+            &common.funding,
+        )?,
+        "remove-delegate" => remove_delegate(
+            property_id.ok_or("--property is required")?,
+            delegate_addr.ok_or("--delegate is required")?,
+            &common.funding,
+        )?,
+        "batch-pay" => batch_send_to_many(
+            property_id.ok_or("--property is required")?,
+            batch_recipients,
+            allow_large_op_return,
             &common.funding,
         )?,
         other => return Err(format!("unknown subcommand '{}'", other)),
