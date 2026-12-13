@@ -464,3 +464,18 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
        Ed25519 + secp256k1 DLEQ/adaptor) + DEX relay swap negotiation;
     4. **Phase B (later)**: bridged $H_{\text{XMR}}$ Confidential Asset inside the shielded
        pool for instant sub-second XMR ↔ BTC ↔ USDT ↔ OMNI swaps, Guardian Vaults, and CFDs.
+- **PQ-Safe Monero-Style Shielded Subaddresses (`rust/crates/mastercoin-shielded/src/subaddress.rs`)**:
+  - **Off-chain unlinkability + `O(1)` scanning + FIPS 203 ML-KEM-768**: eliminates off-chain
+    address correlation when sharing receiving addresses across counterparties, invoices, or
+    Private Commerce storefronts while keeping a single parent seed, single total balance,
+    and single read-only `SubaddressViewKey`.
+  - **Deterministic key hierarchy per `(major: u32, minor: u32)`**:
+    - `m_i = H("Mastercoin:SubaddrTweak:v1", view_sk, major, minor)`
+    - `D_i = spend_pk + m_i * G` (diversified secp256k1 spend key; secret `spend_sk + m_i`)
+    - `C_i = view_sk * D_i` (Monero-style diversified view pubkey on prime-order secp256k1)
+    - `(mlkem768_ek_i, mlkem768_dk_i) = ML-KEM-768.KeyGen(PRF(view_prf_key, major, minor))`
+  - **Universal `msc1...` v2 address format**: `version(0x02) || D_i(33) || C_i(33) || mlkem768_ek_i(1184) || cksum(4)` encoded in Bech32 alphabet under HRP `msc1`.
+  - **Envelope v3 (`0x03`)**: `0x03 || R(33 = r * D_i) || masked_key_id(8) || mlkem_ct(1088) || mac(32) || ct(80B-padded)`. Receivers compute `S_classical = view_sk * R` in **1 scalar mul (`O(1)`)**, unmask `key_id(D_i)`, and skip ML-KEM-768 decapsulation completely on non-owned outputs; owned outputs run **1 lazy ML-KEM-768 decapsulation**, auto-expand the account gap limit, and derive `note_sk = spend_sk + m_i + stealth_tweak` directly spendable in Triptych + Bulletproofs + Surjection `ShieldedPool` transfers.
+  - **PQ security boundary**: note payload confidentiality (`asset_id`, `amount`, `total_blinding`, `memo`) and stealth `note_pk` derivation are protected against harvest-now-decrypt-later (HNDL) adversaries by FIPS 203 ML-KEM-768; the `O(1)` lookup shortcut (`C_i = view_sk * D_i` and `masked_key_id`) relies on classical secp256k1 hardness (a future CRQC that also obtained a public subaddress could recover `view_sk` to link recipient metadata tags, while still unable to decrypt any payload).
+  - **CLI**: `mastercoin-shielded-wallet subaddress` and `mastercoin-shielded-wallet subaddress-verify`.
+

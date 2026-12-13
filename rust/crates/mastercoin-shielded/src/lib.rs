@@ -11,6 +11,8 @@
 //!   and 48-byte pool-bound `MSC1` L1 checkpoint codec.
 //! - [`operator`]: production Rust federation operator signer HTTP daemon and M-of-N
 //!   `QuorumCoordinator` retiring CPython from live secret-handling paths.
+//! - [`subaddress`]: PQ-safe Monero-style shielded subaddresses (`msc1...` v2 + Envelope v3)
+//!   with O(1) scanning, off-chain unlinkability, and read-only view keys.
 
 pub mod bulletproofs;
 pub mod keccak;
@@ -24,6 +26,7 @@ pub mod sha256;
 pub mod shielded;
 pub mod shielded_m2;
 pub mod shielded_v2;
+pub mod subaddress;
 pub mod surjection;
 pub mod triptych;
 pub mod wal;

@@ -8,17 +8,22 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::secp256k1::fill_os_random;
+use mastercoin_shielded::subaddress::{ShieldedSubaddress, SubaddressIndex, SubaddressWallet};
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
 };
+use mastercoin_shielded::zeroize::zeroize_bytes;
 use mastercoin_wire::hex;
 
 fn usage() -> &'static str {
-    "mastercoin-shielded-wallet — Rust Localhost Shielded Wallet Daemon\n\n\
+    "mastercoin-shielded-wallet — Rust Localhost Shielded Wallet Daemon & Subaddress CLI\n\n\
 USAGE:\n\
   mastercoin-shielded-wallet --bind <127.0.0.1:port> --pool <host:port> --token-hex <64hex>\n\
                              [--wallet-file <path> --passphrase <str>] [--socks5 <127.0.0.1:9050>] [--seed-hex <64hex>]\n\
+  mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
+                             [--account <u32>] [--index <u32>]\n\
+  mastercoin-shielded-wallet subaddress-verify --address <msc1...>\n\
   mastercoin-shielded-wallet --help\n"
 }
 
@@ -26,10 +31,181 @@ fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
+fn parse_strict_u32(s: &str, label: &str) -> Result<u32, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {label} (expected unsigned 32-bit integer)"));
+    }
+    s.parse::<u32>()
+        .map_err(|_| format!("invalid {label} (out of range for u32)"))
+}
+
+fn parse_strict_hex32(s: &str, label: &str) -> Result<[u8; 32], String> {
+    let trimmed = s.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid {label} (expected 64 ASCII hex chars)"));
+    }
+    let raw = hex::decode(trimmed).map_err(|_| format!("invalid {label}"))?;
+    let out: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| format!("invalid {label} length"))?;
+    Ok(out)
+}
+
 fn read_os_random_32() -> [u8; 32] {
     let mut b = [0u8; 32];
     fill_os_random(&mut b);
     b
+}
+
+struct ZeroizingBuf(Vec<u8>);
+
+impl ZeroizingBuf {
+    fn from_str(s: &str) -> Self {
+        Self(s.as_bytes().to_vec())
+    }
+
+    fn as_str(&self) -> Result<&str, String> {
+        std::str::from_utf8(&self.0).map_err(|_| "invalid UTF-8 in CLI secret".to_string())
+    }
+}
+
+impl Drop for ZeroizingBuf {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+fn cmd_subaddress(args: &[String]) -> Result<(), String> {
+    let mut account: Option<u32> = None;
+    let mut index: Option<u32> = None;
+    let mut seed_hex: Option<ZeroizingBuf> = None;
+    let mut wallet_file: Option<String> = None;
+    let mut passphrase: Option<ZeroizingBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--account" => {
+                if account.is_some() {
+                    return Err("duplicate --account flag".into());
+                }
+                i += 1;
+                let v = args.get(i).ok_or_else(|| "missing value for --account".to_string())?;
+                account = Some(parse_strict_u32(v, "--account")?);
+            }
+            "--index" => {
+                if index.is_some() {
+                    return Err("duplicate --index flag".into());
+                }
+                i += 1;
+                let v = args.get(i).ok_or_else(|| "missing value for --index".to_string())?;
+                index = Some(parse_strict_u32(v, "--index")?);
+            }
+            "--seed-hex" => {
+                if seed_hex.is_some() {
+                    return Err("duplicate --seed-hex flag".into());
+                }
+                i += 1;
+                let v = args.get(i).ok_or_else(|| "missing value for --seed-hex".to_string())?;
+                seed_hex = Some(ZeroizingBuf::from_str(v));
+            }
+            "--wallet-file" => {
+                if wallet_file.is_some() {
+                    return Err("duplicate --wallet-file flag".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --wallet-file".to_string())?;
+                wallet_file = Some(v.clone());
+            }
+            "--passphrase" => {
+                if passphrase.is_some() {
+                    return Err("duplicate --passphrase flag".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --passphrase".to_string())?;
+                passphrase = Some(ZeroizingBuf::from_str(v));
+            }
+            other => return Err(format!("unknown flag '{other}' for subaddress")),
+        }
+        i += 1;
+    }
+
+    let account = account.unwrap_or(0);
+    let index = index.unwrap_or(1);
+    let idx = SubaddressIndex::new(account, index);
+
+    let sub = match (seed_hex, wallet_file) {
+        (Some(_), Some(_)) => {
+            return Err("provide either --seed-hex or --wallet-file, not both".into());
+        }
+        (Some(sh), None) => {
+            if passphrase.is_some() {
+                return Err("--passphrase can only be used with --wallet-file".into());
+            }
+            let mut seed = parse_strict_hex32(sh.as_str()?, "--seed-hex")?;
+            let derived = SubaddressWallet::derive_subaddress_from_seed(&seed, idx);
+            zeroize_bytes(&mut seed);
+            derived?
+        }
+        (None, Some(wf)) => {
+            let pass = passphrase
+                .ok_or_else(|| "--wallet-file requires --passphrase".to_string())?;
+            let stored = load_encrypted_wallet(&PathBuf::from(&wf), pass.as_str()?)
+                .map_err(|e| format!("error loading encrypted wallet: {e}"))?;
+            SubaddressWallet::derive_subaddress_from_seed(stored.seed.as_bytes(), idx)?
+        }
+        (None, None) => {
+            return Err(
+                "subaddress requires --seed-hex <64hex> or --wallet-file <path> --passphrase <str>"
+                    .into(),
+            );
+        }
+    };
+
+    let encoded = sub.encode_unified()?;
+    println!(
+        "{{\"version\":2,\"account\":{},\"index\":{},\"address\":\"{}\",\"spend_pk\":\"{}\",\"view_pk\":\"{}\"}}",
+        idx.major,
+        idx.minor,
+        encoded,
+        hex::encode(&sub.spend_pk),
+        hex::encode(&sub.view_pk),
+    );
+    Ok(())
+}
+
+fn cmd_subaddress_verify(args: &[String]) -> Result<(), String> {
+    let mut address: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--address" => {
+                if address.is_some() {
+                    return Err("duplicate --address flag".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --address".to_string())?;
+                address = Some(v.clone());
+            }
+            other => return Err(format!("unknown flag '{other}' for subaddress-verify")),
+        }
+        i += 1;
+    }
+    let raw = address.ok_or_else(|| "subaddress-verify requires --address <msc1...>".to_string())?;
+    let decoded = ShieldedSubaddress::decode_unified(&raw)?;
+    println!(
+        "{{\"valid\":true,\"version\":2,\"spend_pk\":\"{}\",\"view_pk\":\"{}\",\"mlkem768_ek_bytes\":{}}}",
+        hex::encode(&decoded.spend_pk),
+        hex::encode(&decoded.view_pk),
+        decoded.mlkem768_ek.len(),
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -39,21 +215,41 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    match args.get(1).map(|s| s.as_str()) {
+        Some("subaddress") => {
+            return match cmd_subaddress(&args[2..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("subaddress-verify") => {
+            return match cmd_subaddress_verify(&args[2..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        _ => {}
+    }
+
     let bind = flag_val(&args, "--bind").unwrap_or_else(|| "127.0.0.1:18710".to_string());
     let pool = flag_val(&args, "--pool").unwrap_or_else(|| "127.0.0.1:18700".to_string());
     let Some(tok_hex) = flag_val(&args, "--token-hex") else {
         eprintln!("error: missing --token-hex <64hex>");
         return ExitCode::FAILURE;
     };
-    let Ok(tok_v) = hex::decode(&tok_hex) else {
-        eprintln!("error: invalid --token-hex");
-        return ExitCode::FAILURE;
+    let auth_token = match parse_strict_hex32(&tok_hex, "--token-hex") {
+        Ok(tok) => tok,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
     };
-    if tok_v.len() != 32 {
-        eprintln!("error: --token-hex must be 32 bytes");
-        return ExitCode::FAILURE;
-    }
-    let auth_token: [u8; 32] = tok_v.try_into().unwrap();
 
     let mut wallet = if let Some(wf) = flag_val(&args, "--wallet-file") {
         let Some(pass) = flag_val(&args, "--passphrase") else {
@@ -70,18 +266,25 @@ fn main() -> ExitCode {
                 }
             }
         } else {
-            let seed = read_os_random_32();
+            let mut seed = read_os_random_32();
             if let Err(e) = save_encrypted_wallet(&path, &seed, &pool, &pass, DEFAULT_KDF_ROUNDS) {
+                zeroize_bytes(&mut seed);
                 eprintln!("error saving encrypted wallet: {e}");
                 return ExitCode::FAILURE;
             }
-            ShieldedWallet::from_seed(&seed, pool)
+            let w = ShieldedWallet::from_seed(&seed, pool);
+            zeroize_bytes(&mut seed);
+            w
         }
     } else if let Some(sh) = flag_val(&args, "--seed-hex") {
-        match hex::decode(&sh).ok().and_then(|v| v.try_into().ok()) {
-            Some(seed) => ShieldedWallet::from_seed(&seed, pool),
-            None => {
-                eprintln!("error: invalid --seed-hex (expected 64 hex chars)");
+        match parse_strict_hex32(&sh, "--seed-hex") {
+            Ok(mut seed) => {
+                let w = ShieldedWallet::from_seed(&seed, pool);
+                zeroize_bytes(&mut seed);
+                w
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
         }
