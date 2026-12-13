@@ -66,11 +66,17 @@ pub fn forward_rpc_once(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("backend write failed: {}", e))?;
 
-    // Read response up to headers + max_response_bytes + slack
-    let hard_cap = max_response_bytes.saturating_add(16_384);
+    let t0 = std::time::Instant::now();
+    // Allow chunk-header framing slack while decode_chunked / body check enforces exact max_response_bytes
+    let hard_cap = max_response_bytes
+        .saturating_add(max_response_bytes / 16)
+        .saturating_add(32_768);
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
+        if t0.elapsed() > deadline {
+            return Err("backend read exceeded wall-clock deadline".to_string());
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -144,11 +150,14 @@ fn decode_chunked(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
         if out.len().saturating_add(chunk_len) > max_bytes {
             return Err("chunked backend response exceeded response_bytes cap".to_string());
         }
-        if pos + chunk_len + 2 > data.len() {
+        if pos.saturating_add(chunk_len).saturating_add(2) > data.len() {
             return Err("truncated chunked body".to_string());
         }
+        if &data[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return Err("missing CRLF after chunk payload".to_string());
+        }
         out.extend_from_slice(&data[pos..pos + chunk_len]);
-        pos += chunk_len + 2; // skip trailing \r\n
+        pos += chunk_len + 2;
     }
     Ok(out)
 }

@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,21 +20,45 @@ pub struct ProxyState {
     pub key_store: ApiKeyStore,
     pub rate_limiter: RateLimiter,
     pub concurrency: ConcurrencyLimiter,
+    conn_limiter: ConcurrencyLimiter,
+    readyz_cache: Mutex<Option<(Instant, bool)>>,
 }
 
 impl ProxyState {
     pub fn new(config: ProxyConfig) -> Result<Self, String> {
         config.validate()?;
         let key_store = ApiKeyStore::new(config.keys.clone());
-        let rate_limiter =
-            RateLimiter::new(config.limits.ip_read_per_min, config.limits.ip_broadcast_per_min);
+        let rate_limiter = RateLimiter::new_with_proxy_mode(
+            config.limits.ip_read_per_min,
+            config.limits.ip_broadcast_per_min,
+            config.behind_tls_proxy,
+        );
         let concurrency = ConcurrencyLimiter::new(config.limits.max_inflight);
+        let max_conns = config.limits.max_inflight.saturating_mul(4).max(32);
+        let conn_limiter = ConcurrencyLimiter::new(max_conns);
         Ok(Self {
             config,
             key_store,
             rate_limiter,
             concurrency,
+            conn_limiter,
+            readyz_cache: Mutex::new(None),
         })
+    }
+
+    fn check_readyz(&self) -> bool {
+        let now = Instant::now();
+        {
+            let guard = self.readyz_cache.lock().unwrap();
+            if let Some((ts, ok)) = *guard {
+                if now.saturating_duration_since(ts) < Duration::from_secs(1) {
+                    return ok;
+                }
+            }
+        }
+        let ok = probe_backend_tcp(self.config.backend_addr, Duration::from_millis(1000));
+        *self.readyz_cache.lock().unwrap() = Some((now, ok));
+        ok
     }
 }
 
@@ -64,19 +88,39 @@ pub fn spawn_server(state: Arc<ProxyState>) -> Result<RunningServer, String> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
 
-    let handle = thread::spawn(move || {
-        for conn in listener.incoming() {
-            if shutdown_bg.load(Ordering::Acquire) {
-                break;
+    let handle = thread::Builder::new()
+        .name("mastercoin-proxy-accept".to_string())
+        .spawn(move || {
+            for conn in listener.incoming() {
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut stream) = conn {
+                    let Some(conn_guard) = state.conn_limiter.try_acquire() else {
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        write_http_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            &[("Retry-After", "1".to_string())],
+                            br#"{"error":"too many active connections"}"#,
+                        );
+                        continue;
+                    };
+                    let st = Arc::clone(&state);
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _guard = conn_guard;
+                            handle_connection(stream, &st);
+                        })
+                        .is_err()
+                    {
+                        // Worker spawn failed (e.g. OS thread limit); conn_guard drops automatically.
+                    }
+                }
             }
-            if let Ok(stream) = conn {
-                let st = Arc::clone(&state);
-                thread::spawn(move || {
-                    handle_connection(stream, &st);
-                });
-            }
-        }
-    });
+        })
+        .map_err(|e| format!("failed to spawn accept thread: {}", e))?;
 
     Ok(RunningServer {
         local_addr,
@@ -122,12 +166,20 @@ enum HttpReadErr {
 fn read_http_request(
     stream: &mut TcpStream,
     max_body_bytes: usize,
+    t0: Instant,
+    deadline: Duration,
 ) -> Result<ParsedHttp, HttpReadErr> {
     const MAX_HEADER_BYTES: usize = 16_384;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
+        if t0.elapsed() > deadline {
+            return Err(HttpReadErr::BadRequest("request deadline exceeded"));
+        }
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err(HttpReadErr::BadRequest("headers too large"));
+            }
             break pos;
         }
         if buf.len() > MAX_HEADER_BYTES {
@@ -154,16 +206,25 @@ fn read_http_request(
         .ok_or(HttpReadErr::BadRequest("missing path"))?
         .to_string();
 
-    let mut content_len: usize = 0;
+    let mut content_len: Option<usize> = None;
     let mut api_key: Option<String> = None;
 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
             let v = v.trim();
-            if k.eq_ignore_ascii_case("content-length") {
-                content_len = v
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(HttpReadErr::BadRequest(
+                    "transfer-encoding is not supported; use content-length",
+                ));
+            } else if k.eq_ignore_ascii_case("content-length") {
+                if content_len.is_some() {
+                    return Err(HttpReadErr::BadRequest("duplicate content-length header"));
+                }
+                let parsed = v
                     .parse::<usize>()
                     .map_err(|_| HttpReadErr::BadRequest("invalid content-length"))?;
+                content_len = Some(parsed);
             } else if k.eq_ignore_ascii_case("x-api-key") {
                 api_key = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("authorization") {
@@ -174,6 +235,7 @@ fn read_http_request(
         }
     }
 
+    let content_len = content_len.unwrap_or(0);
     if content_len > max_body_bytes {
         return Err(HttpReadErr::PayloadTooLarge);
     }
@@ -183,6 +245,9 @@ fn read_http_request(
         return Err(HttpReadErr::PayloadTooLarge);
     }
     while body.len() < content_len {
+        if t0.elapsed() > deadline {
+            return Err(HttpReadErr::BadRequest("request body deadline exceeded"));
+        }
         let need = (content_len - body.len()).min(tmp.len());
         match stream.read(&mut tmp[..need]) {
             Ok(0) => return Err(HttpReadErr::BadRequest("truncated body")),
@@ -211,7 +276,8 @@ fn handle_connection(mut stream: TcpStream, state: &ProxyState) {
         .map(|a| a.ip())
         .unwrap_or_else(|_| IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 
-    let req = match read_http_request(&mut stream, state.config.limits.request_bytes) {
+    let req = match read_http_request(&mut stream, state.config.limits.request_bytes, t0, deadline)
+    {
         Ok(r) => r,
         Err(HttpReadErr::PayloadTooLarge) => {
             write_http_response(
@@ -230,13 +296,13 @@ fn handle_connection(mut stream: TcpStream, state: &ProxyState) {
         }
     };
 
-    // Health / readiness endpoints (no auth required, never leak secrets)
+    // Health / readiness endpoints (no auth required, never leak secrets, cached 1s)
     if req.method == "GET" && req.path == "/healthz" {
         write_http_response(&mut stream, 200, "OK", &[], br#"{"status":"ok"}"#);
         return;
     }
     if req.method == "GET" && req.path == "/readyz" {
-        if probe_backend_tcp(state.config.backend_addr, Duration::from_millis(1000)) {
+        if state.check_readyz() {
             write_http_response(&mut stream, 200, "OK", &[], br#"{"ready":true}"#);
         } else {
             write_http_response(
@@ -280,7 +346,7 @@ fn handle_connection(mut stream: TcpStream, state: &ProxyState) {
         }
     };
 
-    // 2. Parse single JSON-RPC request (rejects batches with -32600, malformed with -32700)
+    // 2. Parse single JSON-RPC request (rejects batches/duplicate keys with -32600, malformed with -32700)
     let rpc = match parse_jsonrpc_request(&req.body) {
         Ok(r) => r,
         Err(JsonRpcParseError::ParseError(msg)) => {
@@ -355,6 +421,16 @@ fn handle_connection(mut stream: TcpStream, state: &ProxyState) {
 
     // 7. Local broadcast transaction validation before touching backend
     if rpc.method == "sendrawtransaction" {
+        if rpc.param_array_len != Some(1) {
+            let body = format_jsonrpc_error(
+                &rpc.id_raw,
+                -32602,
+                "sendrawtransaction requires exactly 1 parameter: [raw_tx_hex]",
+            );
+            write_http_response(&mut stream, 200, "OK", &[], body.as_bytes());
+            log_request(&rpc.method, &key_entry.id, 200, "invalid_tx_params", t0);
+            return;
+        }
         match rpc.first_param_str.as_deref() {
             Some(raw_hex) => {
                 if let Err(reason) = validate_broadcast_tx(raw_hex, &state.config.broadcast) {
@@ -377,12 +453,13 @@ fn handle_connection(mut stream: TcpStream, state: &ProxyState) {
         }
     }
 
-    // 8. Forward to backend (1 attempt for reads, ZERO retries for broadcast)
+    // 8. Forward canonicalized JSON-RPC body to backend (1 attempt, ZERO retries)
+    let remaining = deadline.saturating_sub(t0.elapsed()).max(Duration::from_millis(100));
     match forward_rpc_once(
         state.config.backend_addr,
         &state.config.backend_rpc_auth,
-        &req.body,
-        deadline,
+        &rpc.canonical_body,
+        remaining,
         state.config.limits.response_bytes,
     ) {
         Ok(resp) => {
@@ -403,11 +480,31 @@ fn handle_connection(mut stream: TcpStream, state: &ProxyState) {
     }
 }
 
+fn sanitize_log_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(64));
+    for c in s.chars().take(64) {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "_".to_string()
+    } else {
+        out
+    }
+}
+
 fn log_request(method: &str, key_id: &str, status: u16, outcome: &str, t0: Instant) {
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    // Never log API key material or transaction hex.
+    // Never log API key material, transaction hex, or unsanitized control characters.
     eprintln!(
         "mastercoin-proxy method={} key_id={} status={} outcome={} latency_ms={:.2}",
-        method, key_id, status, outcome, ms
+        sanitize_log_token(method),
+        sanitize_log_token(key_id),
+        status,
+        outcome,
+        ms
     );
 }

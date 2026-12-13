@@ -5,10 +5,10 @@ pub mod crypto;
 pub mod sighash;
 
 pub use builder::{
-    build_checkpoint_tx, build_class_c_tx, build_simple_send, BuildClassCRequest,
-    BuildSimpleSendRequest, BuiltTransaction, SpendingKind, UtxoInput,
+    build_checkpoint_tx, build_checkpoint_tx_funded, build_class_c_tx, build_simple_send,
+    BuildClassCRequest, BuildSimpleSendRequest, BuiltTransaction, SpendingKind, UtxoInput,
 };
-pub use crypto::{verify_ecdsa_der, SecretKey};
+pub use crypto::{validate_compressed_pubkey, verify_ecdsa_der, verify_ecdsa_der_sec1, SecretKey};
 pub use sighash::{
     bip143_p2wpkh_sighash, legacy_p2pkh_sighash, sign_p2pkh_input, sign_p2sh_p2wpkh_input,
     SIGHASH_ALL,

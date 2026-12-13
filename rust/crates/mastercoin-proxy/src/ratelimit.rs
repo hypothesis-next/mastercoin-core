@@ -8,6 +8,8 @@ use std::time::Instant;
 
 use crate::config::KeyClass;
 
+const MAX_IP_BUCKETS: usize = 4_096;
+
 #[derive(Debug, Clone)]
 struct Bucket {
     tokens: f64,
@@ -27,21 +29,27 @@ impl Bucket {
         }
     }
 
-    /// Consume 1 token if available; otherwise return `Err(retry_after_secs)`.
-    fn take(&mut self, now: Instant) -> Result<(), u64> {
+    fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
             self.last_refill = now;
         }
+    }
+
+    fn check_available(&mut self, now: Instant) -> Result<(), u64> {
+        self.refill(now);
         if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
             Ok(())
         } else {
             let deficit = 1.0 - self.tokens;
             let wait = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
             Err(wait)
         }
+    }
+
+    fn consume_one(&mut self) {
+        self.tokens = (self.tokens - 1.0).max(0.0);
     }
 }
 
@@ -50,15 +58,25 @@ pub struct RateLimiter {
     ip_buckets: Mutex<HashMap<(IpAddr, u8), Bucket>>,
     ip_read_per_min: u32,
     ip_broadcast_per_min: u32,
+    behind_tls_proxy: bool,
 }
 
 impl RateLimiter {
     pub fn new(ip_read_per_min: u32, ip_broadcast_per_min: u32) -> Self {
+        Self::new_with_proxy_mode(ip_read_per_min, ip_broadcast_per_min, false)
+    }
+
+    pub fn new_with_proxy_mode(
+        ip_read_per_min: u32,
+        ip_broadcast_per_min: u32,
+        behind_tls_proxy: bool,
+    ) -> Self {
         Self {
             key_buckets: Mutex::new(HashMap::new()),
             ip_buckets: Mutex::new(HashMap::new()),
             ip_read_per_min,
             ip_broadcast_per_min,
+            behind_tls_proxy,
         }
     }
 
@@ -79,28 +97,46 @@ impl RateLimiter {
             return Err(60);
         }
 
-        // Check per-key bucket first
-        {
-            let mut map = self.key_buckets.lock().unwrap();
-            let b = map
-                .entry((key_id.to_string(), class_tag))
-                .or_insert_with(|| Bucket::new(key_limit_per_min, now));
-            b.take(now)?;
-        }
-
-        // Check per-IP bucket
-        let ip_limit = match class {
-            KeyClass::Read => self.ip_read_per_min,
-            KeyClass::Broadcast => self.ip_broadcast_per_min,
+        let ip_limit = if self.behind_tls_proxy {
+            // Behind a reverse TLS proxy, peer_addr() is the proxy's loopback/LAN IP;
+            // enforce per-API-key quotas so one noisy tenant cannot 429 all other tenants.
+            0
+        } else {
+            match class {
+                KeyClass::Read => self.ip_read_per_min,
+                KeyClass::Broadcast => self.ip_broadcast_per_min,
+            }
         };
+
+        let mut key_map = self.key_buckets.lock().unwrap();
+        let kb = key_map
+            .entry((key_id.to_string(), class_tag))
+            .or_insert_with(|| Bucket::new(key_limit_per_min, now));
+        kb.check_available(now)?;
+
         if ip_limit > 0 {
-            let mut map = self.ip_buckets.lock().unwrap();
-            let b = map
+            let mut ip_map = self.ip_buckets.lock().unwrap();
+            if !ip_map.contains_key(&(ip, class_tag)) && ip_map.len() >= MAX_IP_BUCKETS {
+                // Evict entries idle >= 60s; if still full, evict the oldest entry.
+                ip_map.retain(|_, b| now.saturating_duration_since(b.last_refill).as_secs() < 60);
+                if ip_map.len() >= MAX_IP_BUCKETS {
+                    if let Some(oldest_key) = ip_map
+                        .iter()
+                        .min_by_key(|(_, b)| b.last_refill)
+                        .map(|(k, _)| *k)
+                    {
+                        ip_map.remove(&oldest_key);
+                    }
+                }
+            }
+            let ib = ip_map
                 .entry((ip, class_tag))
                 .or_insert_with(|| Bucket::new(ip_limit, now));
-            b.take(now)?;
+            ib.check_available(now)?;
+            ib.consume_one();
         }
 
+        kb.consume_one();
         Ok(())
     }
 }
