@@ -2,10 +2,18 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include <config/bitcoin-config.h>
+#endif
+
 #include <qt/test/uritests.h>
 
 #include <qt/guiutil.h>
 #include <qt/walletmodel.h>
+#ifdef ENABLE_WALLET
+#include <qt/commercedialog.h>
+#include <qt/shieldeddialog.h>
+#endif
 
 #include <QUrl>
 
@@ -63,4 +71,21 @@ void URITests::uriTests()
 
     uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=1,000.0&label=Wikipedia Example"));
     QVERIFY(!GUIUtil::parseSchemeURI(uri, &rv));
+
+#ifdef ENABLE_WALLET
+    // Loopback-only guard for Mastercoin-Qt Rust daemon tabs
+    QVERIFY(ShieldedDialog::isLocalhostUrl(QUrl("http://127.0.0.1:18710")));
+    QVERIFY(ShieldedDialog::isLocalhostUrl(QUrl("http://localhost:18710")));
+    QVERIFY(ShieldedDialog::isLocalhostUrl(QUrl("http://[::1]:18710")));
+    QVERIFY(!ShieldedDialog::isLocalhostUrl(QUrl("https://127.0.0.1:18710")));
+    QVERIFY(!ShieldedDialog::isLocalhostUrl(QUrl("http://192.168.1.10:18710")));
+    QVERIFY(!ShieldedDialog::isLocalhostUrl(QUrl("http://evil.example:18710")));
+    QVERIFY(!ShieldedDialog::isLocalhostUrl(QUrl("file:///etc/passwd")));
+
+    QVERIFY(CommerceDialog::isLocalhostUrl(QUrl("http://127.0.0.1:8090")));
+    QVERIFY(CommerceDialog::isLocalhostUrl(QUrl("http://localhost:8090")));
+    QVERIFY(CommerceDialog::isLocalhostUrl(QUrl("http://[::1]:8090")));
+    QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl("http://10.0.0.5:8090")));
+    QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl("https://example.com")));
+#endif
 }
