@@ -1,6 +1,6 @@
 # Linux build and test for Mastercoin Core.
 #
-# Runs on pushes to the main branch and to ci/** branches.
+# Runs on pushes and pull requests to main/maintained and pushes to ci/**.
 # workflow_dispatch can build any other ref (for example a PR branch) without
 # changing that branch: pass it as the "ref" input.
 name: Linux CI
@@ -55,7 +55,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
             bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev ccache
 

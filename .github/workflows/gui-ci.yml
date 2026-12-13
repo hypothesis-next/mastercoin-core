@@ -29,7 +29,8 @@ jobs:
 
       - name: Install dependencies (including Qt5)
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
             bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev \
             qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev ccache
