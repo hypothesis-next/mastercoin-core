@@ -19,6 +19,8 @@ use std::thread;
 use std::time::Duration;
 
 pub mod supervisor;
+pub mod ux;
+use crate::ux::{compute_estimate, extract_json_str, parse_contact_json, parse_estimate_json, ContactBook};
 
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
 const UI_STYLES_CSS: &str = include_str!("../ui/styles.css");
@@ -127,6 +129,7 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
     let shared_cfg = Arc::new(cfg);
+    let shared_contacts = Arc::new(ContactBook::new());
 
     let handle = thread::spawn(move || {
         while !shutdown_bg.load(Ordering::SeqCst) {
@@ -136,8 +139,9 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
                         break;
                     }
                     let cfg_conn = Arc::clone(&shared_cfg);
+                    let contacts_conn = Arc::clone(&shared_contacts);
                     thread::spawn(move || {
-                        let _ = handle_connection(stream, &cfg_conn);
+                        let _ = handle_connection(stream, &cfg_conn, &contacts_conn);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -157,7 +161,11 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
     })
 }
 
-fn handle_connection(mut stream: TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
+fn handle_connection(
+    mut stream: TcpStream,
+    cfg: &DesktopConfig,
+    contacts: &ContactBook,
+) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -294,6 +302,44 @@ fn handle_connection(mut stream: TcpStream, cfg: &DesktopConfig) -> Result<(), S
             UI_APP_JS.as_bytes(),
         ),
         ("GET", "/api/v1/health") => handle_health(&mut stream, cfg),
+
+        // Unified Contact Book (L1 + Shielded PQ + QSB rails per contact)
+        ("GET", "/api/v1/contacts") => {
+            let j = contacts.to_json();
+            write_http(&mut stream, 200, "application/json", j.as_bytes())
+        }
+        ("POST", "/api/v1/contacts") => {
+            let c = parse_contact_json(body);
+            match contacts.upsert(c) {
+                Ok(_) => {
+                    let j = contacts.to_json();
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/contacts/delete") => {
+            let id = extract_json_str(body, "id").unwrap_or_default();
+            if id.is_empty() {
+                write_json_error(&mut stream, 400, "missing contact id")
+            } else {
+                contacts.delete(&id);
+                let j = contacts.to_json();
+                write_http(&mut stream, 200, "application/json", j.as_bytes())
+            }
+        }
+
+        // Live Pre-Send Security & Cost Receipt Estimator
+        ("POST", "/api/v1/estimate") => {
+            let req = parse_estimate_json(body);
+            match compute_estimate(&req) {
+                Ok(est) => {
+                    let j = est.to_json();
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
 
         // L1 Mastercoin read-only proxy bridge
         ("POST", "/api/v1/l1/rpc") => handle_l1_rpc(&mut stream, cfg, body),
