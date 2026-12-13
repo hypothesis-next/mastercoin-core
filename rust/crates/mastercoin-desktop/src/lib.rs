@@ -20,10 +20,11 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_escrow::{
-    export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,
-    random_trade_nonce, save_wot_graph, AnonymousReview, AttestationKind, BlindReviewToken,
-    BlindedTradeProof, IdentityCard, PrivateEscrowSession, ReceiptOutcome, WotAttestation,
-    WotGraph, WotRole,
+    export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_mirror_cursors,
+    load_or_new_wot_graph, random_trade_nonce, save_mirror_cursors, save_wot_graph,
+    sync_mirrors_into_graph, AnonymousReview, AttestationKind, BlindReviewToken,
+    BlindedTradeProof, IdentityCard, MirrorCursorBook, PrivateEscrowSession, ReceiptOutcome,
+    WotAttestation, WotGraph, WotMirrorClient, WotRole, MAX_TRACKED_MIRRORS,
 };
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hex;
@@ -54,6 +55,8 @@ pub struct DesktopConfig {
     pub sponsor_addr: SocketAddr,
     pub socks5_proxy: Option<SocketAddr>,
     pub wot_store_path: Option<PathBuf>,
+    pub wot_cursors_path: Option<PathBuf>,
+    pub wot_mirrors: Vec<String>,
     pub qsb_rpc_addr: Option<SocketAddr>,
     pub qsb_rpc_wallet: Option<String>,
     pub qsb_rpc_user: Option<String>,
@@ -71,6 +74,8 @@ impl Default for DesktopConfig {
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
             socks5_proxy: None,
             wot_store_path: None,
+            wot_cursors_path: None,
+            wot_mirrors: Vec::new(),
             qsb_rpc_addr: None,
             qsb_rpc_wallet: None,
             qsb_rpc_user: None,
@@ -126,8 +131,32 @@ impl DesktopConfig {
                 ));
             }
         }
+        if self.wot_mirrors.len() > MAX_TRACKED_MIRRORS {
+            return Err(format!(
+                "--wot-mirrors count {} exceeds {} cap",
+                self.wot_mirrors.len(),
+                MAX_TRACKED_MIRRORS
+            ));
+        }
+        if let (Some(store_p), Some(cur_p)) = (&self.wot_store_path, &self.wot_cursors_path) {
+            if store_p == cur_p {
+                return Err(
+                    "--wot-store and --wot-cursors must point to different files".to_string(),
+                );
+            }
+        }
+        for m in &self.wot_mirrors {
+            WotMirrorClient::new(m, self.socks5_proxy)
+                .map_err(|e| format!("invalid --wot-mirrors entry '{}': {}", m, e))?;
+        }
         Ok(())
     }
+}
+
+struct WotSharedState {
+    graph: Mutex<WotGraph>,
+    cursors: Mutex<MirrorCursorBook>,
+    sync_lock: Mutex<()>,
 }
 
 /// Handle to a running `mastercoin-desktop` HTTP server.
@@ -170,11 +199,20 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
             .map_err(|e| format!("failed to load WOT store {}: {}", path.display(), e))?,
         None => WotGraph::new(),
     };
+    let initial_cursors = match cfg.wot_cursors_path.as_deref() {
+        Some(path) => load_or_new_mirror_cursors(path)
+            .map_err(|e| format!("failed to load WOT cursors {}: {}", path.display(), e))?,
+        None => MirrorCursorBook::new(),
+    };
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
     let shared_cfg = Arc::new(cfg);
     let shared_contacts = Arc::new(ContactBook::new());
-    let shared_wot = Arc::new(Mutex::new(initial_wot));
+    let shared_wot = Arc::new(WotSharedState {
+        graph: Mutex::new(initial_wot),
+        cursors: Mutex::new(initial_cursors),
+        sync_lock: Mutex::new(()),
+    });
 
     let handle = thread::spawn(move || {
         while !shutdown_bg.load(Ordering::SeqCst) {
@@ -211,7 +249,7 @@ fn handle_connection(
     mut stream: TcpStream,
     cfg: &DesktopConfig,
     contacts: &ContactBook,
-    wot: &Mutex<WotGraph>,
+    wot_state: &WotSharedState,
 ) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -431,18 +469,28 @@ fn handle_connection(
         // Private-by-default Commerce, Ephemeral 2-of-3 Escrow & Private Web of Trust
         ("POST", "/api/v1/commerce/private-escrow") => handle_private_escrow(&mut stream, body),
         ("GET", "/api/v1/commerce/wot/summary") => {
-            let j = match lock_wot(wot) {
+            let j = match lock_wot(&wot_state.graph) {
                 Ok(guard) => guard.summary_json(),
                 Err(e) => return write_json_error(&mut stream, 500, &e),
             };
             write_http(&mut stream, 200, "application/json", j.as_bytes())
         }
-        ("POST", "/api/v1/commerce/wot/seed") => handle_wot_seed(&mut stream, cfg, wot, body),
-        ("POST", "/api/v1/commerce/wot/evaluate") => handle_wot_evaluate(&mut stream, wot, body),
-        ("POST", "/api/v1/commerce/wot/export-passport") => {
-            handle_wot_export_passport(&mut stream, wot, body)
+        ("POST", "/api/v1/commerce/wot/seed") => {
+            handle_wot_seed(&mut stream, cfg, &wot_state.graph, body)
         }
-        ("POST", "/api/v1/commerce/wot/ingest") => handle_wot_ingest(&mut stream, cfg, wot, body),
+        ("POST", "/api/v1/commerce/wot/evaluate") => {
+            handle_wot_evaluate(&mut stream, &wot_state.graph, body)
+        }
+        ("POST", "/api/v1/commerce/wot/export-passport") => {
+            handle_wot_export_passport(&mut stream, &wot_state.graph, body)
+        }
+        ("POST", "/api/v1/commerce/wot/ingest") => {
+            handle_wot_ingest(&mut stream, cfg, &wot_state.graph, body)
+        }
+        ("GET", "/api/v1/commerce/wot/mirrors") => handle_wot_mirrors(&mut stream, cfg, wot_state),
+        ("POST", "/api/v1/commerce/wot/mirror-sync") => {
+            handle_wot_mirror_sync(&mut stream, cfg, wot_state, body)
+        }
 
         // Transparent L1 Sponsor & MetaDEx bridge (opt-in fallback)
         ("GET", "/api/v1/commerce/status") => {
@@ -488,6 +536,21 @@ fn handle_connection(
     }
 }
 
+fn canonical_configured_mirrors(cfg: &DesktopConfig) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for m in &cfg.wot_mirrors {
+        let key = match WotMirrorClient::new(m, cfg.socks5_proxy) {
+            Ok(c) => c.canonical_key(),
+            Err(_) => m.trim().to_ascii_lowercase(),
+        };
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
 fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
     let proxy_up = probe_tcp(cfg.proxy_addr);
     let shielded_up = probe_tcp(cfg.shielded_addr);
@@ -500,6 +563,7 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
         Some(a) => (true, a.to_string(), probe_tcp(a)),
         None => (false, String::new(), false),
     };
+    let wot_mirror_count = canonical_configured_mirrors(cfg).len();
 
     let json = format!(
         concat!(
@@ -510,7 +574,8 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
             "\"shielded_wallet\":{{\"addr\":\"{}\",\"reachable\":{},\"token_configured\":{}}},",
             "\"sponsor\":{{\"addr\":\"{}\",\"reachable\":{}}},",
             "\"qsb_wallet\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}},",
-            "\"tor_socks5\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}}",
+            "\"tor_socks5\":{{\"configured\":{},\"addr\":\"{}\",\"reachable\":{}}},",
+            "\"wot_mirrors\":{{\"configured\":{},\"tor_socks5_ready\":{}}}",
             "}}}}"
         ),
         cfg.proxy_addr,
@@ -526,22 +591,23 @@ fn handle_health(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), Stri
         socks_configured,
         socks_addr_str,
         socks_up,
+        wot_mirror_count,
+        socks_configured && socks_up,
     );
     write_http(stream, 200, "application/json", json.as_bytes())
 }
 
 fn parse_pubkey_hex(hex_str: &str, label: &str) -> Result<[u8; 33], String> {
     let trimmed = hex_str.trim();
-    if trimmed.len() != 66 {
+    if trimmed.len() != 66 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "{} must be a 33-byte compressed secp256k1 pubkey (66 hex chars)",
             label
         ));
     }
     let raw = hex::decode(trimmed).map_err(|_| format!("invalid hex for {}", label))?;
-    let mut out = [0u8; 33];
-    out.copy_from_slice(&raw);
-    Ok(out)
+    raw.try_into()
+        .map_err(|_| format!("{} decoded length mismatch", label))
 }
 
 fn handle_private_escrow(stream: &mut TcpStream, body: &str) -> Result<(), String> {
@@ -749,6 +815,14 @@ fn lock_wot<'a>(wot: &'a Mutex<WotGraph>) -> Result<std::sync::MutexGuard<'a, Wo
         .map_err(|_| "internal WOT store lock poisoned".to_string())
 }
 
+fn lock_cursors<'a>(
+    cursors: &'a Mutex<MirrorCursorBook>,
+) -> Result<std::sync::MutexGuard<'a, MirrorCursorBook>, String> {
+    cursors
+        .lock()
+        .map_err(|_| "internal WOT cursor lock poisoned".to_string())
+}
+
 fn truncate_err_token(s: &str) -> String {
     let mut out = String::new();
     for ch in s.chars().take(48) {
@@ -762,18 +836,21 @@ fn truncate_err_token(s: &str) -> String {
 
 fn parse_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
     let trimmed = hex_str.trim();
-    if trimmed.len() != 64 {
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{} must be 32 bytes (64 hex chars)", label));
     }
     let raw = hex::decode(trimmed).map_err(|_| format!("invalid hex for {}", label))?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&raw);
-    Ok(out)
+    raw.try_into()
+        .map_err(|_| format!("{} decoded length mismatch", label))
 }
 
 fn parse_der_sig_hex(hex_str: &str, label: &str) -> Result<Vec<u8>, String> {
     let trimmed = hex_str.trim();
-    if trimmed.len() < 16 || trimmed.len() > 144 || trimmed.len() % 2 != 0 {
+    if trimmed.len() < 16
+        || trimmed.len() > 144
+        || trimmed.len() % 2 != 0
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(format!(
             "{} must be a BIP-66 DER signature (16..=144 hex chars)",
             label
@@ -1267,6 +1344,177 @@ fn handle_wot_ingest(
     match insert_res {
         Ok(j) => write_http(stream, 200, "application/json", j.as_bytes()),
         Err((code, e)) => write_json_error(stream, code, &e),
+    }
+}
+
+fn handle_wot_mirrors(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wot_state: &WotSharedState,
+) -> Result<(), String> {
+    let mirrors = canonical_configured_mirrors(cfg);
+    let items: Vec<String> = {
+        let guard = match lock_cursors(&wot_state.cursors) {
+            Ok(g) => g,
+            Err(e) => return write_json_error(stream, 500, &e),
+        };
+        mirrors
+            .iter()
+            .map(|m| {
+                format!(
+                    "{{\"mirror\":\"{}\",\"since\":{}}}",
+                    crate::ux::escape_json(m),
+                    guard.get(m)
+                )
+            })
+            .collect()
+    };
+    let json = format!(
+        "{{\"ok\":true,\"socks5_configured\":{},\"store_persisted\":{},\"cursors_persisted\":{},\"mirrors_count\":{},\"mirrors\":[{}]}}",
+        cfg.socks5_proxy.is_some(),
+        cfg.wot_store_path.is_some(),
+        cfg.wot_cursors_path.is_some(),
+        mirrors.len(),
+        items.join(",")
+    );
+    write_http(stream, 200, "application/json", json.as_bytes())
+}
+
+fn merge_verified_graph_delta(dst: &mut WotGraph, t0: &WotGraph, staged: &WotGraph) {
+    let seed_keys: std::collections::BTreeSet<[u8; 33]> = dst
+        .trusted_seeds()
+        .into_iter()
+        .map(|(pk, _)| pk)
+        .collect();
+    let t0_atts = t0.attestations();
+    let t0_cards = t0.cards();
+    let t0_receipts = t0.receipts();
+    let t0_reviews = t0.reviews();
+
+    for att in staged.attestations() {
+        if !t0_atts.contains(&att) && seed_keys.contains(&att.issuer_pubkey) {
+            let _ = dst.insert_verified_attestation(att);
+        }
+    }
+    for att in staged.attestations() {
+        if !t0_atts.contains(&att) && !seed_keys.contains(&att.issuer_pubkey) {
+            let _ = dst.insert_verified_attestation(att);
+        }
+    }
+    for card in staged.cards() {
+        if !t0_cards.contains(&card) {
+            let _ = dst.insert_verified_card(card);
+        }
+    }
+    for proof in staged.receipts() {
+        if !t0_receipts.contains(&proof) {
+            let _ = dst.insert_verified_blinded_trade(proof);
+        }
+    }
+    for rev in staged.reviews() {
+        if !t0_reviews.contains(&rev) {
+            let _ = dst.insert_verified_anonymous_review(rev);
+        }
+    }
+}
+
+fn handle_wot_mirror_sync(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    wot_state: &WotSharedState,
+    body: &str,
+) -> Result<(), String> {
+    let unique_mirrors = canonical_configured_mirrors(cfg);
+    if unique_mirrors.is_empty() {
+        return write_json_error(
+            stream,
+            400,
+            "no WOT mirrors configured; start mastercoin-desktop with --wot-mirrors <host:port,...> (and --socks5 for .onion)",
+        );
+    }
+
+    let min_mirrors: usize = if body.trim().is_empty() {
+        1
+    } else {
+        let fields = match parse_top_level_json_object(body) {
+            Ok(f) => f,
+            Err(e) => return write_json_error(stream, 400, &e),
+        };
+        for f in &fields {
+            if f.key != "min_mirrors" {
+                return write_json_error(
+                    stream,
+                    400,
+                    &format!(
+                        "unsupported field '{}' (mirrors are operator-configured via --wot-mirrors)",
+                        truncate_err_token(&f.key)
+                    ),
+                );
+            }
+        }
+        match take_unique_u64(&fields, "min_mirrors") {
+            Ok(None) => 1,
+            Ok(Some(v)) if v >= 1 && v <= (unique_mirrors.len() as u64) => v as usize,
+            Ok(Some(_)) => {
+                return write_json_error(
+                    stream,
+                    400,
+                    &format!("min_mirrors must be in 1..={}", unique_mirrors.len()),
+                );
+            }
+            Err(e) => return write_json_error(stream, 400, &e),
+        }
+    };
+
+    // Single-flight mirror sync; never holds graph/cursor locks across Tor/network I/O or socket writes.
+    let sync_result: Result<String, (u16, String)> = (|| {
+        let _sync_guard = wot_state
+            .sync_lock
+            .lock()
+            .map_err(|_| (500u16, "internal WOT sync lock poisoned".to_string()))?;
+
+        let (t0_graph, mut staged_cursors) = {
+            let wg = lock_wot(&wot_state.graph).map_err(|e| (500u16, e))?;
+            let cg = lock_cursors(&wot_state.cursors).map_err(|e| (500u16, e))?;
+            (wg.clone(), cg.clone())
+        };
+        let mut staged_graph = t0_graph.clone();
+
+        let report = sync_mirrors_into_graph(
+            &cfg.wot_mirrors,
+            cfg.socks5_proxy,
+            &mut staged_graph,
+            &mut staged_cursors,
+            min_mirrors,
+        )
+        .map_err(|e| (502u16, format!("WOT mirror sync failed: {}", e)))?;
+
+        // Commit only newly synced delta artifacts and changed cursors under locks.
+        {
+            let mut wg = lock_wot(&wot_state.graph).map_err(|e| (500u16, e))?;
+            let mut cg = lock_cursors(&wot_state.cursors).map_err(|e| (500u16, e))?;
+            if report.total_accepted > 0 {
+                let mut candidate_graph = wg.clone();
+                merge_verified_graph_delta(&mut candidate_graph, &t0_graph, &staged_graph);
+                persist_wot_if_configured(cfg, &candidate_graph)
+                    .map_err(|e| (500u16, format!("failed to persist WOT store after mirror sync: {}", e)))?;
+                *wg = candidate_graph;
+            }
+            if *cg != staged_cursors {
+                if let Some(ref cpath) = cfg.wot_cursors_path {
+                    save_mirror_cursors(cpath, &staged_cursors)
+                        .map_err(|e| (500u16, format!("failed to persist WOT mirror cursors: {}", e)))?;
+                }
+                *cg = staged_cursors;
+            }
+        }
+
+        Ok(report.to_json())
+    })();
+
+    match sync_result {
+        Ok(json) => write_http(stream, 200, "application/json", json.as_bytes()),
+        Err((code, msg)) => write_json_error(stream, code, &msg),
     }
 }
 
@@ -3593,5 +3841,293 @@ mod tests {
         assert!(!sp_body.contains("rpcp"));
 
         srv.stop();
+    }
+
+    #[test]
+    fn desktop_wot_multi_mirror_sync_anti_censorship_and_restart_persistence() {
+        use mastercoin_escrow::privacy::fill_os_random;
+        use mastercoin_escrow::{WotArtifact, WotMirrorServer};
+        use mastercoin_tx::crypto::SecretKey;
+        use mastercoin_wire::hash::sha256;
+
+        fn sk(seed: u8) -> SecretKey {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Regtest).unwrap()
+        }
+
+        // 1. DesktopConfig::validate enforces RFC 7686 .onion fail-closed
+        let mut bad_onion = DesktopConfig::default();
+        bad_onion.wot_mirrors = vec!["revocation.onion:80".to_string()];
+        assert!(bad_onion.validate().is_err());
+
+        let mut ok_onion = DesktopConfig::default();
+        ok_onion.socks5_proxy = Some("127.0.0.1:9050".parse().unwrap());
+        ok_onion.wot_mirrors = vec!["revocation.onion:80".to_string()];
+        assert!(ok_onion.validate().is_ok());
+
+        let mut colliding = DesktopConfig::default();
+        colliding.wot_store_path = Some(PathBuf::from("/tmp/same.json"));
+        colliding.wot_cursors_path = Some(PathBuf::from("/tmp/same.json"));
+        assert!(colliding.validate().is_err());
+
+        // 2. Spin up 2 live loopback WOT mirrors
+        let m1 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let m2 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let m1_addr = m1.local_addr().to_string();
+        let m2_addr = m2.local_addr().to_string();
+
+        let seed_sk = sk(51);
+        let seller_sk = sk(52);
+        let seed_pk_hex = hex::encode(&seed_sk.compressed_pubkey());
+        let seller_pk_hex = hex::encode(&seller_sk.compressed_pubkey());
+
+        let card = WotArtifact::Card(
+            IdentityCard::create_signed(
+                &seller_sk,
+                WotRole::Seller,
+                "Desktop Mirror Shop".to_string(),
+                Some("desktopshop.onion:80".to_string()),
+                None,
+                0,
+                None,
+                1_750_000_000,
+            )
+            .unwrap(),
+        );
+        let vouch = WotArtifact::Attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 100 },
+                1_750_000_010,
+                [0u8; 32],
+            )
+            .unwrap(),
+        );
+        let c1 = WotMirrorClient::new(&m1_addr, None).unwrap();
+        c1.submit_artifact(&card).unwrap();
+        c1.submit_artifact(&vouch).unwrap();
+
+        let mut rnd = [0u8; 6];
+        fill_os_random(&mut rnd).unwrap();
+        let tag = hex::encode(&rnd);
+        let store_path = std::env::temp_dir().join(format!("mc_desk_wot_{}.json", tag));
+        let cursors_path = std::env::temp_dir().join(format!("mc_desk_cur_{}.json", tag));
+        let mock: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        let cfg1 = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock,
+            shielded_addr: mock,
+            sponsor_addr: mock,
+            wot_store_path: Some(store_path.clone()),
+            wot_cursors_path: Some(cursors_path.clone()),
+            wot_mirrors: vec![m1_addr.clone(), m2_addr.clone(), m1_addr.clone()],
+            ..DesktopConfig::default()
+        };
+        let mut srv1 = spawn_desktop_server(cfg1).unwrap();
+
+        // Embedded UI includes mirror sync controls & health reports deduplicated mirror count
+        let (st, html) = http_forward(srv1.listen_addr, "GET", "/", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(html.contains("btn-wot-mirror-sync"));
+        assert!(html.contains("btn-wot-mirrors"));
+
+        let (st, health) =
+            http_forward(srv1.listen_addr, "GET", "/api/v1/health", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(health.contains("\"wot_mirrors\":{\"configured\":2"), "health: {}", health);
+
+        // GET /api/v1/commerce/wot/mirrors lists both mirrors at cursor 0
+        let (st, mir_before) = http_forward(
+            srv1.listen_addr,
+            "GET",
+            "/api/v1/commerce/wot/mirrors",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(mir_before.contains("\"mirrors_count\":2"), "got: {}", mir_before);
+        assert!(mir_before.contains("\"cursors_persisted\":true"), "got: {}", mir_before);
+
+        // Add trusted seed
+        let seed_body = format!(r#"{{"pubkey":"{}","weight":100}}"#, seed_pk_hex);
+        let (st, _) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/seed",
+            &[],
+            Some(&seed_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        // Sync across both mirrors (min_mirrors = 2) -> seller becomes TRUSTED
+        let (st, sync1) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/mirror-sync",
+            &[],
+            Some(r#"{"min_mirrors":2}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "sync1: {}", sync1);
+        assert!(sync1.contains("\"healthy_mirrors\":2"), "sync1: {}", sync1);
+        assert!(sync1.contains("\"total_accepted\":2"), "sync1: {}", sync1);
+
+        let eval_body = format!(r#"{{"pubkey":"{}","role":"seller"}}"#, seller_pk_hex);
+        let (st, ev1) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/evaluate",
+            &[],
+            Some(&eval_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(ev1.contains("\"verdict\":\"TRUSTED\""), "ev1: {}", ev1);
+
+        // Anti-censorship: m1 censors emergency revocation, ONLY m2 receives it!
+        let revoke = WotArtifact::Attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"desktop-revoked"),
+                },
+                1_750_000_050,
+                [0u8; 32],
+            )
+            .unwrap(),
+        );
+        WotMirrorClient::new(&m2_addr, None)
+            .unwrap()
+            .submit_artifact(&revoke)
+            .unwrap();
+
+        let (st, sync2) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/mirror-sync",
+            &[],
+            Some(r#"{"min_mirrors":2}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "sync2: {}", sync2);
+        assert!(sync2.contains("\"total_fetched\":1"), "sync2: {}", sync2);
+
+        let (st, ev2) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/evaluate",
+            &[],
+            Some(&eval_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(ev2.contains("\"verdict\":\"REVOKED\""), "ev2: {}", ev2);
+
+        // Negative security checks: SSRF field injection, invalid min_mirrors, "0x" pubkey
+        for bad_sync in [
+            r#"{"mirrors":["127.0.0.1:9999"]}"#,
+            r#"{"min_mirrors":0}"#,
+            r#"{"min_mirrors":3}"#,
+            r#"{"min_mirrors":"bad"}"#,
+        ] {
+            let (st, _) = http_forward(
+                srv1.listen_addr,
+                "POST",
+                "/api/v1/commerce/wot/mirror-sync",
+                &[],
+                Some(bad_sync),
+            )
+            .unwrap();
+            assert_eq!(st, 400, "expected 400 for {}", bad_sync);
+        }
+        let bad_0x_seed = format!(r#"{{"pubkey":"0x{}","weight":100}}"#, "aa".repeat(32));
+        let (st, _) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/seed",
+            &[],
+            Some(&bad_0x_seed),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+
+        srv1.stop();
+
+        // 3. Restart desktop server on same store + cursors -> REVOKED and persisted cursors survive!
+        let cfg2 = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock,
+            shielded_addr: mock,
+            sponsor_addr: mock,
+            wot_store_path: Some(store_path.clone()),
+            wot_cursors_path: Some(cursors_path.clone()),
+            wot_mirrors: vec![m1_addr.clone(), m2_addr.clone()],
+            ..DesktopConfig::default()
+        };
+        let mut srv2 = spawn_desktop_server(cfg2).unwrap();
+        let (st, ev_restarted) = http_forward(
+            srv2.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/evaluate",
+            &[],
+            Some(&eval_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(ev_restarted.contains("\"verdict\":\"REVOKED\""), "ev_restarted: {}", ev_restarted);
+
+        let (st, mir_after) = http_forward(
+            srv2.listen_addr,
+            "GET",
+            "/api/v1/commerce/wot/mirrors",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(
+            mir_after.contains(&format!("{{\"mirror\":\"{}\",\"since\":2}}", m1_addr)),
+            "mir_after: {}",
+            mir_after
+        );
+        assert!(
+            mir_after.contains(&format!("{{\"mirror\":\"{}\",\"since\":1}}", m2_addr)),
+            "mir_after: {}",
+            mir_after
+        );
+        srv2.stop();
+
+        // 4. Server with no mirrors configured returns 400 on /mirror-sync
+        let cfg3 = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock,
+            shielded_addr: mock,
+            sponsor_addr: mock,
+            ..DesktopConfig::default()
+        };
+        let mut srv3 = spawn_desktop_server(cfg3).unwrap();
+        let (st, _) = http_forward(
+            srv3.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/mirror-sync",
+            &[],
+            Some("{}"),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+        srv3.stop();
+
+        m1.shutdown();
+        m2.shutdown();
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(&cursors_path);
     }
 }

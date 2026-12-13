@@ -637,6 +637,18 @@
             </label>
             <button class="btn" id="btn-wot-ingest" type="button">Verify &amp; Import to Local WOT</button>
             <pre class="out" id="out-wot-ingest">Verification result appears here…</pre>
+            <hr class="sep" />
+            <div class="card-kicker">Tor-Aware Multi-Mirror Sync · Zero Lookup Leakage</div>
+            <p class="muted">Pull incremental signed revocations &amp; reviews from operator-configured <code>--wot-mirrors</code> (<code>.onion</code> routed fail-closed via <code>--socks5</code>). One honest mirror overrides censoring mirrors.</p>
+            <div class="row">
+              <label class="field">
+                <span>Min Healthy Mirrors</span>
+                <input id="wot-mirror-min" type="number" min="1" max="64" value="1" />
+              </label>
+              <button class="btn" id="btn-wot-mirror-sync" type="button" style="align-self:flex-end;">Sync WOT Mirrors</button>
+              <button class="btn secondary" id="btn-wot-mirrors" type="button" style="align-self:flex-end;">Mirror Status</button>
+            </div>
+            <pre class="out" id="out-wot-mirrors">Configure --wot-mirrors (and --socks5 for .onion) to sync revocations privately…</pre>
           </article>
         </div>
 
