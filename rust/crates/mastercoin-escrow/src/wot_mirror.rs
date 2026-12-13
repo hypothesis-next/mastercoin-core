@@ -62,6 +62,10 @@ pub const MAX_FEED_LIMIT: usize = 512;
 const MAX_CONCURRENT_CONNS: usize = 64;
 /// Maximum sequential pages fetched in a single `sync_into_graph` call.
 const MAX_SYNC_PAGES: usize = 64;
+/// Maximum distinct mirrors tracked in a persisted [`MirrorCursorBook`] or multi-mirror call.
+pub const MAX_TRACKED_MIRRORS: usize = 64;
+/// Maximum persisted mirror cursor file size (64 KiB).
+pub const MAX_CURSOR_FILE_BYTES: usize = 64 * 1024;
 /// Total end-to-end request deadline on the mirror server (blocks Slowloris thread pinning).
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Total end-to-end request/response deadline on the mirror client.
@@ -1029,17 +1033,46 @@ impl WotMirrorClient {
     /// Submits a locally verified [`WotArtifact`] to `POST /wot/submit` and returns its assigned
     /// sequence index (`seq`).
     pub fn submit_artifact(&self, artifact: &WotArtifact) -> Result<u64, String> {
+        match self.submit_artifact_status(artifact)? {
+            SubmitOutcome::Accepted { seq } => Ok(seq),
+            SubmitOutcome::Duplicate => {
+                Err("mirror submit failed (HTTP 409): duplicate artifact".to_string())
+            }
+        }
+    }
+
+    /// Submits a locally verified [`WotArtifact`] to `POST /wot/submit`, distinguishing fresh
+    /// acceptance (`HTTP 200`) from already-present duplicates (`HTTP 409` JSON error).
+    pub fn submit_artifact_status(&self, artifact: &WotArtifact) -> Result<SubmitOutcome, String> {
         if !artifact.verify()? {
             return Err("refusing to submit unverified artifact".to_string());
         }
         let payload = artifact.to_json();
         let (status, body) = self.http_request("POST", "/wot/submit", Some(&payload))?;
         let root = parse_json_root_object(&body)?;
+        if status == 409 {
+            if field_unique_bool(&root, "ok")? == Some(false) {
+                if let Some(err) = field_unique_str(&root, "error")? {
+                    if err.to_ascii_lowercase().contains("duplicate") {
+                        return Ok(SubmitOutcome::Duplicate);
+                    }
+                }
+            }
+            let err = field_unique_str(&root, "error")?.unwrap_or("HTTP 409 conflict");
+            return Err(format!("mirror submit failed (HTTP 409): {}", err));
+        }
         if status != 200 || field_unique_bool(&root, "ok")? != Some(true) {
             let err = field_unique_str(&root, "error")?.unwrap_or("mirror submit rejected");
             return Err(format!("mirror submit failed (HTTP {}): {}", status, err));
         }
-        field_unique_u64(&root, "seq")?.ok_or_else(|| "missing 'seq' in mirror response".to_string())
+        let seq = field_unique_u64(&root, "seq")?
+            .ok_or_else(|| "missing 'seq' in mirror response".to_string())?;
+        Ok(SubmitOutcome::Accepted { seq })
+    }
+
+    /// Returns the canonical normalized cursor key (`host:port` or `[ipv6]:port`) for this mirror.
+    pub fn canonical_key(&self) -> String {
+        canonical_mirror_key(&self.host, self.port)
     }
 
     /// Fetches a single incremental page from `GET /wot/feed?since=<since>&limit=<limit>`,
@@ -1116,10 +1149,32 @@ impl WotMirrorClient {
         let mut accepted = 0usize;
         let mut rejected = 0usize;
         let mut total = since;
+        let mut max_seen_total: Option<u64> = None;
+        let mut reached_tip = false;
         let mut errors = Vec::new();
 
-        for _ in 0..MAX_SYNC_PAGES {
+        for page_idx in 0..MAX_SYNC_PAGES {
             let page = self.fetch_feed(cur_since, DEFAULT_FEED_LIMIT)?;
+            if let Some(prev_max) = max_seen_total {
+                if page.total < prev_max {
+                    return Err(format!(
+                        "malicious mirror rolled back feed total mid-sync ({} < {})",
+                        page.total, prev_max
+                    ));
+                }
+                if page.next_since < cur_since {
+                    return Err(format!(
+                        "malicious mirror rewound next_since cursor mid-sync ({} < {})",
+                        page.next_since, cur_since
+                    ));
+                }
+            } else if page_idx == 0 && page.total >= cur_since && page.next_since < cur_since {
+                return Err(format!(
+                    "malicious mirror rewound next_since cursor ({} < {})",
+                    page.next_since, cur_since
+                ));
+            }
+            max_seen_total = Some(max_seen_total.map_or(page.total, |m| m.max(page.total)));
             total = page.total;
             fetched = fetched
                 .saturating_add(page.verified_artifacts.len())
@@ -1145,6 +1200,7 @@ impl WotMirrorClient {
 
             if page.next_since >= page.total {
                 cur_since = page.next_since;
+                reached_tip = true;
                 break;
             }
             if page.next_since <= cur_since {
@@ -1156,6 +1212,13 @@ impl WotMirrorClient {
             cur_since = page.next_since;
         }
 
+        if !reached_tip {
+            return Err(format!(
+                "mirror sync exceeded {} page cap before reaching feed total ({} < {})",
+                MAX_SYNC_PAGES, cur_since, total
+            ));
+        }
+
         Ok(MirrorSyncReport {
             fetched,
             accepted,
@@ -1164,6 +1227,565 @@ impl WotMirrorClient {
             total,
             errors,
         })
+    }
+}
+
+/// Outcome of submitting a single verified artifact to a WOT mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Accepted { seq: u64 },
+    Duplicate,
+}
+
+/// Persisted per-mirror incremental sync cursor map (`mastercoin-wot-cursors-v1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MirrorCursorBook {
+    cursors: BTreeMap<String, u64>,
+}
+
+impl MirrorCursorBook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, mirror_key: &str) -> u64 {
+        if let Ok((h, p)) = parse_host_port(mirror_key) {
+            let key = canonical_mirror_key(&h, p);
+            return self.cursors.get(&key).copied().unwrap_or(0);
+        }
+        self.cursors.get(mirror_key).copied().unwrap_or(0)
+    }
+
+    pub fn set(&mut self, mirror_key: &str, next_since: u64) -> Result<(), String> {
+        let (h, p) = parse_host_port(mirror_key)?;
+        let key = canonical_mirror_key(&h, p);
+        if !self.cursors.contains_key(&key) && self.cursors.len() >= MAX_TRACKED_MIRRORS {
+            return Err(format!(
+                "mirror cursor book exceeds {} mirror cap",
+                MAX_TRACKED_MIRRORS
+            ));
+        }
+        self.cursors.insert(key, next_since);
+        Ok(())
+    }
+
+    /// Removes a retired mirror entry (canonicalizing `mirror_key`), returning `true` if removed.
+    pub fn remove(&mut self, mirror_key: &str) -> bool {
+        if let Ok((h, p)) = parse_host_port(mirror_key) {
+            let key = canonical_mirror_key(&h, p);
+            return self.cursors.remove(&key).is_some();
+        }
+        self.cursors.remove(mirror_key).is_some()
+    }
+
+    pub fn contains(&self, mirror_key: &str) -> bool {
+        if let Ok((h, p)) = parse_host_port(mirror_key) {
+            let key = canonical_mirror_key(&h, p);
+            return self.cursors.contains_key(&key);
+        }
+        self.cursors.contains_key(mirror_key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.cursors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cursors.is_empty()
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, u64> {
+        &self.cursors
+    }
+
+    pub fn to_json(&self) -> String {
+        let items: Vec<String> = self
+            .cursors
+            .iter()
+            .map(|(k, v)| format!("{{\"mirror\":\"{}\",\"since\":{}}}", escape_json(k), v))
+            .collect();
+        format!(
+            "{{\"schema\":\"mastercoin-wot-cursors-v1\",\"mirrors\":[{}]}}",
+            items.join(",")
+        )
+    }
+}
+
+/// Loads a [`MirrorCursorBook`] from `path`, or returns an empty book if `path` does not exist.
+/// Permission and other I/O errors are surfaced rather than masked.
+pub fn load_or_new_mirror_cursors(path: &Path) -> Result<MirrorCursorBook, String> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MirrorCursorBook::new()),
+        Err(e) => return Err(format!("open mirror cursor book: {}", e)),
+    };
+    let mut raw = Vec::new();
+    f.take((MAX_CURSOR_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read mirror cursor book: {}", e))?;
+    if raw.len() > MAX_CURSOR_FILE_BYTES {
+        return Err(format!(
+            "mirror cursor book exceeds {} byte cap",
+            MAX_CURSOR_FILE_BYTES
+        ));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|_| "mirror cursor book is not valid UTF-8".to_string())?;
+    let root = parse_json_root_object(&text)?;
+    let schema = field_unique_str(&root, "schema")?.ok_or("missing cursor book schema")?;
+    if schema != "mastercoin-wot-cursors-v1" {
+        return Err("unsupported mirror cursor book schema".to_string());
+    }
+    let arr = field_unique_array(&root, "mirrors")?
+        .ok_or_else(|| "missing 'mirrors' array in cursor book".to_string())?;
+    if arr.len() > MAX_TRACKED_MIRRORS {
+        return Err(format!(
+            "mirror cursor book entry count {} exceeds {} cap",
+            arr.len(),
+            MAX_TRACKED_MIRRORS
+        ));
+    }
+    let mut book = MirrorCursorBook::new();
+    for item in arr {
+        let JsonVal::Object(fields) = item else {
+            return Err("mirror cursor entry must be a JSON object".to_string());
+        };
+        let m = field_unique_str(fields, "mirror")?.ok_or("missing cursor 'mirror'")?;
+        let since = field_unique_u64(fields, "since")?.ok_or("missing cursor 'since'")?;
+        let (h, p) = parse_host_port(m)?;
+        let key = canonical_mirror_key(&h, p);
+        if book.cursors.contains_key(&key) {
+            return Err(format!("duplicate mirror cursor entry '{}'", key));
+        }
+        book.cursors.insert(key, since);
+    }
+    Ok(book)
+}
+
+/// Atomically persists a [`MirrorCursorBook`] to `path` (`0600` temp file + `sync_all` + rename).
+pub fn save_mirror_cursors(path: &Path, book: &MirrorCursorBook) -> Result<(), String> {
+    let json = book.to_json();
+    if json.len() > MAX_CURSOR_FILE_BYTES {
+        return Err(format!(
+            "serialized mirror cursor book {} bytes exceeds {} byte cap",
+            json.len(),
+            MAX_CURSOR_FILE_BYTES
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create cursor dir: {}", e))?;
+        }
+    }
+    let mut rnd = [0u8; 8];
+    fill_os_random(&mut rnd)?;
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cursors.json"),
+        std::process::id(),
+        hex::encode(&rnd),
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp cursor file: {}", e))?;
+    if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write temp cursor file: {}", e));
+    }
+    drop(f);
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename cursor file: {}", e)
+    })
+}
+
+/// Per-mirror status returned by [`sync_mirrors_into_graph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerMirrorSyncResult {
+    pub mirror: String,
+    pub ok: bool,
+    pub rollback_detected: bool,
+    pub fetched: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+    pub next_since: u64,
+    pub total: u64,
+    pub error: Option<String>,
+}
+
+/// Aggregated anti-censorship report across multiple WOT mirrors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiMirrorSyncReport {
+    pub mirrors_queried: usize,
+    pub healthy_mirrors: usize,
+    pub min_healthy_mirrors: usize,
+    pub rollback_alerts: usize,
+    pub total_fetched: usize,
+    pub total_accepted: usize,
+    pub total_rejected: usize,
+    pub results: Vec<PerMirrorSyncResult>,
+}
+
+impl MultiMirrorSyncReport {
+    pub fn to_json(&self) -> String {
+        let per: Vec<String> = self
+            .results
+            .iter()
+            .map(|r| {
+                let err_json = match &r.error {
+                    Some(e) => format!("\"{}\"", escape_json(e)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"mirror\":\"{}\",\"ok\":{},\"rollback_detected\":{},\"fetched\":{},\"accepted\":{},\"rejected\":{},\"next_since\":{},\"total\":{},\"error\":{}}}",
+                    escape_json(&r.mirror),
+                    r.ok,
+                    r.rollback_detected,
+                    r.fetched,
+                    r.accepted,
+                    r.rejected,
+                    r.next_since,
+                    r.total,
+                    err_json
+                )
+            })
+            .collect();
+        format!(
+            "{{\"ok\":true,\"mirrors_queried\":{},\"healthy_mirrors\":{},\"min_healthy_mirrors\":{},\"rollback_alerts\":{},\"total_fetched\":{},\"total_accepted\":{},\"total_rejected\":{},\"results\":[{}]}}",
+            self.mirrors_queried,
+            self.healthy_mirrors,
+            self.min_healthy_mirrors,
+            self.rollback_alerts,
+            self.total_fetched,
+            self.total_accepted,
+            self.total_rejected,
+            per.join(",")
+        )
+    }
+}
+
+/// Syncs verified WOT artifacts incrementally across multiple independent mirrors (e.g., multiple
+/// Tor `.onion` mirrors) so no single censoring mirror can withhold an emergency revocation.
+///
+/// Security invariants:
+/// - Validates EVERY mirror address and RFC 7686 `.onion` fail-closed rule BEFORE contacting any
+///   mirror.
+/// - Detects mirror feed rollback/truncation (`total < saved_since`): flags `rollback_detected`,
+///   does NOT count the rolled-back mirror toward `min_healthy_mirrors`, and does not silently
+///   rewind the saved cursor (while still performing a best-effort recovery verification scan from
+///   `since = 0` to ingest any surviving valid artifacts).
+/// - Fails closed (`Err`) if fewer than `min_healthy_mirrors` mirrors respond cleanly.
+pub fn sync_mirrors_into_graph(
+    mirrors: &[String],
+    socks5_proxy: Option<SocketAddr>,
+    graph: &mut WotGraph,
+    cursors: &mut MirrorCursorBook,
+    min_healthy_mirrors: usize,
+) -> Result<MultiMirrorSyncReport, String> {
+    let clients = build_unique_mirror_clients(mirrors, socks5_proxy)?;
+    if min_healthy_mirrors == 0 || min_healthy_mirrors > clients.len() {
+        return Err(format!(
+            "min_healthy_mirrors ({}) must be in 1..={}",
+            min_healthy_mirrors,
+            clients.len()
+        ));
+    }
+
+    // Validate cursor book capacity up front BEFORE any network I/O so we never abort mid-sync.
+    let unseen_mirrors = clients
+        .iter()
+        .filter(|c| !cursors.contains(&c.canonical_key()))
+        .count();
+    if cursors.len().saturating_add(unseen_mirrors) > MAX_TRACKED_MIRRORS {
+        return Err(format!(
+            "mirror cursor book ({} existing + {} new) exceeds {} mirror cap; prune retired mirrors first",
+            cursors.len(),
+            unseen_mirrors,
+            MAX_TRACKED_MIRRORS
+        ));
+    }
+
+    // Stage all mutations into clones and commit atomically ONLY after quorum is satisfied.
+    let mut staged_graph = graph.clone();
+    let mut staged_cursors = cursors.clone();
+
+    let mut healthy_mirrors = 0usize;
+    let mut rollback_alerts = 0usize;
+    let mut total_fetched = 0usize;
+    let mut total_accepted = 0usize;
+    let mut total_rejected = 0usize;
+    let mut results = Vec::with_capacity(clients.len());
+
+    for client in &clients {
+        let key = client.canonical_key();
+        let saved_since = staged_cursors.get(&key);
+        match client.sync_into_graph(&mut staged_graph, saved_since) {
+            Ok(rep) => {
+                if saved_since > 0 && rep.total < saved_since {
+                    // Mirror feed shrank/rolled back compared to our persisted cursor!
+                    let observed_rollback_total = rep.total;
+                    rollback_alerts += 1;
+                    let mut fetched = rep.fetched;
+                    let mut accepted = rep.accepted;
+                    let mut rejected = rep.rejected;
+                    let mut final_total = rep.total;
+                    // Best-effort recovery rescan from 0 to capture any surviving signed artifacts
+                    if let Ok(rec) = client.sync_into_graph(&mut staged_graph, 0) {
+                        fetched = fetched.saturating_add(rec.fetched);
+                        accepted = accepted.saturating_add(rec.accepted);
+                        rejected = rejected.saturating_add(rec.rejected);
+                        final_total = rec.total;
+                    }
+                    total_fetched = total_fetched.saturating_add(fetched);
+                    total_accepted = total_accepted.saturating_add(accepted);
+                    total_rejected = total_rejected.saturating_add(rejected);
+                    results.push(PerMirrorSyncResult {
+                        mirror: key,
+                        ok: false,
+                        rollback_detected: true,
+                        fetched,
+                        accepted,
+                        rejected,
+                        next_since: saved_since,
+                        total: final_total,
+                        error: Some(format!(
+                            "mirror feed rollback detected (total {} < saved cursor {})",
+                            observed_rollback_total, saved_since
+                        )),
+                    });
+                } else {
+                    staged_cursors.set(&key, rep.next_since)?;
+                    healthy_mirrors += 1;
+                    total_fetched = total_fetched.saturating_add(rep.fetched);
+                    total_accepted = total_accepted.saturating_add(rep.accepted);
+                    total_rejected = total_rejected.saturating_add(rep.rejected);
+                    results.push(PerMirrorSyncResult {
+                        mirror: key,
+                        ok: true,
+                        rollback_detected: false,
+                        fetched: rep.fetched,
+                        accepted: rep.accepted,
+                        rejected: rep.rejected,
+                        next_since: rep.next_since,
+                        total: rep.total,
+                        error: None,
+                    });
+                }
+            }
+            Err(e) => {
+                results.push(PerMirrorSyncResult {
+                    mirror: key,
+                    ok: false,
+                    rollback_detected: false,
+                    fetched: 0,
+                    accepted: 0,
+                    rejected: 0,
+                    next_since: saved_since,
+                    total: 0,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    if healthy_mirrors < min_healthy_mirrors {
+        let errs: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.error.as_ref().map(|e| format!("{}: {}", r.mirror, e)))
+            .collect();
+        return Err(format!(
+            "mirror sync quorum not met ({}/{} healthy, required {}): {}",
+            healthy_mirrors,
+            clients.len(),
+            min_healthy_mirrors,
+            errs.join("; ")
+        ));
+    }
+
+    *graph = staged_graph;
+    *cursors = staged_cursors;
+
+    Ok(MultiMirrorSyncReport {
+        mirrors_queried: clients.len(),
+        healthy_mirrors,
+        min_healthy_mirrors,
+        rollback_alerts,
+        total_fetched,
+        total_accepted,
+        total_rejected,
+        results,
+    })
+}
+
+/// Per-mirror status returned by [`broadcast_artifact_to_mirrors`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerMirrorSubmitResult {
+    pub mirror: String,
+    pub ok: bool,
+    pub duplicate: bool,
+    pub seq: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// Aggregated report for broadcasting a signed WOT artifact across multiple mirrors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiMirrorSubmitReport {
+    pub mirrors_targeted: usize,
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub failed: usize,
+    pub results: Vec<PerMirrorSubmitResult>,
+}
+
+impl MultiMirrorSubmitReport {
+    pub fn to_json(&self) -> String {
+        let per: Vec<String> = self
+            .results
+            .iter()
+            .map(|r| {
+                let seq_json = match r.seq {
+                    Some(s) => s.to_string(),
+                    None => "null".to_string(),
+                };
+                let err_json = match &r.error {
+                    Some(e) => format!("\"{}\"", escape_json(e)),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"mirror\":\"{}\",\"ok\":{},\"duplicate\":{},\"seq\":{},\"error\":{}}}",
+                    escape_json(&r.mirror),
+                    r.ok,
+                    r.duplicate,
+                    seq_json,
+                    err_json
+                )
+            })
+            .collect();
+        format!(
+            "{{\"ok\":true,\"mirrors_targeted\":{},\"accepted\":{},\"duplicates\":{},\"failed\":{},\"results\":[{}]}}",
+            self.mirrors_targeted,
+            self.accepted,
+            self.duplicates,
+            self.failed,
+            per.join(",")
+        )
+    }
+}
+
+/// Broadcasts a single cryptographically verified [`WotArtifact`] to all unique configured mirrors
+/// (e.g., fanning out an emergency revocation across multiple independent `.onion` mirrors).
+///
+/// Fails closed up front if the artifact signature is invalid or if ANY mirror violates RFC 7686
+/// `.onion` / loopback SOCKS5 policy. Returns `Err` if zero mirrors accepted or already held it.
+pub fn broadcast_artifact_to_mirrors(
+    mirrors: &[String],
+    socks5_proxy: Option<SocketAddr>,
+    artifact: &WotArtifact,
+) -> Result<MultiMirrorSubmitReport, String> {
+    if !artifact.verify()? {
+        return Err("refusing to broadcast unverified artifact".to_string());
+    }
+    let clients = build_unique_mirror_clients(mirrors, socks5_proxy)?;
+
+    let mut accepted = 0usize;
+    let mut duplicates = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::with_capacity(clients.len());
+
+    for client in &clients {
+        let key = client.canonical_key();
+        match client.submit_artifact_status(artifact) {
+            Ok(SubmitOutcome::Accepted { seq }) => {
+                accepted += 1;
+                results.push(PerMirrorSubmitResult {
+                    mirror: key,
+                    ok: true,
+                    duplicate: false,
+                    seq: Some(seq),
+                    error: None,
+                });
+            }
+            Ok(SubmitOutcome::Duplicate) => {
+                duplicates += 1;
+                results.push(PerMirrorSubmitResult {
+                    mirror: key,
+                    ok: true,
+                    duplicate: true,
+                    seq: None,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                failed += 1;
+                results.push(PerMirrorSubmitResult {
+                    mirror: key,
+                    ok: false,
+                    duplicate: false,
+                    seq: None,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    if accepted == 0 && duplicates == 0 {
+        let errs: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.error.as_ref().map(|e| format!("{}: {}", r.mirror, e)))
+            .collect();
+        return Err(format!("all {} mirror submissions failed: {}", clients.len(), errs.join("; ")));
+    }
+
+    Ok(MultiMirrorSubmitReport {
+        mirrors_targeted: clients.len(),
+        accepted,
+        duplicates,
+        failed,
+        results,
+    })
+}
+
+fn build_unique_mirror_clients(
+    mirrors: &[String],
+    socks5_proxy: Option<SocketAddr>,
+) -> Result<Vec<WotMirrorClient>, String> {
+    if mirrors.is_empty() {
+        return Err("at least one mirror address is required".to_string());
+    }
+    if mirrors.len() > MAX_TRACKED_MIRRORS {
+        return Err(format!(
+            "mirror list exceeds {} mirror cap",
+            MAX_TRACKED_MIRRORS
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut clients = Vec::with_capacity(mirrors.len());
+    for raw in mirrors {
+        let client = WotMirrorClient::new(raw, socks5_proxy)?;
+        let key = client.canonical_key();
+        if seen.insert(key) {
+            clients.push(client);
+        }
+    }
+    Ok(clients)
+}
+
+fn canonical_mirror_key(host: &str, port: u16) -> String {
+    if let Ok(ip6) = host.parse::<Ipv6Addr>() {
+        format!("[{}]:{}", ip6, port)
+    } else {
+        format!("{}:{}", host.trim_end_matches('.').to_ascii_lowercase(), port)
     }
 }
 
@@ -1190,6 +1812,9 @@ fn parse_host_port(addr: &str) -> Result<(String, u16), String> {
             .ok_or_else(|| "mirror address must be in host:port format".to_string())?;
         if h.is_empty()
             || h.len() > 253
+            || h.trim_end_matches('.').is_empty()
+            || h.starts_with('.')
+            || h.contains("..")
             || !h
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
@@ -1569,5 +2194,270 @@ mod tests {
 
         server2.shutdown();
         let _ = fs::remove_file(&feed_path);
+    }
+
+    #[test]
+    fn multi_mirror_anti_censorship_cursors_rollback_and_broadcast() {
+        let m1 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let m2 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let m1_addr = m1.local_addr().to_string();
+        let m2_addr = m2.local_addr().to_string();
+
+        let seed_sk = sk(93);
+        let seller_sk = sk(94);
+        let vouch = WotArtifact::Attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 100 },
+                1_000,
+                [0u8; 32],
+            )
+            .unwrap(),
+        );
+
+        // 1. Broadcast vouch to both mirrors; second broadcast counts both as duplicates (ok!)
+        let mirrors = vec![m1_addr.clone(), m2_addr.clone(), m1_addr.clone()];
+        let b1 = broadcast_artifact_to_mirrors(&mirrors, None, &vouch).unwrap();
+        assert_eq!(b1.mirrors_targeted, 2); // deduplicated
+        assert_eq!(b1.accepted, 2);
+        assert_eq!(b1.duplicates, 0);
+        assert_eq!(b1.failed, 0);
+
+        let b2 = broadcast_artifact_to_mirrors(&mirrors, None, &vouch).unwrap();
+        assert_eq!(b2.accepted, 0);
+        assert_eq!(b2.duplicates, 2);
+        assert_eq!(b2.failed, 0);
+
+        // Mixed clearnet + .onion without --socks5 MUST fail closed up front
+        let bad_list = vec![m1_addr.clone(), "evilmirror.onion:80".to_string()];
+        assert!(broadcast_artifact_to_mirrors(&bad_list, None, &vouch).is_err());
+
+        // 2. Sync across both mirrors with persisted cursor book
+        let mut rnd = [0u8; 6];
+        fill_os_random(&mut rnd).unwrap();
+        let cursor_path =
+            std::env::temp_dir().join(format!("mc_wot_cursors_{}.json", hex::encode(&rnd)));
+        let mut cursors = load_or_new_mirror_cursors(&cursor_path).unwrap();
+        let mut buyer = WotGraph::new();
+        buyer
+            .add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+
+        let r1 = sync_mirrors_into_graph(
+            &[m1_addr.clone(), m2_addr.clone()],
+            None,
+            &mut buyer,
+            &mut cursors,
+            2,
+        )
+        .unwrap();
+        assert_eq!(r1.healthy_mirrors, 2);
+        assert_eq!(r1.rollback_alerts, 0);
+        assert_eq!(
+            buyer
+                .evaluate(seller_sk.compressed_pubkey(), WotRole::Seller)
+                .unwrap()
+                .verdict,
+            TrustVerdict::Trusted
+        );
+        save_mirror_cursors(&cursor_path, &cursors).unwrap();
+        let mut cursors = load_or_new_mirror_cursors(&cursor_path).unwrap();
+        assert_eq!(cursors.get(&m1_addr), 1);
+        assert_eq!(cursors.get(&m2_addr), 1);
+
+        // 3. Anti-censorship: m1 withholds emergency revocation, ONLY m2 receives it!
+        let revoke = WotArtifact::Attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"scam"),
+                },
+                1_100,
+                [0u8; 32],
+            )
+            .unwrap(),
+        );
+        WotMirrorClient::new(&m2_addr, None)
+            .unwrap()
+            .submit_artifact(&revoke)
+            .unwrap();
+
+        let r2 = sync_mirrors_into_graph(
+            &[m1_addr.clone(), m2_addr.clone()],
+            None,
+            &mut buyer,
+            &mut cursors,
+            2,
+        )
+        .unwrap();
+        assert_eq!(r2.total_fetched, 1); // m1 returned 0 new, m2 returned 1 revocation
+        assert_eq!(cursors.get(&m1_addr), 1);
+        assert_eq!(cursors.get(&m2_addr), 2);
+        assert_eq!(
+            buyer
+                .evaluate(seller_sk.compressed_pubkey(), WotRole::Seller)
+                .unwrap()
+                .verdict,
+            TrustVerdict::Revoked
+        );
+
+        // 4. Mirror rollback detection: pretend saved cursor for m1 is 5 while m1 only has total=1
+        cursors.set(&m1_addr, 5).unwrap();
+        // Requiring 2 healthy mirrors fails closed because m1 is flagged as rolled-back!
+        assert!(sync_mirrors_into_graph(
+            &[m1_addr.clone(), m2_addr.clone()],
+            None,
+            &mut buyer,
+            &mut cursors,
+            2,
+        )
+        .is_err());
+        // With min_healthy_mirrors = 1, m2 satisfies quorum while m1's rollback alert is reported!
+        let r3 = sync_mirrors_into_graph(
+            &[m1_addr.clone(), m2_addr.clone()],
+            None,
+            &mut buyer,
+            &mut cursors,
+            1,
+        )
+        .unwrap();
+        assert_eq!(r3.healthy_mirrors, 1);
+        assert_eq!(r3.rollback_alerts, 1);
+        assert_eq!(cursors.get(&m1_addr), 5); // cursor NOT silently rewound!
+
+        m1.shutdown();
+        m2.shutdown();
+        let _ = fs::remove_file(&cursor_path);
+    }
+
+    #[test]
+    fn qa_regression_atomic_quorum_cursor_cap_midsync_rollback_and_canonical_keys() {
+        // MEDIUM 2: dot-only, leading-dot, and consecutive-dot hostnames rejected
+        for bad in [".:80", "...:80", ".foo.com:80", "foo..bar:80"] {
+            assert!(WotMirrorClient::new(bad, None).is_err(), "should reject {}", bad);
+        }
+
+        // MEDIUM 3 & BLOCKER 2: canonical MirrorCursorBook get/set/remove + 64-entry upfront cap
+        let mut book = MirrorCursorBook::new();
+        book.set("MyMirror.ONION.:80", 7).unwrap();
+        assert_eq!(book.get("mymirror.onion:80"), 7);
+        assert_eq!(book.get("MYMIRROR.ONION.:80"), 7);
+        assert!(book.remove("MYMIRROR.ONION:80"));
+        assert_eq!(book.get("mymirror.onion:80"), 0);
+
+        book.set("[0:0:0:0:0:0:0:1]:8080", 12).unwrap();
+        assert_eq!(book.get("[::1]:8080"), 12);
+        assert!(book.remove("[::1]:8080"));
+        assert!(book.is_empty());
+
+        for i in 0..MAX_TRACKED_MIRRORS {
+            book.set(&format!("127.0.0.1:{}", 10000 + i), i as u64)
+                .unwrap();
+        }
+        let mut g = WotGraph::new();
+        // Fails upfront before any network I/O because 64 + 1 unseen > 64
+        let cap_err = sync_mirrors_into_graph(
+            &["127.0.0.1:19999".to_string()],
+            None,
+            &mut g,
+            &mut book,
+            1,
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("mirror cap"), "got: {}", cap_err);
+
+        // BLOCKER 1: Quorum failure leaves graph and cursors completely unchanged in memory!
+        let m1 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let m1_addr = m1.local_addr().to_string();
+        let seed_sk = sk(95);
+        let seller_sk = sk(96);
+        let vouch = WotArtifact::Attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 100 },
+                1_000,
+                [0u8; 32],
+            )
+            .unwrap(),
+        );
+        WotMirrorClient::new(&m1_addr, None)
+            .unwrap()
+            .submit_artifact(&vouch)
+            .unwrap();
+
+        // Bind and immediately drop a closed port to guarantee m2 connection failure
+        let closed_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut buyer = WotGraph::new();
+        buyer
+            .add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        let mut cursors = MirrorCursorBook::new();
+        assert!(sync_mirrors_into_graph(
+            &[m1_addr.clone(), closed_port.to_string()],
+            None,
+            &mut buyer,
+            &mut cursors,
+            2,
+        )
+        .is_err());
+        // Neither graph nor cursors was mutated!
+        assert!(buyer.attestations().is_empty());
+        assert!(cursors.is_empty());
+        m1.shutdown();
+
+        // BLOCKER 3a: Malicious mirror rolling back `total` mid-sync (page 1 -> page 2) rejected!
+        let bad_rb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_rb_addr = bad_rb_listener.local_addr().unwrap();
+        let rb_thread = thread::spawn(move || {
+            for page_no in 0..2 {
+                if let Ok((mut s, _)) = bad_rb_listener.accept() {
+                    let mut tmp = [0u8; 1024];
+                    let _ = s.read(&mut tmp);
+                    let body = if page_no == 0 {
+                        r#"{"ok":true,"since":5,"next_since":50,"total":100,"artifacts":[]}"#
+                    } else {
+                        r#"{"ok":true,"since":50,"next_since":10,"total":10,"artifacts":[]}"#
+                    };
+                    let _ = write_http_json(&mut s, 200, "OK", body);
+                }
+            }
+        });
+        let rb_client = WotMirrorClient::new(&bad_rb_addr.to_string(), None).unwrap();
+        let mut g_rb = WotGraph::new();
+        let rb_err = rb_client.sync_into_graph(&mut g_rb, 5).unwrap_err();
+        assert!(rb_err.contains("mid-sync"), "got: {}", rb_err);
+        let _ = rb_thread.join();
+
+        // BLOCKER 3b: Slow-drip mirror exceeding MAX_SYNC_PAGES before reaching total rejected!
+        let drip_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drip_addr = drip_listener.local_addr().unwrap();
+        let drip_thread = thread::spawn(move || {
+            for seq in 0..MAX_SYNC_PAGES {
+                if let Ok((mut s, _)) = drip_listener.accept() {
+                    let mut tmp = [0u8; 1024];
+                    let _ = s.read(&mut tmp);
+                    let body = format!(
+                        "{{\"ok\":true,\"since\":{},\"next_since\":{},\"total\":1000,\"artifacts\":[]}}",
+                        seq,
+                        seq + 1
+                    );
+                    let _ = write_http_json(&mut s, 200, "OK", &body);
+                }
+            }
+        });
+        let drip_client = WotMirrorClient::new(&drip_addr.to_string(), None).unwrap();
+        let mut g_drip = WotGraph::new();
+        let drip_err = drip_client.sync_into_graph(&mut g_drip, 0).unwrap_err();
+        assert!(drip_err.contains("page cap"), "got: {}", drip_err);
+        let _ = drip_thread.join();
     }
 }

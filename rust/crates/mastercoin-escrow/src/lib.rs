@@ -43,8 +43,12 @@ pub use wot::{
     WotRole,
 };
 pub use wot_mirror::{
-    MirrorFeedPage, MirrorSyncReport, WotMirrorClient, WotMirrorServer, MAX_MIRROR_FEED_ITEMS,
-    MAX_MIRROR_ITEMS_PER_SIGNER,
+    broadcast_artifact_to_mirrors, load_or_new_mirror_cursors, save_mirror_cursors,
+    sync_mirrors_into_graph, MirrorCursorBook, MirrorFeedPage, MirrorSyncReport,
+    MultiMirrorSubmitReport, MultiMirrorSyncReport, PerMirrorSubmitResult, PerMirrorSyncResult,
+    SubmitOutcome, WotMirrorClient, WotMirrorServer, MAX_CURSOR_FILE_BYTES,
+    MAX_MIRROR_FEED_FILE_BYTES, MAX_MIRROR_FEED_ITEMS, MAX_MIRROR_ITEMS_PER_SIGNER,
+    MAX_MIRROR_REVOCATIONS_PER_SIGNER, MAX_TRACKED_MIRRORS,
 };
 pub use wot_store::{
     export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,

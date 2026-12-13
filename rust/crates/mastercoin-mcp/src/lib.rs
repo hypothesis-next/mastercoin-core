@@ -18,6 +18,13 @@ pub mod http;
 pub mod json;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use mastercoin_escrow::{
+    ingest_bundle_or_artifact_json, load_or_new_wot_graph, sync_mirrors_into_graph,
+    MirrorCursorBook, WotGraph, WotMirrorClient, WotRole, MAX_BUNDLE_BYTES, MAX_TRACKED_MIRRORS,
+};
+use mastercoin_wire::hex;
 
 use crate::http::{base64_encode, call_omnicore_rpc, http_request, is_loopback, tcp_reachable};
 use crate::json::{obj, parse_json, Json};
@@ -65,6 +72,9 @@ pub struct McpConfig {
     pub shielded_addr: SocketAddr,
     pub shielded_token_hex: Option<String>,
     pub sponsor_addr: SocketAddr,
+    pub wot_store: Option<PathBuf>,
+    pub socks5_proxy: Option<SocketAddr>,
+    pub wot_mirrors: Vec<String>,
 }
 
 impl Default for McpConfig {
@@ -80,6 +90,9 @@ impl Default for McpConfig {
             shielded_addr: "127.0.0.1:18710".parse().unwrap(),
             shielded_token_hex: None,
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
+            wot_store: None,
+            socks5_proxy: None,
+            wot_mirrors: Vec::new(),
         }
     }
 }
@@ -100,6 +113,22 @@ impl McpConfig {
                 "refusing non-loopback --sponsor-addr {}",
                 self.sponsor_addr
             ));
+        }
+        if let Some(proxy) = self.socks5_proxy {
+            if !is_loopback(&proxy) {
+                return Err(format!("refusing non-loopback --socks5 {}", proxy));
+            }
+        }
+        if self.wot_mirrors.len() > MAX_TRACKED_MIRRORS {
+            return Err(format!(
+                "--wot-mirrors count {} exceeds {} cap",
+                self.wot_mirrors.len(),
+                MAX_TRACKED_MIRRORS
+            ));
+        }
+        for m in &self.wot_mirrors {
+            WotMirrorClient::new(m, self.socks5_proxy)
+                .map_err(|e| format!("invalid --wot-mirrors entry '{}': {}", m, e))?;
         }
         Ok(())
     }
@@ -474,6 +503,33 @@ fn tool_definitions() -> Vec<Json> {
                 vec!["address"],
             ),
         ),
+        tool_def(
+            "commerce_wot_summary",
+            "Read-only summary of the local Private Web-of-Trust (WOT) store configured via --wot-store (trusted seeds, verified cards, attestations, blinded trade proofs, and anonymous reviews).",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "commerce_wot_verify_passport",
+            "Cryptographically verify a pasted signed WOT artifact or portable mastercoin-wot-bundle-v1 Passport Bundle in memory (read-only, zero secret keys, zero disk writes).",
+            schema_obj(
+                vec![("bundle_json", prop_str("Raw JSON string of a signed WOT artifact or mastercoin-wot-bundle-v1 Passport Bundle"))],
+                vec!["bundle_json"],
+            ),
+        ),
+        tool_def(
+            "commerce_wot_evaluate",
+            "Evaluate a private seller, arbiter, pool operator, or sponsor relay pubkey against the local --wot-store (read-only), optionally incorporating a pasted Passport Bundle and/or live operator-configured --wot-mirrors revocation sync.",
+            schema_obj(
+                vec![
+                    ("pubkey", prop_str("33-byte compressed secp256k1 pubkey (66 hex chars)")),
+                    ("role", prop_str("Role: seller | arbiter | pool_operator | sponsor_relay")),
+                    ("passport_bundle_json", prop_str("Optional self-carried mastercoin-wot-bundle-v1 Passport Bundle or signed artifact JSON to evaluate ephemerally in memory")),
+                    ("sync_mirrors", prop_bool("If true, also pull incremental verified revocations/reviews from operator-configured --wot-mirrors (RFC 7686 .onion via --socks5; never modifies disk)")),
+                    ("min_mirrors", prop_num("Optional minimum healthy mirror quorum when sync_mirrors=true (default: 1)")),
+                ],
+                vec!["pubkey", "role"],
+            ),
+        ),
     ]
 }
 
@@ -497,6 +553,9 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "commerce_get_balance" => tool_commerce_get_balance(args, cfg),
         "omni_get_peg_status" => tool_omni_get_peg_status(args, cfg),
         "omni_get_nfts" => tool_omni_get_nfts(args, cfg),
+        "commerce_wot_summary" => tool_commerce_wot_summary(cfg),
+        "commerce_wot_verify_passport" => tool_commerce_wot_verify_passport(args),
+        "commerce_wot_evaluate" => tool_commerce_wot_evaluate(args, cfg),
         other => (true, format!("Unknown MCP tool '{}'", other)),
     }
 }
@@ -1206,6 +1265,242 @@ fn tool_omni_get_nfts(args: &Json, cfg: &McpConfig) -> (bool, String) {
     }
 }
 
+fn parse_pubkey_33_strict(raw: &str) -> Result<[u8; 33], String> {
+    let t = raw.trim();
+    if t.len() != 66 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("pubkey must be a 33-byte compressed secp256k1 key (66 hex chars)".to_string());
+    }
+    let decoded = hex::decode(t).map_err(|_| "invalid hex for pubkey".to_string())?;
+    decoded
+        .try_into()
+        .map_err(|_| "pubkey decoded length mismatch".to_string())
+}
+
+fn load_cfg_wot_graph(cfg: &McpConfig) -> Result<WotGraph, String> {
+    match cfg.wot_store.as_ref() {
+        Some(path) => load_or_new_wot_graph(path),
+        None => Ok(WotGraph::new()),
+    }
+}
+
+fn tool_commerce_wot_summary(cfg: &McpConfig) -> (bool, String) {
+    let graph = match load_cfg_wot_graph(cfg) {
+        Ok(g) => g,
+        Err(e) => return (true, format!("load WOT store failed: {}", e)),
+    };
+    let mut unique_mirrors = std::collections::BTreeSet::new();
+    for m in &cfg.wot_mirrors {
+        if let Ok(c) = WotMirrorClient::new(m, cfg.socks5_proxy) {
+            unique_mirrors.insert(c.canonical_key());
+        } else {
+            unique_mirrors.insert(m.trim().to_ascii_lowercase());
+        }
+    }
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("read_only", Json::Bool(true)),
+        ("store_configured", Json::Bool(cfg.wot_store.is_some())),
+        (
+            "wot_mirrors_configured",
+            Json::Number(unique_mirrors.len() as f64),
+        ),
+        ("socks5_configured", Json::Bool(cfg.socks5_proxy.is_some())),
+        (
+            "trusted_seeds",
+            Json::Number(graph.trusted_seeds().len() as f64),
+        ),
+        ("cards", Json::Number(graph.cards().len() as f64)),
+        (
+            "attestations",
+            Json::Number(graph.attestations().len() as f64),
+        ),
+        ("receipts", Json::Number(graph.receipts().len() as f64)),
+        ("reviews", Json::Number(graph.reviews().len() as f64)),
+    ]);
+    (false, out.to_json_string())
+}
+
+fn tool_commerce_wot_verify_passport(args: &Json) -> (bool, String) {
+    let Some(bundle_json) = args.get("bundle_json").and_then(Json::as_str) else {
+        return (
+            true,
+            "missing required string parameter 'bundle_json'".to_string(),
+        );
+    };
+    if bundle_json.len() > MAX_BUNDLE_BYTES {
+        return (
+            true,
+            format!("bundle_json exceeds {} byte cap", MAX_BUNDLE_BYTES),
+        );
+    }
+    let mut graph = WotGraph::new();
+    let report = match ingest_bundle_or_artifact_json(&mut graph, bundle_json) {
+        Ok(r) => r,
+        Err(e) => return (true, format!("passport verification failed: {}", e)),
+    };
+    let errs: Vec<Json> = report
+        .errors
+        .iter()
+        .take(16)
+        .map(|e| Json::Str(e.clone()))
+        .collect();
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("read_only", Json::Bool(true)),
+        ("accepted", Json::Number(report.accepted as f64)),
+        ("rejected", Json::Number(report.rejected as f64)),
+        ("errors", Json::Array(errs)),
+        ("cards", Json::Number(graph.cards().len() as f64)),
+        (
+            "attestations",
+            Json::Number(graph.attestations().len() as f64),
+        ),
+        ("receipts", Json::Number(graph.receipts().len() as f64)),
+        ("reviews", Json::Number(graph.reviews().len() as f64)),
+    ]);
+    (false, out.to_json_string())
+}
+
+fn tool_commerce_wot_evaluate(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(raw_pk) = args.get("pubkey").and_then(Json::as_str) else {
+        return (true, "missing required string parameter 'pubkey'".to_string());
+    };
+    let pubkey = match parse_pubkey_33_strict(raw_pk) {
+        Ok(pk) => pk,
+        Err(e) => return (true, e),
+    };
+    let Some(raw_role) = args.get("role").and_then(Json::as_str) else {
+        return (true, "missing required string parameter 'role'".to_string());
+    };
+    let role = match WotRole::parse(raw_role) {
+        Ok(r) => r,
+        Err(e) => return (true, e),
+    };
+
+    let passport_opt: Option<&str> = match args.get("passport_bundle_json") {
+        None | Some(Json::Null) => None,
+        Some(Json::Str(s)) => {
+            if s.len() > MAX_BUNDLE_BYTES {
+                return (
+                    true,
+                    format!("passport_bundle_json exceeds {} byte cap", MAX_BUNDLE_BYTES),
+                );
+            }
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s.as_str())
+            }
+        }
+        Some(_) => {
+            return (
+                true,
+                "optional parameter 'passport_bundle_json' must be a string".to_string(),
+            );
+        }
+    };
+
+    let sync_mirrors = match args.get("sync_mirrors") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => {
+            return (
+                true,
+                "optional parameter 'sync_mirrors' must be a boolean".to_string(),
+            );
+        }
+    };
+
+    let min_mirrors = match args.get("min_mirrors") {
+        None | Some(Json::Null) => 1usize,
+        Some(v) => {
+            if !sync_mirrors {
+                return (
+                    true,
+                    "parameter 'min_mirrors' requires 'sync_mirrors': true".to_string(),
+                );
+            }
+            match parse_strict_u32(v, 1, MAX_TRACKED_MIRRORS as u32, "min_mirrors") {
+                Ok(n) => n as usize,
+                Err(e) => return (true, e),
+            }
+        }
+    };
+
+    let mut graph = match load_cfg_wot_graph(cfg) {
+        Ok(g) => g,
+        Err(e) => return (true, format!("load WOT store failed: {}", e)),
+    };
+
+    let mut fields = vec![("ok", Json::Bool(true)), ("read_only", Json::Bool(true))];
+
+    if let Some(bundle) = passport_opt {
+        let rep = match ingest_bundle_or_artifact_json(&mut graph, bundle) {
+            Ok(r) => r,
+            Err(e) => return (true, format!("passport_bundle_json failed: {}", e)),
+        };
+        fields.push((
+            "passport_ingest",
+            obj(vec![
+                ("accepted", Json::Number(rep.accepted as f64)),
+                ("rejected", Json::Number(rep.rejected as f64)),
+            ]),
+        ));
+    }
+
+    if sync_mirrors {
+        if cfg.wot_mirrors.is_empty() {
+            return (
+                true,
+                "sync_mirrors=true requested but no --wot-mirrors configured on mastercoin-mcp"
+                    .to_string(),
+            );
+        }
+        let mut ephemeral_cursors = MirrorCursorBook::new();
+        let mrep = match sync_mirrors_into_graph(
+            &cfg.wot_mirrors,
+            cfg.socks5_proxy,
+            &mut graph,
+            &mut ephemeral_cursors,
+            min_mirrors,
+        ) {
+            Ok(r) => r,
+            Err(e) => return (true, format!("mirror sync failed: {}", e)),
+        };
+        fields.push((
+            "mirror_sync",
+            obj(vec![
+                (
+                    "mirrors_queried",
+                    Json::Number(mrep.mirrors_queried as f64),
+                ),
+                (
+                    "healthy_mirrors",
+                    Json::Number(mrep.healthy_mirrors as f64),
+                ),
+                (
+                    "rollback_alerts",
+                    Json::Number(mrep.rollback_alerts as f64),
+                ),
+                ("total_fetched", Json::Number(mrep.total_fetched as f64)),
+                ("total_accepted", Json::Number(mrep.total_accepted as f64)),
+                ("total_rejected", Json::Number(mrep.total_rejected as f64)),
+            ]),
+        ));
+    }
+
+    let eval = match graph.evaluate(pubkey, role) {
+        Ok(ev) => ev,
+        Err(e) => return (true, format!("WOT evaluation failed: {}", e)),
+    };
+    let eval_json = match parse_json(&eval.to_json()) {
+        Ok(j) => j,
+        Err(_) => Json::Str(eval.to_json()),
+    };
+    fields.push(("evaluation", eval_json));
+    (false, obj(fields).to_json_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1582,5 +1877,250 @@ mod tests {
 
         let _ = sponsor_thread.join();
         let _ = rpc_thread.join();
+    }
+
+    #[test]
+    fn mcp_private_wot_tools_verify_evaluate_and_anti_censorship_mirror_sync() {
+        use mastercoin_escrow::privacy::fill_os_random;
+        use mastercoin_escrow::{
+            export_passport_bundle_json, save_wot_graph, AttestationKind, IdentityCard,
+            WotArtifact, WotAttestation, WotMirrorServer,
+        };
+        use mastercoin_tx::crypto::SecretKey;
+        use mastercoin_wire::address::Network;
+        use mastercoin_wire::hash::sha256;
+
+        fn sk(seed: u8) -> SecretKey {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Regtest).unwrap()
+        }
+
+        // 1. Config validation enforces loopback SOCKS5 and RFC 7686 .onion fail-closed
+        let mut bad_cfg = McpConfig::default();
+        bad_cfg.socks5_proxy = Some("8.8.8.8:9050".parse().unwrap());
+        assert!(bad_cfg.validate().is_err());
+
+        let mut onion_no_socks = McpConfig::default();
+        onion_no_socks.wot_mirrors = vec!["revocation.onion:80".to_string()];
+        assert!(onion_no_socks.validate().is_err());
+
+        let mut onion_with_socks = McpConfig::default();
+        onion_with_socks.socks5_proxy = Some("127.0.0.1:9050".parse().unwrap());
+        onion_with_socks.wot_mirrors = vec!["revocation.onion:80".to_string()];
+        assert!(onion_with_socks.validate().is_ok());
+
+        // 2. Build local store with trusted seed + seller Passport Bundle
+        let seed_sk = sk(41);
+        let seller_sk = sk(42);
+        let seller_pk_hex = hex::encode(&seller_sk.compressed_pubkey());
+
+        let mut store_graph = WotGraph::new();
+        store_graph
+            .add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+
+        let mut rnd = [0u8; 6];
+        fill_os_random(&mut rnd).unwrap();
+        let store_path =
+            std::env::temp_dir().join(format!("mc_mcp_wot_{}.json", hex::encode(&rnd)));
+        save_wot_graph(&store_path, &store_graph).unwrap();
+        let store_before = std::fs::read(&store_path).unwrap();
+
+        let mut bundle_graph = WotGraph::new();
+        let card = IdentityCard::create_signed(
+            &seller_sk,
+            WotRole::Seller,
+            "MCP Private Merchant".to_string(),
+            Some("mcpmerchant.onion:80".to_string()),
+            None,
+            0,
+            None,
+            1_750_000_000,
+        )
+        .unwrap();
+        let vouch = WotAttestation::create_signed(
+            &seed_sk,
+            seller_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 100 },
+            1_750_000_010,
+            [0u8; 32],
+        )
+        .unwrap();
+        bundle_graph.ingest_card(card).unwrap();
+        bundle_graph.ingest_attestation(vouch).unwrap();
+        let passport_json =
+            export_passport_bundle_json(&bundle_graph, &seller_sk.compressed_pubkey(), WotRole::Seller);
+
+        // 3. Spin up 2 loopback mirrors: m1 censors revocation, m2 holds seed's emergency revocation
+        let m1 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let m2 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let revoke = WotArtifact::Attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"mcp-revoked"),
+                },
+                1_750_000_100,
+                [0u8; 32],
+            )
+            .unwrap(),
+        );
+        WotMirrorClient::new(&m2.local_addr().to_string(), None)
+            .unwrap()
+            .submit_artifact(&revoke)
+            .unwrap();
+
+        let mut cfg = McpConfig::default();
+        cfg.wot_store = Some(store_path.clone());
+        cfg.wot_mirrors = vec![m1.local_addr().to_string(), m2.local_addr().to_string()];
+        cfg.validate().unwrap();
+
+        // 4. tools/list advertises all 3 WOT tools
+        let list_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/list"}"#,
+            &cfg,
+        )
+        .unwrap();
+        for tool in [
+            "commerce_wot_summary",
+            "commerce_wot_verify_passport",
+            "commerce_wot_evaluate",
+        ] {
+            assert!(list_resp.contains(tool), "missing tool {tool}");
+        }
+
+        // 5. commerce_wot_summary
+        let r_sum = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"commerce_wot_summary","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_sum.contains("\"isError\":false"), "r_sum: {r_sum}");
+        assert!(r_sum.contains("trusted_seeds"), "r_sum: {r_sum}");
+
+        // 6. commerce_wot_verify_passport (valid + tampered)
+        let verify_req = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(42.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("commerce_wot_verify_passport".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![("bundle_json", Json::Str(passport_json.clone()))]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let r_ver = handle_mcp_line(&verify_req, &cfg).unwrap();
+        assert!(r_ver.contains("\"isError\":false"), "r_ver: {r_ver}");
+        assert!(r_ver.contains("\\\"accepted\\\":2"), "r_ver: {r_ver}");
+        assert!(r_ver.contains("\\\"rejected\\\":0"), "r_ver: {r_ver}");
+
+        let tampered_req = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(43.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("commerce_wot_verify_passport".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![(
+                            "bundle_json",
+                            Json::Str(passport_json.replace("MCP Private Merchant", "Evil Fake")),
+                        )]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let r_tamp = handle_mcp_line(&tampered_req, &cfg).unwrap();
+        assert!(r_tamp.contains("\\\"rejected\\\":1"), "r_tamp: {r_tamp}");
+
+        // 7. commerce_wot_evaluate with pasted Passport Bundle (no mirror sync) -> TRUSTED
+        let eval_req1 = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(44.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("commerce_wot_evaluate".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![
+                            ("pubkey", Json::Str(seller_pk_hex.clone())),
+                            ("role", Json::Str("seller".to_string())),
+                            ("passport_bundle_json", Json::Str(passport_json.clone())),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let r_ev1 = handle_mcp_line(&eval_req1, &cfg).unwrap();
+        assert!(r_ev1.contains("\"isError\":false"), "r_ev1: {r_ev1}");
+        assert!(r_ev1.contains("TRUSTED"), "r_ev1: {r_ev1}");
+
+        // 8. commerce_wot_evaluate with sync_mirrors=true & min_mirrors=2 -> m2's revocation overrides m1 -> REVOKED!
+        let eval_req2 = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(45.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("commerce_wot_evaluate".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![
+                            ("pubkey", Json::Str(seller_pk_hex)),
+                            ("role", Json::Str("seller".to_string())),
+                            ("passport_bundle_json", Json::Str(passport_json)),
+                            ("sync_mirrors", Json::Bool(true)),
+                            ("min_mirrors", Json::Number(2.0)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let r_ev2 = handle_mcp_line(&eval_req2, &cfg).unwrap();
+        assert!(r_ev2.contains("\"isError\":false"), "r_ev2: {r_ev2}");
+        assert!(r_ev2.contains("REVOKED"), "r_ev2: {r_ev2}");
+
+        // Store on disk MUST remain untouched (strictly read-only!)
+        assert_eq!(std::fs::read(&store_path).unwrap(), store_before);
+
+        // 9. Adversarial "0x"-prefixed pubkey and min_mirrors without sync_mirrors rejected cleanly
+        let bad_pk_call = format!(
+            r#"{{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{{"name":"commerce_wot_evaluate","arguments":{{"pubkey":"0x{}","role":"seller"}}}}}}"#,
+            "aa".repeat(32)
+        );
+        let r_bad_pk = handle_mcp_line(&bad_pk_call, &cfg).unwrap();
+        assert!(r_bad_pk.contains("\"isError\":true"), "r_bad_pk: {r_bad_pk}");
+
+        let bad_min_call = format!(
+            r#"{{"jsonrpc":"2.0","id":47,"method":"tools/call","params":{{"name":"commerce_wot_evaluate","arguments":{{"pubkey":"{}","role":"seller","min_mirrors":2}}}}}}"#,
+            hex::encode(&seller_sk.compressed_pubkey())
+        );
+        let r_bad_min = handle_mcp_line(&bad_min_call, &cfg).unwrap();
+        assert!(
+            r_bad_min.contains("\"isError\":true") && r_bad_min.contains("sync_mirrors"),
+            "r_bad_min: {r_bad_min}"
+        );
+
+        m1.shutdown();
+        m2.shutdown();
+        let _ = std::fs::remove_file(&store_path);
     }
 }

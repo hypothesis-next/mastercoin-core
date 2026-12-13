@@ -7,3 +7,8 @@ repository.workspace = true
 description = "Zero-dependency Model Context Protocol (MCP) stdio server for AI-assisted Mastercoin Signet, Quantum-Safe Bitcoin (QSB), and Shielded Privacy workflows"
 
 [dependencies]
+mastercoin-escrow = { path = "../mastercoin-escrow" }
+mastercoin-wire = { path = "../mastercoin-wire" }
+
+[dev-dependencies]
+mastercoin-tx = { path = "../mastercoin-tx" }

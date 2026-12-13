@@ -38,6 +38,11 @@ dependencies = [
 [[package]]
 name = "mastercoin-mcp"
 version = "0.1.0"
+dependencies = [
+ "mastercoin-escrow",
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
 
 [[package]]
 name = "mastercoin-proxy"

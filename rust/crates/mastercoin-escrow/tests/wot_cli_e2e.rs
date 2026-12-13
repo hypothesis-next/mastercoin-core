@@ -349,3 +349,133 @@ fn wot_cli_full_lifecycle_bundle_blind_review_and_mirror_revocation() {
 
     mirror.shutdown();
 }
+
+#[test]
+fn wot_cli_multi_mirror_broadcast_and_cursors_anti_censorship() {
+    let dir = TempDir::new("multimirror");
+    let buyer_store = dir.0.join("buyer_store.json");
+    let cursors_file = dir.0.join("mirror_cursors.json");
+
+    let m1 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+    let m2 = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+    let m1_addr = m1.local_addr().to_string();
+    let m2_addr = m2.local_addr().to_string();
+    let both_csv = format!("{},{}", m1_addr, m2_addr);
+
+    let seed_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let seed_wif = json_str_field(&seed_kg, "wif");
+    let seed_pk = json_str_field(&seed_kg, "pubkey");
+
+    let sel_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let sel_pk = json_str_field(&sel_kg, "pubkey");
+
+    // Seed vouches for seller and broadcasts to both mirrors via --mirrors
+    let vouch_json = run_ok(&[
+        "vouch",
+        "--wif",
+        &seed_wif,
+        "--subject",
+        &sel_pk,
+        "--role",
+        "seller",
+        "--weight",
+        "100",
+        "--timestamp",
+        "1750000010",
+    ]);
+    let vouch_path = dir.0.join("vouch.json");
+    fs::write(&vouch_path, &vouch_json).unwrap();
+
+    let bcast = run_ok(&[
+        "mirror-submit",
+        "--mirrors",
+        &both_csv,
+        "--file",
+        vouch_path.to_str().unwrap(),
+    ]);
+    assert!(bcast.contains("\"accepted\":2"), "bcast: {}", bcast);
+
+    // Buyer adds seed and syncs across both mirrors with --cursors & --min-mirrors 2
+    run_ok(&[
+        "seed-add",
+        "--store",
+        buyer_store.to_str().unwrap(),
+        "--pubkey",
+        &seed_pk,
+        "--weight",
+        "100",
+    ]);
+    let sync1 = run_ok(&[
+        "mirror-sync",
+        "--store",
+        buyer_store.to_str().unwrap(),
+        "--mirrors",
+        &both_csv,
+        "--cursors",
+        cursors_file.to_str().unwrap(),
+        "--min-mirrors",
+        "2",
+    ]);
+    assert!(sync1.contains("\"healthy_mirrors\":2"), "sync1: {}", sync1);
+    let ev1 = run_ok(&[
+        "evaluate",
+        "--store",
+        buyer_store.to_str().unwrap(),
+        "--pubkey",
+        &sel_pk,
+        "--role",
+        "seller",
+    ]);
+    assert!(ev1.contains("\"verdict\":\"TRUSTED\""), "ev1: {}", ev1);
+
+    // Mirror 1 censors the revocation; ONLY Mirror 2 receives it!
+    let revoke_json = run_ok(&[
+        "revoke",
+        "--wif",
+        &seed_wif,
+        "--subject",
+        &sel_pk,
+        "--role",
+        "seller",
+        "--reason",
+        "censored-on-m1",
+        "--timestamp",
+        "1750000050",
+    ]);
+    let revoke_path = dir.0.join("revoke.json");
+    fs::write(&revoke_path, &revoke_json).unwrap();
+    run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &m2_addr,
+        "--file",
+        revoke_path.to_str().unwrap(),
+    ]);
+
+    // Second sync uses persisted cursors (fetches only 1 new artifact from m2) -> REVOKED!
+    let sync2 = run_ok(&[
+        "mirror-sync",
+        "--store",
+        buyer_store.to_str().unwrap(),
+        "--mirrors",
+        &both_csv,
+        "--cursors",
+        cursors_file.to_str().unwrap(),
+        "--min-mirrors",
+        "2",
+    ]);
+    assert!(sync2.contains("\"total_fetched\":1"), "sync2: {}", sync2);
+    let ev2 = run_ok(&[
+        "evaluate",
+        "--store",
+        buyer_store.to_str().unwrap(),
+        "--pubkey",
+        &sel_pk,
+        "--role",
+        "seller",
+    ]);
+    assert!(ev2.contains("\"verdict\":\"REVOKED\""), "ev2: {}", ev2);
+
+    m1.shutdown();
+    m2.shutdown();
+}

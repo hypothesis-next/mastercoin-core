@@ -13,10 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
-    export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,
-    parse_verified_artifact_json, save_wot_graph, AnonymousReview, AttestationKind,
-    BlindReviewToken, BlindedTradeProof, IdentityCard, ReceiptOutcome, WotAttestation,
-    WotMirrorClient, WotMirrorServer, WotRole, MAX_BUNDLE_BYTES,
+    broadcast_artifact_to_mirrors, export_passport_bundle_json, ingest_bundle_or_artifact_json,
+    load_or_new_mirror_cursors, load_or_new_wot_graph, parse_verified_artifact_json,
+    save_mirror_cursors, save_wot_graph, sync_mirrors_into_graph, AnonymousReview,
+    AttestationKind, BlindReviewToken, BlindedTradeProof, IdentityCard, MirrorCursorBook,
+    ReceiptOutcome, WotAttestation, WotMirrorClient, WotMirrorServer, WotRole, MAX_BUNDLE_BYTES,
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
@@ -87,8 +88,10 @@ fn print_usage() {
          \x20 evaluate --store <path> --pubkey <66hex> --role <role>\n\
          \x20 bundle-export --store <path> --pubkey <66hex> --role <role>\n\
          \x20 mirror-serve --bind <127.0.0.1:port> [--feed <path>]\n\
-         \x20 mirror-submit --mirror <host:port> [--socks5 <127.0.0.1:9050>] --file <artifact.json>\n\
-         \x20 mirror-sync --store <path> --mirror <host:port> [--socks5 <127.0.0.1:9050>] [--since <u64>]"
+         \x20 mirror-submit (--mirror <host:port> | --mirrors <m1,m2,...>) [--socks5 <127.0.0.1:9050>]\n\
+         \x20               --file <artifact.json>\n\
+         \x20 mirror-sync --store <path> (--mirror <host:port> | --mirrors <m1,m2,...>)\n\
+         \x20             [--socks5 <127.0.0.1:9050>] [--since <u64> | --cursors <path>] [--min-mirrors <N>]"
     );
 }
 
@@ -730,35 +733,134 @@ fn cmd_mirror_serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_mirror_list(csv: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in csv.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty entry in --mirrors list".to_string());
+        }
+        out.push(trimmed.to_string());
+    }
+    if out.is_empty() {
+        return Err("--mirrors must contain at least one host:port".to_string());
+    }
+    Ok(out)
+}
+
 fn cmd_mirror_submit(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--mirror", "--socks5", "--file"])?;
-    let mirror = req_flag(&flags, "--mirror")?;
+    let flags = parse_flags(args, &["--mirror", "--mirrors", "--socks5", "--file"])?;
     let socks5 = parse_optional_socks5(&flags)?;
     let file_path = PathBuf::from(req_flag(&flags, "--file")?);
     let text = read_capped_utf8(&file_path, MAX_BUNDLE_BYTES)?;
     let artifact = parse_verified_artifact_json(&text)?;
-    let client = WotMirrorClient::new(mirror, socks5)?;
-    let seq = client.submit_artifact(&artifact)?;
-    println!("{{\"ok\":true,\"seq\":{}}}", seq);
-    Ok(())
+
+    match (flags.get("--mirror"), flags.get("--mirrors")) {
+        (Some(_), Some(_)) => Err("specify only one of '--mirror' or '--mirrors'".to_string()),
+        (Some(mirror), None) => {
+            let client = WotMirrorClient::new(mirror, socks5)?;
+            let seq = client.submit_artifact(&artifact)?;
+            println!("{{\"ok\":true,\"seq\":{}}}", seq);
+            Ok(())
+        }
+        (None, Some(csv)) => {
+            let mirrors = parse_mirror_list(csv)?;
+            let report = broadcast_artifact_to_mirrors(&mirrors, socks5, &artifact)?;
+            println!("{}", report.to_json());
+            Ok(())
+        }
+        (None, None) => Err("missing required '--mirror' or '--mirrors'".to_string()),
+    }
+}
+
+fn parse_strict_cli_u64(s: &str, flag: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {} (expected non-negative integer)", flag));
+    }
+    t.parse::<u64>()
+        .map_err(|_| format!("invalid {} (u64 overflow)", flag))
+}
+
+fn parse_strict_cli_usize(s: &str, flag: &str) -> Result<usize, String> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {} (expected positive integer)", flag));
+    }
+    t.parse::<usize>()
+        .map_err(|_| format!("invalid {} (integer overflow)", flag))
 }
 
 fn cmd_mirror_sync(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--store", "--mirror", "--socks5", "--since"])?;
+    let flags = parse_flags(
+        args,
+        &[
+            "--store",
+            "--mirror",
+            "--mirrors",
+            "--socks5",
+            "--since",
+            "--cursors",
+            "--min-mirrors",
+        ],
+    )?;
     let store_path = PathBuf::from(req_flag(&flags, "--store")?);
-    let mirror = req_flag(&flags, "--mirror")?;
     let socks5 = parse_optional_socks5(&flags)?;
-    let since = match flags.get("--since") {
-        Some(s) => s
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| "invalid --since (expected u64)".to_string())?,
-        None => 0,
+
+    if flags.contains_key("--cursors") && flags.contains_key("--since") {
+        return Err("specify only one of '--cursors' or '--since'".to_string());
+    }
+
+    let mirrors = match (flags.get("--mirror"), flags.get("--mirrors")) {
+        (Some(_), Some(_)) => {
+            return Err("specify only one of '--mirror' or '--mirrors'".to_string());
+        }
+        (Some(m), None) => {
+            // Preserve exact single-mirror JSON output when --cursors and --min-mirrors are omitted.
+            if !flags.contains_key("--cursors") && !flags.contains_key("--min-mirrors") {
+                let since = match flags.get("--since") {
+                    Some(s) => parse_strict_cli_u64(s, "--since")?,
+                    None => 0,
+                };
+                let client = WotMirrorClient::new(m, socks5)?;
+                let mut graph = load_or_new_wot_graph(&store_path)?;
+                let report = client.sync_into_graph(&mut graph, since)?;
+                save_wot_graph(&store_path, &graph)?;
+                println!("{}", report.to_json());
+                return Ok(());
+            }
+            vec![m.trim().to_string()]
+        }
+        (None, Some(csv)) => parse_mirror_list(csv)?,
+        (None, None) => return Err("missing required '--mirror' or '--mirrors'".to_string()),
     };
-    let client = WotMirrorClient::new(mirror, socks5)?;
+
+    let min_mirrors = match flags.get("--min-mirrors") {
+        Some(s) => parse_strict_cli_usize(s, "--min-mirrors")?,
+        None => 1,
+    };
+
+    let cursor_path = flags.get("--cursors").map(PathBuf::from);
+    let mut cursors = match cursor_path.as_ref() {
+        Some(p) => load_or_new_mirror_cursors(p)?,
+        None => {
+            let mut book = MirrorCursorBook::new();
+            if let Some(since_str) = flags.get("--since") {
+                let since = parse_strict_cli_u64(since_str, "--since")?;
+                for m in &mirrors {
+                    book.set(m, since)?;
+                }
+            }
+            book
+        }
+    };
+
     let mut graph = load_or_new_wot_graph(&store_path)?;
-    let report = client.sync_into_graph(&mut graph, since)?;
+    let report = sync_mirrors_into_graph(&mirrors, socks5, &mut graph, &mut cursors, min_mirrors)?;
     save_wot_graph(&store_path, &graph)?;
+    if let Some(p) = cursor_path.as_ref() {
+        save_mirror_cursors(p, &cursors)?;
+    }
     println!("{}", report.to_json());
     Ok(())
 }
