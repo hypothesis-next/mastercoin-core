@@ -132,6 +132,8 @@ public:
     int WITNESS_V1_BLOCK;
     //! Block to enable Quantum-Safe Bitcoin (QSB) bare script support
     int QSB_BLOCK;
+    //! Block to switch QSB Omni destination identity from commitment-only Hash160 (v1) to full-script Hash160 (v2)
+    int QSB_ID_V2_BLOCK;
 
     //! Block to enable alerts and notifications
     int MSC_ALERT_BLOCK;

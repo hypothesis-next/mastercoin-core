@@ -903,7 +903,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
             if (!IsAllowedInputType(whichType, nBlock)) {
                 return -105;
             }
-            if (ExtractDestination(txOut.scriptPubKey, source)) { // extract the destination of the previous transaction's vout[n] and check it's allowed type
+            if (ExtractOmniDestination(txOut.scriptPubKey, nBlock, source)) { // extract the destination of the previous transaction's vout[n] and check it's allowed type
                 inputs_sum_of_values[EncodeDestination(source)] += txOut.nValue;
             }
             else return -106;
@@ -942,7 +942,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
                 return -109;
             }
             CTxDestination source;
-            if (ExtractDestination(txOut.scriptPubKey, source)) {
+            if (ExtractOmniDestination(txOut.scriptPubKey, nBlock, source)) {
                 strSender = EncodeDestination(source);
             }
             else return -110;
@@ -978,7 +978,7 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
             continue;
         }
         CTxDestination dest;
-        if (ExtractDestination(wtx.vout[n].scriptPubKey, dest)) {
+        if (ExtractOmniDestination(wtx.vout[n].scriptPubKey, nBlock, dest)) {
             if (!(dest == ExodusAddress())) {
                 // saving for Class A processing or reference
                 // Do not dump multi-push QSB_BARE contents into Class A script_data:

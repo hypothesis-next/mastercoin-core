@@ -39,6 +39,9 @@ std::vector<unsigned char> SerializeHORSCommitments(const std::vector<std::vecto
 /** Returns public keys or hashes from scriptPubKey, for standard transaction types. */
 bool SafeSolver(const CScript& scriptPubKey, TxoutType& typeRet, std::vector<std::vector<unsigned char> >& vSolutionsRet);
 
+/** Extracts an Omni consensus destination at height nBlock, gating full-script QSBHash on QSB_ID_V2_BLOCK. */
+bool ExtractOmniDestination(const CScript& scriptPubKey, int nBlock, CTxDestination& addressRet);
+
 /** Returns valid destination from Omni address. */
 CTxDestination DecodeOmniDestination(const std::string& address);
 

@@ -142,6 +142,7 @@ public:
 
         fDefaultConsistencyChecks = false;
         fRequireStandard = true;
+        m_allow_qsb_bare_policy = false;
         m_is_test_chain = false;
         m_is_mockable_chain = false;
 
@@ -250,6 +251,7 @@ public:
 
         fDefaultConsistencyChecks = false;
         fRequireStandard = false;
+        m_allow_qsb_bare_policy = true;
         m_is_test_chain = true;
         m_is_mockable_chain = false;
 
@@ -377,6 +379,7 @@ public:
 
         fDefaultConsistencyChecks = false;
         fRequireStandard = true;
+        m_allow_qsb_bare_policy = true;
         m_is_test_chain = true;
         m_is_mockable_chain = false;
     }
@@ -443,6 +446,7 @@ public:
 
         fDefaultConsistencyChecks = true;
         fRequireStandard = true;
+        m_allow_qsb_bare_policy = true;
         m_is_test_chain = true;
         m_is_mockable_chain = true;
 
@@ -561,6 +565,10 @@ static std::unique_ptr<const CChainParams> globalChainParams;
 const CChainParams &Params() {
     assert(globalChainParams);
     return *globalChainParams;
+}
+
+bool HasChainParams() {
+    return globalChainParams != nullptr;
 }
 
 std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, const std::string& chain)

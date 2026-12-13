@@ -530,3 +530,19 @@ std::string TryDecodeOmniAddress(const std::string& address)
     }
     return address;
 }
+
+bool ExtractOmniDestination(const CScript& scriptPubKey, int nBlock, CTxDestination& addressRet)
+{
+    if (!ExtractDestination(scriptPubKey, addressRet)) {
+        return false;
+    }
+    if (std::holds_alternative<QSBHash>(addressRet) && nBlock < mastercore::ConsensusParams().QSB_ID_V2_BLOCK) {
+        std::vector<std::vector<unsigned char>> commitments;
+        if (!SolverQSB(scriptPubKey, commitments)) {
+            return false;
+        }
+        std::vector<unsigned char> serialized = SerializeHORSCommitments(commitments);
+        addressRet = QSBHash(Hash160(serialized));
+    }
+    return true;
+}

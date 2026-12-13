@@ -97,6 +97,8 @@ public:
     bool DefaultConsistencyChecks() const { return fDefaultConsistencyChecks; }
     /** Policy: Filter transactions that do not match well-defined patterns */
     bool RequireStandard() const { return fRequireStandard; }
+    /** Policy: Accept bare QSB scripts (TxoutType::QSB_BARE) under standardness rules */
+    bool AllowQSBBarePolicy() const { return m_allow_qsb_bare_policy; }
     /** If this chain is exclusively used for testing */
     bool IsTestChain() const { return m_is_test_chain; }
     /** If this chain allows time to be mocked */
@@ -139,6 +141,7 @@ protected:
     std::vector<uint8_t> vFixedSeeds;
     bool fDefaultConsistencyChecks;
     bool fRequireStandard;
+    bool m_allow_qsb_bare_policy{false};
     bool m_is_test_chain;
     bool m_is_mockable_chain;
     CCheckpointData checkpointData;
@@ -158,6 +161,9 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
  * startup, except for unit tests.
  */
 const CChainParams &Params();
+
+/** Return true if globalChainParams has been initialized via SelectParams(). */
+bool HasChainParams();
 
 /**
  * Sets the params returned by Params() to those for the given chain name.

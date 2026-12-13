@@ -166,10 +166,19 @@ BOOST_AUTO_TEST_CASE(qsb_safe_addresses_allowed_type_and_is_standard_policy)
 {
     CScript script = BuildQSBBareScript();
 
-    // Issue #93 Finding 5: QSB_BARE must remain non-standard under default mempool relay policy
+    // Issue #93 / #118 H-1: QSB_BARE is non-standard on mainnet (QSB_BLOCK = NEVER_ACTIVATED_BLOCK),
+    // and policy-standard on QSB-enabled chains (testnet, signet, regtest).
+    SelectParams(CBaseChainParams::MAIN);
     TxoutType stdType;
     BOOST_CHECK(!IsStandard(script, std::optional<unsigned>{83}, stdType));
     BOOST_CHECK_EQUAL(stdType, TxoutType::QSB_BARE);
+
+    for (const std::string& net : {CBaseChainParams::TESTNET, CBaseChainParams::SIGNET, CBaseChainParams::REGTEST}) {
+        SelectParams(net);
+        TxoutType netType;
+        BOOST_CHECK(IsStandard(script, std::optional<unsigned>{83}, netType));
+        BOOST_CHECK_EQUAL(netType, TxoutType::QSB_BARE);
+    }
 
     // Issue #93 Finding 3: IsAllowedAddressType gates QSBHash on QSB_BLOCK, and TryEncodeOmniAddress preserves it
     SelectParams(CBaseChainParams::REGTEST);
@@ -370,8 +379,49 @@ BOOST_AUTO_TEST_CASE(qsb_inputs_nonstandard_by_default)
     CMutableTransaction spendTx;
     spendTx.vin.emplace_back(prevout);
     spendTx.vout.emplace_back(90000, CScript() << OP_TRUE);
+    const CTransaction tx(spendTx);
 
-    BOOST_CHECK(!AreInputsStandard(CTransaction(spendTx), coins));
+    // Non-standard on mainnet; standard on testnet/signet/regtest (#118 H-1).
+    SelectParams(CBaseChainParams::MAIN);
+    BOOST_CHECK(!AreInputsStandard(tx, coins));
+
+    for (const std::string& net : {CBaseChainParams::TESTNET, CBaseChainParams::SIGNET, CBaseChainParams::REGTEST}) {
+        SelectParams(net);
+        BOOST_CHECK(AreInputsStandard(tx, coins));
+    }
+    SelectParams(CBaseChainParams::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(qsb_id_v2_block_gates_omni_consensus_destination)
+{
+    CScript qsbScript = BuildQSBBareScript(/*sha256Mode=*/true, /*nCommitments=*/40);
+    std::vector<std::vector<unsigned char>> commitments;
+    BOOST_REQUIRE(SolverQSB(qsbScript, commitments));
+    const uint160 v1Id = Hash160(SerializeHORSCommitments(commitments));
+    const uint160 v2Id = Hash160(qsbScript);
+    BOOST_REQUIRE(v1Id != v2Id);
+
+    // Mainnet: QSB_ID_V2_BLOCK = NEVER_ACTIVATED_BLOCK -> historical/pre-activation heights resolve V1 commitment ID
+    SelectParams(CBaseChainParams::MAIN);
+    CTxDestination mainDest;
+    BOOST_REQUIRE(ExtractOmniDestination(qsbScript, /*nBlock=*/900000, mainDest));
+    BOOST_REQUIRE(std::holds_alternative<QSBHash>(mainDest));
+    BOOST_CHECK(std::get<QSBHash>(mainDest) == QSBHash(v1Id));
+
+    // Testnet/signet/regtest: QSB_ID_V2_BLOCK = 0 -> height >= 0 resolves V2 full-script ID, negative height resolves V1
+    for (const std::string& net : {CBaseChainParams::TESTNET, CBaseChainParams::SIGNET, CBaseChainParams::REGTEST}) {
+        SelectParams(net);
+        CTxDestination v2Dest;
+        BOOST_REQUIRE(ExtractOmniDestination(qsbScript, /*nBlock=*/0, v2Dest));
+        BOOST_REQUIRE(std::holds_alternative<QSBHash>(v2Dest));
+        BOOST_CHECK(std::get<QSBHash>(v2Dest) == QSBHash(v2Id));
+
+        CTxDestination preActivationDest;
+        BOOST_REQUIRE(ExtractOmniDestination(qsbScript, /*nBlock=*/-1, preActivationDest));
+        BOOST_REQUIRE(std::holds_alternative<QSBHash>(preActivationDest));
+        BOOST_CHECK(std::get<QSBHash>(preActivationDest) == QSBHash(v1Id));
+    }
+    SelectParams(CBaseChainParams::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(qsb_matcher_rejects_unspendable_or_nonadjacent_scripts)
