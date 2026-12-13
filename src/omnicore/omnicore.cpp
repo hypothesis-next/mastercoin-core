@@ -30,6 +30,7 @@
 #include <omnicore/parsing.h>
 #include <omnicore/pending.h>
 #include <omnicore/persistence.h>
+#include <omnicore/qsb/qsb_wallet.h>
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
 #include <omnicore/seedblocks.h>
@@ -1679,6 +1680,9 @@ int mastercore_init(node::NodeContext& node)
  */
 int mastercore_shutdown()
 {
+#ifdef ENABLE_WALLET
+    ShutdownAllQSBWallets();
+#endif
     if (omniValidationInterface) {
         auto blockIndex = GetActiveChain().Tip();
         if (blockIndex && blockIndex->nHeight > ConsensusParams().GENESIS_BLOCK) {

@@ -26,6 +26,15 @@ OMNICORE_H = \
   omnicore/parsing.h \
   omnicore/pending.h \
   omnicore/persistence.h \
+  omnicore/qsb/qsb_job_builder.h \
+  omnicore/qsb/qsb_local_verifier.h \
+  omnicore/qsb/qsb_lumerin_transport.h \
+  omnicore/qsb/qsb_morpheus_client.h \
+  omnicore/qsb/qsb_pregen_pool.h \
+  omnicore/qsb/qsb_script_assembler.h \
+  omnicore/qsb/qsb_spend_builder.h \
+  omnicore/qsb/qsb_stack_model.h \
+  omnicore/qsb/qsb_wallet.h \
   omnicore/rpc.h \
   omnicore/rpcmbstring.h \
   omnicore/rpcrequirements.h \
@@ -75,6 +84,15 @@ OMNICORE_CPP = \
   omnicore/parsing.cpp \
   omnicore/pending.cpp \
   omnicore/persistence.cpp \
+  omnicore/qsb/qsb_job_builder.cpp \
+  omnicore/qsb/qsb_local_verifier.cpp \
+  omnicore/qsb/qsb_lumerin_transport.cpp \
+  omnicore/qsb/qsb_morpheus_client.cpp \
+  omnicore/qsb/qsb_pregen_pool.cpp \
+  omnicore/qsb/qsb_script_assembler.cpp \
+  omnicore/qsb/qsb_spend_builder.cpp \
+  omnicore/qsb/qsb_stack_model.cpp \
+  omnicore/qsb/qsb_wallet.cpp \
   omnicore/rpc.cpp \
   omnicore/rpcmbstring.cpp \
   omnicore/rpcpayload.cpp \
@@ -98,7 +116,9 @@ OMNICORE_CPP = \
   omnicore/walletutils.cpp
 
 if ENABLE_WALLET
-OMNICORE_CPP += omnicore/rpctx.cpp
+OMNICORE_CPP += \
+  omnicore/rpctx.cpp \
+  omnicore/qsb/qsb_rpc.cpp
 endif
 
 libbitcoin_node_a_SOURCES += \

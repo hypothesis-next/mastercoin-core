@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Mastercoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Test QSB PR-3 RPC tooling end-to-end on regtest:
+qsbpoolstatus, createqsbaddress, fundqsbaddress, registerqsbfunding, createqsbspend.
+"""
+
+from test_framework.messages import CTransaction, CTxOut, COIN
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error
+
+
+class OmniQSBRoundtripTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 1
+        self.setup_clean_chain = True
+        self.extra_args = [["-txindex=1"]]
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def run_test(self):
+        node = self.nodes[0]
+        node.createwallet(wallet_name="w0", descriptors=True)
+        wallet = node.get_wallet_rpc("w0")
+
+        miner_addr = wallet.getnewaddress()
+        self.generatetoaddress(node, 110, miner_addr)
+
+        # 1. qsbpoolstatus initializes and populates the background pre-gen pool
+        status = wallet.qsbpoolstatus()
+        assert_equal(status["running"], True)
+        assert_equal(status["target"], 5)
+        assert_equal(status["config"]["hors_num_keys"], 150)
+
+        self.wait_until(lambda: wallet.qsbpoolstatus()["ready"] >= 2, timeout=30)
+
+        # 2. createqsbaddress returns a valid qsrt1... address & ~9.6 KB Config A bare script
+        created = wallet.createqsbaddress()
+        qsb_addr = created["address"]
+        qsb_script_hex = created["scriptPubKey"]
+        assert qsb_addr.startswith("qsrt1"), f"Unexpected QSB address prefix: {qsb_addr}"
+        assert 5000 <= created["script_size"] <= 10000, f"Unexpected script size: {created['script_size']}"
+        assert_equal(created["status"], "ready")
+
+        # decodescript recognizes the Config A scriptPubKey and resolves the same qsrt1 address
+        decoded_script = node.decodescript(qsb_script_hex)
+        assert_equal(decoded_script["type"], "qsb_bare")
+        assert_equal(decoded_script["address"], qsb_addr)
+
+        # 3. fundqsbaddress edge cases: non-QSB address, zero/negative amount, insufficient funds
+        assert_raises_rpc_error(-5, "not a QSB address", wallet.fundqsbaddress, miner_addr, 1.0)
+        assert_raises_rpc_error(-3, "Invalid amount", wallet.fundqsbaddress, qsb_addr, 0)
+        assert_raises_rpc_error(-6, "Insufficient funds", wallet.fundqsbaddress, qsb_addr, 999999.0)
+
+        # Pending material must remain intact after failed fund attempts, so real funding succeeds
+        funded = wallet.fundqsbaddress(qsb_addr, 1.0)
+        assert_equal(funded["status"], "success")
+        assert_equal(funded["script_size"], created["script_size"])
+        fund_txid = funded["txid"]
+        fund_vout = funded["vout"]
+
+        # Confirm funding tx and verify the on-chain output carries the exact QSB script
+        self.generatetoaddress(node, 1, miner_addr)
+        fund_tx = node.getrawtransaction(fund_txid, True)
+        qsb_out = fund_tx["vout"][fund_vout]
+        assert_equal(qsb_out["scriptPubKey"]["hex"], qsb_script_hex)
+        assert_equal(qsb_out["scriptPubKey"]["type"], "qsb_bare")
+        assert_equal(qsb_out["scriptPubKey"]["address"], qsb_addr)
+
+        # Attempting to fund the same QSB address a second time must fail (one-time material consumed)
+        assert_raises_rpc_error(-1, "No pending QSB material", wallet.fundqsbaddress, qsb_addr, 1.0)
+
+        # 4. registerqsbfunding: rejects mismatched scriptPubKey on unrelated outpoint
+        created2 = wallet.createqsbaddress()
+        qsb_addr2 = created2["address"]
+        qsb_script2 = bytes.fromhex(created2["scriptPubKey"])
+        assert_raises_rpc_error(
+            -5,
+            "does not match the pending QSB material",
+            wallet.registerqsbfunding,
+            qsb_addr2,
+            fund_txid,
+            fund_vout,
+        )
+
+        # Positive path for registerqsbfunding: externally fund qsb_addr2 via raw tx, then register it
+        tx_ext = CTransaction()
+        tx_ext.vout = [CTxOut(int(0.5 * COIN), qsb_script2)]
+        funded_ext = wallet.fundrawtransaction(tx_ext.serialize().hex())
+        signed_ext = wallet.signrawtransactionwithwallet(funded_ext["hex"])
+        assert_equal(signed_ext["complete"], True)
+        ext_txid = node.sendrawtransaction(signed_ext["hex"])
+        self.generatetoaddress(node, 1, miner_addr)
+
+        ext_decoded = node.getrawtransaction(ext_txid, True)
+        ext_vout = next(
+            o["n"] for o in ext_decoded["vout"] if o["scriptPubKey"]["hex"] == created2["scriptPubKey"]
+        )
+        reg = wallet.registerqsbfunding(qsb_addr2, ext_txid, ext_vout)
+        assert_equal(reg["status"], "registered")
+        assert_equal(reg["outpoint"], f"{ext_txid}:{ext_vout}")
+
+        # 5. createqsbspend: validates index counts, destination, helper args, and builds spend tx
+        dest_addr = wallet.getnewaddress()
+
+        # Wrong round index counts fail cleanly
+        assert_raises_rpc_error(
+            -1,
+            "Round 1 index count mismatch",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700000,
+            [0, 1],
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        )
+
+        # Destination cannot be a QSB address
+        assert_raises_rpc_error(
+            -5,
+            "Destination cannot be a QSB address",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            qsb_addr2,
+            700000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        )
+
+        # Passing an Omni OP_RETURN payload creates 2 outputs, which violates the SIGHASH_SINGLE
+        # precondition (input_index=1 < num_outputs=2) until multi-helper inputs are added.
+        omni_payload = "6f6d6e6900000000000000010000000005f5e100"
+        assert_raises_rpc_error(
+            -1,
+            "SIGHASH_SINGLE bug precondition failed",
+            wallet.createqsbspend,
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            omni_payload,
+        )
+
+        # Valid Config A index counts (9 for round 1, 9 for round 2) with auto-selected real helper UTXO
+        spend = wallet.createqsbspend(
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        )
+        assert_equal(spend["status"], "success")
+        assert spend["size"] > 500
+        decoded_spend = node.decoderawtransaction(spend["rawtx"])
+        assert_equal(len(decoded_spend["vin"]), 2)
+        # Input 0 must be a real non-null helper UTXO distinct from the QSB UTXO
+        helper_in = decoded_spend["vin"][0]
+        qsb_in = decoded_spend["vin"][1]
+        assert helper_in["txid"] != "0" * 64
+        assert (helper_in["txid"], helper_in["vout"]) != (fund_txid, fund_vout)
+        assert_equal(qsb_in["txid"], fund_txid)
+        assert_equal(qsb_in["vout"], fund_vout)
+        assert_equal(len(decoded_spend["vout"]), 1)
+        assert_equal(decoded_spend["vout"][0]["scriptPubKey"]["address"], dest_addr)
+
+        # Also test createqsbspend on the registerqsbfunding outpoint with an explicit helper_txid/helper_vout
+        utxos = wallet.listunspent()
+        explicit_helper = next(u for u in utxos if (u["txid"], u["vout"]) != (ext_txid, ext_vout))
+        spend2 = wallet.createqsbspend(
+            ext_txid,
+            ext_vout,
+            dest_addr,
+            500000,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            explicit_helper["txid"],
+            explicit_helper["vout"],
+        )
+        assert_equal(spend2["status"], "success")
+        decoded_spend2 = node.decoderawtransaction(spend2["rawtx"])
+        assert_equal(decoded_spend2["vin"][0]["txid"], explicit_helper["txid"])
+        assert_equal(decoded_spend2["vin"][0]["vout"], explicit_helper["vout"])
+        assert_equal(decoded_spend2["vin"][1]["txid"], ext_txid)
+        assert_equal(decoded_spend2["vin"][1]["vout"], ext_vout)
+        assert_equal(len(decoded_spend2["vout"]), 1)
+
+        # 6. Verify clean wallet unload + reload lifecycle (NotifyUnload disconnects cleanly)
+        node.unloadwallet("w0")
+        node.loadwallet("w0")
+        reloaded = node.get_wallet_rpc("w0")
+        status2 = reloaded.qsbpoolstatus()
+        assert_equal(status2["running"], True)
+
+
+if __name__ == "__main__":
+    OmniQSBRoundtripTest().main()

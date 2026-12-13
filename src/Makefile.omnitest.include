@@ -28,7 +28,13 @@ OMNICORE_TEST_CPP = \
   omnicore/test/parsing_b_tests.cpp \
   omnicore/test/parsing_c_tests.cpp \
   omnicore/test/qsb_address_tests.cpp \
+  omnicore/test/qsb_job_builder_tests.cpp \
+  omnicore/test/qsb_local_verifier_tests.cpp \
+  omnicore/test/qsb_lumerin_transport_tests.cpp \
+  omnicore/test/qsb_morpheus_client_tests.cpp \
+  omnicore/test/qsb_pregen_pool_tests.cpp \
   omnicore/test/qsb_recognition_tests.cpp \
+  omnicore/test/qsb_wallet_tests.cpp \
   omnicore/test/rounduint64_tests.cpp \
   omnicore/test/rpctxobject_tests.cpp \
   omnicore/test/rules_txs_tests.cpp \
