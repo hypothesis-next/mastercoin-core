@@ -12,11 +12,11 @@ Mastercoin invented tokens on Bitcoin — and the world's largest stablecoin
 began life as one of its properties. This fork is the protocol's forward
 implementation: the same chain, the same assets and the same consensus rules
 as Omni, with the future turned back on. Upstream maintains what was built;
-Mastercoin is building what was only promised — privacy by default, atomic
-swaps with Monero, and the commerce features the 2013 whitepaper specified
-and nobody shipped. The destination is the one Tether proved from this
-protocol and then vacated: stablecoins that settle on Bitcoin — private and
-self-custodial this time, instead of surveilled and freezable.
+Mastercoin is building what was only promised — privacy by default,
+cross-chain atomic swaps (starting with Monero), and the commerce features the
+2013 whitepaper specified and nobody shipped. The destination is the one Tether
+proved from this protocol and then vacated: stablecoins that settle on Bitcoin —
+private and self-custodial this time, instead of surveilled and freezable.
 
 > "The original vision was to take Bitcoin and build on top of it. People
 > who I know who do computer science would recognize the analogy of building
@@ -109,9 +109,11 @@ In outline:
 ### Call for contributors
 
 This is an open effort and help is wanted — C++ (the Core 32.1 port,
-wallet and fee work), QA (replay verification, regtest scenarios, test
-coverage), tooling (the proxy and offline builder), design (the privacy
-layer), and documentation. You do not need permission to start:
+wallet and fee work), `std`-only Rust (`rust/crates/`), QA (replay
+verification, regtest scenarios, fuzzing, test coverage), design (the
+privacy, peg, and swap layers), and documentation. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow. You do not need
+permission to start:
 
 - Open an issue on this repository, or comment on an existing one, and
   say what you are picking up.
@@ -184,17 +186,43 @@ What changed here on top of upstream `develop`:
   and the Bitcoin L1 lock script.
 - A GitHub Sponsors funding file (`.github/FUNDING.yml`, PR #37 in this
   repo).
+- The 12–13 Dec 2026 `main` upgrades: user-facing **Mastercoin Core**
+  targets (`mastercoin-qt`, `mastercoind`, `mastercoin-cli` alongside
+  backward-compatible `omnicore*` aliases); **Mastercoin-Qt** UI adding
+  **Quantum (QSB)** (`Alt+0`), **Shielded** (`Alt+8`), **Commerce**
+  (`Alt+9`), and **0-Download Light Mode** (`-light`); Quantum-Safe
+  Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK` parked at `NEVER_ACTIVATED_BLOCK`
+  on mainnet) with `qs1`/`qsb1` addressing, encrypted `wallet.dat`
+  persistence, 2-helper Class C spends, and public-only multi-GPU fleet
+  grinding; the 11-crate zero-dependency (`std`-only) Rust workspace under
+  `rust/crates/` (`msc1...` PQ unified subaddresses, `MCW1` encrypted
+  backups & `mscseed1...` recovery codes, Private Web-of-Trust `wot.rs`,
+  gasless PSBT fee sponsorship, live 128-bit MetaDEx swaps, and `MSC` `#1`
+  operator bond verification); cross-platform release packaging
+  (`.github/workflows/release.yml`); and the canonical v2 specification
+  ([doc/mastercoin/MASTERCOIN-SPEC.md](doc/mastercoin/MASTERCOIN-SPEC.md)),
+  machine-checked 33-gate inventory
+  ([doc/mastercoin/FEATURE-GATES.md](doc/mastercoin/FEATURE-GATES.md)), and
+  10/10 whitepaper design suite
+  ([doc/mastercoin/WHITEPAPER-AUDIT.md](doc/mastercoin/WHITEPAPER-AUDIT.md)).
 
-Proven (11 Dec 2026, at `19d903c0f`, the then-current `maintained` head):
+Proven in CI and local verification:
 
-- [Linux CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006582)
-  passed on `maintained` at that head (conclusion: success, verified via
-  the GitHub API): build, `make check`, and the Omni functional tests.
-- The Shielded Layer CI and Mastercoin-Qt GUI CI runs on the same head
-  also concluded success
-  ([Shielded Layer CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006578),
-  [Mastercoin-Qt GUI CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006593)).
-- Earlier (11 Dec 2026, at `b3f96767b`): local headless builds without BDB
+- **13 Dec 2026 (`main`):** GitHub Actions suites pass across **Linux CI**
+  (`make check` + all 26 `omni_*.py` functional tests), **Mastercoin-Qt
+  GUI CI** (Qt5 offscreen test suite), **Shielded Layer CI** (Rust
+  prover/verifier + Python M1–M8 & `contrib/mastercoin/tools` suites),
+  **[Rust Crates CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49160154602)**
+  (`cargo test --release` across `ubuntu-latest` and `windows-latest`), and
+  **[Release Builds](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49066948938)**
+  (`build-linux-x86_64`, `build-macos-arm64`, and `build-windows-x86_64`
+  MinGW/NSIS bundles).
+- **11 Dec 2026 (at `19d903c0f`, the then-current `maintained` head):**
+  [Linux CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006582),
+  [Shielded Layer CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006578),
+  and [Mastercoin-Qt GUI CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006593)
+  concluded success.
+- **Earlier (11 Dec 2026, at `b3f96767b`):** local headless builds without BDB
   passed on GCC 13.4, 14.4 and 15.3: 758 of 758 unit tests (one,
   `script_assets_test`, is skipped unless `DIR_UNIT_TEST_DATA` is set),
   and 13 of the then-14 Omni functional tests, with `omni_freedexspec.py`
@@ -203,36 +231,58 @@ Proven (11 Dec 2026, at `19d903c0f`, the then-current `maintained` head):
 
 Not proven yet:
 
-- A mainnet replay comparing `main` with `v0.12.0.1`. The Stage 0
-  replay is under way on the Mac (`-reindex` complete; in network catch-up,
-  having passed block 651,728 of 979,904 headers as of 12 Dec 2026), but
-  until it finishes, consensus compatibility with `v0.12.0.1` is not
+- **Stage 0 mainnet replay** comparing `main` with `v0.12.0.1`. The replay
+  is under way on the Mac (`-reindex` complete; in network catch-up, having
+  passed block 651,728 of 979,904 headers as of 12 Dec 2026), but until it
+  reaches tip, mainnet consensus compatibility with `v0.12.0.1` is not
   confirmed.
-- Windows and macOS builds.
-
-There are no releases or binaries yet.
+- **Independent second-builder Guix attestation**
+  ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211))
+  and the **first tagged public release** (tag-driven packaging is wired in
+  `.github/workflows/release.yml`, awaiting Stage 0 replay completion).
 
 ## Building
 
-Dependencies and platform notes are in [doc/build-unix.md](doc/build-unix.md).
+### C++ L1 node & Mastercoin-Qt
+
+Dependencies and platform notes are in [doc/build-unix.md](doc/build-unix.md)
+(desktop & Light Mode guide in
+[doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md](doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md)).
 On Ubuntu or Debian, CI installs:
 
     sudo apt-get install build-essential libtool autotools-dev automake pkg-config \
       bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev
 
-The build CI runs (headless, with BDB):
+The headless build CI runs (with BDB):
 
     ./autogen.sh
     ./configure --without-gui --disable-bench --with-incompatible-bdb
     make -j"$(nproc)"
 
-Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
+Without BDB, using the SQLite wallet:
 
     ./autogen.sh
     ./configure --without-gui --disable-bench --without-bdb --with-sqlite=yes --disable-zmq
     make -j4
 
+With the **Mastercoin-Qt** desktop GUI (`src/qt/mastercoin-qt`, launchable
+with `-light` for 0-download Light Mode):
+
+    sudo apt-get install qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev
+    ./autogen.sh
+    ./configure --disable-bench --with-incompatible-bdb --with-gui=qt5
+    make -j"$(nproc)"
+
+### `std`-only Rust workspace (`rust/`)
+
+Requires only a standard `rustc` / `cargo` toolchain (zero external
+`crates.io` dependencies — works offline):
+
+    cargo build --release --manifest-path rust/Cargo.toml
+
 ## Testing
+
+### C++ unit & functional suites
 
     make check
     python3 test/functional/test_runner.py \
@@ -248,13 +298,27 @@ Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
 
 `omni_freedexspec.py` is skipped when the build has no BDB.
 
+### Rust workspace, shielded PoC & live non-custodial regtest E2E
+
+    # 1. All 11 std-only Rust crates (--release keeps pure-Rust big-int crypto under ~2s):
+    cargo test --release --manifest-path rust/Cargo.toml
+
+    # 2. Shielded PoC (build poc-rs binary before running Python suite):
+    cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+    python3 -m unittest discover -s contrib/mastercoin/poc -t . -p 'test_*.py'
+    cargo test --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+
+    # 3. Full-stack live regtest E2E (omnicored + proxy + issuer + tx + gasless sponsor + MetaDEx + indexer):
+    cargo build --release --manifest-path rust/Cargo.toml \
+      --bin mastercoin-proxy --bin mastercoin-tx \
+      --bin mastercoin-issuer --bin mastercoin-sponsor --bin mastercoin-indexer
+    python3 contrib/mastercoin/tools/regtest_rust_e2e.py
+
 ## Branches
 
 - `main` (default): the maintained Core 24.1 + Omni `v0.12.0.1` line described above.
 - `maintained`: legacy transition pointer to `main` (being retired; open new PRs against `main`).
 - `port/core-v32.1`: Bitcoin Core 32.1 CMake port line (Stage 1 CMake baseline landed at `de927bbe`).
-
-A port to Bitcoin Core 32.1 is in progress on `port/core-v32.1`.
 
 ## Security
 
