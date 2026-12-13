@@ -292,6 +292,8 @@ bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClient
 bool DeactivateFeature(uint16_t featureId, int transactionBlock);
 /** Checks, whether a feature is activated at the given block. */
 bool IsFeatureActivated(uint16_t featureId, int transactionBlock);
+/** Checks, whether a feature ID is permanently retired from mainnet activation (Phase 1). */
+bool IsFeatureRetired(uint16_t featureId);
 /** Checks, if the script type is allowed as input. */
 bool IsAllowedInputType(TxoutType whichType, int nBlock);
 /** Checks, if the script type qualifies as output. */

@@ -604,11 +604,24 @@ bool IsAllowedOutputType(TxoutType whichType, int nBlock)
  *       than 12288 blocks (roughly 12 weeks) to ensure sufficient notice.
  *       This does not apply for activation during initialization (where loadingActivations is set true).
  */
+bool IsFeatureRetired(uint16_t featureId)
+{
+    return featureId == FEATURE_BETTING || featureId == FEATURE_FEES;
+}
+
 bool ActivateFeature(uint16_t featureId, int activationBlock, uint32_t minClientVersion, int transactionBlock)
 {
     PrintToLog("Feature activation requested (ID %d to go active as of block: %d)\n", featureId, activationBlock);
 
     const CConsensusParams& params = ConsensusParams();
+
+    // Phase 1 retired features may never be activated on mainnet, even by
+    // legacy activation keys. Testnet/regtest retain activation support for
+    // historical replay and existing functional suites (e.g. omni_feecache.py).
+    if (MainNet() && IsFeatureRetired(featureId)) {
+        PrintToLog("Feature activation of ID %d refused: feature is retired on mainnet\n", featureId);
+        return false;
+    }
 
     // check activation block is allowed
     if ((activationBlock < (transactionBlock + params.MIN_ACTIVATION_BLOCKS)) ||

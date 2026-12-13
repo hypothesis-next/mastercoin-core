@@ -171,4 +171,34 @@ BOOST_AUTO_TEST_CASE(deactivate_feature_works_past_999999)
     BOOST_CHECK(IsFeatureActivated(FEATURE_METADEX, 1000000));
 }
 
+BOOST_AUTO_TEST_CASE(retired_features_refused_on_mainnet)
+{
+    BOOST_CHECK(IsFeatureRetired(FEATURE_BETTING));
+    BOOST_CHECK(IsFeatureRetired(FEATURE_FEES));
+    BOOST_CHECK(!IsFeatureRetired(FEATURE_SEND_TO_MANY));
+    BOOST_CHECK(!IsFeatureRetired(FEATURE_NONFUNGIBLE));
+    BOOST_CHECK(!IsFeatureRetired(FEATURE_DELEGATEDISSUANCE));
+    BOOST_CHECK(!IsFeatureRetired(FEATURE_AMOUNTBOUNDS));
+
+    SelectParams(CBaseChainParams::MAIN);
+    const int txBlock = 900000;
+    const int actBlock = txBlock + ConsensusParams().MIN_ACTIVATION_BLOCKS;
+    BOOST_CHECK(!ActivateFeature(FEATURE_BETTING, actBlock, 0, txBlock));
+    BOOST_CHECK(!ActivateFeature(FEATURE_FEES, actBlock, 0, txBlock));
+    BOOST_CHECK_EQUAL(ConsensusParams().MSC_BET_BLOCK, std::numeric_limits<int>::max());
+    BOOST_CHECK_EQUAL(ConsensusParams().FEES_FEATURE_BLOCK, std::numeric_limits<int>::max());
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_BETTING, actBlock));
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_FEES, actBlock));
+
+    // Regtest retains activation support for existing functional suites (e.g. omni_feecache.py)
+    SelectParams(CBaseChainParams::REGTEST);
+    const int rtTxBlock = 100;
+    const int rtActBlock = rtTxBlock + ConsensusParams().MIN_ACTIVATION_BLOCKS;
+    BOOST_CHECK(ActivateFeature(FEATURE_FEES, rtActBlock, 0, rtTxBlock));
+    BOOST_CHECK(IsFeatureActivated(FEATURE_FEES, rtActBlock));
+
+    ResetConsensusParams();
+    SelectParams(CBaseChainParams::MAIN);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
