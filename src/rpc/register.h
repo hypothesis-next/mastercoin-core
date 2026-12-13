@@ -28,6 +28,7 @@ void RegisterTxoutProofRPCCommands(CRPCTable&);
 void RegisterOmniDataRetrievalRPCCommands(CRPCTable &tableRPC);
 #ifdef ENABLE_WALLET
 void RegisterOmniTransactionCreationRPCCommands(CRPCTable &tableRPC);
+void RegisterQSBRPCCommands(CRPCTable &tableRPC);
 #endif
 void RegisterOmniPayloadCreationRPCCommands(CRPCTable &tableRPC);
 void RegisterOmniRawTransactionRPCCommands(CRPCTable &tableRPC);
@@ -54,6 +55,7 @@ static inline void RegisterAllCoreRPCCommands(CRPCTable &t)
     RegisterOmniDataRetrievalRPCCommands(t);
 #ifdef ENABLE_WALLET
     RegisterOmniTransactionCreationRPCCommands(t);
+    RegisterQSBRPCCommands(t);
 #endif
     RegisterOmniPayloadCreationRPCCommands(t);
     RegisterOmniRawTransactionRPCCommands(t);
