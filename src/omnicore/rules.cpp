@@ -492,6 +492,10 @@ bool IsAllowedAddressType(const CTxDestination& dest, int nBlock)
         return false;
     }
 
+    if (std::holds_alternative<QSBHash>(dest)) {
+        return IsAllowedInputType(TxoutType::QSB_BARE, nBlock) && IsAllowedOutputType(TxoutType::QSB_BARE, nBlock);
+    }
+
     std::vector<std::vector<unsigned char>> vSolutions;
     TxoutType whichType = Solver(GetScriptForDestination(dest), vSolutions);
 

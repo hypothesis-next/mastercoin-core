@@ -87,9 +87,9 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
             return false;
         }
     } else if (whichType == TxoutType::QSB_BARE) {
-        // QSB bare scripts are policy-standard by template match (the size and
-        // structure gates in the solver are the standardness criteria).
-        return true;
+        // Keep QSB bare scripts non-standard under default mempool relay policy
+        // while QSB_BLOCK remains NEVER_ACTIVATED_BLOCK on mainnet (Issue #93).
+        return false;
     }
 
     return true;

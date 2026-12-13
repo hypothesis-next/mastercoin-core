@@ -139,15 +139,18 @@ static bool MatchMultisig(const CScript& script, int& required_sigs, std::vector
 /**
  * Match a Quantum-Safe Bitcoin (QSB) bare script.
  *
- * QSB scripts are large (5,000-10,000 bytes) and carry a distinctive pinning
- * section with the opcode sequence:
+ * QSB scripts are large (5,000-10,000 bytes), parse cleanly from begin() to
+ * end() without control-flow branches, and carry a distinctive pinning section
+ * on parsed opcode boundaries within the first 200 bytes (preceded by a
+ * non-empty <sig_nonce> push):
  *   OP_OVER OP_CHECKSIGVERIFY <hash-op> OP_SWAP OP_CHECKSIGVERIFY
  * where <hash-op> is OP_RIPEMD160 (0xa6) or OP_SHA256 (0xa8), depending on the
  * script's hash mode (Levy, "Quantum-Safe Bitcoin Transactions Without
  * Softforks", April 2026, Config A).
  *
- * If matched, vSolutionsRet receives a single 20-byte element: the Hash160 of
- * the concatenated HORS commitments extracted from the script.
+ * If matched, vSolutionsRet receives a single 20-byte element: Hash160 of the
+ * ENTIRE scriptPubKey so no partial-script or branch-wrapping modification can
+ * collide with another script's QSBHash.
  */
 static bool MatchQSBBare(const CScript& scriptPubKey, std::vector<std::vector<unsigned char>>& vSolutionsRet)
 {
@@ -156,46 +159,77 @@ static bool MatchQSBBare(const CScript& scriptPubKey, std::vector<std::vector<un
         return false;
     }
 
-    // Scan for the pinning-section fingerprint within the first 200 bytes:
-    // OP_OVER(0x78) OP_CHECKSIGVERIFY(0xad) <hash-op> OP_SWAP(0x7c) OP_CHECKSIGVERIFY(0xad)
-    static constexpr unsigned char PIN_PATTERN_RIPEMD[] = { 0x78, 0xad, 0xa6, 0x7c, 0xad };
-    static constexpr unsigned char PIN_PATTERN_SHA256[] = { 0x78, 0xad, 0xa8, 0x7c, 0xad };
-    bool found = false;
-    size_t pinEnd = 0;
-    size_t limit = std::min<size_t>(scriptPubKey.size(), 200);
-    for (size_t i = 0; i + 5 <= limit; ++i) {
-        if (memcmp(&scriptPubKey[i], PIN_PATTERN_RIPEMD, 5) == 0
-            || memcmp(&scriptPubKey[i], PIN_PATTERN_SHA256, 5) == 0) {
-            found = true;
-            pinEnd = i + 5;
-            break;
-        }
-    }
-    if (!found) return false;
+    // Walk the entire script strictly on opcode boundaries from begin() to end().
+    opcodetype window_ops[5] = {};
+    size_t window_offsets[5] = {};
+    size_t window_len = 0;
+    bool seen_initial_push = false;
+    bool found_pinning = false;
+    size_t commitment_count = 0;
 
-    // Extract HORS commitments after the pinning section: 20-byte pushes
-    // (opcode 0x14) up to the end of the script.
-    std::vector<std::vector<unsigned char>> commitments;
-    CScript::const_iterator pc = scriptPubKey.begin() + pinEnd;
-    while (pc < scriptPubKey.end() && commitments.size() < 400) {
+    CScript::const_iterator pc = scriptPubKey.begin();
+    while (pc < scriptPubKey.end()) {
+        const size_t op_offset = static_cast<size_t>(pc - scriptPubKey.begin());
         opcodetype opcode;
         std::vector<unsigned char> data;
-        if (!scriptPubKey.GetOp(pc, opcode, data)) break;
-        if (data.size() == 20 && opcode == 0x14) {
-            commitments.push_back(data);
+        if (!scriptPubKey.GetOp(pc, opcode, data)) {
+            return false;
+        }
+
+        // Reject control-flow / unspendable opcodes so dead branches cannot wrap QSB commitments.
+        switch (opcode) {
+            case OP_IF:
+            case OP_NOTIF:
+            case OP_VERIF:
+            case OP_VERNOTIF:
+            case OP_ELSE:
+            case OP_ENDIF:
+            case OP_RETURN:
+                return false;
+            default:
+                break;
+        }
+
+        if (!found_pinning) {
+            if (opcode >= 0x01 && opcode <= OP_PUSHDATA4 && !data.empty()) {
+                seen_initial_push = true;
+            }
+            if (window_len < 5) {
+                window_ops[window_len] = opcode;
+                window_offsets[window_len] = op_offset;
+                ++window_len;
+            } else {
+                for (size_t i = 0; i < 4; ++i) {
+                    window_ops[i] = window_ops[i + 1];
+                    window_offsets[i] = window_offsets[i + 1];
+                }
+                window_ops[4] = opcode;
+                window_offsets[4] = op_offset;
+            }
+            if (window_len == 5 &&
+                seen_initial_push &&
+                window_offsets[0] <= 200 &&
+                window_ops[0] == OP_OVER &&
+                window_ops[1] == OP_CHECKSIGVERIFY &&
+                (window_ops[2] == OP_RIPEMD160 || window_ops[2] == OP_SHA256) &&
+                window_ops[3] == OP_SWAP &&
+                window_ops[4] == OP_CHECKSIGVERIFY) {
+                found_pinning = true;
+            }
+        } else if (data.size() == 20 && opcode == 0x14) {
+            if (commitment_count >= 400) {
+                return false;
+            }
+            ++commitment_count;
         }
     }
 
-    // Need a minimum number of commitments to confirm QSB structure
-    if (commitments.size() < 20) return false;
-
-    // Deterministic identifier: Hash160 of the serialized commitments
-    std::vector<unsigned char> serialized;
-    serialized.reserve(commitments.size() * 20);
-    for (const auto& c : commitments) {
-        serialized.insert(serialized.end(), c.begin(), c.end());
+    if (!found_pinning || commitment_count < 20) {
+        return false;
     }
-    uint160 qsbId = Hash160(serialized);
+
+    // Deterministic full-script identifier: Hash160 over the entire scriptPubKey.
+    uint160 qsbId = Hash160(scriptPubKey);
     vSolutionsRet.clear();
     vSolutionsRet.push_back(std::vector<unsigned char>(qsbId.begin(), qsbId.end()));
     return true;

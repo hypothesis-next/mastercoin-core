@@ -2,11 +2,13 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <omnicore/omnicore.h>
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
 
 #include <key_io.h>
 #include <hash.h>
+#include <policy/policy.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <script/standard.h>
@@ -14,6 +16,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <optional>
 #include <stdint.h>
 #include <variant>
 #include <string>
@@ -88,25 +91,97 @@ BOOST_AUTO_TEST_CASE(qsb_solutions_are_deterministic)
     BOOST_CHECK(sol1[0] == sol2[0]);
 }
 
-BOOST_AUTO_TEST_CASE(qsb_id_is_hash_of_commitments)
+BOOST_AUTO_TEST_CASE(qsb_id_is_hash_of_full_script)
 {
     CScript script = BuildQSBBareScript(/*sha256Mode=*/false, /*nCommitments=*/40);
 
-    // Extract commitments directly with SolverQSB and compare against Solver's output
+    // Extract commitments directly with SolverQSB and verify Solver hashes the full scriptPubKey
     std::vector<std::vector<unsigned char>> commitments;
     BOOST_CHECK(SolverQSB(script, commitments));
     BOOST_CHECK_EQUAL(commitments.size(), 40u);
-
-    std::vector<unsigned char> serialized = SerializeHORSCommitments(commitments);
-    BOOST_CHECK_EQUAL(serialized.size(), 40u * 20u);
 
     std::vector<std::vector<unsigned char>> solutions;
     TxoutType whichType = Solver(script, solutions);
     BOOST_CHECK_EQUAL(whichType, TxoutType::QSB_BARE);
     BOOST_CHECK(solutions[0].size() == 20);
 
-    uint160 expected = Hash160(serialized);
+    uint160 expected = Hash160(script);
     BOOST_CHECK(std::vector<unsigned char>(expected.begin(), expected.end()) == solutions[0]);
+
+    // Modifying even the hash-mode opcode must change QSBHash
+    CScript scriptSha = BuildQSBBareScript(/*sha256Mode=*/true, /*nCommitments=*/40);
+    std::vector<std::vector<unsigned char>> solSha;
+    BOOST_CHECK_EQUAL(Solver(scriptSha, solSha), TxoutType::QSB_BARE);
+    BOOST_CHECK(solSha[0] != solutions[0]);
+}
+
+BOOST_AUTO_TEST_CASE(qsb_rejects_if_branch_spoof_and_parse_errors)
+{
+    // Issue #93 Finding 1: OP_FALSE OP_IF <victim QSB> OP_ENDIF <attacker_pk> OP_CHECKSIG must be rejected
+    CScript victim = BuildQSBBareScript(/*sha256Mode=*/false, /*nCommitments=*/40);
+    CScript spoof;
+    spoof << OP_FALSE << OP_IF;
+    spoof.insert(spoof.end(), victim.begin(), victim.end());
+    spoof << OP_ENDIF << std::vector<unsigned char>(33, 0x02) << OP_CHECKSIG;
+
+    std::vector<std::vector<unsigned char>> solutions;
+    BOOST_CHECK_EQUAL(Solver(spoof, solutions), TxoutType::NONSTANDARD);
+    TxoutType omniType;
+    BOOST_CHECK(!SafeSolver(spoof, omniType, solutions));
+
+    // Truncated trailing push (GetOp error) must be rejected
+    CScript truncated = victim;
+    truncated.push_back(0x40); // claims 64 bytes
+    truncated.insert(truncated.end(), 10, 0xaa);
+    BOOST_CHECK_EQUAL(Solver(truncated, solutions), TxoutType::NONSTANDARD);
+    BOOST_CHECK(!SafeSolver(truncated, omniType, solutions));
+
+    // Issue #93 Finding 4: pinning bytes embedded inside <sig_nonce> payload must not desync opcode scan
+    CScript noncePin;
+    std::vector<unsigned char> trickyNonce(71, 0x00);
+    trickyNonce[0] = 0x78; // OP_OVER
+    trickyNonce[1] = 0xad; // OP_CHECKSIGVERIFY
+    trickyNonce[2] = 0xa6; // OP_RIPEMD160
+    trickyNonce[3] = 0x7c; // OP_SWAP
+    trickyNonce[4] = 0xad; // OP_CHECKSIGVERIFY
+    noncePin << trickyNonce;
+    noncePin << OP_OVER << OP_CHECKSIGVERIFY << OP_RIPEMD160 << OP_SWAP << OP_CHECKSIGVERIFY;
+    for (size_t i = 0; i < 40; ++i) {
+        noncePin << std::vector<unsigned char>(20, (unsigned char)i);
+    }
+    while (noncePin.size() < 6000) {
+        noncePin << std::vector<unsigned char>(64, 0x01);
+    }
+    std::vector<std::vector<unsigned char>> commitments;
+    BOOST_CHECK(SolverQSB(noncePin, commitments));
+    BOOST_CHECK_EQUAL(commitments.size(), 40u);
+    BOOST_CHECK_EQUAL(Solver(noncePin, solutions), TxoutType::QSB_BARE);
+}
+
+BOOST_AUTO_TEST_CASE(qsb_safe_addresses_allowed_type_and_is_standard_policy)
+{
+    CScript script = BuildQSBBareScript();
+
+    // Issue #93 Finding 5: QSB_BARE must remain non-standard under default mempool relay policy
+    TxoutType stdType;
+    BOOST_CHECK(!IsStandard(script, std::optional<unsigned>{83}, stdType));
+    BOOST_CHECK_EQUAL(stdType, TxoutType::QSB_BARE);
+
+    // Issue #93 Finding 3: IsAllowedAddressType gates QSBHash on QSB_BLOCK, and TryEncodeOmniAddress preserves it
+    SelectParams(CBaseChainParams::REGTEST);
+    CTxDestination dest;
+    BOOST_REQUIRE(ExtractDestination(script, dest));
+    BOOST_REQUIRE(std::holds_alternative<QSBHash>(dest));
+    BOOST_CHECK(IsAllowedAddressType(dest, 0));
+
+    const std::string encoded = EncodeDestination(dest);
+    const bool prevSafe = fOmniSafeAddresses;
+    fOmniSafeAddresses = true;
+    BOOST_CHECK_EQUAL(TryEncodeOmniAddress(encoded), encoded);
+    fOmniSafeAddresses = prevSafe;
+
+    SelectParams(CBaseChainParams::MAIN);
+    BOOST_CHECK(!IsAllowedAddressType(dest, 2000000));
 }
 
 BOOST_AUTO_TEST_CASE(non_qsb_large_script_is_not_qsb)
