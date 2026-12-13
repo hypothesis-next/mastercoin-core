@@ -48,7 +48,7 @@ secret leakage, and compiler hygiene).
 | **P4-F4** | **Medium** | `wal.rs` | Appending after a crash-induced torn tail without truncating permanently corrupts the WAL; `payload.len() as u32` lacks upper-bound check | **Fixed in this PR** (`recover_wal_truncate` + `MAX_WAL_RECORD_LEN`) |
 | **P4-F5** | **Medium** | `shielded_v2.rs`, `shielded_m2.rs` | Secret-bearing witness structs (`InputWitnessV2`, `OutputSpecV2`, `DecoyInputWitnessM2`, `BlindedOutputSpecM2`) derive plaintext `Debug` | **Fixed in this PR** (redacted `Debug`) |
 | **P4-F6** | **Low** | `poc-rs/src/*` | 7 compiler warnings in `poc-rs` test/release builds | **Fixed in this PR** (0 warnings) |
-| **P4-F7** | **Critical (Gate)** | `shielded_m2.rs`, `m2_pool.py` | Cross-ring-size dual-nullifier attack: retired `InputProofV2::Linear` unconditionally on M2 (`prove_transfer_m2` / `verify_transfer_m2`) and enforced power-of-two decoy rings ≥ 2 in `ShieldedPoolM2` so every M2 note has a single canonical nullifier `J = sk⁻¹·U` | **Closed** |
+| **P4-F7** | **Critical (Gate)** | `shielded_v2.rs`, `shielded_m2.rs`, `triptych.rs`, `v2.py`, `m2_pool.py` | Cross-ring-size dual-nullifier attack + Triptych weak Fiat-Shamir: unconditionally retired `InputProofV2::Linear` on **both** `verify_transfer_v2` (with deterministic NUMS padding for non-power-of-two prefix rings) and `verify_transfer_m2`; bound full ring `(C_i, P_i)` points into `Mastercoin:Triptych:x:v2` and into `ShieldedTransferM2::digest` / `ShieldedTransferV2::digest` | **Closed** |
 | **P4-F8** | **High (Gate)** | `rust/crates/mastercoin-shielded` | Graduated audited shielded engine into zero-dependency workspace crate `rust/crates/mastercoin-shielded` with volatile `Drop` zeroization (`zeroize.rs`), branchless constant-time `Fe`/`JacPoint::add_ct`/`double_ct`, and production Rust `OperatorSignerServer` + `QuorumCoordinator` retiring CPython from live secret paths | **Closed** |
 | **P4-F9** | **Medium (Gate)** | `l1_anchor.py` | `L1AnchorVerifier` tracks active-chain `block_hashes`, rolls back orphaned blocks via `rollback_to_height` in `scan_new_blocks`, and enforces `min_confirmations` finality depth | **Closed** |
 
@@ -63,8 +63,9 @@ secret leakage, and compiler hygiene).
   - `Linear`: `I = sk · H_p(P)`
   During verification, `InputProofV2::Linear(rp)` was accepted alongside `Triptych`, allowing a malicious prover to spend the same note twice (either on the same ring size, `P4-F3`, or across power-of-two vs non-power-of-two ring sizes, `P4-F7`).
 - **Fix (CLOSED):**
-  - `verify_transfer_v2` rejects `InputProofV2::Linear` whenever `triptych_depth(ring.len()).is_some()`.
-  - `prove_transfer_m2` and `verify_transfer_m2` **unconditionally retire `InputProofV2::Linear`** and mandate power-of-two decoy rings ≥ 2 (`ShieldedPoolM2` enforces the same invariant on construction), guaranteeing a single canonical nullifier `J = sk⁻¹ · U` across all M2 spends.
+  - `prove_transfer_v2` and `verify_transfer_v2` **unconditionally retire `InputProofV2::Linear`** (deterministic nothing-up-my-sleeve padding to the next power of two ≥ 2 handles non-power-of-two prefix rings under Triptych), and `MultiAssetShieldedPool.submit_transfer_v2` enforces `INPUT_PROOF_KIND_TRIPTYCH` on the Python boundary too.
+  - `prove_transfer_m2` and `verify_transfer_m2` **unconditionally retire `InputProofV2::Linear`** and mandate power-of-two decoy rings ≥ 2 (`ShieldedPoolM2` enforces the same invariant on construction), guaranteeing a single canonical nullifier `J = sk⁻¹ · U` across all v2 and M2 spends.
+  - `triptych.rs` hashes every ring point `(C_i, P_i)` into the Fiat-Shamir challenge (`Mastercoin:Triptych:x:v2`), and both `ShieldedTransferM2::digest` and `ShieldedTransferV2::digest` bind all referenced ring note commitments and pubkeys `(C_i, P_i)`, closing rogue-note weak-Fiat-Shamir forgeries.
 
 ### P4-F1 — High — Unbounded `Vec::with_capacity` OOM Bombs & `Cursor::read_exact` Overflow
 - **Location:** `shielded.rs:80,133,159`, `shielded_v2.rs:159,309,326,334,637`, `shielded_m2.rs:94,214,217,234,256,307`.
