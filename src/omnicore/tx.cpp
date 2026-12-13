@@ -577,6 +577,7 @@ bool CMPTransaction::interpret_CreatePropertyFixed()
         return false;
     }
     const char* p = 11 + (char*) &pkt;
+    const char* pkt_end = (const char*) &pkt + pkt_size;
     std::vector<std::string> spstr;
     memcpy(&ecosystem, &pkt[4], 1);
     memcpy(&prop_type, &pkt[5], 2);
@@ -584,8 +585,17 @@ bool CMPTransaction::interpret_CreatePropertyFixed()
     memcpy(&prev_prop_id, &pkt[7], 4);
     SwapByteOrder32(prev_prop_id);
     for (int i = 0; i < 5; i++) {
-        spstr.push_back(std::string(p));
-        p += spstr.back().size() + 1;
+        const char* nul = (p < pkt_end) ? static_cast<const char*>(memchr(p, '\0', pkt_end - p)) : nullptr;
+        if (!nul) {
+            PrintToLog("%s(): rejected: malformed string value(s)\n", __func__);
+            return false;
+        }
+        spstr.emplace_back(p, nul);
+        p = nul + 1;
+    }
+    if (isOverrun(p + 8)) {
+        PrintToLog("%s(): rejected: malformed string value(s)\n", __func__);
+        return false;
     }
     int i = 0;
     memcpy(category, spstr[i].c_str(), std::min(spstr[i].length(), sizeof(category)-1)); i++;
@@ -625,6 +635,7 @@ bool CMPTransaction::interpret_CreatePropertyVariable()
         return false;
     }
     const char* p = 11 + (char*) &pkt;
+    const char* pkt_end = (const char*) &pkt + pkt_size;
     std::vector<std::string> spstr;
     memcpy(&ecosystem, &pkt[4], 1);
     memcpy(&prop_type, &pkt[5], 2);
@@ -632,8 +643,17 @@ bool CMPTransaction::interpret_CreatePropertyVariable()
     memcpy(&prev_prop_id, &pkt[7], 4);
     SwapByteOrder32(prev_prop_id);
     for (int i = 0; i < 5; i++) {
-        spstr.push_back(std::string(p));
-        p += spstr.back().size() + 1;
+        const char* nul = (p < pkt_end) ? static_cast<const char*>(memchr(p, '\0', pkt_end - p)) : nullptr;
+        if (!nul) {
+            PrintToLog("%s(): rejected: malformed string value(s)\n", __func__);
+            return false;
+        }
+        spstr.emplace_back(p, nul);
+        p = nul + 1;
+    }
+    if (isOverrun(p + 22)) {
+        PrintToLog("%s(): rejected: malformed string value(s)\n", __func__);
+        return false;
     }
     int i = 0;
     memcpy(category, spstr[i].c_str(), std::min(spstr[i].length(), sizeof(category)-1)); i++;
@@ -701,6 +721,7 @@ bool CMPTransaction::interpret_CreatePropertyManaged()
         return false;
     }
     const char* p = 11 + (char*) &pkt;
+    const char* pkt_end = (const char*) &pkt + pkt_size;
     std::vector<std::string> spstr;
     memcpy(&ecosystem, &pkt[4], 1);
     memcpy(&prop_type, &pkt[5], 2);
@@ -708,8 +729,13 @@ bool CMPTransaction::interpret_CreatePropertyManaged()
     memcpy(&prev_prop_id, &pkt[7], 4);
     SwapByteOrder32(prev_prop_id);
     for (int i = 0; i < 5; i++) {
-        spstr.push_back(std::string(p));
-        p += spstr.back().size() + 1;
+        const char* nul = (p < pkt_end) ? static_cast<const char*>(memchr(p, '\0', pkt_end - p)) : nullptr;
+        if (!nul) {
+            PrintToLog("%s(): rejected: malformed string value(s)\n", __func__);
+            return false;
+        }
+        spstr.emplace_back(p, nul);
+        p = nul + 1;
     }
     int i = 0;
     memcpy(category, spstr[i].c_str(), std::min(spstr[i].length(), sizeof(category)-1)); i++;

@@ -102,7 +102,7 @@ CMPCrowd* mastercore::getCrowd(const std::string& address)
 
 bool mastercore::IsPropertyIdValid(uint32_t propertyId)
 {
-    if (propertyId == 0) return false;
+    if (propertyId == 0 || !pDbSpInfo) return false;
 
     uint32_t nextId = 0;
 
@@ -121,6 +121,8 @@ bool mastercore::IsPropertyIdValid(uint32_t propertyId)
 
 bool mastercore::isPropertyNonFungible(uint32_t propertyId)
 {
+    if (!pDbSpInfo) return false;
+
     CMPSPInfo::Entry sp;
 
     if (pDbSpInfo->getSP(propertyId, sp)) return sp.unique;
@@ -130,6 +132,8 @@ bool mastercore::isPropertyNonFungible(uint32_t propertyId)
 
 bool mastercore::HasDelegate(uint32_t propertyId)
 {
+    if (!pDbSpInfo) return false;
+
     CMPSPInfo::Entry sp;
 
     if (pDbSpInfo->getSP(propertyId, sp)) {
@@ -141,6 +145,8 @@ bool mastercore::HasDelegate(uint32_t propertyId)
 
 std::string mastercore::GetDelegate(uint32_t propertyId)
 {
+    if (!pDbSpInfo) return "";
+
     CMPSPInfo::Entry sp;
 
     if (pDbSpInfo->getSP(propertyId, sp)) {
@@ -152,6 +158,8 @@ std::string mastercore::GetDelegate(uint32_t propertyId)
 
 bool mastercore::isPropertyDivisible(uint32_t propertyId)
 {
+    if (!pDbSpInfo) return true;
+
     CMPSPInfo::Entry sp;
 
     if (pDbSpInfo->getSP(propertyId, sp)) return sp.isDivisible();
@@ -161,6 +169,8 @@ bool mastercore::isPropertyDivisible(uint32_t propertyId)
 
 std::string mastercore::getPropertyName(uint32_t propertyId)
 {
+    if (!pDbSpInfo) return "Property Name Not Found";
+
     CMPSPInfo::Entry sp;
     if (pDbSpInfo->getSP(propertyId, sp)) return sp.name;
     return "Property Name Not Found";
@@ -345,6 +355,10 @@ bool mastercore::isCrowdsalePurchase(const uint256& txid, const std::string& add
             *issuerTokens = it->second.at(3);
             return true;
         }
+    }
+
+    if (!pDbSpInfo) {
+        return false;
     }
 
     // if we still haven't found txid, check non active crowdsales to this address

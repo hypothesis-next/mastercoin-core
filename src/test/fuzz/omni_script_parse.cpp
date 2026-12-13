@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <omnicore/omnicore.h>
 #include <omnicore/script.h>
 #include <script/script.h>
 #include <script/standard.h>
@@ -16,6 +17,7 @@ namespace {
 void initialize_omni_script_parse()
 {
     SelectParams(CBaseChainParams::REGTEST);
+    fOmniSafeAddresses = true;
 }
 } // namespace
 

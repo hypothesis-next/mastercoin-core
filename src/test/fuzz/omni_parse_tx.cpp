@@ -24,7 +24,13 @@
 #include <cstdint>
 #include <ios>
 #include <memory>
+#include <string>
 #include <vector>
+#ifdef WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 std::unique_ptr<CCoinsViewDB> g_fuzz_coins_db;
@@ -33,9 +39,15 @@ void initialize_omni_parse_tx()
 {
     SelectParams(CBaseChainParams::REGTEST);
 
-    // Initialize Omni's fallback coin/tx caches once in a process-local temp directory
-    // so ParseTransaction's GetCoin() double-miss path never dereferences null globals.
-    static const fs::path fuzz_dir = fs::PathFromString("/tmp/mastercoin_fuzz_omni_parse_tx");
+    // Initialize Omni's fallback coin/tx caches once in a per-PID temp directory
+    // so parallel libFuzzer workers (-jobs=N) never collide on LevelDB LOCK files.
+#ifdef WIN32
+    const auto pid = static_cast<long>(_getpid());
+#else
+    const auto pid = static_cast<long>(getpid());
+#endif
+    static const fs::path fuzz_dir =
+        fs::PathFromString("/tmp/mastercoin_fuzz_omni_parse_tx_" + std::to_string(pid));
     fs::create_directories(fuzz_dir);
 
     g_fuzz_coins_db = std::make_unique<CCoinsViewDB>(

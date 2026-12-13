@@ -72,14 +72,24 @@ the baseline note in PR #52 is the pattern to follow. "Zero new failures
 versus baseline" is an acceptable result when the baseline itself is not
 clean; an unexamined failure is not.
 
-For the proof-of-concept code under `contrib/mastercoin/`:
+For the Rust workspace under `rust/` and proof-of-concept / tooling code under
+`contrib/mastercoin/`:
 
-- The Python suite needs the Rust binary built first. On a clean machine,
-  run `cargo build --release` in `contrib/mastercoin/poc-rs` before running
-  the Python tests, or 13 tests fail environmentally because the
-  `mastercoin-shielded` binary is missing. Those 13 failures are a build
-  order issue, not regressions.
-- The Rust workspaces test with `cargo test`.
+- Run the Rust workspace suite from the repository root with
+  `cargo test --release --manifest-path rust/Cargo.toml` (`--release` is
+  recommended because the workspace's `std`-only pure-Rust cryptography runs in
+  a couple of seconds optimized versus roughly two minutes unoptimized).
+- The Python PoC suite needs the Rust PoC binary built first. On a clean
+  machine, run
+  `cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml`
+  before `python3 -m pytest contrib/mastercoin/poc/`, or 13 tests fail
+  environmentally because the `mastercoin-shielded` binary is missing. Those 13
+  failures are a build-order issue, not regressions.
+- Once `src/omnicored` and the release Rust CLI binaries are built,
+  `python3 contrib/mastercoin/tools/regtest_rust_e2e.py` exercises the live
+  end-to-end regtest stack (`omnicored`, `mastercoin-proxy`,
+  `mastercoin-issuer`, `mastercoin-tx`, `mastercoin-sponsor`, and MetaDEx) in
+  around ten seconds with zero external Python packages.
 
 Review
 ------
@@ -103,14 +113,15 @@ reporting for this repository, or email to antonyvo@mastercoin.org.
 Coordinated disclosure is the norm here; give the maintainer a chance to
 ship a fix before anything is public.
 
-The contrib/mastercoin/ fast lane
----------------------------------
+The rust/ and contrib/mastercoin/ fast lane
+-------------------------------------------
 
-Research, proofs of concept, specifications, and tooling live under
-`contrib/mastercoin/`. Pull requests confined to that tree, with green
-suites, follow a faster merge path. Anything touching `src/`, consensus, or
-CI/release configuration always requires explicit maintainer review and
-approval, whatever tree it starts in.
+Non-consensus Rust layers live under `rust/`, and research, proofs of concept,
+specifications, and verification tooling live under `contrib/mastercoin/`. Pull
+requests confined to `rust/`, `contrib/mastercoin/`, documentation, or tests —
+with green CI suites and independent QA verification — follow a faster merge
+path. Anything touching `src/`, consensus, or CI/release configuration always
+requires explicit maintainer review and approval, whatever tree it starts in.
 
 Credit
 ------
