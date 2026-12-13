@@ -1,6 +1,6 @@
 # Mastercoin Revival Roadmap
 
-Sequenced plan adopted 11 Dec 2026 (Antony Vo), reassessed 13 Dec 2026
+Sequenced plan adopted 11 Dec 2026 (the maintainers), reassessed 13 Dec 2026
 against the live `maintained` tree. Each item names its status and its
 gate. The base line is `maintained` (Bitcoin Core 24.1, v0.12.0.1
 consensus rules); the stable v0.12.0.1 reference is
