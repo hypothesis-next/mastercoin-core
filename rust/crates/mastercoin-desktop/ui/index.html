@@ -20,6 +20,7 @@
       <nav class="nav" role="tablist">
         <button class="nav-btn active" data-view="overview" type="button">Overview</button>
         <button class="nav-btn" data-view="send" type="button">Send Studio</button>
+        <button class="nav-btn" data-view="quantum-wizard" type="button">Quantum Wizard</button>
         <button class="nav-btn" data-view="contacts" type="button">Contacts</button>
         <div class="nav-section">Protocol Tools</div>
         <button class="nav-btn" data-view="l1" type="button">L1 Mastercoin</button>
@@ -202,6 +203,91 @@
               <p class="mono muted" id="rcpt-crypto-stack">—</p>
             </details>
           </aside>
+        </div>
+      </section>
+
+      <!-- 4-STEP QUANTUM SPEND WIZARD -->
+      <section class="view" id="view-quantum-wizard">
+        <header class="view-header">
+          <h1>Quantum-Safe Spend Wizard (QSB)</h1>
+          <p>Step-by-step handholding for spending a Quantum-Safe Bitcoin (QSB Config A) UTXO. <strong>Your private keys never leave your computer</strong> — cloud GPUs only search for a public <code>nLockTime</code> nonce.</p>
+        </header>
+
+        <div class="grid-2">
+          <!-- STEP 1 & 2 -->
+          <article class="card">
+            <div class="card-kicker">Step 1 of 4 · Pick Your GPU</div>
+            <h3>Choose Where to Run the Hash Search</h3>
+            <p class="muted">Receiving to a QSB address needs <strong>0 GPU</strong>. Spending needs a one-time GPU search (~6.1×10¹³ hashes).</p>
+            <div class="rail-grid" id="qsb-provider-grid">
+              <button class="rail-card active" data-provider="morpheus" type="button">
+                <div class="rail-title">Morpheus / Lumerin</div>
+                <div class="rail-sub">~45m–2h · ~$0.15–$2 · High Privacy (No Google)</div>
+              </button>
+              <button class="rail-card" data-provider="runpod" type="button">
+                <div class="rail-title">RunPod / Vast.ai</div>
+                <div class="rail-sub">~45m–2h · ~$2–$5 · Ephemeral Cloud GPU</div>
+              </button>
+              <button class="rail-card" data-provider="colab" type="button">
+                <div class="rail-title">Google Colab (1-Click)</div>
+                <div class="rail-sub">A100 ~7–17h · L4 ~14–34h · T4 test-only</div>
+              </button>
+              <button class="rail-card" data-provider="local_gpu" type="button">
+                <div class="rail-title">My Own Local GPU</div>
+                <div class="rail-sub">RTX 4060 ~1–3d · 4090 ~6–12h · $0 Offline</div>
+              </button>
+            </div>
+
+            <hr class="sep" />
+            <div class="card-kicker">Step 2 of 4 · Audit &amp; Export Public-Only Job</div>
+            <h3>Verify Zero Private Keys Before Touching Any GPU</h3>
+            <p class="muted">First, export your public bundle locally with <code>qsb_signet_grind.py prepare</code>, then paste <code>grind_bundle.json</code> below:</p>
+            <label class="field">
+              <span>Paste grind_bundle.json (public-only)</span>
+              <textarea id="wiz-bundle" rows="4" placeholder='{"funding_txid":"...","dest_address":"qst1...","pin_sig":"...","sig_r1":"...","sig_r2":"..."}'></textarea>
+            </label>
+            <div class="row">
+              <button class="btn" id="btn-wiz-audit" type="button">Audit Bundle (Verify Zero Secrets)</button>
+              <a class="btn secondary" id="btn-wiz-colab" href="https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb" target="_blank" rel="noopener noreferrer">Open 1-Click Colab</a>
+            </div>
+            <div id="wiz-audit-banner" class="compliance-box">Waiting for bundle audit…</div>
+            <pre class="out" id="out-wiz-export">Provider instructions and copy-paste command will appear here after audit passes.</pre>
+          </article>
+
+          <!-- STEP 3 & 4 -->
+          <article class="card">
+            <div class="card-kicker">Step 3 of 4 · Paste Back GPU Result</div>
+            <h3>Enter the Nonce &amp; HORS Indices Found by Your GPU</h3>
+            <p class="muted">When your GPU finishes, paste the four public numbers here. Your wallet will cryptographically verify them before signing.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Solved nSequence</span>
+                <input id="wiz-seq" type="number" min="0" placeholder="e.g. 4294967294" />
+              </label>
+              <label class="field grow">
+                <span>Solved nLockTime</span>
+                <input id="wiz-locktime" type="number" min="0" placeholder="e.g. 500001234" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Round 1 HORS Indices (JSON list, e.g. [0, 5, 12, ...])</span>
+              <input id="wiz-r1" type="text" placeholder="[0, 5, 12, 19, 33, 47, 88, 102, 141]" />
+            </label>
+            <label class="field">
+              <span>Round 2 HORS Indices (JSON list, e.g. [3, 11, 27, ...])</span>
+              <input id="wiz-r2" type="text" placeholder="[3, 11, 27, 41, 60, 77, 99, 118, 144]" />
+            </label>
+
+            <hr class="sep" />
+            <div class="card-kicker">Step 4 of 4 · Verify &amp; Sign Locally</div>
+            <h3>Assemble &amp; Broadcast Inside Your Own Wallet</h3>
+            <p class="muted">Run this verified local command (or paste the 4 values into <strong>Mastercoin-Qt → Quantum tab <code>Alt+0</code></strong>). Private HORS preimages never leave your computer.</p>
+            <div class="row">
+              <button class="btn" id="btn-wiz-build-cmd" type="button">Generate Local Verify &amp; Sign Command</button>
+              <button class="btn secondary" id="btn-wiz-copy-cmd" type="button">Copy Command</button>
+            </div>
+            <pre class="out" id="out-wiz-assemble">Complete Step 3 and click "Generate Local Verify &amp; Sign Command"…</pre>
+          </article>
         </div>
       </section>
 

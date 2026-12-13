@@ -20,7 +20,10 @@ use std::time::Duration;
 
 pub mod supervisor;
 pub mod ux;
-use crate::ux::{compute_estimate, extract_json_str, parse_contact_json, parse_estimate_json, ContactBook};
+use crate::ux::{
+    audit_qsb_wizard_bundle, compute_estimate, extract_json_str, parse_contact_json,
+    parse_estimate_json, ContactBook,
+};
 
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
 const UI_STYLES_CSS: &str = include_str!("../ui/styles.css");
@@ -337,6 +340,16 @@ fn handle_connection(
                     let j = est.to_json();
                     write_http(&mut stream, 200, "application/json", j.as_bytes())
                 }
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+
+        // Guided 4-Step Quantum-Safe (QSB) Spend Wizard bundle safety auditor
+        ("POST", "/api/v1/qsb/wizard-audit") => {
+            let provider = extract_json_str(body, "provider").unwrap_or_else(|| "colab".to_string());
+            let bundle_json = extract_json_str(body, "bundle_json").unwrap_or_default();
+            match audit_qsb_wizard_bundle(&bundle_json, &provider) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
                 Err(e) => write_json_error(&mut stream, 400, &e),
             }
         }
