@@ -74,6 +74,9 @@ already does, not against a generic layered protocol:
 
 ## 1. Protocol escrow
 
+> *"Routine escrow mechanisms could easily be implemented to protect buyers."*
+> — Satoshi Nakamoto, *Bitcoin: A Peer-to-Peer Electronic Cash System* (§1, Introduction)
+
 ### 1.1 Roles and shape
 
 Three key holders: **buyer**, **seller**, and **escrow agent** (a third

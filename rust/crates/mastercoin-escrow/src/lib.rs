@@ -1,5 +1,8 @@
 //! Zero-dependency wallet-level Mastercoin escrow library implementing
-//! `doc/mastercoin/COMMERCE-PRIMITIVES.md` §1.1–§1.8 (zero consensus changes):
+//! `doc/mastercoin/COMMERCE-PRIMITIVES.md` §1.1–§1.8 (zero consensus changes).
+//!
+//! > *"Routine escrow mechanisms could easily be implemented to protect buyers."*
+//! > — Satoshi Nakamoto, *Bitcoin: A Peer-to-Peer Electronic Cash System* (§1, Introduction)
 //!
 //! - Canonical BIP-67 2-of-3 (`Standard2Of3`) and 3-of-5 (`Panel3Of5`) P2SH multisig
 //! - Ordinary Class C `SimpleSend` funding + pre-signed `nLockTime` buyer refund (§1.6.1)
