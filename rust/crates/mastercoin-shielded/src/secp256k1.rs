@@ -918,15 +918,64 @@ pub fn compute_nullifier(note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {
     scalar_mul_ct(note_sk, hash_point_for_nullifier(note_pk))
 }
 
-pub fn random_scalar_from_urandom() -> Scalar {
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+///
+/// Uses Win32 `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) on Windows
+/// (`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`) and `/dev/urandom` on
+/// Unix / non-Windows platforms, keeping the crate zero-dependency.
+#[cfg(windows)]
+pub fn fill_os_random(buf: &mut [u8]) {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    for chunk in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `chunk` is a valid mutable slice whose length fits in `u32`,
+        // and `h_algorithm` is NULL as required by `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert!(
+            status >= 0,
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fill_os_random(buf: &mut [u8]) {
     use std::fs::File;
     use std::io::Read;
+    if buf.is_empty() {
+        return;
+    }
     let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
+    f.read_exact(buf).expect("failed to read /dev/urandom");
+}
+
+/// Sample a uniform non-zero secp256k1 scalar from the OS CSPRNG
+/// (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
+pub fn random_scalar_from_urandom() -> Scalar {
     let mut buf = [0u8; 32];
     loop {
-        f.read_exact(&mut buf).expect("failed to read /dev/urandom");
+        fill_os_random(&mut buf);
         let s = Scalar::from_be_bytes_mod_n(&buf);
         if !s.is_zero() {
+            crate::zeroize::zeroize_bytes(&mut buf);
             return s;
         }
     }
@@ -936,4 +985,37 @@ pub fn random_scalar_from_urandom() -> Scalar {
 #[allow(dead_code)]
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     sha256(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fill_os_random_nonzero_and_distinct() {
+        fill_os_random(&mut []);
+
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_os_random(&mut a);
+        fill_os_random(&mut b);
+
+        assert_ne!(a, [0u8; 32], "OS CSPRNG returned all zeros");
+        assert_ne!(b, [0u8; 32], "OS CSPRNG returned all zeros");
+        assert_ne!(a, b, "OS CSPRNG returned identical 32-byte outputs");
+
+        let mut large = [0u8; 256];
+        fill_os_random(&mut large);
+        assert!(large.iter().any(|&byte| byte != 0));
+        assert_ne!(&large[..128], &large[128..]);
+    }
+
+    #[test]
+    fn test_random_scalar_from_urandom_nonzero_and_distinct() {
+        let s1 = random_scalar_from_urandom();
+        let s2 = random_scalar_from_urandom();
+        assert!(!s1.is_zero());
+        assert!(!s2.is_zero());
+        assert_ne!(s1, s2);
+    }
 }
