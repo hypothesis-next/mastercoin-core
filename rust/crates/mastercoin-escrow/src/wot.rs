@@ -311,6 +311,13 @@ impl IdentityCard {
             hex::encode(&self.signature),
         )
     }
+
+    /// Serializes this card with `"kind":"card"` for direct ingestion into WOT stores,
+    /// mirrors, and `mastercoin-desktop`'s `/api/v1/commerce/wot/ingest`.
+    pub fn to_ingest_json(&self) -> String {
+        let base = self.to_json();
+        format!("{{\"kind\":\"card\",{}", &base[1..])
+    }
 }
 
 /// Directed Web-of-Trust edge action.
@@ -407,6 +414,32 @@ impl WotAttestation {
         let digest = self.signing_digest();
         verify_ecdsa_der(&self.issuer_pubkey, &digest, &self.signature)
     }
+
+    /// Serializes this attestation with `"kind":"attestation"` for portable bundles, mirrors, and desktop ingest.
+    pub fn to_json(&self) -> String {
+        let action_fields = match self.kind {
+            AttestationKind::Vouch { weight } => format!("\"action\":\"vouch\",\"weight\":{}", weight),
+            AttestationKind::Revoke { reason_hash } => format!(
+                "\"action\":\"revoke\",\"reason_hash\":\"{}\"",
+                hex::encode(&reason_hash)
+            ),
+        };
+        format!(
+            concat!(
+                "{{\"kind\":\"attestation\",\"version\":{},\"issuer_pubkey\":\"{}\",",
+                "\"subject_pubkey\":\"{}\",\"role\":\"{}\",{},\"issued_at\":{},",
+                "\"note_hash\":\"{}\",\"signature\":\"{}\"}}"
+            ),
+            self.version,
+            hex::encode(&self.issuer_pubkey),
+            hex::encode(&self.subject_pubkey),
+            self.role.as_str(),
+            action_fields,
+            self.issued_at,
+            hex::encode(&self.note_hash),
+            hex::encode(&self.signature),
+        )
+    }
 }
 
 /// Counterparty-signed blinded proof of a completed trade for a private Seller or Arbiter.
@@ -500,6 +533,34 @@ impl BlindedTradeProof {
         self.validate_fields()?;
         let digest = self.signing_digest();
         verify_ecdsa_der(&self.counterparty_pubkey, &digest, &self.signature)
+    }
+
+    /// Serializes this blinded trade proof with `"kind":"blinded_trade"` for portable bundles & ingest.
+    pub fn to_json(&self) -> String {
+        let outcome_str = match self.outcome {
+            ReceiptOutcome::HappyPath => "happy_path",
+            ReceiptOutcome::DisputeBuyer => "dispute_buyer",
+            ReceiptOutcome::DisputeSeller => "dispute_seller",
+            ReceiptOutcome::DisputeSplit => "dispute_split",
+            ReceiptOutcome::TimeoutRefund => "timeout_refund",
+        };
+        format!(
+            concat!(
+                "{{\"kind\":\"blinded_trade\",\"version\":{},\"subject_pubkey\":\"{}\",",
+                "\"subject_role\":\"{}\",\"counterparty_pubkey\":\"{}\",",
+                "\"receipt_commitment\":\"{}\",\"amount_tier\":{},\"outcome\":\"{}\",",
+                "\"issued_at\":{},\"signature\":\"{}\"}}"
+            ),
+            self.version,
+            hex::encode(&self.subject_pubkey),
+            self.subject_role.as_str(),
+            hex::encode(&self.counterparty_pubkey),
+            hex::encode(&self.receipt_commitment),
+            self.amount_tier,
+            outcome_str,
+            self.issued_at,
+            hex::encode(&self.signature),
+        )
     }
 }
 
@@ -723,6 +784,30 @@ impl AnonymousReview {
             &self.review_signature,
         )
     }
+
+    /// Serializes this blind-signed anonymous review with `"kind":"anonymous_review"`.
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"kind\":\"anonymous_review\",\"version\":{},\"issuer_pubkey\":\"{}\",",
+                "\"subject_pubkey\":\"{}\",\"subject_role\":\"{}\",\"token_id\":\"{}\",",
+                "\"reviewer_ephemeral_pubkey\":\"{}\",\"blind_r\":\"{}\",\"blind_s\":\"{}\",",
+                "\"rating\":{},\"comment_hash\":\"{}\",\"issued_at\":{},\"review_signature\":\"{}\"}}"
+            ),
+            self.version,
+            hex::encode(&self.token.issuer_pubkey),
+            hex::encode(&self.token.subject_pubkey),
+            self.token.subject_role.as_str(),
+            hex::encode(&self.token.token_id),
+            hex::encode(&self.token.reviewer_ephemeral_pubkey),
+            hex::encode(&self.token.blind_r),
+            hex::encode(&self.token.blind_s),
+            self.rating,
+            hex::encode(&self.comment_hash),
+            self.issued_at,
+            hex::encode(&self.review_signature),
+        )
+    }
 }
 
 /// High-level local trust classification produced by [`WotGraph::evaluate`].
@@ -868,6 +953,38 @@ impl WotGraph {
     pub fn trusted_seeds(&self) -> Vec<([u8; 33], u8)> {
         let mut out: Vec<_> = self.trusted_seeds.iter().map(|(&k, &w)| (k, w)).collect();
         out.sort_by_key(|(k, _)| *k);
+        out
+    }
+
+    pub fn cards(&self) -> Vec<IdentityCard> {
+        let mut out: Vec<_> = self.cards.values().cloned().collect();
+        out.sort_by_key(|c| (c.created_at, c.identity_pubkey, c.role as u8));
+        out
+    }
+
+    pub fn attestations(&self) -> Vec<WotAttestation> {
+        let mut out: Vec<_> = self.attestations.values().cloned().collect();
+        out.sort_by_key(|a| (a.issued_at, a.issuer_pubkey, a.subject_pubkey, a.role as u8));
+        out
+    }
+
+    pub fn receipts(&self) -> Vec<BlindedTradeProof> {
+        let mut out: Vec<_> = self.receipts.values().cloned().collect();
+        out.sort_by_key(|p| {
+            (
+                p.issued_at,
+                p.subject_pubkey,
+                p.subject_role as u8,
+                p.counterparty_pubkey,
+                p.receipt_commitment,
+            )
+        });
+        out
+    }
+
+    pub fn reviews(&self) -> Vec<AnonymousReview> {
+        let mut out: Vec<_> = self.reviews.values().cloned().collect();
+        out.sort_by_key(|r| (r.issued_at, r.token.issuer_pubkey, r.token.token_id));
         out
     }
 
@@ -1275,9 +1392,9 @@ impl WotGraph {
                     }
                     AttestationKind::Revoke { .. } => {
                         hop2_revoke_count += 1;
-                        let pen = (((peer_w as u32) * 40) / 100).clamp(1, 40);
+                        let cap = (((peer_w as u32) * 40) / 100).clamp(1, 40);
                         let e = hop1_peer_neg.entry(issuer).or_insert(0);
-                        *e = (*e).saturating_add(pen).min(40);
+                        *e = (*e).saturating_add(cap).min(cap);
                     }
                 }
             }
@@ -1347,9 +1464,10 @@ impl WotGraph {
                         *pen = (*pen).saturating_add(15).min(30);
                     } else {
                         let peer_w = hop1_peers.get(&cp).copied().unwrap_or(0) as u32;
+                        let cap = ((peer_w * 40) / 100).clamp(1, 40);
                         let pen = (((peer_w * 15) / 100).max(1)).min(15);
                         let e = hop1_peer_neg.entry(cp).or_insert(0);
-                        *e = (*e).saturating_add(pen).min(40);
+                        *e = (*e).saturating_add(pen).min(cap);
                     }
                 }
                 ReceiptOutcome::DisputeSeller | ReceiptOutcome::DisputeSplit => {
@@ -1390,9 +1508,10 @@ impl WotGraph {
                 wot_weighted_anon_reviews += 1;
                 trusted_rating_sum += rev.rating as u64;
                 if rev.rating <= 2 {
+                    let cap = (((peer_w as u32) * 40) / 100).clamp(1, 40);
                     let pen = (((peer_w as u32) * 15) / 100).clamp(1, 15);
                     let e = hop1_peer_neg.entry(issuer).or_insert(0);
-                    *e = (*e).saturating_add(pen).min(40);
+                    *e = (*e).saturating_add(pen).min(cap);
                 }
             }
         }

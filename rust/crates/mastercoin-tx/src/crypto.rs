@@ -739,32 +739,32 @@ pub fn blind_schnorr_blind_challenge(
     alpha: &[u8; 32],
     beta: &[u8; 32],
 ) -> Result<([u8; 33], [u8; 32]), String> {
+    let p_pt = Point::from_compressed(issuer_pubkey)?;
+    let r_pt = Point::from_compressed(issuer_r)?;
     let mut a = U256::from_be_bytes(alpha);
     let mut b = U256::from_be_bytes(beta);
-    if a.is_zero() || a.cmp_u256(&N) != std::cmp::Ordering::Less {
+    let clear = |a: &mut U256, b: &mut U256| {
         unsafe {
-            std::ptr::write_volatile(&mut a, U256::ZERO);
-            std::ptr::write_volatile(&mut b, U256::ZERO);
+            std::ptr::write_volatile(a, U256::ZERO);
+            std::ptr::write_volatile(b, U256::ZERO);
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    };
+    if a.is_zero() || a.cmp_u256(&N) != std::cmp::Ordering::Less {
+        clear(&mut a, &mut b);
         return Err("blinding factor alpha out of range [1, n-1]".to_string());
     }
     if b.is_zero() || b.cmp_u256(&N) != std::cmp::Ordering::Less {
-        unsafe {
-            std::ptr::write_volatile(&mut a, U256::ZERO);
-            std::ptr::write_volatile(&mut b, U256::ZERO);
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        clear(&mut a, &mut b);
         return Err("blinding factor beta out of range [1, n-1]".to_string());
     }
-    let p_pt = Point::from_compressed(issuer_pubkey)?;
-    let r_pt = Point::from_compressed(issuer_r)?;
     let r_prime_pt = r_pt
         .add(&Point::generator().mul_scalar(a))
         .add(&p_pt.mul_scalar(b));
-    let r_prime = r_prime_pt
-        .to_compressed()
-        .ok_or_else(|| "blinded nonce R' is point at infinity".to_string())?;
+    let Some(r_prime) = r_prime_pt.to_compressed() else {
+        clear(&mut a, &mut b);
+        return Err("blinded nonce R' is point at infinity".to_string());
+    };
 
     let mut pre = [0u8; 33 + 33 + 32];
     pre[0..33].copy_from_slice(&r_prime);
@@ -775,11 +775,7 @@ pub fn blind_schnorr_blind_challenge(
         N,
     );
     let blinded_c = U256::add_mod(c_prime, b, N);
-    unsafe {
-        std::ptr::write_volatile(&mut a, U256::ZERO);
-        std::ptr::write_volatile(&mut b, U256::ZERO);
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    clear(&mut a, &mut b);
     if c_prime.is_zero() {
         return Err("unblinded challenge c' reduced to zero".to_string());
     }

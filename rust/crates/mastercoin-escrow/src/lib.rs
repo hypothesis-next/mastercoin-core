@@ -16,6 +16,8 @@ pub mod multisig;
 pub mod privacy;
 pub mod reputation;
 pub mod wot;
+pub mod wot_mirror;
+pub mod wot_store;
 
 pub use flow::{
     build_funding_tx, build_refund_tx, build_release_agent_fee_tx, build_release_tx,
@@ -39,6 +41,15 @@ pub use wot::{
     blind_review_token_digest, AnonymousReview, AttestationKind, BlindReviewToken,
     BlindedTradeProof, IdentityCard, TrustEvaluation, TrustVerdict, WotAttestation, WotGraph,
     WotRole,
+};
+pub use wot_mirror::{
+    MirrorFeedPage, MirrorSyncReport, WotMirrorClient, WotMirrorServer, MAX_MIRROR_FEED_ITEMS,
+    MAX_MIRROR_ITEMS_PER_SIGNER,
+};
+pub use wot_store::{
+    export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,
+    load_wot_graph, parse_verified_artifact_json, save_wot_graph, serialize_wot_graph,
+    IngestReport, WotArtifact, MAX_BUNDLE_ARTIFACTS, MAX_BUNDLE_BYTES, MAX_STORE_FILE_BYTES,
 };
 
 #[cfg(test)]
