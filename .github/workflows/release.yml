@@ -34,14 +34,26 @@ jobs:
 
       - name: Determine version label
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [ -n "${INPUT_VERSION}" ]; then
+            if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME}"
           else
-            echo "tag=dev-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+            TAG="dev-$(git rev-parse --short HEAD)"
           fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: |
@@ -71,8 +83,9 @@ jobs:
         run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
       - name: Package Linux x86_64 tarball
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
           PKG="mastercoin-core-${TAG}-x86_64-linux-gnu"
           mkdir -p "dist/${PKG}/bin"
           cp src/omnicored src/omnicore-cli src/bitcoin-tx src/bitcoin-wallet \
@@ -107,14 +120,26 @@ jobs:
 
       - name: Determine version label
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [ -n "${INPUT_VERSION}" ]; then
+            if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME}"
           else
-            echo "tag=dev-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+            TAG="dev-$(git rev-parse --short HEAD)"
           fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install Homebrew dependencies
         run: |
@@ -149,8 +174,9 @@ jobs:
         run: cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
       - name: Package macOS arm64 tarball
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
           PKG="mastercoin-core-${TAG}-arm64-apple-darwin"
           mkdir -p "dist/${PKG}/bin"
           cp src/omnicored src/omnicore-cli src/bitcoin-tx src/bitcoin-wallet \
@@ -185,14 +211,26 @@ jobs:
 
       - name: Determine version label
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          if [ -n "${INPUT_VERSION}" ]; then
+            if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ${TAG_REGEX} ]]; then
+              echo "::error::Invalid release tag '${GITHUB_REF_NAME}' (must match ${TAG_REGEX})"
+              exit 1
+            fi
+            TAG="${GITHUB_REF_NAME}"
           else
-            echo "tag=dev-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+            TAG="dev-$(git rev-parse --short HEAD)"
           fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install mingw-w64 and NSIS dependencies
         run: |
@@ -243,8 +281,9 @@ jobs:
               --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
       - name: Package Windows x86_64 zip and NSIS installer
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
           PKG="mastercoin-core-${TAG}-win64"
           mkdir -p "dist/${PKG}/bin"
           cp src/omnicored.exe src/omnicore-cli.exe src/bitcoin-tx.exe \
