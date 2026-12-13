@@ -217,26 +217,59 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             fund_txid,
         )
 
-        # Passing an Omni OP_RETURN payload creates 2 outputs, which violates the SIGHASH_SINGLE
-        # precondition (input_index=1 < num_outputs=2) until multi-helper inputs are added.
-        omni_payload = "6f6d6e6900000000000000010000000005f5e100"
+        # Omni/Shielded OP_RETURN QSB spend (3 inputs: helper0 + helper1 + QSB at vin[2]; 2 outputs: OP_RETURN + dest)
+        # First create two small distinct classical helper UTXOs (10,000 sats each) so QSB UTXO (0.01 BTC = 1,000,000 sats)
+        # strictly dominates helper0 + helper1 (20,000 sats) for Omni Class C sender attribution.
+        h1_addr = wallet.getnewaddress()
+        h2_addr = wallet.getnewaddress()
+        h1_txid = wallet.sendtoaddress(h1_addr, 0.0001)
+        h2_txid = wallet.sendtoaddress(h2_addr, 0.0001)
+        self.generatetoaddress(node, 1, miner_addr)
+        h1_vout = next(o["n"] for o in wallet.getrawtransaction(h1_txid, True)["vout"] if abs(float(o["value"]) - 0.0001) < 1e-8)
+        h2_vout = next(o["n"] for o in wallet.getrawtransaction(h2_txid, True)["vout"] if abs(float(o["value"]) - 0.0001) < 1e-8)
+
+        # Oversized (>80 byte) OP_RETURN payload must be rejected up front
         assert_raises_rpc_error(
             -1,
-            "SIGHASH_SINGLE bug precondition failed",
-            wallet.createqsbspend,
+            "80-byte",
+            wallet.exportqsbgrind,
             fund_txid,
             fund_vout,
             dest_addr,
-            700000,
-            [0, 1, 2, 3, 4, 5, 6, 7, 8],
-            [0, 1, 2, 3, 4, 5, 6, 7, 8],
-            omni_payload,
-            None,
-            None,
-            0xfffffffe,
-            False,
-            True,
+            "aa" * 81,
+            h1_txid,
+            h1_vout,
+            31000,
+            h2_txid,
+            h2_vout,
         )
+
+        # Export public-only grind bundle for QSB + Omni Class C SimpleSend (20 bytes)
+        omni_payload = "6f6d6e6900000000000000010000000005f5e100"
+        grind_omni = wallet.exportqsbgrind(
+            fund_txid, fund_vout, dest_addr, omni_payload, h1_txid, h1_vout, 31000, h2_txid, h2_vout
+        )
+        assert_equal(grind_omni["contains_preimages"], False)
+        assert_equal(grind_omni["input_count"], 3)
+        assert_equal(grind_omni["vout_count"], 2)
+        assert_equal(grind_omni["qsb_input_index"], 2)
+        assert_equal(grind_omni["omni_payload_hex"], omni_payload)
+        assert_equal(grind_omni["helper_txid"], h1_txid)
+        assert_equal(grind_omni["helper2_txid"], h2_txid)
+        assert len(grind_omni["helpers_preimage_hex"]) > len(grind_omni["txin0_preimage_hex"])
+        assert len(grind_omni["serialized_outputs_hex"]) > len(grind_omni["serialized_output_hex"])
+
+        # Export public-only grind bundle for QSB + 48-byte Shielded Pool MSC1 checkpoint anchor
+        msc1_payload = "4d534331" + ("11" * 8) + "00000001" + ("22" * 32)
+        grind_msc1 = wallet.exportqsbgrind(
+            fund_txid, fund_vout, qsb_addr3, msc1_payload, h1_txid, h1_vout, 31000, h2_txid, h2_vout
+        )
+        assert_equal(grind_msc1["contains_preimages"], False)
+        assert_equal(grind_msc1["dest_is_qsb"], True)
+        assert_equal(grind_msc1["input_count"], 3)
+        assert_equal(grind_msc1["vout_count"], 2)
+        assert_equal(grind_msc1["qsb_input_index"], 2)
+        assert_equal(grind_msc1["omni_payload_hex"], msc1_payload)
 
         # Default (allow_unsolved_template=False) fails closed when locktime does not solve the DER puzzle
         assert_raises_rpc_error(
@@ -318,6 +351,61 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         )
         assert_equal(spend_reuse["status"], "success")
         assert_equal(spend_reuse["helper_signed"], True)
+
+        # Build & sign BOTH helper inputs (vin[0], vin[1]) for a 3-input / 2-output QSB + Shielded MSC1 spend
+        spend_msc1 = wallet.createqsbspend(
+            fund_txid,
+            fund_vout,
+            qsb_addr3,
+            700002,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            msc1_payload,
+            h1_txid,
+            h1_vout,
+            0xfffffffe,
+            True,
+            True,
+            31000,
+            h2_txid,
+            h2_vout,
+        )
+        assert_equal(spend_msc1["helper_signed"], True)
+        assert_equal(spend_msc1["qsb_input_index"], 2)
+        assert_equal(spend_msc1["dest_is_qsb"], True)
+        assert_equal(spend_msc1["dest_qsb_vout"], 1)
+        decoded_msc1 = node.decoderawtransaction(spend_msc1["rawtx"])
+        assert_equal(len(decoded_msc1["vin"]), 3)
+        assert_equal(len(decoded_msc1["vout"]), 2)
+        assert_equal(decoded_msc1["vout"][0]["scriptPubKey"]["type"], "nulldata")
+        assert_equal(decoded_msc1["vout"][1]["scriptPubKey"]["type"], "qsb_bare")
+        assert_equal(decoded_msc1["vout"][1]["scriptPubKey"]["address"], qsb_addr3)
+
+        # Build & sign BOTH helper inputs for a 3-input / 2-output QSB + Omni Class C SimpleSend / Shielded Peg-in
+        spend_omni = wallet.createqsbspend(
+            fund_txid,
+            fund_vout,
+            dest_addr,
+            700003,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            omni_payload,
+            h1_txid,
+            h1_vout,
+            0xfffffffe,
+            True,
+            True,
+            31000,
+            h2_txid,
+            h2_vout,
+        )
+        assert_equal(spend_omni["helper_signed"], True)
+        assert_equal(spend_omni["qsb_input_index"], 2)
+        decoded_omni = node.decoderawtransaction(spend_omni["rawtx"])
+        assert_equal(len(decoded_omni["vin"]), 3)
+        assert_equal(len(decoded_omni["vout"]), 2)
+        assert_equal(decoded_omni["vout"][0]["scriptPubKey"]["type"], "nulldata")
+        assert_equal(decoded_omni["vout"][1]["scriptPubKey"]["address"], dest_addr)
 
         # Also test createqsbspend on the registerqsbfunding outpoint with an explicit helper_txid/helper_vout
         utxos = wallet.listunspent()

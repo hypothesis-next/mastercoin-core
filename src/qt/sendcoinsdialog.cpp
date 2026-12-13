@@ -274,6 +274,17 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
         return false;
     }
 
+    for (const SendCoinsRecipient& rcp : recipients) {
+        const CTxDestination dest = DecodeDestination(rcp.address.toStdString());
+        if (std::holds_alternative<QSBHash>(dest)) {
+            Q_EMIT message(
+                tr("Quantum-Safe Bitcoin (QSB) Address"),
+                tr("QSB addresses (%1) require their full bare scriptPubKey and cannot be paid from the standard Send tab. Use the Quantum (QSB) tab (Alt+0) instead.").arg(rcp.address),
+                CClientUIInterface::MSG_WARNING);
+            return false;
+        }
+    }
+
     fNewRecipientAllowed = false;
     WalletModel::UnlockContext ctx(model->requestUnlock());
     if(!ctx.isValid())
@@ -968,7 +979,11 @@ void SendCoinsDialog::coinControlChangeEdited(const QString& text)
         {
             ui->labelCoinControlChangeLabel->setText("");
         }
-        else if (!IsValidDestination(dest) || std::holds_alternative<QSBHash>(dest)) // Invalid or non-payable QSB address
+        else if (std::holds_alternative<QSBHash>(dest)) // Non-payable QSB address
+        {
+            ui->labelCoinControlChangeLabel->setText(tr("Warning: QSB addresses require full bare script — use the Quantum (QSB) tab"));
+        }
+        else if (!IsValidDestination(dest)) // Invalid address
         {
             ui->labelCoinControlChangeLabel->setText(tr("Warning: Invalid Bitcoin address"));
         }

@@ -43,13 +43,45 @@ public:
      */
     static bool parseIndicesList(const QString& text, std::vector<int>& out);
 
+    /**
+     * Builds a strictly public-only JSON share bundle containing the QSB
+     * Bech32 address and full bare scriptPubKey hex (zero secret preimages).
+     */
+    static QString buildPublicShareBundleJson(const QString& address,
+                                              const QString& scriptPubKeyHex,
+                                              int scriptSize,
+                                              const QString& config = QStringLiteral("Config_A"));
+
+    /**
+     * Verifies an exportqsbgrind JSON object is strictly public-only
+     * (contains_preimages == false, no secret key fields recursively,
+     * non-empty script/pin).
+     */
+    static bool validatePublicGrindBundle(const UniValue& bundle, QString& errOut);
+
+    /**
+     * Prepends the 4-byte Omni Class C magic prefix ("omni" = 6f6d6e69) to a
+     * hex payload from omni_createpayload_simplesend and enforces <= 80 bytes.
+     */
+    static bool buildOmniClassCPayloadHex(const QString& rawSimpleSendHex,
+                                          QString& classCHexOut,
+                                          QString& errOut);
+
 private Q_SLOTS:
     void onRefreshPoolClicked();
     void onCreateAddressClicked();
     void onCopyAddressClicked();
+    void onCopyScriptClicked();
+    void onCopyShareBundleClicked();
+    void onSaveShareBundleClicked();
     void onFundAddressClicked();
     void onRegisterFundingClicked();
+    void onEncodeOmniPayloadClicked();
+    void onExportGrindClicked();
+    void onCopyGrindClicked();
+    void onSaveGrindClicked();
     void onCreateSpendClicked();
+    void onCopySpendHexClicked();
 
 private:
     bool runWalletRpc(const std::string& method, const UniValue& params, UniValue& resultOut, QString& errOut);
@@ -63,12 +95,19 @@ private:
     QPushButton* m_refreshPoolBtn{nullptr};
     QPlainTextEdit* m_poolStatusOutput{nullptr};
 
-    // Create QSB address
+    // Create QSB address & public script export
     QComboBox* m_configCombo{nullptr};
     QPushButton* m_createAddrBtn{nullptr};
     QLineEdit* m_qsbAddrEdit{nullptr};
     QPushButton* m_copyAddrBtn{nullptr};
+    QPushButton* m_copyScriptBtn{nullptr};
+    QPushButton* m_copyShareBundleBtn{nullptr};
+    QPushButton* m_saveShareBundleBtn{nullptr};
     QPlainTextEdit* m_createAddrOutput{nullptr};
+    QString m_lastCreatedAddress;
+    QString m_lastCreatedScriptHex;
+    QString m_lastCreatedConfig;
+    int m_lastCreatedScriptSize{0};
 
     // Fund / Register QSB funding
     QLineEdit* m_fundAddrEdit{nullptr};
@@ -79,18 +118,33 @@ private:
     QPushButton* m_regFundingBtn{nullptr};
     QPlainTextEdit* m_fundOutput{nullptr};
 
-    // Create QSB spend
+    // Export GPU grind bundle & Create QSB spend
     QLineEdit* m_spendTxidEdit{nullptr};
     QSpinBox* m_spendVoutSpin{nullptr};
     QLineEdit* m_spendDestEdit{nullptr};
-    QLineEdit* m_spendLocktimeEdit{nullptr};
-    QLineEdit* m_round1Edit{nullptr};
-    QLineEdit* m_round2Edit{nullptr};
+    QSpinBox* m_omniPropSpin{nullptr};
+    QLineEdit* m_omniAmountEdit{nullptr};
+    QPushButton* m_encodeOmniBtn{nullptr};
     QLineEdit* m_omniPayloadEdit{nullptr};
     QLineEdit* m_helperTxidEdit{nullptr};
     QSpinBox* m_helperVoutSpin{nullptr};
+    QLineEdit* m_helper2TxidEdit{nullptr};
+    QSpinBox* m_helper2VoutSpin{nullptr};
+    QSpinBox* m_feeSatSpin{nullptr};
+    QPushButton* m_exportGrindBtn{nullptr};
+    QPushButton* m_copyGrindBtn{nullptr};
+    QPushButton* m_saveGrindBtn{nullptr};
+    QPlainTextEdit* m_grindOutput{nullptr};
+    QString m_lastGrindBundleJson;
+
+    QLineEdit* m_spendLocktimeEdit{nullptr};
+    QLineEdit* m_spendSequenceEdit{nullptr};
+    QLineEdit* m_round1Edit{nullptr};
+    QLineEdit* m_round2Edit{nullptr};
     QPushButton* m_createSpendBtn{nullptr};
+    QPushButton* m_copySpendHexBtn{nullptr};
     QPlainTextEdit* m_spendOutput{nullptr};
+    QString m_lastSpendRawTx;
 };
 
 #endif // BITCOIN_QT_QSBDIALOG_H

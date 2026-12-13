@@ -150,13 +150,21 @@ void LookupAddressDialog::searchAddress()
     CTxDestination address = DecodeDestination(searchText); // no null check on searchText required we've already checked it's not empty above
     if (IsValidDestination(address)) //do what?
     {
+        const bool isQsb = std::holds_alternative<QSBHash>(address);
         // update top fields
-        QString addressToShow = TryEncodeOmniAddress(searchText).c_str();
+        QString addressToShow = isQsb
+            ? QString::fromStdString(EncodeDestination(address))
+            : QString::fromStdString(TryEncodeOmniAddress(searchText));
         ui->addressLabel->setText(addressToShow);
-        if ((searchText.substr(0,1) == "1") || (searchText.substr(0,1) == "m") || (searchText.substr(0,1) == "n")) ui->addressTypeLabel->setText("Public Key Hash");
-        if ((searchText.substr(0,1) == "2") || (searchText.substr(0,1) == "3")) ui->addressTypeLabel->setText("Pay to Script Hash");
-        if (addressToShow.startsWith(ConsensusParams().GetBech32HRO().c_str())) ui->addressTypeLabel->setText("Pay to Witness Script Hash");
-        if (IsMyAddress(searchText, &walletModel->wallet())) { ui->isMineLabel->setText("Yes"); } else { ui->isMineLabel->setText("No"); }
+        if (isQsb) {
+            ui->addressTypeLabel->setText(tr("Quantum-Safe Bitcoin (QSB Bare Script)"));
+            ui->isMineLabel->setText(tr("Managed in Quantum (QSB) tab"));
+        } else {
+            if ((searchText.substr(0,1) == "1") || (searchText.substr(0,1) == "m") || (searchText.substr(0,1) == "n")) ui->addressTypeLabel->setText("Public Key Hash");
+            if ((searchText.substr(0,1) == "2") || (searchText.substr(0,1) == "3")) ui->addressTypeLabel->setText("Pay to Script Hash");
+            if (addressToShow.startsWith(ConsensusParams().GetBech32HRO().c_str())) ui->addressTypeLabel->setText("Pay to Witness Script Hash");
+            if (IsMyAddress(searchText, &walletModel->wallet())) { ui->isMineLabel->setText("Yes"); } else { ui->isMineLabel->setText("No"); }
+        }
         ui->balanceLabel->setText(QString::fromStdString(FormatDivisibleMP(GetAvailableTokenBalance(searchText, 1)) + " OMNI"));
         // QR
         #ifdef USE_QRCODE

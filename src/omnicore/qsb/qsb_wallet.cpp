@@ -35,6 +35,7 @@
 #include <wallet/walletdb.h>
 #endif
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -963,7 +964,8 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
                                    uint32_t qsbSequence,
                                    CAmount feeSat,
                                    bool allowReuse,
-                                   bool requireSolvedPuzzles)
+                                   bool requireSolvedPuzzles,
+                                   const std::optional<COutPoint>& helper2Outpoint)
 {
     if (!m_initialized.load()) {
         outError = "QSB wallet not initialized";
@@ -971,6 +973,15 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
     }
     if (destScript.empty()) {
         outError = "destination script cannot be empty";
+        return false;
+    }
+    if (omniPayload.size() > 80) {
+        outError = "QSB: omni_payload exceeds standard 80-byte OP_RETURN relay limit (" +
+                   std::to_string(omniPayload.size()) + " bytes)";
+        return false;
+    }
+    if (omniPayload.empty() && helper2Outpoint.has_value()) {
+        outError = "QSB: helper2_txid/helper2_vout is only used when omni_payload is non-empty";
         return false;
     }
 
@@ -1029,6 +1040,7 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
     QSBSpendParams params;
     params.locktime = locktime;
     params.helper_sequence = 0xfffffffe;
+    params.helper2_sequence = 0xfffffffe;
     params.qsb_sequence = qsbSequence;
     params.round1_indices = r1_indices;
     params.round2_indices = r2_indices;
@@ -1037,25 +1049,91 @@ bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
     params.require_solved_puzzles = requireSolvedPuzzles;
 
     interfaces::Wallet* activeWallet = iWallet ? iWallet : m_wallet;
+    const bool need_two_helpers = !omniPayload.empty();
     COutPoint helperPoint;
     CAmount helperAmount = 0;
-    if (helperOutpoint.has_value()) {
-        helperPoint = *helperOutpoint;
-        if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
-            outError = "helper outpoint not found, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+    std::optional<COutPoint> helper2Point;
+    CAmount helper2Amount = 0;
+
+    if (need_two_helpers) {
+        if (helperOutpoint.has_value() && helper2Outpoint.has_value()) {
+            helperPoint = *helperOutpoint;
+            helper2Point = *helper2Outpoint;
+            if (helperPoint == qsbOutpoint || *helper2Point == qsbOutpoint || helperPoint == *helper2Point) {
+                outError = "helper, helper2, and QSB outpoints must all be distinct";
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
+                outError = "helper outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, *helper2Point, helper2Amount)) {
+                outError = "helper2 outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(*helper2Point);
+                return false;
+            }
+        } else if (helperOutpoint.has_value()) {
+            helperPoint = *helperOutpoint;
+            if (helperPoint == qsbOutpoint) {
+                outError = "helper outpoint must differ from the QSB outpoint";
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
+                outError = "helper outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+                return false;
+            }
+            COutPoint h2;
+            if (!SelectHelperUTXO(activeWallet, qsbOutpoint, h2, helper2Amount, helperPoint)) {
+                outError = "Omni/Shielded QSB spend requires 2 distinct classical helper UTXOs (could not auto-select helper2)";
+                return false;
+            }
+            helper2Point = h2;
+        } else if (helper2Outpoint.has_value()) {
+            helper2Point = *helper2Outpoint;
+            if (*helper2Point == qsbOutpoint) {
+                outError = "helper2 outpoint must differ from the QSB outpoint";
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, *helper2Point, helper2Amount)) {
+                outError = "helper2 outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(*helper2Point);
+                return false;
+            }
+            if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount, helper2Point)) {
+                outError = "Omni/Shielded QSB spend requires 2 distinct classical helper UTXOs (could not auto-select helper0)";
+                return false;
+            }
+        } else {
+            std::vector<std::pair<COutPoint, CAmount>> helpers;
+            if (!SelectHelperUTXOs(activeWallet, qsbOutpoint, 2, helpers)) {
+                outError = "no available helper UTXO pair in wallet: Omni/Shielded QSB spend requires 2 distinct classical helper UTXOs";
+                return false;
+            }
+            helperPoint = helpers[0].first;
+            helperAmount = helpers[0].second;
+            helper2Point = helpers[1].first;
+            helper2Amount = helpers[1].second;
+        }
+    } else {
+        if (helperOutpoint.has_value()) {
+            helperPoint = *helperOutpoint;
+            if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
+                outError = "helper outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+                return false;
+            }
+            if (helperPoint == qsbOutpoint) {
+                outError = "helper outpoint must differ from the QSB outpoint";
+                return false;
+            }
+        } else if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount)) {
+            outError = "no available helper UTXO in wallet: fund a wallet output "
+                       "or pass helper_txid/helper_vout explicitly";
             return false;
         }
-        if (helperPoint == qsbOutpoint) {
-            outError = "helper outpoint must differ from the QSB outpoint";
-            return false;
-        }
-    } else if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount)) {
-        outError = "no available helper UTXO in wallet: fund a wallet output "
-                   "or pass helper_txid/helper_vout explicitly";
-        return false;
     }
+
     params.helper_outpoint = helperPoint;
     params.helper_amount = helperAmount;
+    params.helper2_outpoint = helper2Point;
+    params.helper2_amount = helper2Amount;
 
     // Default fee: ~1,550 vB Config A spend at 20 sat/vB = 31,000 sats (or caller-supplied)
     const CAmount effectiveFee = (feeSat > 0) ? feeSat : 31000;
@@ -1110,7 +1188,8 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
                                   QSBGrindBundle& outBundle,
                                   std::string& outError,
                                   const std::optional<COutPoint>& helperOutpoint,
-                                  CAmount feeSat)
+                                  CAmount feeSat,
+                                  const std::optional<COutPoint>& helper2Outpoint)
 {
     if (!m_initialized.load()) {
         outError = "QSB wallet not initialized";
@@ -1120,9 +1199,13 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
         outError = "destination script cannot be empty";
         return false;
     }
-    if (!omniPayload.empty()) {
-        outError = "QSB: SIGHASH_SINGLE bug precondition failed (QSB input index < output count). "
-                   "Config A 2-input spends support 1 output; omit omni_payload.";
+    if (omniPayload.size() > 80) {
+        outError = "QSB: omni_payload exceeds standard 80-byte OP_RETURN relay limit (" +
+                   std::to_string(omniPayload.size()) + " bytes)";
+        return false;
+    }
+    if (omniPayload.empty() && helper2Outpoint.has_value()) {
+        outError = "QSB: helper2_txid/helper2_vout is only used when omni_payload is non-empty";
         return false;
     }
 
@@ -1162,22 +1245,85 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
     }
 
     interfaces::Wallet* activeWallet = iWallet ? iWallet : m_wallet;
+    const bool need_two_helpers = !omniPayload.empty();
     COutPoint helperPoint;
     CAmount helperAmount = 0;
-    if (helperOutpoint.has_value()) {
-        helperPoint = *helperOutpoint;
-        if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
-            outError = "helper outpoint not found, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+    std::optional<COutPoint> helper2Point;
+    CAmount helper2Amount = 0;
+
+    if (need_two_helpers) {
+        if (helperOutpoint.has_value() && helper2Outpoint.has_value()) {
+            helperPoint = *helperOutpoint;
+            helper2Point = *helper2Outpoint;
+            if (helperPoint == qsbOutpoint || *helper2Point == qsbOutpoint || helperPoint == *helper2Point) {
+                outError = "helper, helper2, and QSB outpoints must all be distinct";
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
+                outError = "helper outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, *helper2Point, helper2Amount)) {
+                outError = "helper2 outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(*helper2Point);
+                return false;
+            }
+        } else if (helperOutpoint.has_value()) {
+            helperPoint = *helperOutpoint;
+            if (helperPoint == qsbOutpoint) {
+                outError = "helper outpoint must differ from the QSB outpoint";
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
+                outError = "helper outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+                return false;
+            }
+            COutPoint h2;
+            if (!SelectHelperUTXO(activeWallet, qsbOutpoint, h2, helper2Amount, helperPoint)) {
+                outError = "Omni/Shielded QSB spend requires 2 distinct classical helper UTXOs (could not auto-select helper2)";
+                return false;
+            }
+            helper2Point = h2;
+        } else if (helper2Outpoint.has_value()) {
+            helper2Point = *helper2Outpoint;
+            if (*helper2Point == qsbOutpoint) {
+                outError = "helper2 outpoint must differ from the QSB outpoint";
+                return false;
+            }
+            if (!GetUTXOValue(activeWallet, *helper2Point, helper2Amount)) {
+                outError = "helper2 outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(*helper2Point);
+                return false;
+            }
+            if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount, helper2Point)) {
+                outError = "Omni/Shielded QSB spend requires 2 distinct classical helper UTXOs (could not auto-select helper0)";
+                return false;
+            }
+        } else {
+            std::vector<std::pair<COutPoint, CAmount>> helpers;
+            if (!SelectHelperUTXOs(activeWallet, qsbOutpoint, 2, helpers)) {
+                outError = "no available helper UTXO pair in wallet: Omni/Shielded QSB spend requires 2 distinct classical helper UTXOs";
+                return false;
+            }
+            helperPoint = helpers[0].first;
+            helperAmount = helpers[0].second;
+            helper2Point = helpers[1].first;
+            helper2Amount = helpers[1].second;
+        }
+    } else {
+        if (helperOutpoint.has_value()) {
+            helperPoint = *helperOutpoint;
+            if (!GetUTXOValue(activeWallet, helperPoint, helperAmount)) {
+                outError = "helper outpoint not found, non-classical, immature, abandoned, or already spent: " + OutpointKey(helperPoint);
+                return false;
+            }
+            if (helperPoint == qsbOutpoint) {
+                outError = "helper outpoint must differ from the QSB outpoint";
+                return false;
+            }
+        } else if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount)) {
+            outError = "no available helper UTXO in wallet: fund a wallet output "
+                       "or pass helper_txid/helper_vout explicitly";
             return false;
         }
-        if (helperPoint == qsbOutpoint) {
-            outError = "helper outpoint must differ from the QSB outpoint";
-            return false;
-        }
-    } else if (!SelectHelperUTXO(activeWallet, qsbOutpoint, helperPoint, helperAmount)) {
-        outError = "no available helper UTXO in wallet: fund a wallet output "
-                   "or pass helper_txid/helper_vout explicitly";
-        return false;
     }
 
     const CAmount effectiveFee = (feeSat > 0) ? feeSat : 31000;
@@ -1187,7 +1333,25 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
         outError = "QSB: input/fee amounts out of valid money range";
         return false;
     }
-    const CAmount total_in = funding_amount + helperAmount;
+    CAmount total_in = funding_amount + helperAmount;
+    if (need_two_helpers) {
+        if (helper2Amount <= 0 || !MoneyRange(helper2Amount) || total_in > MAX_MONEY - helper2Amount) {
+            outError = "QSB: helper2_amount out of valid money range";
+            return false;
+        }
+        total_in += helper2Amount;
+        const bool is_omni_class_c =
+            omniPayload.size() >= 4 &&
+            omniPayload[0] == 0x6f && omniPayload[1] == 0x6d &&
+            omniPayload[2] == 0x6e && omniPayload[3] == 0x69;
+        if (is_omni_class_c && funding_amount <= helperAmount + helper2Amount) {
+            outError = "QSB: Omni Class C spend requires QSB UTXO value (" +
+                       std::to_string(funding_amount) + " sat) > helper0+helper1 (" +
+                       std::to_string(helperAmount + helper2Amount) +
+                       " sat) so the QSB address is strictly the Omni sender";
+            return false;
+        }
+    }
     if (effectiveFee >= total_in) {
         outError = "fee equals or exceeds total input value";
         return false;
@@ -1203,17 +1367,34 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
 
     // Build canonical legacy SIGHASH_ALL preimage fragments matching
     // avihu28/Quantum-Safe-Bitcoin-Transactions/config_a/pipeline/qsb_pipeline.py
+    // (2 inputs / 1 output for plain spend; 3 inputs / 2 outputs for Omni/Shielded OP_RETURN).
     const int32_t tx_version = 1;
     const uint32_t helper_seq = 0xfffffffe;
+    const unsigned int input_count = need_two_helpers ? 3u : 2u;
+    const unsigned int vout_count = need_two_helpers ? 2u : 1u;
+    const unsigned int qsb_input_index = need_two_helpers ? 2u : 1u;
 
     CDataStream ss_in0(SER_NETWORK, PROTOCOL_VERSION);
     ss_in0 << helperPoint << CScript() << helper_seq;
 
+    CDataStream ss_helpers(SER_NETWORK, PROTOCOL_VERSION);
+    ss_helpers << helperPoint << CScript() << helper_seq;
+    if (need_two_helpers) {
+        ss_helpers << *helper2Point << CScript() << helper_seq;
+    }
+
     CDataStream ss_in1_prefix(SER_NETWORK, PROTOCOL_VERSION);
     ss_in1_prefix << qsbOutpoint;
 
-    CDataStream ss_out(SER_NETWORK, PROTOCOL_VERSION);
-    ss_out << dest_out;
+    CDataStream ss_out_single(SER_NETWORK, PROTOCOL_VERSION);
+    ss_out_single << dest_out;
+
+    CDataStream ss_outputs(SER_NETWORK, PROTOCOL_VERSION);
+    if (need_two_helpers) {
+        CTxOut op_return(0, CScript() << OP_RETURN << omniPayload);
+        ss_outputs << op_return;
+    }
+    ss_outputs << dest_out;
 
     CScript pin_sc(full_script);
     {
@@ -1224,8 +1405,11 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
 
     CDataStream ss_pin_prefix(SER_NETWORK, PROTOCOL_VERSION);
     ss_pin_prefix << tx_version;
-    WriteCompactSize(ss_pin_prefix, 2); // 2 inputs: helper (0) + QSB (1)
+    WriteCompactSize(ss_pin_prefix, input_count);
     ss_pin_prefix << helperPoint << CScript() << helper_seq;
+    if (need_two_helpers) {
+        ss_pin_prefix << *helper2Point << CScript() << helper_seq;
+    }
     ss_pin_prefix << qsbOutpoint << pin_sc;
 
     outBundle = QSBGrindBundle{};
@@ -1234,11 +1418,17 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
     outBundle.helper_outpoint = helperPoint;
     outBundle.helper_amount = helperAmount;
     outBundle.helper_sequence = helper_seq;
+    outBundle.helper2_outpoint = helper2Point;
+    outBundle.helper2_amount = helper2Amount;
+    outBundle.helper2_sequence = helper_seq;
     outBundle.dest_script = destScript;
+    outBundle.omni_payload = omniPayload;
     outBundle.output_value = output_value;
     outBundle.fee_sat = effectiveFee;
     outBundle.tx_version = tx_version;
-    outBundle.qsb_input_index = 1;
+    outBundle.input_count = input_count;
+    outBundle.vout_count = vout_count;
+    outBundle.qsb_input_index = qsb_input_index;
     outBundle.config = cfg;
     outBundle.full_script = full_script;
     outBundle.pin_sig = pin_sig;
@@ -1252,21 +1442,26 @@ bool QSBWallet::ExportGrindBundle(interfaces::Wallet* iWallet,
         return std::vector<unsigned char>(p, p + ss.size());
     };
     outBundle.txin0_preimage = stream_to_vec(ss_in0);
+    outBundle.helpers_preimage = stream_to_vec(ss_helpers);
     outBundle.txin1_prefix = stream_to_vec(ss_in1_prefix);
-    outBundle.serialized_output = stream_to_vec(ss_out);
+    outBundle.serialized_output = stream_to_vec(ss_out_single);
+    outBundle.serialized_outputs = stream_to_vec(ss_outputs);
     outBundle.pin_prefix = stream_to_vec(ss_pin_prefix);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// Helper-UTXO selection (Config A input index 0)
+// Helper-UTXO selection (classical non-QSB inputs before QSB input)
 // ---------------------------------------------------------------------------
 
-bool QSBWallet::SelectHelperUTXO(interfaces::Wallet* iWallet,
-                                 const COutPoint& qsbOutpoint,
-                                 COutPoint& helperOut,
-                                 CAmount& helperAmount)
+bool QSBWallet::SelectHelperUTXOs(interfaces::Wallet* iWallet,
+                                  const COutPoint& qsbOutpoint,
+                                  size_t count,
+                                  std::vector<std::pair<COutPoint, CAmount>>& outHelpers,
+                                  const std::optional<COutPoint>& excludeOutpoint)
 {
+    outHelpers.clear();
+    if (count == 0) return true;
 #ifdef ENABLE_WALLET
     if (!iWallet) {
         return false;
@@ -1276,10 +1471,7 @@ bool QSBWallet::SelectHelperUTXO(interfaces::Wallet* iWallet,
     std::map<uint256, interfaces::WalletTxStatus> tx_status;
     const std::vector<interfaces::WalletTx> transactions = iWallet->getWalletTxsDetails(tx_status);
 
-    // Deterministic choice: SMALLEST spendable value wins so we never
-    // unnecessarily sweep the wallet's largest UTXO into a QSB spend.
-    CAmount best = std::numeric_limits<CAmount>::max();
-    bool found_helper = false;
+    std::vector<std::pair<COutPoint, CAmount>> candidates;
     for (const auto& wtx : transactions) {
         if (!wtx.tx) continue;
         const uint256& txid = wtx.tx->GetHash();
@@ -1291,36 +1483,60 @@ bool QSBWallet::SelectHelperUTXO(interfaces::Wallet* iWallet,
         if (wtx.credit <= 0) continue;
 
         for (unsigned int n = 0; n < wtx.tx->vout.size(); ++n) {
+            const COutPoint candidate(txid, n);
+            if (candidate == qsbOutpoint) continue;
+            if (excludeOutpoint.has_value() && candidate == *excludeOutpoint) continue;
             const CTxOut& txOut = wtx.tx->vout[n];
-            if (COutPoint(txid, n) == qsbOutpoint) continue;
             if (txOut.nValue <= 0) continue;
             if (iWallet->isSpent(txid, n)) continue;
-            if (iWallet->isLockedCoin(COutPoint(txid, n))) continue;
+            if (iWallet->isLockedCoin(candidate)) continue;
             if (iWallet->txoutIsMine(txOut) != wallet::ISMINE_SPENDABLE) continue;
 
             CTxDestination dest;
             if (!mastercore::CheckInput(txOut, nHeight, dest)) continue;
+            // Never select another QSB bare output as a classical helper input.
+            if (std::holds_alternative<QSBHash>(dest)) continue;
 
-            if (txOut.nValue < best) {
-                best = txOut.nValue;
-                helperOut = COutPoint(txid, n);
-                found_helper = true;
-            }
+            candidates.emplace_back(candidate, txOut.nValue);
         }
     }
 
-    if (!found_helper) {
+    if (candidates.size() < count) {
         return false;
     }
-    helperAmount = best;
+
+    // Deterministic choice: SMALLEST spendable values win (ties broken by outpoint)
+    // so we preserve larger UTXOs and maximize QSB Omni sender dominance.
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.second != b.second) return a.second < b.second;
+                  return a.first < b.first;
+              });
+
+    outHelpers.assign(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(count));
     return true;
 #else
     (void)iWallet;
     (void)qsbOutpoint;
-    (void)helperOut;
-    (void)helperAmount;
+    (void)count;
+    (void)excludeOutpoint;
     return false;
 #endif
+}
+
+bool QSBWallet::SelectHelperUTXO(interfaces::Wallet* iWallet,
+                                 const COutPoint& qsbOutpoint,
+                                 COutPoint& helperOut,
+                                 CAmount& helperAmount,
+                                 const std::optional<COutPoint>& excludeOutpoint)
+{
+    std::vector<std::pair<COutPoint, CAmount>> helpers;
+    if (!SelectHelperUTXOs(iWallet, qsbOutpoint, 1, helpers, excludeOutpoint)) {
+        return false;
+    }
+    helperOut = helpers[0].first;
+    helperAmount = helpers[0].second;
+    return true;
 }
 
 bool QSBWallet::GetUTXOValue(interfaces::Wallet* iWallet,
@@ -1350,6 +1566,12 @@ bool QSBWallet::GetUTXOValue(interfaces::Wallet* iWallet,
     const CTxOut& txOut = it->tx->vout[outpoint.n];
     if (txOut.nValue <= 0) return false;
     if (iWallet->txoutIsMine(txOut) != wallet::ISMINE_SPENDABLE) return false;
+
+    // Never allow a QSB bare output to be passed as a classical helper input.
+    CTxDestination dest;
+    if (ExtractDestination(txOut.scriptPubKey, dest) && std::holds_alternative<QSBHash>(dest)) {
+        return false;
+    }
 
     amount = txOut.nValue;
     return true;

@@ -307,11 +307,13 @@ public:
                            uint32_t qsbSequence = 0xfffffffe,
                            CAmount feeSat = 0,
                            bool allowReuse = false,
-                           bool requireSolvedPuzzles = true);
+                           bool requireSolvedPuzzles = true,
+                           const std::optional<COutPoint>& helper2Outpoint = std::nullopt);
 
     /**
      * Public-only grind bundle for external GPU search (zero HORS preimages).
-     * Matches Avihu Levy's Config A GPU solver input layout byte-for-byte.
+     * Matches Avihu Levy's Config A GPU solver input layout byte-for-byte, and
+     * extends cleanly to 3-input / 2-output QSB + Omni/Shielded OP_RETURN spends.
      */
     struct QSBGrindBundle {
         COutPoint funding_outpoint;
@@ -319,10 +321,16 @@ public:
         COutPoint helper_outpoint;
         CAmount helper_amount{0};
         uint32_t helper_sequence{0xfffffffe};
+        std::optional<COutPoint> helper2_outpoint;
+        CAmount helper2_amount{0};
+        uint32_t helper2_sequence{0xfffffffe};
         CScript dest_script;
+        std::vector<unsigned char> omni_payload;
         CAmount output_value{0};
         CAmount fee_sat{0};
         int32_t tx_version{1};
+        unsigned int input_count{2};
+        unsigned int vout_count{1};
         unsigned int qsb_input_index{1};
         QSBConfig config;
         CScript full_script;
@@ -333,8 +341,10 @@ public:
         std::vector<std::vector<unsigned char>> round1_dummy_sigs;
         std::vector<std::vector<unsigned char>> round2_dummy_sigs;
         std::vector<unsigned char> txin0_preimage;
+        std::vector<unsigned char> helpers_preimage;
         std::vector<unsigned char> txin1_prefix;
         std::vector<unsigned char> serialized_output;
+        std::vector<unsigned char> serialized_outputs;
         std::vector<unsigned char> pin_prefix;
     };
 
@@ -349,7 +359,8 @@ public:
                            QSBGrindBundle& outBundle,
                            std::string& outError,
                            const std::optional<COutPoint>& helperOutpoint = std::nullopt,
-                           CAmount feeSat = 0);
+                           CAmount feeSat = 0,
+                           const std::optional<COutPoint>& helper2Outpoint = std::nullopt);
 
     /**
      * Stored material for a funded QSB outpoint.
@@ -379,13 +390,21 @@ private:
     wallet::CWallet* m_cwallet = nullptr;
 #endif
 
-    /** Select the smallest real unspent wallet UTXO suitable as the helper input (Config A input 0). */
+    /** Select the smallest real unspent classical (non-QSB) wallet UTXO suitable as a helper input. */
     bool SelectHelperUTXO(interfaces::Wallet* iWallet,
                           const COutPoint& qsbOutpoint,
                           COutPoint& helperOut,
-                          CAmount& helperAmount);
+                          CAmount& helperAmount,
+                          const std::optional<COutPoint>& excludeOutpoint = std::nullopt);
 
-    /** Look up the value of a trusted, mature, unspent wallet UTXO. */
+    /** Select the `count` smallest distinct classical (non-QSB) spendable wallet UTXOs. */
+    bool SelectHelperUTXOs(interfaces::Wallet* iWallet,
+                           const COutPoint& qsbOutpoint,
+                           size_t count,
+                           std::vector<std::pair<COutPoint, CAmount>>& outHelpers,
+                           const std::optional<COutPoint>& excludeOutpoint = std::nullopt);
+
+    /** Look up the value of a trusted, mature, unspent classical (non-QSB) wallet UTXO. */
     bool GetUTXOValue(interfaces::Wallet* iWallet,
                       const COutPoint& outpoint,
                       CAmount& amount) const;

@@ -14,6 +14,7 @@
 #include <qt/commercedialog.h>
 #include <qt/qsbdialog.h>
 #include <qt/shieldeddialog.h>
+#include <univalue.h>
 #endif
 
 #include <QUrl>
@@ -103,5 +104,62 @@ void URITests::uriTests()
     QVERIFY(tok1.size() == 64);
     QVERIFY(tok2.size() == 64);
     QVERIFY(tok1 != tok2);
+
+    // QSB public share bundle JSON checks (public-only, zero preimages)
+    const QString shareJson = QsbDialog::buildPublicShareBundleJson(
+        QStringLiteral("qst1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq4m3v4r"),
+        QStringLiteral("517551"),
+        9783,
+        QStringLiteral("Config_A"));
+    UniValue parsedShare;
+    QVERIFY(parsedShare.read(shareJson.toStdString()));
+    QVERIFY(parsedShare.isObject());
+    QVERIFY(find_value(parsedShare, "protocol").get_str() == "QSB");
+    QVERIFY(find_value(parsedShare, "config").get_str() == "Config_A");
+    QVERIFY(find_value(parsedShare, "address").get_str() == "qst1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq4m3v4r");
+    QVERIFY(find_value(parsedShare, "scriptPubKey").get_str() == "517551");
+    QVERIFY(find_value(parsedShare, "script_size").getInt<int>() == 9783);
+    QVERIFY(find_value(parsedShare, "contains_preimages").isBool());
+    QVERIFY(!find_value(parsedShare, "contains_preimages").get_bool());
+
+    // QSB public-only GPU grind bundle validator checks
+    QString grindErr;
+    UniValue validGrind(UniValue::VOBJ);
+    validGrind.pushKV("contains_preimages", false);
+    validGrind.pushKV("full_script_hex", "517551");
+    validGrind.pushKV("pin_sig", "300602010102010101");
+    QVERIFY(QsbDialog::validatePublicGrindBundle(validGrind, grindErr));
+
+    UniValue unsafeFlag(UniValue::VOBJ);
+    unsafeFlag.pushKV("contains_preimages", true);
+    unsafeFlag.pushKV("full_script_hex", "517551");
+    unsafeFlag.pushKV("pin_sig", "300602010102010101");
+    QVERIFY(!QsbDialog::validatePublicGrindBundle(unsafeFlag, grindErr));
+
+    UniValue leakedSecret = validGrind;
+    leakedSecret.pushKV("hors_preimages", "deadbeef");
+    QVERIFY(!QsbDialog::validatePublicGrindBundle(leakedSecret, grindErr));
+
+    UniValue nestedLeak = validGrind;
+    UniValue nestedObj(UniValue::VOBJ);
+    nestedObj.pushKV("wallet_seed_hex", "001122");
+    nestedLeak.pushKV("meta", nestedObj);
+    QVERIFY(!QsbDialog::validatePublicGrindBundle(nestedLeak, grindErr));
+
+    UniValue missingFields(UniValue::VOBJ);
+    missingFields.pushKV("contains_preimages", false);
+    QVERIFY(!QsbDialog::validatePublicGrindBundle(missingFields, grindErr));
+
+    // Omni Class C SimpleSend / Shielded Peg-in payload encoder checks
+    QString encodedOmni, omniErr;
+    QVERIFY(QsbDialog::buildOmniClassCPayloadHex("00000000000000010000000005f5e100", encodedOmni, omniErr));
+    QVERIFY(encodedOmni == QStringLiteral("6f6d6e6900000000000000010000000005f5e100"));
+    // Already-prefixed payload is idempotent
+    QVERIFY(QsbDialog::buildOmniClassCPayloadHex(encodedOmni, encodedOmni, omniErr));
+    QVERIFY(encodedOmni == QStringLiteral("6f6d6e6900000000000000010000000005f5e100"));
+    // Rejects odd-length, non-hex, and >80-byte payloads
+    QVERIFY(!QsbDialog::buildOmniClassCPayloadHex("abc", encodedOmni, omniErr));
+    QVERIFY(!QsbDialog::buildOmniClassCPayloadHex("zzzz", encodedOmni, omniErr));
+    QVERIFY(!QsbDialog::buildOmniClassCPayloadHex(QString(160, 'a'), encodedOmni, omniErr));
 #endif
 }

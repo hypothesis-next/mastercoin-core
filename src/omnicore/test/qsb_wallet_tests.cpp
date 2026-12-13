@@ -1864,4 +1864,80 @@ BOOST_AUTO_TEST_CASE(wallet_qsb_persistence_and_encryption_migration)
 }
 #endif // ENABLE_WALLET
 
+BOOST_AUTO_TEST_CASE(spend_builder_two_helper_omni_and_shielded_op_return)
+{
+    QSBConfig config = QSBConfig::Test();
+    QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
+
+    QSBSpendParams params;
+    params.locktime = 99999;
+    params.round1_indices = {0, 1};
+    params.round2_indices = {0, 1};
+    params.funding_outpoint = COutPoint(uint256S("beef"), 1);
+    params.funding_amount = 100000;
+    params.helper_outpoint = COutPoint(uint256S("feed"), 0);
+    params.helper_amount = 20000;
+    params.helper2_outpoint = COutPoint(uint256S("cafe"), 1);
+    params.helper2_amount = 25000;
+    params.require_solved_puzzles = false;
+
+    CScript dest = CScript() << OP_TRUE;
+    // Omni Class C SimpleSend ("omni" + 16-byte SimpleSend = 20 bytes)
+    std::vector<unsigned char> omni = {
+        0x6f, 0x6d, 0x6e, 0x69,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x05, 0xf5, 0xe1, 0x00
+    };
+
+    // Valid 3-input / 2-output QSB + Omni Class C spend (funding 100k > helpers 45k)
+    std::string error;
+    CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
+        material, config, params, dest, omni, 10000, &error);
+    BOOST_REQUIRE_MESSAGE(tx.vin.size() == 3u, "BuildSpendTx failed: " + error);
+    BOOST_CHECK_EQUAL(tx.vout.size(), 2u);
+    BOOST_CHECK(tx.vin[0].prevout == params.helper_outpoint);
+    BOOST_CHECK(tx.vin[1].prevout == *params.helper2_outpoint);
+    BOOST_CHECK(tx.vin[2].prevout == params.funding_outpoint);
+    BOOST_CHECK(!tx.vin[2].scriptSig.empty());
+    BOOST_CHECK_EQUAL(tx.vout[0].nValue, 0);
+    BOOST_CHECK(tx.vout[0].scriptPubKey.IsUnspendable());
+    BOOST_CHECK_EQUAL(tx.vout[1].nValue, 100000 + 20000 + 25000 - 10000);
+    BOOST_CHECK(tx.vout[1].scriptPubKey == dest);
+
+    // Omni sender dominance MUST reject if QSB UTXO <= helper0 + helper1
+    QSBSpendParams dominated = params;
+    dominated.helper2_amount = 80000; // 20k + 80k = 100k == funding_amount
+    error.clear();
+    CMutableTransaction bad_dom = QSBSpendBuilder::BuildSpendTx(
+        material, config, dominated, dest, omni, 10000, &error);
+    BOOST_CHECK(bad_dom.vin.empty());
+    BOOST_CHECK(error.find("strictly the Omni sender") != std::string::npos);
+
+    // 48-byte Shielded Pool MSC1 state-root anchor ("MSC1" || pool_tag_8 || epoch_4 || root_32)
+    std::vector<unsigned char> msc1(48, 0x42);
+    msc1[0] = 'M'; msc1[1] = 'S'; msc1[2] = 'C'; msc1[3] = '1';
+    error.clear();
+    CMutableTransaction tx_msc1 = QSBSpendBuilder::BuildSpendTx(
+        material, config, dominated, dest, msc1, 10000, &error);
+    BOOST_REQUIRE_MESSAGE(tx_msc1.vin.size() == 3u, "MSC1 BuildSpendTx failed: " + error);
+    BOOST_CHECK_EQUAL(tx_msc1.vout.size(), 2u);
+
+    // Reject >80-byte OP_RETURN payload
+    std::vector<unsigned char> oversized(81, 0xaa);
+    error.clear();
+    CMutableTransaction bad_len = QSBSpendBuilder::BuildSpendTx(
+        material, config, params, dest, oversized, 10000, &error);
+    BOOST_CHECK(bad_len.vin.empty());
+    BOOST_CHECK(error.find("80-byte") != std::string::npos);
+
+    // Reject duplicate helper1 == helper0
+    QSBSpendParams dup = params;
+    dup.helper2_outpoint = dup.helper_outpoint;
+    error.clear();
+    CMutableTransaction bad_dup = QSBSpendBuilder::BuildSpendTx(
+        material, config, dup, dest, omni, 10000, &error);
+    BOOST_CHECK(bad_dup.vin.empty());
+    BOOST_CHECK(error.find("distinct") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

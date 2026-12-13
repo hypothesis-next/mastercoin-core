@@ -316,6 +316,8 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
             {"allow_reuse", RPCArg::Type::BOOL, RPCArg::Default{false}, "Allow rebuilding a spend for an outpoint whose one-time HORS material was already used"},
             {"allow_unsolved_template", RPCArg::Type::BOOL, RPCArg::Default{false}, "Allow building a structural template when GPU EC puzzles are not solved (testing only; NOT broadcastable)"},
             {"fee_sat", RPCArg::Type::NUM, RPCArg::Default{31000}, "Transaction fee in satoshis (must match exportqsbgrind fee_sat)"},
+            {"helper2_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Optional second helper UTXO txid (input 1, used when omni_payload is set; omit to auto-select)"},
+            {"helper2_vout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "Second helper UTXO vout index (required if helper2_txid is set)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -323,7 +325,8 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
                 {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
                 {RPCResult::Type::STR_HEX, "rawtx", "The raw transaction hex"},
                 {RPCResult::Type::NUM, "size", "Transaction size in bytes"},
-                {RPCResult::Type::BOOL, "helper_signed", "Whether helper input 0 was signed by the wallet"},
+                {RPCResult::Type::BOOL, "helper_signed", "Whether all helper inputs were signed and verified by the wallet"},
+                {RPCResult::Type::NUM, "qsb_input_index", "Input index of the QSB input (1 for 1-output spend, 2 for 2-output Omni/Shielded spend)"},
                 {RPCResult::Type::BOOL, "dest_is_qsb", "Whether the output pays a pending QSB address (pure QSB-to-QSB rotation)"},
                 {RPCResult::Type::NUM, "dest_qsb_vout", /*optional=*/true, "Output index of the destination QSB script (pass to registerqsbfunding after broadcast)"},
                 {RPCResult::Type::STR, "status", "success"},
@@ -427,32 +430,62 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
         }
     }
 
+    // Optional second explicit helper outpoint (params 13/14: helper2_txid, helper2_vout)
+    std::optional<COutPoint> helper2Outpoint;
+    const bool has_helper2_txid = (request.params.size() > 13 && !request.params[13].isNull() &&
+                                   (!request.params[13].isStr() || !request.params[13].get_str().empty()));
+    const bool has_helper2_vout = (request.params.size() > 14 && !request.params[14].isNull());
+    if (has_helper2_txid != has_helper2_vout) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "helper2_txid and helper2_vout must be provided together");
+    }
+    if (has_helper2_txid) {
+        uint256 helper2Txid = ParseHashV(request.params[13], "helper2_txid");
+        int helper2Vout = request.params[14].getInt<int>();
+        if (helper2Vout < 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "helper2_vout must be >= 0");
+        }
+        helper2Outpoint = COutPoint(helper2Txid, static_cast<uint32_t>(helper2Vout));
+    }
+
     CMutableTransaction tx;
     std::string error;
     if (!h.qsb->CreateQSBSpendTx(h.iwallet.get(), outpoint, destScript, omniPayload,
                                   locktime, r1_indices, r2_indices, tx, error,
                                   helperOutpoint, qsbSequence, feeSat,
-                                  allowReuse, /*requireSolvedPuzzles=*/!allowUnsolvedTemplate)) {
+                                  allowReuse, /*requireSolvedPuzzles=*/!allowUnsolvedTemplate,
+                                  helper2Outpoint)) {
         throw JSONRPCError(RPC_MISC_ERROR, error);
     }
 
-    // Sign helper input 0 via the wallet without touching QSB input 1's scriptSig.
-    // Because QSB input 1 uses legacy SigVersion::BASE SignatureHash (which blanks
-    // all inputs' scriptSigs and ignores witnesses), signing vin[0] preserves vin[1]'s
-    // pinning and round sighashes identically.
+    // Sign all helper inputs (vin[0..qsb_idx-1]) via the wallet without touching
+    // QSB input vin[qsb_idx]'s scriptSig. Because QSB input uses legacy
+    // SigVersion::BASE SignatureHash (which blanks all inputs' scriptSigs and
+    // ignores witnesses), signing helper inputs preserves QSB's pinning and round
+    // sighashes identically.
+    const size_t qsb_idx = tx.vin.size() - 1;
     bool helper_signed = false;
     {
         LOCK(h.pwallet->cs_wallet);
-        const COutPoint& hp = tx.vin[0].prevout;
-        const wallet::CWalletTx* hwtx = h.pwallet->GetWalletTx(hp.hash);
-        if (!hwtx || !hwtx->tx || hp.n >= hwtx->tx->vout.size()) {
-            throw JSONRPCError(RPC_WALLET_ERROR, "Failed to locate helper UTXO in wallet for signing");
-        }
-        const CTxOut& helperOut = hwtx->tx->vout[hp.n];
         std::map<COutPoint, Coin> coins;
-        coins.emplace(hp, Coin(helperOut, /*nHeightIn=*/1, hwtx->IsCoinBase()));
+        std::vector<CTxOut> helperOuts;
+        helperOuts.reserve(qsb_idx);
+        std::vector<CTxOut> spentOutputs;
+        spentOutputs.reserve(tx.vin.size());
 
-        // Also provide input 1's Coin when available so Taproot (BIP 341) helper
+        for (size_t i = 0; i < qsb_idx; ++i) {
+            const COutPoint& hp = tx.vin[i].prevout;
+            const wallet::CWalletTx* hwtx = h.pwallet->GetWalletTx(hp.hash);
+            if (!hwtx || !hwtx->tx || hp.n >= hwtx->tx->vout.size()) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    "Failed to locate helper UTXO " + std::to_string(i) + " in wallet for signing");
+            }
+            const CTxOut& helperOut = hwtx->tx->vout[hp.n];
+            coins.emplace(hp, Coin(helperOut, /*nHeightIn=*/1, hwtx->IsCoinBase()));
+            helperOuts.push_back(helperOut);
+            spentOutputs.push_back(helperOut);
+        }
+
+        // Also provide QSB input's Coin when available so Taproot (BIP 341) helper
         // UTXOs have complete spent_outputs for sighash computation.
         CTxOut qsbOut;
         bool have_qsb_out = false;
@@ -460,6 +493,7 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
             qwtx && qwtx->tx && outpoint.n < qwtx->tx->vout.size()) {
             qsbOut = qwtx->tx->vout[outpoint.n];
             coins.emplace(outpoint, Coin(qsbOut, /*nHeightIn=*/1, qwtx->IsCoinBase()));
+            spentOutputs.push_back(qsbOut);
             have_qsb_out = true;
         } else {
             CTransactionRef qtxRef;
@@ -467,36 +501,41 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
             if (::GetTransaction(outpoint.hash, qtxRef, qHeight) && qtxRef && outpoint.n < qtxRef->vout.size()) {
                 qsbOut = qtxRef->vout[outpoint.n];
                 coins.emplace(outpoint, Coin(qsbOut, /*nHeightIn=*/1, qtxRef->IsCoinBase()));
+                spentOutputs.push_back(qsbOut);
                 have_qsb_out = true;
             }
         }
 
-        const CScript saved_qsb_scriptsig = tx.vin[1].scriptSig;
+        const CScript saved_qsb_scriptsig = tx.vin[qsb_idx].scriptSig;
         std::map<int, bilingual_str> input_errors;
         h.pwallet->SignTransaction(tx, coins, SIGHASH_ALL, input_errors);
-        tx.vin[1].scriptSig = saved_qsb_scriptsig;
+        tx.vin[qsb_idx].scriptSig = saved_qsb_scriptsig;
+        tx.vin[qsb_idx].scriptWitness.SetNull();
 
-        // Verify vin[0] directly via VerifyScript (CWallet::SignTransaction iterates
-        // across all ScriptPubKeyMans and may leave a stale input_errors[0] entry
-        // from non-owning managers even after the owning manager signs vin[0]).
+        // Verify every helper input directly via VerifyScript (CWallet::SignTransaction
+        // iterates across all ScriptPubKeyMans and may leave a stale input_errors entry
+        // from non-owning managers even after the owning manager signs the input).
         PrecomputedTransactionData txdata;
         if (have_qsb_out) {
-            txdata.Init(tx, std::vector<CTxOut>{helperOut, qsbOut});
+            txdata.Init(tx, std::move(spentOutputs));
         } else {
             txdata.Init(tx, std::vector<CTxOut>{});
         }
-        ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
-        MutableTransactionSignatureChecker checker(&tx, 0, helperOut.nValue, txdata, MissingDataBehavior::FAIL);
-        helper_signed = VerifyScript(
-            tx.vin[0].scriptSig,
-            helperOut.scriptPubKey,
-            &tx.vin[0].scriptWitness,
-            STANDARD_SCRIPT_VERIFY_FLAGS,
-            checker,
-            &serror);
-        if (!helper_signed) {
-            throw JSONRPCError(RPC_WALLET_ERROR,
-                std::string("Failed to sign helper input 0: ") + ScriptErrorString(serror));
+        helper_signed = true;
+        for (size_t i = 0; i < qsb_idx; ++i) {
+            ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+            MutableTransactionSignatureChecker checker(&tx, static_cast<unsigned int>(i), helperOuts[i].nValue, txdata, MissingDataBehavior::FAIL);
+            const bool ok = VerifyScript(
+                tx.vin[i].scriptSig,
+                helperOuts[i].scriptPubKey,
+                &tx.vin[i].scriptWitness,
+                STANDARD_SCRIPT_VERIFY_FLAGS,
+                checker,
+                &serror);
+            if (!ok) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    "Failed to sign helper input " + std::to_string(i) + ": " + ScriptErrorString(serror));
+            }
         }
     }
 
@@ -507,6 +546,7 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
     result.pushKV("rawtx", EncodeHexTx(finalTx));
     result.pushKV("size", static_cast<int>(::GetSerializeSize(finalTx, PROTOCOL_VERSION)));
     result.pushKV("helper_signed", helper_signed);
+    result.pushKV("qsb_input_index", static_cast<int>(qsb_idx));
     result.pushKV("dest_is_qsb", destIsQSB);
     if (destIsQSB) {
         result.pushKV("dest_qsb_vout", omniPayload.empty() ? 0 : 1);
@@ -814,6 +854,8 @@ static UniValue exportqsbgrind(const JSONRPCRequest& request)
             {"helper_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Explicit helper UTXO txid (Config A input 0). Omit to auto-select smallest wallet UTXO"},
             {"helper_vout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "Helper UTXO vout index (required if helper_txid is set)"},
             {"fee_sat", RPCArg::Type::NUM, RPCArg::Default{31000}, "Transaction fee in satoshis"},
+            {"helper2_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Optional second helper UTXO txid (input 1, used when omni_payload is set; omit to auto-select)"},
+            {"helper2_vout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "Second helper UTXO vout index (required if helper2_txid is set)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -825,13 +867,20 @@ static UniValue exportqsbgrind(const JSONRPCRequest& request)
                 {RPCResult::Type::NUM, "helper_vout", "Selected helper UTXO vout (input 0)"},
                 {RPCResult::Type::NUM, "helper_value_sat", "Selected helper UTXO value in satoshis"},
                 {RPCResult::Type::NUM, "helper_sequence", "nSequence for helper input 0"},
+                {RPCResult::Type::STR_HEX, "helper2_txid", /*optional=*/true, "Selected second helper UTXO txid (input 1, present when omni_payload is set)"},
+                {RPCResult::Type::NUM, "helper2_vout", /*optional=*/true, "Selected second helper UTXO vout (input 1)"},
+                {RPCResult::Type::NUM, "helper2_value_sat", /*optional=*/true, "Selected second helper UTXO value in satoshis"},
+                {RPCResult::Type::NUM, "helper2_sequence", /*optional=*/true, "nSequence for helper input 1"},
                 {RPCResult::Type::STR, "dest_address", "Destination address"},
                 {RPCResult::Type::BOOL, "dest_is_qsb", "True if destination is a pending QSB address"},
                 {RPCResult::Type::STR_HEX, "dest_script_hex", "Destination scriptPubKey hex"},
+                {RPCResult::Type::STR_HEX, "omni_payload_hex", /*optional=*/true, "Optional Omni Class C or Shielded MSC1 OP_RETURN payload hex"},
                 {RPCResult::Type::NUM, "output_value_sat", "Destination output value in satoshis"},
                 {RPCResult::Type::NUM, "fee_sat", "Fee in satoshis"},
                 {RPCResult::Type::NUM, "tx_version", "Spending transaction nVersion (1)"},
-                {RPCResult::Type::NUM, "qsb_input_index", "QSB input index (1)"},
+                {RPCResult::Type::NUM, "input_count", "Total transaction inputs (2 for plain spend, 3 for Omni/Shielded OP_RETURN spend)"},
+                {RPCResult::Type::NUM, "vout_count", "Total transaction outputs (1 for plain spend, 2 for Omni/Shielded OP_RETURN spend)"},
+                {RPCResult::Type::NUM, "qsb_input_index", "QSB input index (1 for plain spend, 2 for Omni/Shielded OP_RETURN spend)"},
                 {RPCResult::Type::STR, "hash_mode", "Puzzle hash mode (sha256 or ripemd160)"},
                 {RPCResult::Type::NUM, "n", "HORS key count per round"},
                 {RPCResult::Type::NUM, "t1_signed", "Round 1 signed subset count"},
@@ -848,8 +897,10 @@ static UniValue exportqsbgrind(const JSONRPCRequest& request)
                 {RPCResult::Type::ARR, "round2_dummy_sigs", "Round 2 public dummy signatures",
                     {{RPCResult::Type::STR_HEX, "", "9-byte dummy signature hex"}}},
                 {RPCResult::Type::STR_HEX, "txin0_preimage_hex", "Serialized input 0 for legacy SIGHASH_ALL preimage"},
-                {RPCResult::Type::STR_HEX, "txin1_prefix_hex", "Serialized input 1 outpoint prefix"},
-                {RPCResult::Type::STR_HEX, "serialized_output_hex", "Serialized single output"},
+                {RPCResult::Type::STR_HEX, "helpers_preimage_hex", "Concatenated serialized helper inputs (vin[0..qsb_input_index-1])"},
+                {RPCResult::Type::STR_HEX, "txin1_prefix_hex", "Serialized QSB input outpoint prefix"},
+                {RPCResult::Type::STR_HEX, "serialized_output_hex", "Serialized destination output"},
+                {RPCResult::Type::STR_HEX, "serialized_outputs_hex", "Concatenated serialized outputs (OP_RETURN + destination when omni_payload is set)"},
                 {RPCResult::Type::STR_HEX, "pin_prefix_hex", "Legacy SIGHASH_ALL pinning preimage prefix up to scriptCode"},
                 {RPCResult::Type::BOOL, "contains_preimages", "Always false (public-only export)"},
             }
@@ -906,10 +957,26 @@ static UniValue exportqsbgrind(const JSONRPCRequest& request)
         }
     }
 
+    std::optional<COutPoint> helper2Outpoint;
+    const bool has_helper2_txid = (request.params.size() > 7 && !request.params[7].isNull() &&
+                                   (!request.params[7].isStr() || !request.params[7].get_str().empty()));
+    const bool has_helper2_vout = (request.params.size() > 8 && !request.params[8].isNull());
+    if (has_helper2_txid != has_helper2_vout) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "helper2_txid and helper2_vout must be provided together");
+    }
+    if (has_helper2_txid) {
+        uint256 helper2Txid = ParseHashV(request.params[7], "helper2_txid");
+        int helper2Vout = request.params[8].getInt<int>();
+        if (helper2Vout < 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "helper2_vout must be >= 0");
+        }
+        helper2Outpoint = COutPoint(helper2Txid, static_cast<uint32_t>(helper2Vout));
+    }
+
     QSBWallet::QSBGrindBundle bundle;
     std::string error;
     if (!h.qsb->ExportGrindBundle(h.iwallet.get(), outpoint, destScript, omniPayload,
-                                   bundle, error, helperOutpoint, feeSat)) {
+                                   bundle, error, helperOutpoint, feeSat, helper2Outpoint)) {
         throw JSONRPCError(RPC_MISC_ERROR, error);
     }
 
@@ -930,12 +997,23 @@ static UniValue exportqsbgrind(const JSONRPCRequest& request)
     result.pushKV("helper_vout", static_cast<int>(bundle.helper_outpoint.n));
     result.pushKV("helper_value_sat", bundle.helper_amount);
     result.pushKV("helper_sequence", static_cast<uint64_t>(bundle.helper_sequence));
+    if (bundle.helper2_outpoint.has_value()) {
+        result.pushKV("helper2_txid", bundle.helper2_outpoint->hash.ToString());
+        result.pushKV("helper2_vout", static_cast<int>(bundle.helper2_outpoint->n));
+        result.pushKV("helper2_value_sat", bundle.helper2_amount);
+        result.pushKV("helper2_sequence", static_cast<uint64_t>(bundle.helper2_sequence));
+    }
     result.pushKV("dest_address", destAddrStr);
     result.pushKV("dest_is_qsb", destIsQSB);
     result.pushKV("dest_script_hex", HexStr(bundle.dest_script));
+    if (!bundle.omni_payload.empty()) {
+        result.pushKV("omni_payload_hex", HexStr(bundle.omni_payload));
+    }
     result.pushKV("output_value_sat", bundle.output_value);
     result.pushKV("fee_sat", bundle.fee_sat);
     result.pushKV("tx_version", bundle.tx_version);
+    result.pushKV("input_count", static_cast<int>(bundle.input_count));
+    result.pushKV("vout_count", static_cast<int>(bundle.vout_count));
     result.pushKV("qsb_input_index", static_cast<int>(bundle.qsb_input_index));
     result.pushKV("hash_mode", bundle.config.hash_mode == QSBHashMode::RIPEMD160 ? "ripemd160" : "sha256");
     result.pushKV("n", bundle.config.n);
@@ -951,8 +1029,10 @@ static UniValue exportqsbgrind(const JSONRPCRequest& request)
     result.pushKV("round1_dummy_sigs", r1_arr);
     result.pushKV("round2_dummy_sigs", r2_arr);
     result.pushKV("txin0_preimage_hex", HexStr(bundle.txin0_preimage));
+    result.pushKV("helpers_preimage_hex", HexStr(bundle.helpers_preimage));
     result.pushKV("txin1_prefix_hex", HexStr(bundle.txin1_prefix));
     result.pushKV("serialized_output_hex", HexStr(bundle.serialized_output));
+    result.pushKV("serialized_outputs_hex", HexStr(bundle.serialized_outputs));
     result.pushKV("pin_prefix_hex", HexStr(bundle.pin_prefix));
     result.pushKV("contains_preimages", false);
     return result;
@@ -966,8 +1046,8 @@ static const CRPCCommand commands[] =
     { "qsb",               "createqsbaddress",   &createqsbaddress,    {"config"} },
     { "qsb",               "fundqsbaddress",     &fundqsbaddress,      {"qsb_id", "amount", "subtractfeefromamount"} },
     { "qsb",               "registerqsbfunding", &registerqsbfunding,  {"qsb_id", "txid", "vout"} },
-    { "qsb",               "exportqsbgrind",     &exportqsbgrind,      {"txid", "vout", "destination", "omni_payload", "helper_txid", "helper_vout", "fee_sat"} },
-    { "qsb",               "createqsbspend",     &createqsbspend,      {"txid", "vout", "destination", "locktime", "round1_indices", "round2_indices", "omni_payload", "helper_txid", "helper_vout", "sequence", "allow_reuse", "allow_unsolved_template", "fee_sat"} },
+    { "qsb",               "exportqsbgrind",     &exportqsbgrind,      {"txid", "vout", "destination", "omni_payload", "helper_txid", "helper_vout", "fee_sat", "helper2_txid", "helper2_vout"} },
+    { "qsb",               "createqsbspend",     &createqsbspend,      {"txid", "vout", "destination", "locktime", "round1_indices", "round2_indices", "omni_payload", "helper_txid", "helper_vout", "sequence", "allow_reuse", "allow_unsolved_template", "fee_sat", "helper2_txid", "helper2_vout"} },
 };
 
 void RegisterQSBRPCCommands(CRPCTable &tableRPC)

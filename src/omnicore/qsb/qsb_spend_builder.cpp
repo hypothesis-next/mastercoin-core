@@ -386,10 +386,18 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
         return CMutableTransaction();
     }
 
+    if (omni_payload.size() > 80) {
+        return fail("QSB: omni_payload exceeds standard 80-byte OP_RETURN relay limit (" +
+                    std::to_string(omni_payload.size()) + " bytes)");
+    }
+
     if (params.helper_outpoint.IsNull()) {
         return fail("helper_outpoint is null: the Config A layout requires a real "
                     "helper UTXO at input index 0 (use helper_txid/helper_vout "
                     "from a wallet UTXO, or provide one via fundqsbaddress change)");
+    }
+    if (params.helper_outpoint == params.funding_outpoint) {
+        return fail("QSB: helper_outpoint must differ from funding_outpoint");
     }
     if (params.funding_amount <= 0 || params.helper_amount <= 0 || fee < 0) {
         return fail("QSB: funding_amount, helper_amount must be > 0 and fee >= 0");
@@ -399,7 +407,44 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
         return fail("QSB: input/fee amounts out of valid money range");
     }
 
-    const CAmount total_in = params.funding_amount + params.helper_amount;
+    CAmount total_in = params.funding_amount + params.helper_amount;
+    const bool has_helper2 = params.helper2_outpoint.has_value();
+    if (has_helper2) {
+        if (omni_payload.empty()) {
+            return fail("QSB: helper2_outpoint is only used when omni_payload is non-empty");
+        }
+        if (params.helper2_outpoint->IsNull()) {
+            return fail("QSB: helper2_outpoint cannot be null");
+        }
+        if (*params.helper2_outpoint == params.funding_outpoint ||
+            *params.helper2_outpoint == params.helper_outpoint) {
+            return fail("QSB: helper2_outpoint must be distinct from funding_outpoint and helper_outpoint");
+        }
+        if (params.helper2_amount <= 0 || !MoneyRange(params.helper2_amount) ||
+            total_in > MAX_MONEY - params.helper2_amount) {
+            return fail("QSB: helper2_amount out of valid money range");
+        }
+        total_in += params.helper2_amount;
+
+        // For Omni Class C payloads ("omni" magic prefix), Omni Core selects the
+        // sender as the address with the highest total input satoshis. Enforce
+        // strict QSB dominance over helper0 + helper1 so Omni transfers are
+        // mathematically guaranteed to be attributed to the QSB address even if
+        // both helper UTXOs belong to the same classical address.
+        const bool is_omni_class_c =
+            omni_payload.size() >= 4 &&
+            omni_payload[0] == 0x6f && omni_payload[1] == 0x6d &&
+            omni_payload[2] == 0x6e && omni_payload[3] == 0x69;
+        if (is_omni_class_c) {
+            const CAmount helpers_total = params.helper_amount + params.helper2_amount;
+            if (params.funding_amount <= helpers_total) {
+                return fail("QSB: Omni Class C spend requires QSB UTXO value (" +
+                            std::to_string(params.funding_amount) + " sat) > helper0+helper1 (" +
+                            std::to_string(helpers_total) + " sat) so the QSB address is strictly the Omni sender");
+            }
+        }
+    }
+
     if (fee >= total_in) {
         return fail("fee equals or exceeds total input value: fee " + std::to_string(fee) +
                     " >= helper+qsb " + std::to_string(total_in));
@@ -418,22 +463,30 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     tx.nLockTime = params.locktime;
 
     // ========================================================================
-    // Inputs — Config A shape: helper input at index 0, QSB at index 1
+    // Inputs — Config A shape:
+    //   - 1-output spend: helper0 at vin[0], QSB at vin[1]
+    //   - 2-output Omni/Shielded spend: helper0 at vin[0], helper1 at vin[1], QSB at vin[2]
     // ========================================================================
     CTxIn helper_in;
     helper_in.prevout = params.helper_outpoint;
     helper_in.nSequence = params.helper_sequence;
     tx.vin.push_back(helper_in);
 
+    if (has_helper2) {
+        CTxIn helper2_in;
+        helper2_in.prevout = *params.helper2_outpoint;
+        helper2_in.nSequence = params.helper2_sequence;
+        tx.vin.push_back(helper2_in);
+    }
+
+    const unsigned int QSB_INPUT_INDEX = static_cast<unsigned int>(tx.vin.size());
     CTxIn qsb_in;
     qsb_in.prevout = params.funding_outpoint;
     qsb_in.nSequence = params.qsb_sequence;
     tx.vin.push_back(qsb_in);
 
-    const unsigned int QSB_INPUT_INDEX = 1;
-
     // ========================================================================
-    // Outputs
+    // Outputs (OP_RETURN at vout[0] if present, recipient at highest vout)
     // ========================================================================
     if (!omni_payload.empty()) {
         CTxOut op_return;

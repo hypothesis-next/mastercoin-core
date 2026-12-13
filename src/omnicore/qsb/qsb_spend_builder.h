@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,11 @@
  *
  * The QSB design requires the QSB input to be at index >= num_outputs so that
  * SIGHASH_SINGLE triggers the z=1 bug for dummy signature verification.
- * Standard layout: helper input at index 0, QSB input at index 1, 1 output.
+ * Standard layout:
+ *   - 1-output spend: helper0 at vin[0], QSB at vin[1] (index 1 >= 1).
+ *   - 2-output Omni/Shielded OP_RETURN spend: helper0 at vin[0], helper1 at
+ *     vin[1], QSB at vin[2] (index 2 >= 2), with OP_RETURN at vout[0] and
+ *     destination at vout[1] (Omni Class C highest-vout recipient rule).
  *
  * Spending flow:
  *   1. Load stored QSBScriptMaterial for the UTXO
@@ -34,7 +39,7 @@
  *   3. Compute sighash with FindAndDelete (remove selected dummy sigs)
  *   4. Recover EC pubkeys from sighash via ECDSA recovery
  *   5. Build witness stack (scriptSig for bare QSB scriptPubKey)
- *   6. Attach destination output (+ optional OP_RETURN Omni payload)
+ *   6. Attach destination output (+ optional OP_RETURN Omni/Shielded payload)
  *
  * References:
  *   - github.com/avihu28/Quantum-Safe-Bitcoin-Transactions
@@ -44,8 +49,9 @@
 //! GPU search results for spending a QSB UTXO
 struct QSBSpendParams {
     uint32_t locktime{0};                       //!< Found by GPU pinning search
-    uint32_t helper_sequence{0xfffffffe};       //!< nSequence for helper input (index 0)
-    uint32_t qsb_sequence{0xfffffffe};          //!< nSequence for QSB input (index 1; GPU pinning search field)
+    uint32_t helper_sequence{0xfffffffe};       //!< nSequence for helper input 0
+    uint32_t helper2_sequence{0xfffffffe};      //!< nSequence for optional helper input 1 (when omni_payload is non-empty)
+    uint32_t qsb_sequence{0xfffffffe};          //!< nSequence for QSB input (GPU pinning search field)
     std::vector<int> round1_indices;            //!< HORS indices for round 1 (t1 values)
     std::vector<int> round2_indices;            //!< HORS indices for round 2 (t2 values)
     COutPoint funding_outpoint;                 //!< The QSB UTXO to spend
@@ -54,7 +60,12 @@ struct QSBSpendParams {
     //! helper input at index 0 shifts the QSB input to index 1 >= num_outputs
     //! so the SIGHASH_SINGLE bug (z = uint256::ONE) applies to dummy pubkeys.
     COutPoint helper_outpoint;
-    CAmount helper_amount{0};                   //!< Value of the helper UTXO in satoshis
+    CAmount helper_amount{0};                   //!< Value of helper input 0 in satoshis
+    //! Optional second helper UTXO at input index 1 for 2-output spends
+    //! (vout[0] = OP_RETURN Omni/Shielded payload, vout[1] = destination),
+    //! shifting the QSB input to index 2 >= 2 so SIGHASH_SINGLE still fires.
+    std::optional<COutPoint> helper2_outpoint;
+    CAmount helper2_amount{0};                  //!< Value of helper input 1 in satoshis
     //! Fail closed (default: true) if pinning or round EC puzzle recovery fails.
     //! Set false ONLY for structural/template dry-runs without a GPU solution.
     bool require_solved_puzzles{true};

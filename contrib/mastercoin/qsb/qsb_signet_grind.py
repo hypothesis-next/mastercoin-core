@@ -203,16 +203,24 @@ def puzzle_hash(pubkey_bytes: bytes, hash_mode: str) -> bytes:
 
 
 def compute_legacy_sighash_all(bundle: dict, script_code: bytes, qsb_sequence: int, locktime: int) -> bytes:
+    input_count = int(bundle.get("input_count", 2))
+    vout_count = int(bundle.get("vout_count", 1))
+    helpers_preimage = bytes.fromhex(
+        bundle.get("helpers_preimage_hex", bundle["txin0_preimage_hex"])
+    )
+    outputs_bytes = bytes.fromhex(
+        bundle.get("serialized_outputs_hex", bundle["serialized_output_hex"])
+    )
     preimage = (
         struct.pack("<I", bundle["tx_version"])
-        + encode_varint(2)
-        + bytes.fromhex(bundle["txin0_preimage_hex"])
+        + encode_varint(input_count)
+        + helpers_preimage
         + bytes.fromhex(bundle["txin1_prefix_hex"])
         + encode_varint(len(script_code))
         + script_code
         + struct.pack("<I", qsb_sequence)
-        + encode_varint(1)
-        + bytes.fromhex(bundle["serialized_output_hex"])
+        + encode_varint(vout_count)
+        + outputs_bytes
         + struct.pack("<I", locktime)
         + struct.pack("<I", 1)  # SIGHASH_ALL
     )
@@ -298,8 +306,14 @@ def cmd_prepare(args):
         f"destination={args.destination}",
         f"fee_sat={args.fee_sat}",
     ]
+    if args.omni_payload:
+        named_cmd.append(f"omni_payload={args.omni_payload}")
     if args.helper_txid is not None:
         named_cmd += [f"helper_txid={args.helper_txid}", f"helper_vout={args.helper_vout}"]
+    if args.helper2_txid is not None or args.helper2_vout is not None:
+        if args.helper2_txid is None or args.helper2_vout is None:
+            raise SystemExit("ERROR: --helper2-txid and --helper2-vout must be passed together")
+        named_cmd += [f"helper2_txid={args.helper2_txid}", f"helper2_vout={args.helper2_vout}"]
     proc = subprocess.run(named_cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(f"ERROR: exportqsbgrind failed: {proc.stderr.strip()}")
@@ -339,6 +353,10 @@ def cmd_prepare(args):
     print(f"Wrote public-only QSB grind bundle to {out_path}")
     print(f"  funding: {bundle['funding_txid']}:{bundle['funding_vout']} ({bundle['funding_value_sat']} sats)")
     print(f"  helper:  {bundle['helper_txid']}:{bundle['helper_vout']} ({bundle['helper_value_sat']} sats)")
+    if "helper2_txid" in bundle:
+        print(f"  helper2: {bundle['helper2_txid']}:{bundle['helper2_vout']} ({bundle['helper2_value_sat']} sats)")
+    if bundle.get("omni_payload_hex"):
+        print(f"  payload: {bundle['omni_payload_hex']} ({len(bundle['omni_payload_hex']) // 2} bytes)")
     print(f"  dest:    {bundle['dest_address']} (dest_is_qsb={bundle['dest_is_qsb']}, output={bundle['output_value_sat']} sats, fee={bundle['fee_sat']} sats)")
     print(f"  config:  n={bundle['n']}, R1={bundle['t1_signed']}+{bundle['t1_bonus']}b, R2={bundle['t2_signed']}+{bundle['t2_bonus']}b, hash_mode={bundle['hash_mode']}")
 
@@ -379,6 +397,10 @@ def cmd_assemble(args):
         f"fee_sat={bundle['fee_sat']}",
         "allow_unsolved_template=false",
     ]
+    if bundle.get("omni_payload_hex"):
+        cmd.append(f"omni_payload={bundle['omni_payload_hex']}")
+    if "helper2_txid" in bundle:
+        cmd += [f"helper2_txid={bundle['helper2_txid']}", f"helper2_vout={bundle['helper2_vout']}"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(f"ERROR: createqsbspend failed: {proc.stderr.strip()}")
@@ -408,8 +430,11 @@ def main():
     p_prep.add_argument("--txid", required=True, help="Funded QSB UTXO txid")
     p_prep.add_argument("--vout", type=int, required=True, help="Funded QSB UTXO vout")
     p_prep.add_argument("--destination", required=True, help="Destination address (classical or pending QSB qst1...)")
+    p_prep.add_argument("--omni-payload", default="", help="Optional Omni Class C or Shielded MSC1 OP_RETURN payload hex (<=80 bytes)")
     p_prep.add_argument("--helper-txid", default=None, help="Optional explicit helper UTXO txid")
     p_prep.add_argument("--helper-vout", type=int, default=None, help="Optional explicit helper UTXO vout")
+    p_prep.add_argument("--helper2-txid", default=None, help="Optional explicit second helper UTXO txid (for Omni/Shielded OP_RETURN spends)")
+    p_prep.add_argument("--helper2-vout", type=int, default=None, help="Optional explicit second helper UTXO vout")
     p_prep.add_argument("--fee-sat", type=int, default=31000, help="Fee in satoshis (default 31000)")
     p_prep.add_argument("--out", default="grind_bundle.json", help="Output JSON bundle path")
     p_prep.set_defaults(func=cmd_prepare)
