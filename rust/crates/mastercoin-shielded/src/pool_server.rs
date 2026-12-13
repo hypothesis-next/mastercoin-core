@@ -184,7 +184,7 @@ impl ShieldedPoolState {
             }
         }
 
-        let digest = tx.digest();
+        let digest = tx.digest(&ring_pts)?;
         for inp in &tx.inputs {
             self.nullifiers.insert(inp.nullifier);
         }
