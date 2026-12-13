@@ -131,8 +131,9 @@ The default branch, `main` (formerly `maintained`), is based on upstream
 tagged release. On mainnet it is meant to follow the same consensus rules as the
 latest upstream release, `v0.12.0.1`. That is a goal, not a proven result:
 the Stage 0 mainnet replay that would prove it is still in progress
-(reindexing on the Mac), so consensus compatibility with `v0.12.0.1`
-remains unproven.
+(the Mac replay completed its `-reindex` and is in network catch-up,
+having passed block 651,728 of 979,904 headers as of 12 Dec 2026), so
+consensus compatibility with `v0.12.0.1` remains unproven.
 
 What changed here on top of upstream `develop`:
 
@@ -184,7 +185,7 @@ What changed here on top of upstream `develop`:
 - A GitHub Sponsors funding file (`.github/FUNDING.yml`, PR #37 in this
   repo).
 
-Proven (11 Dec 2026, at `19d903c0f`, the current `maintained` head):
+Proven (11 Dec 2026, at `19d903c0f`, the then-current `maintained` head):
 
 - [Linux CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006582)
   passed on `maintained` at that head (conclusion: success, verified via
@@ -196,14 +197,17 @@ Proven (11 Dec 2026, at `19d903c0f`, the current `maintained` head):
 - Earlier (11 Dec 2026, at `b3f96767b`): local headless builds without BDB
   passed on GCC 13.4, 14.4 and 15.3: 758 of 758 unit tests (one,
   `script_assets_test`, is skipped unless `DIR_UNIT_TEST_DATA` is set),
-  and 13 of the 14 Omni functional tests, with `omni_freedexspec.py`
-  skipped because it needs the legacy BDB wallet.
+  and 13 of the then-14 Omni functional tests, with `omni_freedexspec.py`
+  skipped because it needs the legacy BDB wallet (the tree now carries 26
+  `omni_*.py` functional tests; see Testing).
 
 Not proven yet:
 
 - A mainnet replay comparing `main` with `v0.12.0.1`. The Stage 0
-  replay is under way (reindexing on the Mac), but until it finishes,
-  consensus compatibility with `v0.12.0.1` is not confirmed.
+  replay is under way on the Mac (`-reindex` complete; in network catch-up,
+  having passed block 651,728 of 979,904 headers as of 12 Dec 2026), but
+  until it finishes, consensus compatibility with `v0.12.0.1` is not
+  confirmed.
 - Windows and macOS builds.
 
 There are no releases or binaries yet.
@@ -232,10 +236,15 @@ Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
 
     make check
     python3 test/functional/test_runner.py \
-      omni_calculate_fee.py omni_reorg.py omni_clientexpiry.py omni_metadexprices.py \
-      omni_metadexphase3.py omni_stov1.py omni_deactivation.py omni_freeze.py \
-      omni_freedexspec.py omni_dexversionsspec.py omni_feecache.py omni_delegation.py \
-      omni_nonfungibletokens.py omni_safeaddress.py
+      omni_activemarkets.py omni_addresstxhistory.py omni_blocktxbatch.py \
+      omni_calculate_fee.py omni_clientexpiry.py omni_deactivation.py \
+      omni_delegation.py omni_dexversionsspec.py omni_feecache.py \
+      omni_freedexspec.py omni_freeze.py omni_funded_send.py \
+      omni_getcoin_txindex.py omni_metadexphase3.py omni_metadexprices.py \
+      omni_nonfungibletokens.py omni_qsb_address.py omni_qsb_roundtrip.py \
+      omni_referenceamount.py omni_reorg.py omni_rest.py \
+      omni_rpclogging.py omni_safeaddress.py omni_sendtomany_limit.py \
+      omni_signet.py omni_stov1.py
 
 `omni_freedexspec.py` is skipped when the build has no BDB.
 
@@ -243,8 +252,7 @@ Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
 
 - `main` (default): the maintained Core 24.1 + Omni `v0.12.0.1` line described above.
 - `maintained`: legacy transition pointer to `main` (being retired; open new PRs against `main`).
-- `port/core-v32.1`: Bitcoin Core 32.1 CMake port line.
-- `master`: upstream `master` (v0.11.0), unchanged.
+- `port/core-v32.1`: Bitcoin Core 32.1 CMake port line (Stage 1 CMake baseline landed at `de927bbe`).
 
 A port to Bitcoin Core 32.1 is in progress on `port/core-v32.1`.
 

@@ -281,11 +281,12 @@ maintainer height decision. Activation sequence:
   `src/omnicore/` remains the reference L1 engine while 24.1 ships and
   Stage 0 mainnet replay completes.
 - **All new Mastercoin layers are `std`-only Rust:** Zero external
-  `crates.io` dependencies across the 9 workspace crates under
+  `crates.io` dependencies across the 11 workspace crates under
   `rust/crates/` (`mastercoin-wire`, `mastercoin-tx`,
-  `mastercoin-proxy`, `mastercoin-issuer`, `mastercoin-escrow`,
-  `mastercoin-sponsor`, `mastercoin-shielded`, `mastercoin-swap`,
-  `mastercoin-desktop`) plus `contrib/mastercoin/poc-rs/`.
+  `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-issuer`,
+  `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-shielded`,
+  `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`) plus
+  `contrib/mastercoin/poc-rs/`.
 
 ## Standing gates
 
