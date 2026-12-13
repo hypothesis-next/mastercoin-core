@@ -105,6 +105,19 @@ bool PegCheckPhaseAFullBacking(
     uint64_t ratio_den);
 
 /**
+ * Compute minimum bond base-units required in Phase B to maintain coverage >= coverage_buffer_bps
+ * (ceil division using 256-bit intermediates so large supply/price/buffer never overflow).
+ * Returns false if inputs are invalid or required bond exceeds INT64_MAX.
+ */
+bool PegComputePhaseBRequiredBond(
+    int64_t supply,
+    bool peg_divisible,
+    uint16_t coverage_buffer_bps,
+    uint64_t price_1e8,
+    bool bond_divisible,
+    int64_t& required_out);
+
+/**
  * Compute named coverage regime (PEG-DESIGN.md §7.3 & §8.3):
  * - STALE_EXIT if (current_block - last_attestation_block > 10 * staleness_blocks) AND pending_block == 0
  * - OPEN if cov_bps >= coverage_buffer_bps

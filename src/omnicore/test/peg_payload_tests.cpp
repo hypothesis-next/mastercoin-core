@@ -399,4 +399,70 @@ BOOST_AUTO_TEST_CASE(createpayload_issuance_pegged_phase_a_and_b_roundtrip)
     BOOST_CHECK(txB.getPegOracles() == oracles);
 }
 
+BOOST_AUTO_TEST_CASE(redteam_parser_bounds_and_oracle_sanitation)
+{
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 100;
+    uint256 txid;
+    txid.SetNull();
+    const uint64_t overInt64 = static_cast<uint64_t>(MAX_INT_8_BYTES) + 1ULL;
+
+    // Type 61 must reject price > INT64_MAX and backed_supply > INT64_MAX (§6.1 rule 1)
+    {
+        auto p = CreatePayload_PriceAttestation(42, overInt64, 0);
+        CMPTransaction tx;
+        tx.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+               p.data(), static_cast<unsigned int>(p.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK(!tx.interpret_Transaction());
+    }
+    {
+        auto p = CreatePayload_PriceAttestation(42, 100000000ULL, overInt64);
+        CMPTransaction tx;
+        tx.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+               p.data(), static_cast<unsigned int>(p.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK(!tx.interpret_Transaction());
+    }
+
+    // Type 54 Phase A must reject ratio_num or ratio_den > INT64_MAX
+    {
+        auto p = CreatePayload_IssuancePegged(
+            OMNI_PROPERTY_MSC, MSC_PROPERTY_TYPE_DIVISIBLE, 0,
+            "Cat", "Sub", "BadRatio", "", "",
+            PEG_MODE_PHASE_A, 1, overInt64, 1, 0, 6, 100000, 144, 0, {});
+        CMPTransaction tx;
+        tx.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+               p.data(), static_cast<unsigned int>(p.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK(!tx.interpret_Transaction());
+    }
+
+    // Type 54 and Type 62 must reject duplicate oracle addresses and delimiter/control chars
+    {
+        std::vector<std::string> dupOracles = {
+            "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+            "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+        };
+        auto p54 = CreatePayload_IssuancePegged(
+            OMNI_PROPERTY_MSC, MSC_PROPERTY_TYPE_DIVISIBLE, 0,
+            "Cat", "Sub", "DupOracle", "", "",
+            PEG_MODE_PHASE_B, 1, 0, 0, 12000, 6, 100000, 144, 2, dupOracles);
+        CMPTransaction tx54;
+        tx54.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+                 p54.data(), static_cast<unsigned int>(p54.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK(!tx54.interpret_Transaction());
+
+        auto p62 = CreatePayload_OracleSetUpdate(42, 2, dupOracles);
+        CMPTransaction tx62;
+        tx62.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+                 p62.data(), static_cast<unsigned int>(p62.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK(!tx62.interpret_Transaction());
+    }
+    {
+        std::vector<std::string> badOracles = {"1oracle,injected\nB,1,evil,999"};
+        auto p62 = CreatePayload_OracleSetUpdate(42, 1, badOracles);
+        CMPTransaction tx62;
+        tx62.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+                 p62.data(), static_cast<unsigned int>(p62.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK(!tx62.interpret_Transaction());
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

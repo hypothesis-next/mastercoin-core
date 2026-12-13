@@ -179,15 +179,21 @@ bool BalanceToJSON(const std::string& address, uint32_t property, UniValue& bala
     int64_t nAvailable = GetAvailableTokenBalance(address, property);
     int64_t nReserved = GetReservedTokenBalance(address, property);
     int64_t nFrozen = GetFrozenTokenBalance(address, property);
+    int64_t nBondReserve = GetTokenBalance(address, property, BOND_RESERVE);
+    int64_t nRedeemReserve = GetTokenBalance(address, property, REDEEM_RESERVE);
 
     if (divisible) {
         balance_obj.pushKV("balance", FormatDivisibleMP(nAvailable));
         balance_obj.pushKV("reserved", FormatDivisibleMP(nReserved));
         balance_obj.pushKV("frozen", FormatDivisibleMP(nFrozen));
+        if (nBondReserve > 0) balance_obj.pushKV("bondreserve", FormatDivisibleMP(nBondReserve));
+        if (nRedeemReserve > 0) balance_obj.pushKV("redeemreserve", FormatDivisibleMP(nRedeemReserve));
     } else {
         balance_obj.pushKV("balance", FormatIndivisibleMP(nAvailable));
         balance_obj.pushKV("reserved", FormatIndivisibleMP(nReserved));
         balance_obj.pushKV("frozen", FormatIndivisibleMP(nFrozen));
+        if (nBondReserve > 0) balance_obj.pushKV("bondreserve", FormatIndivisibleMP(nBondReserve));
+        if (nRedeemReserve > 0) balance_obj.pushKV("redeemreserve", FormatIndivisibleMP(nRedeemReserve));
     }
 
     return (nAvailable || nReserved || nFrozen);
@@ -1039,6 +1045,8 @@ static UniValue omni_getbalance(const JSONRPCRequest& request)
                {RPCResult::Type::STR_AMOUNT, "balance", "the available balance of the address"},
                {RPCResult::Type::STR_AMOUNT, "reserved", "the amount reserved by sell offers and accepts"},
                {RPCResult::Type::STR_AMOUNT, "frozen", "the amount frozen by the issuer (applies to managed properties only)"},
+               {RPCResult::Type::STR_AMOUNT, "bondreserve", /*optional=*/true, "the amount locked as pegged-currency bond collateral (omitted if 0)"},
+               {RPCResult::Type::STR_AMOUNT, "redeemreserve", /*optional=*/true, "the amount queued for pegged-currency epoch redemption (omitted if 0)"},
            },
        },
        RPCExamples{

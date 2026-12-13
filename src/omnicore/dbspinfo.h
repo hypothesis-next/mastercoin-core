@@ -96,6 +96,7 @@ public:
 
         // Pegged currency fields (PEG-DESIGN.md §3, §8, §9.2; gated by FEATURE_PEGGED)
         bool peg_flag;
+        int32_t last_grant_block; // Last block height of a Type 55 grant on this property (Rule 6 re-baseline guard)
         int32_t peg_creation_block;
         uint8_t peg_mode; // 0=none, 1=Phase A (in-kind), 2=Phase B (USD parity)
         uint32_t bond_property;
@@ -156,8 +157,8 @@ public:
             READWRITE(obj.historicalDelegates);
             if constexpr (std::is_same_v<Operation, CSerActionUnserialize>) {
                 // Legacy MP_spinfo records written prior to FEATURE_PEGGED end after
-                // historicalDelegates. Guard peg_flag deserialization so existing DBs
-                // deserialize cleanly without EOF when upgraded.
+                // historicalDelegates. Guard peg_flag and optional last_grant_block
+                // deserialization so existing DBs deserialize cleanly without EOF.
                 if (!s.empty()) {
                     READWRITE(obj.peg_flag);
                 } else {
@@ -165,11 +166,18 @@ public:
                 }
                 if (!obj.peg_flag) {
                     obj.resetPegFields();
+                    if (!s.empty()) {
+                        READWRITE(obj.last_grant_block);
+                    }
                 }
             } else {
                 READWRITE(obj.peg_flag);
+                if (!obj.peg_flag && obj.last_grant_block != 0) {
+                    READWRITE(obj.last_grant_block);
+                }
             }
             if (obj.peg_flag) {
+                READWRITE(obj.last_grant_block);
                 READWRITE(obj.peg_creation_block);
                 READWRITE(obj.peg_mode);
                 READWRITE(VARINT(obj.bond_property));

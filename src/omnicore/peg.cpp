@@ -6,6 +6,8 @@
 #include <omnicore/sp.h>
 #include <omnicore/tally.h>
 
+#include <arith_uint256.h>
+
 #include <algorithm>
 #include <cassert>
 #include <limits>
@@ -133,26 +135,28 @@ bool PegCoverageBps(
     }
     // cov_bps = floor( (price_1e8 * bond_total / bond_scale) / (10^8 * supply / peg_scale) * 10000 )
     //         = floor( (price_1e8 * bond_total * 10000 * peg_scale) / (10^8 * supply * bond_scale) )
-    unsigned __int128 num = static_cast<unsigned __int128>(price_1e8) *
-                            static_cast<unsigned __int128>(static_cast<uint64_t>(bond_total)) *
-                            static_cast<unsigned __int128>(10000ULL);
-    unsigned __int128 den = static_cast<unsigned __int128>(static_cast<uint64_t>(supply));
+    // Use 256-bit unsigned intermediates (arith_uint256) so price_1e8 * bond_total * 10000
+    // (up to ~2^140) can never overflow.
+    arith_uint256 num(price_1e8);
+    num *= arith_uint256(static_cast<uint64_t>(bond_total));
+    num *= arith_uint256(10000ULL);
 
+    arith_uint256 den(static_cast<uint64_t>(supply));
     if (peg_divisible == bond_divisible) {
-        den *= static_cast<unsigned __int128>(PEG_PRICE_SCALE);
+        den *= arith_uint256(PEG_PRICE_SCALE);
     } else if (peg_divisible && !bond_divisible) {
         // peg_scale = 10^8 cancels with 10^8 in denominator
     } else {
         // !peg_divisible && bond_divisible: den *= 10^16
-        den *= static_cast<unsigned __int128>(PEG_PRICE_SCALE);
-        den *= static_cast<unsigned __int128>(PEG_PRICE_SCALE);
+        den *= arith_uint256(PEG_PRICE_SCALE);
+        den *= arith_uint256(PEG_PRICE_SCALE);
     }
 
-    unsigned __int128 q = num / den;
-    if (q > static_cast<unsigned __int128>(std::numeric_limits<uint64_t>::max())) {
+    arith_uint256 q = num / den;
+    if (q > arith_uint256(std::numeric_limits<uint64_t>::max())) {
         cov_bps_out = std::numeric_limits<uint64_t>::max();
     } else {
-        cov_bps_out = static_cast<uint64_t>(q);
+        cov_bps_out = q.GetLow64();
     }
     return true;
 }
@@ -212,6 +216,41 @@ bool PegCheckPhaseAFullBacking(
     unsigned __int128 rhs = static_cast<unsigned __int128>(ratio_num) *
                             static_cast<unsigned __int128>(static_cast<uint64_t>(post_supply));
     return lhs >= rhs;
+}
+
+bool PegComputePhaseBRequiredBond(
+    int64_t supply,
+    bool peg_divisible,
+    uint16_t coverage_buffer_bps,
+    uint64_t price_1e8,
+    bool bond_divisible,
+    int64_t& required_out)
+{
+    if (supply < 0 || price_1e8 == 0 || coverage_buffer_bps < PEG_MIN_COVERAGE_BUFFER_BPS) return false;
+    if (supply == 0) {
+        required_out = 0;
+        return true;
+    }
+    // Need: price_1e8 * B * 10000 * peg_scale >= coverage_buffer_bps * 10^8 * supply * bond_scale
+    // Use 256-bit unsigned intermediates so coverage_buffer_bps * supply * 10^16 never overflows.
+    arith_uint256 rhs(coverage_buffer_bps);
+    rhs *= arith_uint256(static_cast<uint64_t>(supply));
+    if (peg_divisible == bond_divisible) {
+        rhs *= arith_uint256(PEG_PRICE_SCALE);
+    } else if (!peg_divisible && bond_divisible) {
+        rhs *= arith_uint256(PEG_PRICE_SCALE);
+        rhs *= arith_uint256(PEG_PRICE_SCALE);
+    }
+    // else (peg_divisible && !bond_divisible): peg_scale = 10^8 cancels with 10^8
+    arith_uint256 denom(price_1e8);
+    denom *= arith_uint256(10000ULL);
+
+    arith_uint256 req = (rhs + denom - arith_uint256(1)) / denom;
+    if (req > arith_uint256(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))) {
+        return false;
+    }
+    required_out = static_cast<int64_t>(req.GetLow64());
+    return true;
 }
 
 PegRegime ComputePegRegime(

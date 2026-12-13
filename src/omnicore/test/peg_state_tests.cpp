@@ -461,4 +461,109 @@ BOOST_AUTO_TEST_CASE(peg_inspection_and_createpayload_rpcs)
     BOOST_CHECK_EQUAL(infoRecovery["coveragebps"].getInt<uint64_t>(), 8500u);
 }
 
+BOOST_AUTO_TEST_CASE(redteam_rule6_bridge_cancel_withdraw_and_breaker_fixes)
+{
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 10;
+    const std::string bondIssuer = "1BondIssuerRedTeam0000000000000001";
+    const std::string pegIssuer  = "1PegIssuerRedTeam00000000000000002";
+    const std::string oracle1    = "1OracleRedTeam00000000000000000003";
+    const std::string oracle2    = "1OracleRedTeam00000000000000000004";
+    const std::string holder     = "1HolderRedTeam00000000000000000005";
+
+    // Create managed bond property
+    CMPSPInfo::Entry bondSp;
+    bondSp.issuer = bondIssuer;
+    bondSp.updateIssuer(10, 0, bondIssuer);
+    bondSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    bondSp.name = "ManagedBond";
+    bondSp.manual = true;
+    const uint32_t bondId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, bondSp, 10);
+    BOOST_REQUIRE(update_tally_map(pegIssuer, bondId, 1000 * COIN, BALANCE));
+
+    // Create Phase B pegged property (epoch=6, buffer=12000, delay=5, 2-of-2 oracles)
+    CMPSPInfo::Entry pegSp;
+    pegSp.issuer = pegIssuer;
+    pegSp.updateIssuer(10, 0, pegIssuer);
+    pegSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    pegSp.name = "RedTeamUSD";
+    pegSp.manual = true;
+    pegSp.peg_flag = true;
+    pegSp.peg_creation_block = 10;
+    pegSp.peg_mode = PEG_MODE_PHASE_B;
+    pegSp.bond_property = bondId;
+    pegSp.coverage_buffer_bps = 12000;
+    pegSp.epoch_blocks = 6;
+    pegSp.min_redeem = 1 * COIN;
+    pegSp.withdraw_delay_blocks = 5;
+    pegSp.oracle_threshold = 2;
+    pegSp.oracles = {oracle1, oracle2};
+    const uint32_t pegId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, pegSp, 10);
+
+    auto runTx = [&](const std::string& from, const std::string& to, int blk, std::vector<unsigned char> payload) -> int {
+        CMPTransaction tx;
+        uint256 h;
+        h.SetNull();
+        tx.Set(from, to, 0, h, blk, 1, payload.data(), static_cast<unsigned int>(payload.size()), OMNI_CLASS_C, 0);
+        tx.unlockLogic();
+        return tx.interpretPacket();
+    };
+
+    // 1. Initial deposit at block 10 (records bond_supply_at_deposit = 1000 COIN)
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 10, CreatePayload_BondDeposit(pegId, 500 * COIN)), 0);
+
+    // 2. Initial oracle round at block 10 ($1.00, non-bridge backed_supply=0), promotes at epoch 1 (block 16)
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 10, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 10, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    ProcessPegEpochSettlement(16);
+
+    // 3. RT-2: Bond issuer dilutes supply via Type 55 grant at block 17!
+    BOOST_CHECK_EQUAL(runTx(bondIssuer, bondIssuer, 17, CreatePayload_Grant(bondId, 500 * COIN, "")), 0);
+    // Attacker tries 1-satoshi Type 57 deposit at block 17 BEFORE any Type 58 attempt!
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 17, CreatePayload_BondDeposit(pegId, 1)), 0);
+    // Rule 6 re-baseline guard MUST NOT have re-baselined (last_attestation_block=10 < last_grant_block=17)
+    BOOST_CHECK_NE(runTx(pegIssuer, "", 17, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
+
+    // 4. RT-3: Bridge bond exemption — after oracle attests backed_supply = 1500 COIN (current supply),
+    //    is_bridge_bond becomes true and Type 58 succeeds without needing a manual Type 57 re-baseline!
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 18, CreatePayload_PriceAttestation(pegId, 1 * COIN, 1500 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 18, CreatePayload_PriceAttestation(pegId, 1 * COIN, 1500 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 19, CreatePayload_IssueAgainstBond(pegId, 100 * COIN)), 0);
+
+    // 5. RT-9: Same-epoch circuit-breaker bypass — >50% crash at block 20 ($0.40) + same-epoch
+    //    confirming round at block 21 ($0.41) MUST NOT clear issuance_breaker_active while last_price is still $1.00!
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 20, CreatePayload_PriceAttestation(pegId, 40000000ULL, 1500 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 20, CreatePayload_PriceAttestation(pegId, 40000000ULL, 1500 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 21, CreatePayload_PriceAttestation(pegId, 41000000ULL, 1500 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 21, CreatePayload_PriceAttestation(pegId, 41000000ULL, 1500 * COIN)), 0);
+    CMPSPInfo::Entry spAfter;
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, spAfter));
+    BOOST_CHECK(spAfter.issuance_breaker_active);
+    BOOST_CHECK_NE(runTx(pegIssuer, "", 21, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
+
+    // 6. RT-5: Deferred redemption cancellation across epochs (§8.3)
+    BOOST_REQUIRE(update_tally_map(holder, pegId, 10 * COIN, BALANCE));
+    // Queue redemption in epoch 2 (block 22), then cancel from epoch 4 (block 34, posInEpoch = 0 < 5)
+    BOOST_CHECK_EQUAL(runTx(holder, "", 22, CreatePayload_RedeemRequest(pegId, 10 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(holder, "", 34, CreatePayload_RedeemRequest(pegId, 0)), 0);
+    BOOST_CHECK_EQUAL(GetTokenBalance(holder, pegId, BALANCE), 10 * COIN);
+    BOOST_CHECK_EQUAL(GetTokenBalance(holder, pegId, REDEEM_RESERVE), 0);
+
+    // 7. RT-7: Failed Type 60 execute must NOT erase pending withdrawal request
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 35, CreatePayload_BondWithdraw(pegId, 10 * COIN, 0)), 0);
+    BOOST_CHECK(g_peg_withdraw_queue.count(std::make_pair(pegId, pegIssuer)) == 1);
+    // Execute at block 40 fails (breaker active) -> request MUST stay in queue
+    BOOST_CHECK_NE(runTx(pegIssuer, "", 40, CreatePayload_BondWithdraw(pegId, 0, 1)), 0);
+    BOOST_CHECK(g_peg_withdraw_queue.count(std::make_pair(pegId, pegIssuer)) == 1);
+
+    // 8. RT-8: Type 70 issuer change on wound-down property clears pending withdrawal requests
+    // Wind down supply & bond to 0
+    BOOST_REQUIRE(update_tally_map(pegIssuer, pegId, -100 * COIN, BALANCE));
+    BOOST_REQUIRE(update_tally_map(holder, pegId, -10 * COIN, BALANCE));
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, spAfter));
+    spAfter.bond_total = 0;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegId, spAfter, 41));
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, holder, 41, CreatePayload_ChangeIssuer(pegId)), 0);
+    BOOST_CHECK(g_peg_withdraw_queue.count(std::make_pair(pegId, pegIssuer)) == 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

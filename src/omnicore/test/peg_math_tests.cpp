@@ -155,4 +155,33 @@ BOOST_AUTO_TEST_CASE(oracle_median_breaker_and_backed_supply_tripwire)
     BOOST_CHECK(!PegCheckBackedSupplyTripwire(5000, 0, true));      // bridge halt (backed_supply=0) trips freeze
 }
 
+BOOST_AUTO_TEST_CASE(redteam_256bit_no_overflow_at_int64_max)
+{
+    const int64_t kMax = std::numeric_limits<int64_t>::max();
+    uint64_t cov = 0;
+
+    // Previously overflowed unsigned __int128 (price * bond_total * 10000 > 2^128)
+    BOOST_REQUIRE(PegCoverageBps(kMax, true, static_cast<uint64_t>(kMax), kMax, true, cov));
+    // Expected: floor(kMax * 10000 / 10^8) = floor(kMax / 10000) = 922337203685477
+    BOOST_CHECK_EQUAL(cov, static_cast<uint64_t>(kMax) / 10000ULL);
+
+    // Extreme case: bond_total = kMax, price = kMax, supply = 1 -> saturates to UINT64_MAX (never wraps to 0)
+    BOOST_REQUIRE(PegCoverageBps(kMax, true, static_cast<uint64_t>(kMax), 1, true, cov));
+    BOOST_CHECK_EQUAL(cov, std::numeric_limits<uint64_t>::max());
+
+    // Previously overflowed unsigned __int128 in Type 60 Phase B requiredBond
+    // (!peg_divisible && bond_divisible: buffer * supply * 10^16 > 2^128)
+    int64_t req = 0;
+    BOOST_REQUIRE(PegComputePhaseBRequiredBond(
+        1000000000000LL, /*peg_divisible=*/false, 12000,
+        1000000000000ULL, /*bond_divisible=*/true, req));
+    // Need: 12000 * 10^12 * 10^16 / (10^12 * 10000) = 1.2 * 10^16
+    BOOST_CHECK_EQUAL(req, 12000000000000000LL);
+
+    // If required bond exceeds INT64_MAX, must cleanly return false (never wrap to tiny requiredBond)
+    BOOST_CHECK(!PegComputePhaseBRequiredBond(
+        kMax, /*peg_divisible=*/false, 12000,
+        100000000ULL, /*bond_divisible=*/true, req));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
