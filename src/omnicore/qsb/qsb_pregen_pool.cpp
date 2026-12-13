@@ -4,12 +4,15 @@
 
 #include <omnicore/qsb/qsb_pregen_pool.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <iomanip>
-#include <random>
 #include <sstream>
 
 #include <crypto/sha256.h>
+#include <random.h>
+#include <span.h>
 #include <util/time.h>
 
 // ---------------------------------------------------------------------------
@@ -24,6 +27,18 @@ QSBPreGenPool::QSBPreGenPool(const QSBPoolConfig& config)
     , m_total_acquired(0)
     , m_last_generation_time_ms(0)
 {
+    if (m_config.hors_num_keys < 1) {
+        m_config.hors_num_keys = 1;
+    }
+    if (m_config.min_size < 1) {
+        m_config.min_size = 1;
+    }
+    if (m_config.max_size < m_config.min_size) {
+        m_config.max_size = m_config.min_size;
+    }
+    if (m_config.refill_interval_ms < 1) {
+        m_config.refill_interval_ms = 1;
+    }
 }
 
 QSBPreGenPool::~QSBPreGenPool()
@@ -37,25 +52,39 @@ QSBPreGenPool::~QSBPreGenPool()
 
 void QSBPreGenPool::Start()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(m_lifecycle_mutex);
     if (m_running.load()) return;
 
-    m_stop_requested.store(false);
-    m_running.store(true);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stop_requested.store(false);
+        m_running.store(true);
+    }
     m_worker = std::thread(&QSBPreGenPool::WorkerThread, this);
 }
 
 void QSBPreGenPool::Stop()
 {
-    if (!m_running.load()) return;
+    std::lock_guard<std::mutex> lifecycle_lock(m_lifecycle_mutex);
+    if (!m_running.load() && !m_worker.joinable()) return;
 
-    m_stop_requested.store(true);
+    {
+        // Hold m_mutex while setting stop flag so waiters in AcquireBlocking /
+        // WaitForFill can never miss the notification.
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stop_requested.store(true);
+    }
     m_cv.notify_all();
 
     if (m_worker.joinable()) {
         m_worker.join();
     }
 
-    m_running.store(false);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_pool.clear(); // HORSKeyMaterial destructors wipe secret preimages
+        m_running.store(false);
+    }
 }
 
 bool QSBPreGenPool::IsRunning() const
@@ -132,13 +161,10 @@ bool QSBPreGenPool::WaitForFill(uint64_t timeout_ms)
 
     std::unique_lock<std::mutex> lock(m_mutex);
 
-    while (m_pool.size() < static_cast<size_t>(m_config.min_size)) {
-        if (m_cv.wait_until(lock, deadline) == std::cv_status::timeout) {
-            return false;
-        }
-    }
-
-    return true;
+    return m_cv.wait_until(lock, deadline, [this]() {
+        return m_stop_requested.load() ||
+               m_pool.size() >= static_cast<size_t>(m_config.min_size);
+    }) && !m_stop_requested.load() && m_pool.size() >= static_cast<size_t>(m_config.min_size);
 }
 
 QSBPreGenPool::Stats QSBPreGenPool::GetStats() const
@@ -155,42 +181,43 @@ QSBPreGenPool::Stats QSBPreGenPool::GetStats() const
 // Key material generation
 // ---------------------------------------------------------------------------
 
-HORSKeyMaterial QSBPreGenPool::GenerateHORSKeyMaterial(uint64_t seed_entropy, int num_keys)
+namespace {
+// Deterministic domain-separated SHA-256 KDF strictly for test suites
+// passing an explicit non-zero seed_entropy.
+void DeriveTestBytes(uint64_t seed_entropy, uint64_t domain_seq, uint32_t counter, unsigned char out[32])
 {
+    static const unsigned char kTag[] = "QSB-TEST-KDF-v1";
+    unsigned char buf[sizeof(uint64_t) * 2 + sizeof(uint32_t)];
+    std::memcpy(buf, &seed_entropy, sizeof(uint64_t));
+    std::memcpy(buf + 8, &domain_seq, sizeof(uint64_t));
+    std::memcpy(buf + 16, &counter, sizeof(uint32_t));
+    CSHA256()
+        .Write(kTag, sizeof(kTag) - 1)
+        .Write(buf, sizeof(buf))
+        .Finalize(out);
+}
+} // namespace
+
+HORSKeyMaterial QSBPreGenPool::GenerateHORSKeyMaterial(uint64_t seed_entropy, int num_keys, uint64_t domain_seq)
+{
+    if (num_keys < 1) {
+        num_keys = 1;
+    }
+
     HORSKeyMaterial keys;
     keys.num_keys = num_keys;
 
-    // Initialize RNG
-    std::mt19937_64 rng;
-
-    if (seed_entropy != 0) {
-        rng.seed(seed_entropy);
-    } else {
-        // Use high-resolution time + hardware entropy
-        std::random_device rd;
-        std::hash<std::thread::id> hasher;
-        std::seed_seq::result_type thread_hash = static_cast<std::seed_seq::result_type>(hasher(std::this_thread::get_id()));
-        std::seed_seq seed{rd(), rd(), rd(), static_cast<std::seed_seq::result_type>(GetTimeMicros()), thread_hash};
-        rng.seed(seed);
-    }
-
-    // Generate scriptcode_midstate (random 32 bytes for now)
-    // In production, this comes from the actual script (tx outputs + scriptCode)
-    // We just need the SHA-256 internal state, not the final hash.
-    // For pre-gen, we use random bytes and the wallet will recompute later.
+    // Generate scriptcode_midstate placeholder (32 bytes, refreshed from actual scriptCode at spend time)
     keys.scriptcode_midstate.resize(32);
-    for (int i = 0; i < 32; ++i) {
-        keys.scriptcode_midstate[i] = static_cast<unsigned char>(rng() & 0xFF);
+    if (seed_entropy != 0) {
+        DeriveTestBytes(seed_entropy, domain_seq, 0xFFFFFFFFu, keys.scriptcode_midstate.data());
+    } else {
+        GetStrongRandBytes(keys.scriptcode_midstate);
     }
 
     // Generate dummy signatures (minimal 9-byte DER with SIGHASH_SINGLE
     // byte 0x03, matching QSBScriptAssembler::GenerateMaterial's encoding).
-    // NOTE: Real dummy sigs will come from wallet signing in final assembly
-    // (AssembleQSBOutput). These placeholders ensure the key material struct
-    // is complete for job building and verification pipeline testing.
-    // r must be an ON-CURSE x-coordinate for pubkey recovery to work
-    // (recovery from a non-curve r always fails); use the verified
-    // on-curve small-r set, cycling with a per-index salted s for uniqueness.
+    // r must be an on-curve x-coordinate for pubkey recovery to work.
     static const int kOnCurveSmallR[] = {
         1, 2, 3, 4, 6, 8, 12, 13, 14, 16, 20, 22, 25, 27, 32, 33, 38, 39,
         43, 44, 45, 47, 48, 52, 56, 57, 59, 61, 63, 64, 66, 69, 73, 74, 76,
@@ -209,20 +236,22 @@ HORSKeyMaterial QSBPreGenPool::GenerateHORSKeyMaterial(uint64_t seed_entropy, in
         keys.dummy_sigs.push_back(std::move(sig));
     }
 
-    // Generate HORS preimages and compute commitments
+    // Generate HORS secret preimages using Bitcoin Core's CSPRNG (GetStrongRandBytes)
+    // in production (seed_entropy == 0), and compute public Hash160 commitments.
     keys.preimages.reserve(num_keys);
     keys.commitments.reserve(num_keys);
 
     for (int i = 0; i < num_keys; ++i) {
-        // Preimage: 32 random bytes
         std::vector<unsigned char> preimage(32);
-        for (int j = 0; j < 32; ++j) {
-            preimage[j] = static_cast<unsigned char>(rng() & 0xFF);
+        if (seed_entropy != 0) {
+            DeriveTestBytes(seed_entropy, domain_seq, static_cast<uint32_t>(i), preimage.data());
+        } else {
+            GetStrongRandBytes(preimage);
         }
-        keys.preimages.push_back(preimage);
 
         // Commitment: Hash160(preimage) = RIPEMD160(SHA256(preimage))
         std::vector<unsigned char> commitment = ComputeHash160(preimage);
+        keys.preimages.push_back(std::move(preimage));
         keys.commitments.push_back(std::move(commitment));
     }
 
@@ -251,17 +280,28 @@ void QSBPreGenPool::WorkerThread()
             }
         }
 
-        // Generate new entry (outside lock to not block Acquire)
+        // Generate new entry for BOTH rounds outside lock so Acquire isn't blocked.
         int64_t start = GetTimeMicros();
+        uint64_t seq0 = m_gen_seq.fetch_add(2);
 
         QSBPoolEntry entry;
-        entry.keys = GenerateHORSKeyMaterial(m_config.seed_entropy, m_config.hors_num_keys);
+        entry.keys = GenerateHORSKeyMaterial(m_config.seed_entropy, m_config.hors_num_keys, seq0);
+        entry.round2_keys = GenerateHORSKeyMaterial(m_config.seed_entropy, m_config.hors_num_keys, seq0 + 1);
         entry.created_time = GetTime();
 
-        // Derive entry_id from first preimage
+        // Derive public entry_id from Hash160 of public commitments (never secret preimages)
+        std::vector<unsigned char> commit_concat;
+        commit_concat.reserve((entry.keys.commitments.size() + entry.round2_keys.commitments.size()) * 20);
+        for (const auto& c : entry.keys.commitments) {
+            commit_concat.insert(commit_concat.end(), c.begin(), c.end());
+        }
+        for (const auto& c : entry.round2_keys.commitments) {
+            commit_concat.insert(commit_concat.end(), c.begin(), c.end());
+        }
+        std::vector<unsigned char> id_hash = ComputeHash160(commit_concat);
         std::ostringstream oss;
         oss << std::hex;
-        for (unsigned char c : entry.keys.preimages[0]) {
+        for (unsigned char c : id_hash) {
             oss << std::setw(2) << std::setfill('0') << static_cast<int>(c);
         }
         entry.entry_id = oss.str();
@@ -270,7 +310,7 @@ void QSBPreGenPool::WorkerThread()
         {
             std::unique_lock<std::mutex> lock(m_mutex);
 
-            if (m_pool.size() < static_cast<size_t>(m_config.max_size)) {
+            if (!m_stop_requested.load() && m_pool.size() < static_cast<size_t>(m_config.max_size)) {
                 m_pool.push_back(std::move(entry));
                 m_total_generated.fetch_add(1);
 
@@ -280,6 +320,6 @@ void QSBPreGenPool::WorkerThread()
         }
 
         // Notify any waiters
-        m_cv.notify_one();
+        m_cv.notify_all();
     }
 }

@@ -9,6 +9,7 @@
 
 #include <univalue.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -19,23 +20,6 @@
  * Real network layer for the Morpheus P2P compute marketplace.
  * Replaces the stub transport in QSBMorpheusClient with actual HTTP
  * calls to the Lumerin proxy-router.
- *
- * Architecture:
- *   - Pluggable HTTP backend via std::function (mock for tests, curl for live)
- *   - Exponential backoff with configurable retries
- *   - Error classification: transient (retry) vs permanent (fail fast)
- *   - Escrow creation stub (MOR lock on Base chain)
- *   - Zero private key exposure — only public job payloads sent
- *
- * Usage:
- *   LumerinTransportConfig cfg;
- *   cfg.base_url = "http://localhost:3333";  // Lumerin proxy-router
- *   QSBLumerinTransport transport(cfg);
- *
- *   QSBMorpheusClient client;
- *   transport.InstallOn(client);  // replaces stub transport
- *
- *   auto jobs = client.SubmitJobs(keys, config);
  */
 
 //! HTTP response from the Lumerin proxy-router
@@ -48,7 +32,7 @@ struct LumerinHTTPResponse {
 
     bool IsSuccess() const { return status_code >= 200 && status_code < 300; }
     bool IsTransient() const {
-        return status_code == 429 || status_code == 502 ||
+        return status_code == 429 || status_code == 500 || status_code == 502 ||
                status_code == 503 || status_code == 504 || status_code == 0;
     }
 };
@@ -97,65 +81,69 @@ struct LumerinTransportError {
 /**
  * Lumerin HTTP Transport for Morpheus P2P compute marketplace.
  *
- * Handles job submission (POST /jobs), result polling (GET /jobs/{id}),
- * and escrow creation stubs. Uses exponential backoff for transient errors.
+ * Non-copyable and non-movable because default mock lambdas and InstallOn()
+ * callbacks capture `this`. Destructor cleanses `api_key` from memory.
  */
 class QSBLumerinTransport {
 public:
+    static constexpr size_t MAX_RESPONSE_BODY_BYTES = 256 * 1024;
+    static constexpr size_t MAX_JOB_ID_LEN = 128;
+
     explicit QSBLumerinTransport(const LumerinTransportConfig& config = LumerinTransportConfig());
+    ~QSBLumerinTransport();
+
+    QSBLumerinTransport(const QSBLumerinTransport&) = delete;
+    QSBLumerinTransport& operator=(const QSBLumerinTransport&) = delete;
+    QSBLumerinTransport(QSBLumerinTransport&&) = delete;
+    QSBLumerinTransport& operator=(QSBLumerinTransport&&) = delete;
 
     /**
-     * Set the HTTP backend implementation.
-     * Must be called before SubmitJob/PollJob if not using mock.
+     * Set the HTTP backend implementation. Both callbacks must be non-null.
      */
     void SetHTTPBackend(HTTPPostFn postFn, HTTPGetFn getFn);
 
     /**
      * Install this transport on a QSBMorpheusClient.
-     * Replaces the client's stub transport with live HTTP calls.
+     * Caller must ensure this transport outlives the client.
      */
     void InstallOn(QSBMorpheusClient& client);
 
     /**
      * Submit a job to the Lumerin proxy-router.
-     *
-     * POST {base_url}/v1/jobs
-     * Body: job payload JSON + escrow_txid
-     * Returns: job_id from Lumerin
-     *
-     * @param[in]  payload  Job payload (UniValue object)
-     * @param[out] error    Populated on failure
-     * @return Job ID string (empty on failure)
      */
     std::string SubmitJob(const UniValue& payload, LumerinTransportError& error);
 
     /**
      * Poll a job result from the Lumerin proxy-router.
-     *
-     * GET {base_url}/v1/jobs/{job_id}
-     * Returns: job result JSON (or null if still pending)
-     *
-     * @param[in]  job_id  Lumerin job identifier
-     * @param[out] error   Populated on failure
-     * @return Result payload (null UniValue if pending or failed)
      */
     UniValue PollJob(const std::string& job_id, LumerinTransportError& error);
 
     /**
      * Create a MOR escrow on Base chain (stub).
-     *
-     * In production: locks MOR tokens in escrow smart contract.
-     * Currently returns a deterministic placeholder txid.
-     *
-     * @param[in] mor_amount  Amount of MOR to escrow
-     * @return Escrow transaction ID (hex)
      */
     std::string CreateEscrow(const std::string& mor_amount);
 
     /**
-     * Get the transport configuration (for diagnostics).
+     * Get a redacted copy of the transport configuration (for diagnostics).
+     * Never exposes the raw API key.
      */
-    const LumerinTransportConfig& GetConfig() const { return m_config; }
+    LumerinTransportConfig GetConfig() const;
+
+    /**
+     * Validate a remote job_id (alphanumeric, '-', '_' only, 1..128 chars).
+     */
+    static bool IsValidJobId(const std::string& job_id);
+
+    /**
+     * Validate a transport base_url (no control chars; https:// required for
+     * non-loopback hosts).
+     */
+    static bool IsValidBaseUrl(const std::string& url, std::string& reason);
+
+    /**
+     * Validate an API key (no CR/LF/control/whitespace characters).
+     */
+    static bool IsValidApiKey(const std::string& api_key);
 
     /**
      * Classify an HTTP response into an error kind.
@@ -163,12 +151,7 @@ public:
     static LumerinErrorKind ClassifyHTTPStatus(int status_code);
 
     /**
-     * Calculate backoff delay for a given retry attempt.
-     *
-     * @param[in] attempt            Retry attempt number (0-indexed)
-     * @param[in] initial_backoff_ms Base delay
-     * @param[in] max_backoff_ms     Cap
-     * @return Delay in milliseconds
+     * Calculate backoff delay for a given retry attempt (overflow-safe).
      */
     static int CalculateBackoff(int attempt, int initial_backoff_ms, int max_backoff_ms);
 
@@ -183,8 +166,8 @@ private:
     LumerinHTTPResponse MockPost(const std::string& url, const std::string& body, const std::string& auth);
     LumerinHTTPResponse MockGet(const std::string& url, const std::string& auth);
 
-    //! Mock job storage
-    uint64_t m_mock_counter = 0;
+    //! Mock job counter (thread-safe)
+    std::atomic<uint64_t> m_mock_counter{0};
 
     //! Build Authorization header
     std::string BuildAuthHeader() const;

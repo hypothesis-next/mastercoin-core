@@ -33,8 +33,8 @@
  *   2. Import GPU search results (locktime, round1 indices, round2 indices)
  *   3. Compute sighash with FindAndDelete (remove selected dummy sigs)
  *   4. Recover EC pubkeys from sighash via ECDSA recovery
- *   5. Build witness stack (scriptSig for P2SH)
- *   6. Attach OP_RETURN Omni payload + optional change output
+ *   5. Build witness stack (scriptSig for bare QSB scriptPubKey)
+ *   6. Attach destination output (+ optional OP_RETURN Omni payload)
  *
  * References:
  *   - github.com/avihu28/Quantum-Safe-Bitcoin-Transactions
@@ -43,19 +43,21 @@
 
 //! GPU search results for spending a QSB UTXO
 struct QSBSpendParams {
-    uint32_t locktime;                          //!< Found by GPU pinning search
+    uint32_t locktime{0};                       //!< Found by GPU pinning search
+    uint32_t helper_sequence{0xfffffffe};       //!< nSequence for helper input (index 0)
+    uint32_t qsb_sequence{0xfffffffe};          //!< nSequence for QSB input (index 1; GPU pinning search field)
     std::vector<int> round1_indices;            //!< HORS indices for round 1 (t1 values)
     std::vector<int> round2_indices;            //!< HORS indices for round 2 (t2 values)
     COutPoint funding_outpoint;                 //!< The QSB UTXO to spend
-    CAmount funding_amount;                     //!< Value of the QSB UTXO in satoshis
-    //! Helper UTXO consumed at input index 0 (Config A layout). The helper
-    //! carries the OP_CHECKSIG that recovers the pinning key_nonce pubkey, so
-    //! it must be a real, unspent P2PKH/P2SH-of-P2PKH output owned by this
-    //! wallet. A null outpoint (all-zeros txid) builds an unrelayable template
-    //! ("bad-txns-inputs-missingorspent") and is rejected when require_real
-    //! helper selection is enabled upstream.
+    CAmount funding_amount{0};                  //!< Value of the QSB UTXO in satoshis
+    //! Helper UTXO consumed at input index 0 (Config A layout). Placing a real
+    //! helper input at index 0 shifts the QSB input to index 1 >= num_outputs
+    //! so the SIGHASH_SINGLE bug (z = uint256::ONE) applies to dummy pubkeys.
     COutPoint helper_outpoint;
-    CAmount helper_amount;                      //!< Value of the helper UTXO in satoshis
+    CAmount helper_amount{0};                   //!< Value of the helper UTXO in satoshis
+    //! Fail closed (default: true) if pinning or round EC puzzle recovery fails.
+    //! Set false ONLY for structural/template dry-runs without a GPU solution.
+    bool require_solved_puzzles{true};
 };
 
 //! Recovered EC material for one round (from sighash + ECDSA recovery)

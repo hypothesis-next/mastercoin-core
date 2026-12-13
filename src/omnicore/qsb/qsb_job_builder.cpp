@@ -49,11 +49,25 @@ bool ValidateKeyMaterial(const HORSKeyMaterial& keys, QSBVerifyError& error)
         }
     }
 
-    // dummy_sigs must be present (at least 1 per round)
+    // dummy_sigs must match commitments count and each entry must be non-empty
     if (keys.dummy_sigs.empty()) {
         error.code = "NO_DUMMY_SIGS";
         error.message = "HORSKeyMaterial has no dummy signatures";
         return false;
+    }
+    if (keys.dummy_sigs.size() != keys.commitments.size()) {
+        error.code = "DUMMY_SIG_COUNT_MISMATCH";
+        error.message = "dummy_sigs count (" + std::to_string(keys.dummy_sigs.size())
+                      + ") does not match commitments count ("
+                      + std::to_string(keys.commitments.size()) + ")";
+        return false;
+    }
+    for (size_t i = 0; i < keys.dummy_sigs.size(); ++i) {
+        if (keys.dummy_sigs[i].empty()) {
+            error.code = "INVALID_DUMMY_SIG";
+            error.message = "Dummy signature at index " + std::to_string(i) + " is empty";
+            return false;
+        }
     }
 
     return true;
@@ -69,6 +83,19 @@ UniValue BuildPinningJob(const HORSKeyMaterial& keys, const QSBJobConfig& config
     if (!ValidateKeyMaterial(keys, error)) {
         throw std::invalid_argument("Invalid key material: " + error.message);
     }
+    if (config.qsb_config.empty()) {
+        throw std::invalid_argument("Invalid job config: qsb_config must not be empty");
+    }
+    if (config.search_range_start > config.search_range_end) {
+        throw std::invalid_argument("Invalid job config: search_range_start exceeds search_range_end");
+    }
+    if (config.timeout_blocks == 0) {
+        throw std::invalid_argument("Invalid job config: timeout_blocks must be > 0");
+    }
+
+    // Match the lock's pinning hash opcode: Config_Ar uses OP_RIPEMD160,
+    // Config_A (default) uses OP_SHA256.
+    const bool use_ripemd160 = (config.qsb_config == "Config_Ar");
 
     // Top-level job object
     UniValue job(UniValue::VOBJ);
@@ -76,21 +103,17 @@ UniValue BuildPinningJob(const HORSKeyMaterial& keys, const QSBJobConfig& config
     job.pushKV("version", 1);
 
     // params: public search parameters for the pinning puzzle
-    //
-    // The provider uses scriptcode_midstate to efficiently compute sighashes
-    // across the (sequence, locktime) search space without re-hashing the
-    // entire scriptCode each time.
     UniValue params(UniValue::VOBJ);
     params.pushKV("scriptcode_midstate", "0x" + HexStr(keys.scriptcode_midstate));
-    params.pushKV("search_range_start", (uint64_t)config.search_range_start);
-    params.pushKV("search_range_end", (uint64_t)config.search_range_end);
-    params.pushKV("target", "der_valid_ripemd160");
+    params.pushKV("search_range_start", static_cast<uint64_t>(config.search_range_start));
+    params.pushKV("search_range_end", static_cast<uint64_t>(config.search_range_end));
+    params.pushKV("target", use_ripemd160 ? "der_valid_ripemd160" : "der_valid_sha256");
     params.pushKV("sighash_type", "SIGHASH_ALL");
     job.pushKV("params", params);
 
     // verification: tells the provider (and ourselves) how results are checked
     UniValue verification(UniValue::VOBJ);
-    verification.pushKV("method", "local_ripemd160_der_check");
+    verification.pushKV("method", use_ripemd160 ? "local_ripemd160_der_check" : "local_sha256_der_check");
     verification.pushKV("expected_probability", "2^-46");
     job.pushKV("verification", verification);
 
@@ -99,14 +122,14 @@ UniValue BuildPinningJob(const HORSKeyMaterial& keys, const QSBJobConfig& config
     payment.pushKV("token", "MOR");
     payment.pushKV("amount_per_solution", config.mor_amount_per_solution);
     payment.pushKV("escrow_contract", config.escrow_contract);
-    payment.pushKV("timeout_blocks", (uint64_t)config.timeout_blocks);
+    payment.pushKV("timeout_blocks", static_cast<uint64_t>(config.timeout_blocks));
     job.pushKV("payment", payment);
 
     // metadata: hints for providers to narrow search space
     UniValue metadata(UniValue::VOBJ);
     metadata.pushKV("qsb_config", config.qsb_config);
-    metadata.pushKV("sequence_hint", (uint64_t)config.sequence_hint);
-    metadata.pushKV("locktime_hint", (uint64_t)config.locktime_hint);
+    metadata.pushKV("sequence_hint", static_cast<uint64_t>(config.sequence_hint));
+    metadata.pushKV("locktime_hint", static_cast<uint64_t>(config.locktime_hint));
     job.pushKV("metadata", metadata);
 
     return job;
@@ -126,6 +149,9 @@ UniValue BuildDigestJob(const HORSKeyMaterial& keys, int round, const QSBJobConf
     if (!ValidateKeyMaterial(keys, error)) {
         throw std::invalid_argument("Invalid key material: " + error.message);
     }
+    if (config.timeout_blocks == 0) {
+        throw std::invalid_argument("Invalid job config: timeout_blocks must be > 0");
+    }
 
     // Top-level job object
     UniValue job(UniValue::VOBJ);
@@ -134,8 +160,6 @@ UniValue BuildDigestJob(const HORSKeyMaterial& keys, int round, const QSBJobConf
 
     // params: round number, midstate, dummy sigs, and HORS commitments
     //
-    // The provider brute-forces the sighash space to find a subset of HORS
-    // commitment indices whose preimages are "revealed" by the digest process.
     // Only PUBLIC commitments are sent — private preimages stay on the wallet.
     UniValue params(UniValue::VOBJ);
     params.pushKV("round", round);
@@ -168,7 +192,7 @@ UniValue BuildDigestJob(const HORSKeyMaterial& keys, int round, const QSBJobConf
     payment.pushKV("token", "MOR");
     payment.pushKV("amount_per_solution", config.mor_amount_per_solution);
     payment.pushKV("escrow_contract", config.escrow_contract);
-    payment.pushKV("timeout_blocks", (uint64_t)config.timeout_blocks);
+    payment.pushKV("timeout_blocks", static_cast<uint64_t>(config.timeout_blocks));
     job.pushKV("payment", payment);
 
     return job;

@@ -9,6 +9,8 @@
 #include <crypto/sha256.h>
 #include <hash.h>
 #include <key.h>
+#include <policy/feerate.h>
+#include <policy/policy.h>
 #include <pubkey.h>
 #include <script/interpreter.h>
 #include <script/script.h>
@@ -18,19 +20,16 @@
 #include <util/strencodings.h>
 
 #include <cassert>
+#include <cstring>
+#include <set>
+#include <stdexcept>
 #include <vector>
 
 // Bitcoin Core's FindAndDelete and SignatureHash are declared in interpreter.h
 
 namespace {
 
-//! secp256k1 group order N as a 256-bit big-endian value. Used for the
-//! r + N fallback: the v16 GPU kernels accept a puzzle sig when r OR
-//! r+N is on the curve (gpu_der_r_on_curve); for RIPEMD-160-sized r,
-//! about 34% of accepted puzzle sigs need r+N (upstream PR#6 analysis).
-//! Bitcoin Core's CPubKey::RecoverCompact only exposes recid 0..3, which
-//! covers exactly {r, r+N} x {even, odd} Y — so the r+N fallback is the
-//! recid 2/3 path.
+//! secp256k1 group order N as a 256-bit big-endian value.
 static const unsigned char SECP256K1_N_BE[32] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
@@ -38,119 +37,81 @@ static const unsigned char SECP256K1_N_BE[32] = {
     0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41
 };
 
-//! SIGHASH_SINGLE bug value for dummy pubkey recovery.
-//!
-//! Bitcoin Core's SignatureHash returns uint256::ONE for SIGHASH_SINGLE with
-//! input_index >= num_outputs. uint256::ONE's raw little-endian bytes are
-//! (01 00 ... 00); secp256k1's recovery API reads the message as a 32-byte
-//! BIG-ENDIAN scalar, so the effective message is 2^248 — NOT the integer 1.
-//! The dummy sigs are constructed against this z, so recovery MUST use it
-//! too, or the dummies fail consensus (upstream config_a cmd_assemble note).
-void ComputeSighashSingleBugZ(uint256& out)
+static bool IsNonZeroLessThanN(const unsigned char scalar[32])
 {
-    // uint256::ONE in our little-endian uint256 storage = bytes 01 00 ... 00.
-    // RecoverCompact takes this uint256 directly and forwards the raw bytes
-    // to secp256k1, which interprets them big-endian — exactly the bug value.
-    out.SetHex("0000000000000000000000000000000000000000000000000000000000000001");
-    // Note: uint256 internal layout is little-endian byte order via base_blob;
-    // the uint256 with hex string "...001" has raw bytes 01 00 ... 00, which
-    // is precisely uint256::ONE and reads as 2^248 big-endian in secp256k1.
+    bool nonzero = false;
+    for (int i = 0; i < 32; ++i) {
+        if (scalar[i] != 0) nonzero = true;
+    }
+    if (!nonzero) return false;
+    return std::memcmp(scalar, SECP256K1_N_BE, 32) < 0;
 }
 
-//! Parse DER signature to extract (r, s) as 32-byte big-endian values.
+//! SIGHASH_SINGLE bug value for dummy pubkey recovery.
+void ComputeSighashSingleBugZ(uint256& out)
+{
+    out.SetHex("0000000000000000000000000000000000000000000000000000000000000001");
+}
+
+//! Strict BIP 66 DER parser (with trailing 1-byte sighash type) extracting
+//! canonical 32-byte big-endian (r, s) scalars in [1, N-1].
 static bool ParseDERtoRS(const std::vector<unsigned char>& der_sig,
                           unsigned char r32[32], unsigned char s32[32])
 {
-    // DER format: 30 <total_len> 02 <r_len> <r_bytes> 02 <s_len> <s_bytes> [sighash_byte]
-    size_t len = der_sig.size();
-    if (len < 8) return false;
+    // Mirrors Bitcoin Core's IsValidSignatureEncoding (BIP 66) plus range checks.
+    const size_t len = der_sig.size();
+    if (len < 9 || len > 73) return false;
+    if (der_sig[0] != 0x30) return false;
+    if (der_sig[1] != len - 3) return false;
 
-    size_t pos = 0;
-    if (der_sig[pos] != 0x30) return false;
-    pos++;
-    pos++; // skip sequence length
+    // R integer
+    if (der_sig[2] != 0x02) return false;
+    const size_t r_len = der_sig[3];
+    if (r_len == 0 || r_len > 33) return false;
+    if (5 + r_len >= len) return false;
+    const unsigned char* r_ptr = &der_sig[4];
+    if (r_ptr[0] & 0x80) return false; // negative R
+    if (r_len > 1 && r_ptr[0] == 0x00 && !(r_ptr[1] & 0x80)) return false; // non-minimal zero pad
+    if (r_len == 33 && r_ptr[0] != 0x00) return false;
 
-    // Parse r
-    if (pos >= len || der_sig[pos] != 0x02) return false;
-    pos++;
-    if (pos >= len) return false;
-    size_t r_len = der_sig[pos];
-    pos++;
-    if (pos + r_len > len) return false;
+    // S integer
+    const size_t s_tag_pos = 4 + r_len;
+    if (der_sig[s_tag_pos] != 0x02) return false;
+    const size_t s_len = der_sig[s_tag_pos + 1];
+    if (s_len == 0 || s_len > 33) return false;
+    if (r_len + s_len + 7 != len) return false;
+    const unsigned char* s_ptr = &der_sig[s_tag_pos + 2];
+    if (s_ptr[0] & 0x80) return false; // negative S
+    if (s_len > 1 && s_ptr[0] == 0x00 && !(s_ptr[1] & 0x80)) return false; // non-minimal zero pad
+    if (s_len == 33 && s_ptr[0] != 0x00) return false;
 
-    memset(r32, 0, 32);
+    std::memset(r32, 0, 32);
     if (r_len <= 32) {
-        memcpy(r32 + (32 - r_len), &der_sig[pos], r_len);
+        std::memcpy(r32 + (32 - r_len), r_ptr, r_len);
     } else {
-        memcpy(r32, &der_sig[pos + (r_len - 32)], 32);
+        std::memcpy(r32, r_ptr + 1, 32);
     }
-    pos += r_len;
 
-    // Parse s
-    if (pos >= len || der_sig[pos] != 0x02) return false;
-    pos++;
-    if (pos >= len) return false;
-    size_t s_len = der_sig[pos];
-    pos++;
-    if (pos + s_len > len) return false;
-
-    memset(s32, 0, 32);
+    std::memset(s32, 0, 32);
     if (s_len <= 32) {
-        memcpy(s32 + (32 - s_len), &der_sig[pos], s_len);
+        std::memcpy(s32 + (32 - s_len), s_ptr, s_len);
     } else {
-        memcpy(s32, &der_sig[pos + (s_len - 32)], 32);
+        std::memcpy(s32, s_ptr + 1, 32);
     }
 
-    return true;
+    return IsNonZeroLessThanN(r32) && IsNonZeroLessThanN(s32);
 }
 
 //! Build a 65-byte compact recoverable signature for CPubKey::RecoverCompact.
-//! Format: 1 byte header (27 + recid [+4 compressed]) + 32 bytes r + 32 bytes s.
 static std::vector<unsigned char> BuildCompactSig(const unsigned char r32[32],
                                                    const unsigned char s32[32],
                                                    int recid, bool compressed = true)
 {
     std::vector<unsigned char> compact(65);
     compact[0] = 27 + recid + (compressed ? 4 : 0);
-    memcpy(&compact[1], r32, 32);
-    memcpy(&compact[33], s32, 32);
+    std::memcpy(&compact[1], r32, 32);
+    std::memcpy(&compact[33], s32, 32);
     return compact;
-}
-
-//! Add the curve order N to a 32-byte big-endian scalar; returns false on
-//! 256-bit overflow. NOTE: this is only a representability check — the real
-//! recid-2/3 constraint secp256k1 enforces is r < P−N, checked inside
-//! RecoverCompact itself. Recovery must pass the ORIGINAL r with recid 2/3
-//! (secp256k1 adds N internally); never pass r+N as the scalar.
-static bool AddCurveN(const unsigned char r32[32], unsigned char out32[32])
-{
-    unsigned int carry = 0;
-    for (int i = 31; i >= 0; --i) {
-        unsigned int sum = static_cast<unsigned int>(r32[i]) + SECP256K1_N_BE[i] + carry;
-        out32[i] = static_cast<unsigned char>(sum & 0xFF);
-        carry = sum >> 8;
-    }
-    return carry == 0;
-}
-
-//! Try recovery for one (r32, s32) candidate across both parity flags.
-//! `is_plus_n` selects the recid base: recid 0/1 encodes r, recid 2/3
-//! encodes r+N (secp256k1 recovery math: recid bit 1 selects x+N).
-static bool TryRecoverBothFlags(const uint256& sighash,
-                                 const unsigned char r32[32],
-                                 const unsigned char s32[32],
-                                 CPubKey& out_pubkey,
-                                 bool is_plus_n = false)
-{
-    const int base = is_plus_n ? 2 : 0;
-    for (int p = 0; p < 2; ++p) {
-        const int recid = base + p;
-        std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
-        if (out_pubkey.RecoverCompact(sighash, compact)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 } // anonymous namespace
@@ -170,19 +131,12 @@ bool QSBSpendBuilder::RecoverPubkey(
         return false;
     }
 
-    // recid 0..3 covers {r, r+N} x {even, odd} Y parity:
-    //   recid 0/1 = r with even/odd Y
-    //   recid 2/3 = r+N with even/odd Y
-    // Bitcoin Core's CPubKey::RecoverCompact wraps secp256k1 internally and
-    // supports the full 0..3 range. This is the r+N fallback from upstream
-    // PR#6: the v16 kernels accept a puzzle sig when r OR r+N is on the
-    // curve, so recovery must try both.
     if (recid < 0 || recid > 3) {
         return false;
     }
 
     std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
-    return out_pubkey.RecoverCompact(sighash, compact);
+    return out_pubkey.RecoverCompact(sighash, compact) && out_pubkey.IsFullyValid();
 }
 
 bool QSBSpendBuilder::RecoverQSBPubkey(
@@ -196,75 +150,50 @@ bool QSBSpendBuilder::RecoverQSBPubkey(
     if (!ParseDERtoRS(der_sig, r32, s32)) {
         return false;
     }
-
-    // Candidate r values: r (recid 0/1), then the r+N recovery (recid 2/3)
-    // when representable. has_r_plus_n doubles as the representability check;
-    // secp256k1 itself enforces the real constraint (r < P-N) at recover time.
-    unsigned char r_plus_n[32];
-    bool has_r_plus_n = AddCurveN(r32, r_plus_n);
-
-    std::vector<std::pair<const unsigned char*, bool>> r_candidates;
-    r_candidates.emplace_back(r32, false);
-    if (has_r_plus_n) {
-        // CRITICAL: pass the ORIGINAL r32, not r_plus_n. secp256k1's recid
-        // bit 1 adds N internally (secp256k1_scalar_set_b32 on r+N would
-        // overflow — r+N ∈ [N,2N) is never a valid scalar). recid 2/3 with
-        // plain r is the correct r+N recovery construction.
-        r_candidates.emplace_back(r32, true);
+    if (!QSBConfig::IsSingleHash(hash_mode)) {
+        return false;
     }
 
-    // For each r candidate and each parity flag, recover the pubkey and
-    // compute the puzzle hash the way the LOCK does (hash-mode aware).
-    // The script never computes the alternative hash, so an alternative-hash
-    // hit would be a fake hit — only the lock's own computation is accepted
-    // (upstream: puzzle_hash() with hash_mode).
-    for (const auto& [r_candidate, is_plus_n] : r_candidates) {
+    // Explicitly evaluate ALL 4 recovery IDs (recid 0/1 = r with even/odd Y,
+    // recid 2/3 = r+N with even/odd Y) so odd-Y puzzle solutions are never skipped.
+    for (int recid = 0; recid < 4; ++recid) {
         CPubKey candidate;
-        if (!TryRecoverBothFlags(sighash, r_candidate, s32, candidate, is_plus_n)) {
+        std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
+        if (!candidate.RecoverCompact(sighash, compact) || !candidate.IsFullyValid()) {
             continue;
         }
-        if (!candidate.IsValid()) {
-            continue;
+
+        std::vector<unsigned char> pub_bytes(candidate.begin(), candidate.end());
+
+        // Puzzle hash exactly as the lock computes it for this mode.
+        std::vector<unsigned char> puzzle;
+        if (hash_mode == QSBHashMode::RIPEMD160) {
+            puzzle = ComputeRIPEMD160(pub_bytes);
+        } else {
+            unsigned char sha_buf[CSHA256::OUTPUT_SIZE];
+            CSHA256().Write(pub_bytes.data(), pub_bytes.size()).Finalize(sha_buf);
+            puzzle.assign(sha_buf, sha_buf + sizeof(sha_buf));
         }
 
-            std::vector<unsigned char> pub_bytes(candidate.begin(), candidate.end());
-
-            // Puzzle hash exactly as the lock computes it for this mode.
-            std::vector<unsigned char> puzzle;
-            if (hash_mode == QSBHashMode::RIPEMD160) {
-                // OP_RIPEMD160 on the 33-byte key: plain RIPEMD160(pubkey).
-                puzzle = ComputeRIPEMD160(pub_bytes);
-            } else if (hash_mode == QSBHashMode::SHA256) {
-                // OP_SHA256 on the 33-byte key: plain SHA256(pubkey).
-                unsigned char sha_buf[CSHA256::OUTPUT_SIZE];
-                CSHA256().Write(pub_bytes.data(), pub_bytes.size()).Finalize(sha_buf);
-                puzzle.assign(sha_buf, sha_buf + sizeof(sha_buf));
-            } else {
-                // sha256_double is not supported by the model-driven emitter;
-                // recovery in that mode is undefined here.
-                return false;
-            }
-
-            if (IsValidDERSigPuzzle(puzzle)) {
-                out_key_nonce = candidate;
-                out_sig_puzzle = puzzle;
-                return true;
-            }
-            // No valid puzzle for this candidate — keep trying.
+        if (IsValidDERSigPuzzle(puzzle)) {
+            out_key_nonce = candidate;
+            out_sig_puzzle = std::move(puzzle);
+            return true;
+        }
     }
     return false;
 }
 
 bool QSBSpendBuilder::IsValidDERSigPuzzle(const std::vector<unsigned char>& sig_puzzle)
 {
-    if (sig_puzzle.size() < 8) return false;
-
-    // Quick check: first byte should be 0x30 (DER sequence tag)
-    // OR easy-mode fallback: (byte[0] >> 4) == 3 (starts with 0x30..0x3F)
-    if ((sig_puzzle[0] >> 4) == 3) {
-        return true;
+    // Must satisfy Bitcoin Core BIP 66 strict DER encoding (SCRIPT_VERIFY_DERSIG),
+    // non-zero (r, s) < N, and low-S (SCRIPT_VERIFY_LOW_S).
+    unsigned char r32[32], s32[32];
+    if (!ParseDERtoRS(sig_puzzle, r32, s32)) {
+        return false;
     }
-    return false;
+    std::vector<unsigned char> der_without_hashtype(sig_puzzle.begin(), sig_puzzle.end() - 1);
+    return CPubKey::CheckLowS(der_without_hashtype);
 }
 
 bool QSBSpendBuilder::RecoverDummyPubkey(
@@ -283,15 +212,12 @@ bool QSBSpendBuilder::RecoverDummyPubkey(
         return false;
     }
 
-    // Try r (recid 0/1), then r+N (recid 2/3 with the ORIGINAL r bytes —
-    // secp256k1 adds N internally for recid bit 1; passing r+N directly
-    // would overflow the scalar parse and always fail).
-    unsigned char r_plus_n[32];
-    if (TryRecoverBothFlags(z_bug, r32, s32, out_pubkey, /*is_plus_n=*/false)) {
-        return true;
-    }
-    if (AddCurveN(r32, r_plus_n)) {
-        return TryRecoverBothFlags(z_bug, r32, s32, out_pubkey, /*is_plus_n=*/true);
+    // Try all 4 recids (recid 0/1 = r even/odd Y, recid 2/3 = r+N even/odd Y).
+    for (int recid = 0; recid < 4; ++recid) {
+        std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
+        if (out_pubkey.RecoverCompact(z_bug, compact) && out_pubkey.IsFullyValid()) {
+            return true;
+        }
     }
     return false;
 }
@@ -334,7 +260,9 @@ uint256 QSBSpendBuilder::ComputeRoundSighash(
 
     // Remove each selected dummy signature
     for (int idx : selected) {
-        assert(idx >= 0 && idx < (int)dummy_sigs.size());
+        if (idx < 0 || idx >= static_cast<int>(dummy_sigs.size())) {
+            throw std::out_of_range("ComputeRoundSighash: HORS index out of range");
+        }
         CScript dummy_pattern;
         dummy_pattern << dummy_sigs[idx];
         FindAndDelete(scriptCode, dummy_pattern);
@@ -414,12 +342,71 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     CAmount fee,
     std::string* out_error)
 {
-    assert(material.IsValid());
-    assert((int)params.round1_indices.size() == config.T1Total());
-    assert((int)params.round2_indices.size() == config.T2Total());
+    auto fail = [&](const std::string& msg) -> CMutableTransaction {
+        if (out_error) *out_error = msg;
+        return CMutableTransaction();
+    };
 
-    // Model-derived witness index numbers for the chosen subsets. The
-    // selection loop reads these, not the raw pool indices.
+    if (!material.IsValid()) {
+        return fail("QSB: invalid script material");
+    }
+    if (dest_script.empty()) {
+        return fail("QSB: destination scriptPubKey is empty");
+    }
+    if (static_cast<int>(params.round1_indices.size()) != config.T1Total()) {
+        return fail("QSB: round1_indices count mismatch");
+    }
+    if (static_cast<int>(params.round2_indices.size()) != config.T2Total()) {
+        return fail("QSB: round2_indices count mismatch");
+    }
+
+    auto validate_indices = [&](const std::vector<int>& idxs, int round_num) -> bool {
+        std::set<int> seen;
+        for (int idx : idxs) {
+            if (idx < 0 || idx >= config.n) {
+                if (out_error) {
+                    *out_error = "QSB: round " + std::to_string(round_num) +
+                                 " index out of range [0, " + std::to_string(config.n) + "): " +
+                                 std::to_string(idx);
+                }
+                return false;
+            }
+            if (!seen.insert(idx).second) {
+                if (out_error) {
+                    *out_error = "QSB: duplicate index in round " + std::to_string(round_num) +
+                                 ": " + std::to_string(idx);
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!validate_indices(params.round1_indices, 1) ||
+        !validate_indices(params.round2_indices, 2)) {
+        return CMutableTransaction();
+    }
+
+    if (params.helper_outpoint.IsNull()) {
+        return fail("helper_outpoint is null: the Config A layout requires a real "
+                    "helper UTXO at input index 0 (use helper_txid/helper_vout "
+                    "from a wallet UTXO, or provide one via fundqsbaddress change)");
+    }
+    if (params.funding_amount <= 0 || params.helper_amount <= 0 || fee < 0) {
+        return fail("QSB: funding_amount, helper_amount must be > 0 and fee >= 0");
+    }
+    if (!MoneyRange(params.funding_amount) || !MoneyRange(params.helper_amount) ||
+        !MoneyRange(fee) || params.funding_amount > MAX_MONEY - params.helper_amount) {
+        return fail("QSB: input/fee amounts out of valid money range");
+    }
+
+    const CAmount total_in = params.funding_amount + params.helper_amount;
+    if (fee >= total_in) {
+        return fail("fee equals or exceeds total input value: fee " + std::to_string(fee) +
+                    " >= helper+qsb " + std::to_string(total_in));
+    }
+    const CAmount dest_value = total_in - fee;
+
+    // Model-derived witness index numbers for the chosen subsets.
     std::map<int, std::vector<int>> subsets;
     subsets[0] = params.round1_indices;
     subsets[1] = params.round2_indices;
@@ -433,27 +420,14 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     // ========================================================================
     // Inputs — Config A shape: helper input at index 0, QSB at index 1
     // ========================================================================
-    // The helper input MUST be a real, unspent UTXO: it carries the
-    // OP_CHECKSIG whose recovered pubkey is the pinning key_nonce. A null
-    // outpoint produces a template that fails relay with
-    // "bad-txns-inputs-missingorspent". Reject a null helper outpoint up
-    // front so callers cannot build an unrelayable spend.
-    if (params.helper_outpoint.IsNull()) {
-        if (out_error) {
-            *out_error = "helper_outpoint is null: the Config A layout requires a real "
-                         "helper UTXO at input index 0 (use helper_txid/helper_vout "
-                         "from a wallet UTXO, or provide one via fundqsbaddress change)";
-        }
-        return CMutableTransaction();
-    }
     CTxIn helper_in;
     helper_in.prevout = params.helper_outpoint;
-    helper_in.nSequence = 0xfffffffe;
+    helper_in.nSequence = params.helper_sequence;
     tx.vin.push_back(helper_in);
 
     CTxIn qsb_in;
     qsb_in.prevout = params.funding_outpoint;
-    qsb_in.nSequence = 0xfffffffe;
+    qsb_in.nSequence = params.qsb_sequence;
     tx.vin.push_back(qsb_in);
 
     const unsigned int QSB_INPUT_INDEX = 1;
@@ -461,16 +435,6 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     // ========================================================================
     // Outputs
     // ========================================================================
-    CAmount total_in = params.funding_amount + params.helper_amount;
-    if (fee > total_in) {
-        if (out_error) {
-            *out_error = "fee exceeds total input value: fee " + std::to_string(fee) +
-                         " > helper+qsb " + std::to_string(total_in);
-        }
-        return CMutableTransaction();
-    }
-    CAmount dest_value = total_in - fee;
-
     if (!omni_payload.empty()) {
         CTxOut op_return;
         op_return.nValue = 0;
@@ -481,12 +445,26 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     CTxOut dest_out;
     dest_out.nValue = dest_value;
     dest_out.scriptPubKey = dest_script;
+    if (IsDust(dest_out, CFeeRate(DUST_RELAY_TX_FEE))) {
+        return fail("QSB: destination output value (" + std::to_string(dest_value) +
+                    " sats) is below dust threshold");
+    }
     tx.vout.push_back(dest_out);
+
+    // Check SIGHASH_SINGLE bug precondition up front before expensive EC work.
+    if (!(QSB_INPUT_INDEX >= tx.vout.size())) {
+        return fail("QSB: SIGHASH_SINGLE bug precondition failed "
+                    "(QSB input index < output count). "
+                    "Dummy pubkey recovery requires input_index >= num_outputs.");
+    }
 
     // ========================================================================
     // Assemble the QSB script (bare scriptPubKey)
     // ========================================================================
     CScript full_script = QSBScriptAssembler::Assemble(material, config);
+    if (full_script.empty()) {
+        return fail("QSB: failed to assemble QSB scriptPubKey from material");
+    }
 
     // ========================================================================
     // EC Recovery — Pinning
@@ -499,20 +477,17 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     QSBSpendSolution solution;
     solution.locktime = params.locktime;
 
-    // Recover pin key_nonce and sig_puzzle (hash-mode aware, r/r+N)
     CPubKey pin_key_nonce;
+    bool pin_recovered = false;
     if (RecoverQSBPubkey(pin_hash, material.pin_sig, config.hash_mode,
                          pin_key_nonce, solution.pin_sig_puzzle)) {
         solution.pin_key_nonce.assign(pin_key_nonce.begin(), pin_key_nonce.end());
 
-        // Recover pin key_puzzle from sig_puzzle (which is itself a signature)
-        // sig_puzzle's sighash: FindAndDelete(full_script, sig_puzzle)
         CScript puzzle_sc(full_script);
         CScript puzzle_pattern;
         puzzle_pattern << solution.pin_sig_puzzle;
         FindAndDelete(puzzle_sc, puzzle_pattern);
 
-        // Determine sighash type from last byte of sig_puzzle
         uint8_t sp_hashtype = solution.pin_sig_puzzle.back();
         uint256 puzzle_hash = SignatureHash(puzzle_sc, ctx_tx, QSB_INPUT_INDEX,
                                             sp_hashtype, 0, SigVersion::BASE, nullptr);
@@ -521,6 +496,18 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
         for (int recid = 0; recid < 4; recid++) {
             if (RecoverPubkey(puzzle_hash, solution.pin_sig_puzzle, recid, pin_key_puzzle)) {
                 solution.pin_key_puzzle.assign(pin_key_puzzle.begin(), pin_key_puzzle.end());
+                pin_recovered = true;
+                break;
+            }
+        }
+    }
+    if (params.require_solved_puzzles && !pin_recovered) {
+        return fail("QSB: pinning puzzle EC recovery failed (locktime/sequence does not produce a valid BIP 66 DER puzzle signature)");
+    }
+    if (!pin_recovered && solution.pin_key_nonce.empty()) {
+        for (int recid = 0; recid < 4; ++recid) {
+            if (RecoverPubkey(pin_hash, material.pin_sig, recid, pin_key_nonce)) {
+                solution.pin_key_nonce.assign(pin_key_nonce.begin(), pin_key_nonce.end());
                 break;
             }
         }
@@ -543,22 +530,18 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
         rr.subset = indices;
         rr.signed_indices.assign(indices.begin(), indices.begin() + t_signed);
         rr.bonus_indices.assign(indices.begin() + t_signed, indices.end());
-
-        // Model-derived witness index numbers for this round's selections
         rr.witness_indices = witness_indices[ri];
 
-        // Compute round sighash
         uint256 round_hash = ComputeRoundSighash(
             ctx_tx, full_script, sig_nonce,
             round_material.dummy_sigs, indices, QSB_INPUT_INDEX);
 
-        // Recover round key_nonce (hash-mode aware, r/r+N)
         CPubKey round_key_nonce;
+        bool round_recovered = false;
         if (RecoverQSBPubkey(round_hash, sig_nonce, config.hash_mode,
                              round_key_nonce, rr.sig_puzzle)) {
             rr.key_nonce.assign(round_key_nonce.begin(), round_key_nonce.end());
 
-            // Recover round key_puzzle from sig_puzzle
             CScript rnd_puzzle_sc(full_script);
             CScript rnd_puzzle_pattern;
             rnd_puzzle_pattern << rr.sig_puzzle;
@@ -572,47 +555,34 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
             for (int recid = 0; recid < 4; recid++) {
                 if (RecoverPubkey(rnd_puzzle_hash, rr.sig_puzzle, recid, round_key_puzzle)) {
                     rr.key_puzzle.assign(round_key_puzzle.begin(), round_key_puzzle.end());
+                    round_recovered = true;
+                    break;
+                }
+            }
+        }
+        if (params.require_solved_puzzles && !round_recovered) {
+            return fail("QSB: round " + std::to_string(ri + 1) +
+                        " puzzle EC recovery failed (subset does not produce a valid BIP 66 DER puzzle signature)");
+        }
+        if (!round_recovered && rr.key_nonce.empty()) {
+            for (int recid = 0; recid < 4; ++recid) {
+                if (RecoverPubkey(round_hash, sig_nonce, recid, round_key_nonce)) {
+                    rr.key_nonce.assign(round_key_nonce.begin(), round_key_nonce.end());
                     break;
                 }
             }
         }
 
-        // Recover dummy pubkeys (z = 2^248 SIGHASH_SINGLE bug, r/r+N fallback).
-        //
-        // PRECONDITION: the SIGHASH_SINGLE bug only applies when the QSB
-        // input index >= number of outputs (the bug returns uint256::ONE).
-        // With an Omni OP_RETURN payload the tx has 2 outputs, so input 1 < 2
-        // and the bug does NOT fire — dummy recovery is then impossible with
-        // the bug z and the spend cannot be assembled from synthetic dummies.
-        // Guard the invariant instead of crashing (upstream cmd_assemble
-        // "assembly now stops" — but as a returned error, not an abort).
-        {
-            if (!(QSB_INPUT_INDEX >= tx.vout.size())) {
-                if (out_error) {
-                    *out_error = "QSB: SIGHASH_SINGLE bug precondition failed "
-                                "(QSB input index < output count). "
-                                "Dummy pubkey recovery requires input_index >= num_outputs.";
-                }
-                return tx;
-            }
-        }
         for (int idx : indices) {
             CPubKey dummy_pub;
             if (RecoverDummyPubkey(round_material.dummy_sigs[idx], dummy_pub)) {
                 rr.dummy_pubkeys.push_back(
                     std::vector<unsigned char>(dummy_pub.begin(), dummy_pub.end()));
             } else {
-                // A dummy that fails recovery would shift every later witness
-                // push (upstream cmd_assemble: "assembly now stops" instead of
-                // silently dropping the key).
-                if (out_error) {
-                    *out_error = "QSB: dummy pubkey recovery failed; refusing to assemble";
-                }
-                return tx;
+                return fail("QSB: dummy pubkey recovery failed; refusing to assemble");
             }
         }
 
-        // Collect HORS preimages for signed indices
         for (int idx : rr.signed_indices) {
             rr.preimages.push_back(round_material.preimages[idx]);
         }

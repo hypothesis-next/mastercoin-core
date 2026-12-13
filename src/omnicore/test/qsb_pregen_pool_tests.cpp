@@ -5,6 +5,7 @@
 #include <omnicore/qsb/qsb_pregen_pool.h>
 #include <omnicore/qsb/qsb_local_verifier.h>
 #include <test/util/setup_common.h>
+#include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -226,6 +227,40 @@ BOOST_AUTO_TEST_CASE(generated_keys_different_per_entry)
 
     // First preimages should differ
     BOOST_CHECK(entry1.keys.preimages[0] != entry2.keys.preimages[0]);
+
+    // Round 2 keys must also be populated and independent of Round 1
+    BOOST_CHECK_EQUAL(entry1.round2_keys.num_keys, 150);
+    BOOST_CHECK_EQUAL(entry1.round2_keys.preimages.size(), 150u);
+    BOOST_CHECK_EQUAL(entry1.round2_keys.commitments.size(), 150u);
+    BOOST_CHECK_EQUAL(entry1.round2_keys.dummy_sigs.size(), 150u);
+    BOOST_CHECK(entry1.keys.preimages[0] != entry1.round2_keys.preimages[0]);
+
+    // Public entry_id must NEVER equal or contain secret preimages[0] hex
+    const std::string secret_hex = HexStr(entry1.keys.preimages[0]);
+    BOOST_CHECK(entry1.entry_id.find(secret_hex.substr(0, 16)) == std::string::npos);
+
+    pool.Stop();
+}
+
+BOOST_AUTO_TEST_CASE(deterministic_seed_entropy_generates_unique_entries)
+{
+    QSBPoolConfig config;
+    config.min_size = 2;
+    config.max_size = 2;
+    config.hors_num_keys = 16;
+    config.refill_interval_ms = 10;
+    config.seed_entropy = 0x123456789abcdef0ULL;
+
+    QSBPreGenPool pool(config);
+    pool.Start();
+    BOOST_CHECK(pool.WaitForFill(2000));
+
+    QSBPoolEntry e1, e2;
+    BOOST_CHECK(pool.Acquire(e1));
+    BOOST_CHECK(pool.Acquire(e2));
+    BOOST_CHECK(e1.entry_id != e2.entry_id);
+    BOOST_CHECK(e1.keys.preimages[0] != e2.keys.preimages[0]);
+    BOOST_CHECK(e1.round2_keys.preimages[0] != e2.round2_keys.preimages[0]);
 
     pool.Stop();
 }

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,12 +42,14 @@ enum class QSBJobStatus {
 
 //! Result of a Morpheus job (pinning or digest)
 struct MorpheusJobResult {
-    std::string job_id;          //!< Morpheus-assigned job identifier
-    std::string type;            //!< "qsb_pinning" or "qsb_digest"
-    QSBJobStatus status;         //!< Current job status
-    UniValue raw_result;         //!< Raw result payload from provider
-    bool verified;               //!< True if local verifier passed
-    QSBVerifyError error;        //!< Populated if verification failed
+    std::string job_id;                      //!< Morpheus-assigned job identifier
+    std::string type;                        //!< "qsb_pinning" or "qsb_digest"
+    QSBJobStatus status{QSBJobStatus::PENDING}; //!< Current job status
+    UniValue raw_result;                     //!< Raw result payload from provider
+    QSBPinningResult pinning{};              //!< Parsed pinning result (when type == "qsb_pinning")
+    QSBDigestResult digest{};                //!< Parsed digest result (when type == "qsb_digest")
+    bool verified{false};                    //!< True if local verifier passed
+    QSBVerifyError error;                    //!< Populated if verification failed
 };
 
 //! Transport callback type for job submission (returns job_id)
@@ -58,33 +61,24 @@ using PollTransport = std::function<UniValue(const std::string& job_id)>;
 /**
  * Morpheus P2P compute client for QSB job orchestration.
  *
- * Usage:
- *   QSBMorpheusClient client;
- *   // Optionally set live transport: client.SetTransport(submitFn, pollFn);
- *   auto jobs = client.SubmitJobs(keys, config);
- *   auto results = client.AwaitResults(jobs, keys);
+ * Non-copyable and non-movable because default transport lambdas capture `this`.
  */
 class QSBMorpheusClient {
 public:
     QSBMorpheusClient();
+    QSBMorpheusClient(const QSBMorpheusClient&) = delete;
+    QSBMorpheusClient& operator=(const QSBMorpheusClient&) = delete;
+    QSBMorpheusClient(QSBMorpheusClient&&) = delete;
+    QSBMorpheusClient& operator=(QSBMorpheusClient&&) = delete;
 
     /**
      * Replace the default stub transport with a live implementation.
-     *
-     * @param[in] submitFn  Function that POSTs a job payload and returns job_id
-     * @param[in] pollFn    Function that GETs a job result by job_id
+     * Both callbacks must be non-null.
      */
     void SetTransport(SubmitTransport submitFn, PollTransport pollFn);
 
     /**
      * Submit all 3 QSB jobs to the Morpheus marketplace.
-     *
-     * Builds job payloads from HORS key material, submits via transport,
-     * and returns the submitted jobs with job_ids populated.
-     *
-     * @param[in] keys    HORS key material
-     * @param[in] config  Job configuration
-     * @return Vector of 3 QSBJob objects with job_ids set
      */
     std::vector<QSBJob> SubmitJobs(
         const HORSKeyMaterial& keys,
@@ -92,51 +86,46 @@ public:
 
     /**
      * Submit a single job to the Morpheus marketplace.
-     *
-     * @param[in] job  Job to submit (payload must be populated)
-     * @return Morpheus-assigned job_id
      */
     std::string SubmitJob(const QSBJob& job);
 
     /**
      * Poll for results and verify locally.
      *
-     * Blocks until all jobs have results (or timeout). Each result is
-     * verified using the Segment 1 local verifier before being returned.
-     *
-     * @param[in] jobs              Submitted jobs (with job_ids)
-     * @param[in] keys              HORS key material (for digest verification)
+     * @param[in] jobs                  Submitted jobs (with job_ids)
+     * @param[in] keys                  HORS key material (commitments + midstate)
      * @param[in] expected_subset_size  HORS subset size (default 9)
-     * @param[in] max_poll_attempts Maximum polling iterations before timeout
+     * @param[in] max_poll_attempts     Maximum polling iterations before timeout
+     * @param[in] poll_interval_ms      Sleep between empty poll attempts (default 5 ms)
      * @return Vector of verified (or failed) results
      */
     std::vector<MorpheusJobResult> AwaitResults(
         const std::vector<QSBJob>& jobs,
         const HORSKeyMaterial& keys,
         int expected_subset_size = 9,
-        int max_poll_attempts = 100);
+        int max_poll_attempts = 100,
+        int poll_interval_ms = 5);
 
     /**
      * Parse a raw pinning result from Morpheus provider JSON.
      *
-     * @param[in] raw  Raw JSON result payload
-     * @return Parsed QSBPinningResult
-     * @throws std::runtime_error if parsing fails
+     * @throws std::runtime_error if parsing or type/hex validation fails
      */
     static QSBPinningResult ParsePinningResult(const UniValue& raw);
 
     /**
      * Parse a raw digest result from Morpheus provider JSON.
      *
-     * @param[in] raw  Raw JSON result payload
-     * @return Parsed QSBDigestResult
-     * @throws std::runtime_error if parsing fails
+     * @throws std::runtime_error if parsing or type/hex/bounds validation fails
      */
     static QSBDigestResult ParseDigestResult(const UniValue& raw);
 
 private:
     SubmitTransport m_submit_fn;   //!< Transport for job submission
     PollTransport m_poll_fn;       //!< Transport for result polling
+
+    //! Synchronizes stub state
+    mutable std::mutex m_stub_mutex;
 
     //! Internal job counter for stub mode
     uint64_t m_stub_counter;
@@ -148,11 +137,8 @@ private:
     //! Mock result storage (stub mode only)
     std::map<std::string, UniValue> m_stub_results;
 
-    //! Generate a mock pinning result
+    //! Generate a mock pinning result (public-only)
     UniValue GenerateMockPinningResult();
-
-    //! Generate a mock digest result for the given round and key material
-    UniValue GenerateMockDigestResult(int round, const HORSKeyMaterial& keys);
 };
 
 #endif // OMNICORE_QSB_MORPHEUS_CLIENT_H

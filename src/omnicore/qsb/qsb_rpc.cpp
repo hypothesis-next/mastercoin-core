@@ -15,18 +15,23 @@
 #include <omnicore/omnicore.h>
 
 #include <chainparams.h>
+#include <coins.h>
 #include <consensus/consensus.h>
 #include <core_io.h>
 #include <interfaces/wallet.h>
 #include <key_io.h>
 #include <node/context.h>
+#include <policy/feerate.h>
+#include <policy/policy.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
 #include <rpc/util.h>
+#include <script/interpreter.h>
 #include <script/standard.h>
 #include <uint256.h>
 #include <util/strencodings.h>
 #include <util/translation.h>
+#include <validation.h>
 
 #ifdef ENABLE_WALLET
 #include <wallet/coincontrol.h>
@@ -38,6 +43,8 @@
 
 #include <univalue.h>
 
+#include <limits>
+#include <map>
 #include <optional>
 #include <variant>
 
@@ -45,13 +52,34 @@
 
 namespace {
 
-std::pair<std::shared_ptr<wallet::CWallet>, std::unique_ptr<interfaces::Wallet>>
-GetQSBWalletForRequest(const JSONRPCRequest& request)
+static const char* const kRamOnlyWarning =
+    "QSB key material is stored in RAM only (durable wallet.dat persistence arrives in PR-4). "
+    "Restarting the node or unloading the wallet will make funded QSB UTXOs unspendable.";
+
+void EnsureQSBNetworkAllowed()
 {
+    if (Params().NetworkIDString() == "main") {
+        throw JSONRPCError(RPC_MISC_ERROR,
+            "QSB wallet RPCs are disabled on mainnet while QSB_BLOCK is NEVER_ACTIVATED_BLOCK "
+            "and durable wallet.dat persistence (PR-4) is not yet enabled.");
+    }
+}
+
+struct QSBWalletHandle {
+    node::NodeContext* node{nullptr};
+    std::shared_ptr<wallet::CWallet> pwallet;
+    std::unique_ptr<interfaces::Wallet> iwallet;
+    std::shared_ptr<QSBWallet> qsb;
+};
+
+QSBWalletHandle GetQSBWalletForRequest(const JSONRPCRequest& request)
+{
+    QSBWalletHandle h;
     if (request.mode != JSONRPCRequest::EXECUTE) {
-        return {nullptr, nullptr};
+        return h;
     }
     auto& node_context = EnsureAnyNodeContext(request.context);
+    h.node = &node_context;
     if (!node_context.wallet_loader) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Wallet loader not found");
     }
@@ -61,11 +89,13 @@ GetQSBWalletForRequest(const JSONRPCRequest& request)
     }
     auto wallet_request = request;
     wallet_request.context = wallet_context;
-    auto cwallet = wallet::GetWalletForJSONRPCRequest(wallet_request);
-    if (!cwallet) {
-        return {nullptr, nullptr};
+    h.pwallet = wallet::GetWalletForJSONRPCRequest(wallet_request);
+    if (!h.pwallet) {
+        return h;
     }
-    return std::make_pair(cwallet, interfaces::MakeWallet(*wallet_context, cwallet));
+    h.iwallet = interfaces::MakeWallet(*wallet_context, h.pwallet);
+    h.qsb = GetOrCreateQSBWallet(*h.pwallet);
+    return h;
 }
 
 /**
@@ -118,17 +148,15 @@ static UniValue qsbpoolstatus(const JSONRPCRequest& request)
         }
     }.Check(request);
 
-    auto [pwallet, iwallet] = GetQSBWalletForRequest(request);
-    if (!pwallet) {
+    auto h = GetQSBWalletForRequest(request);
+    if (!h.pwallet || !h.qsb) {
         throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet not found or not loaded");
     }
-
-    QSBWallet& qsb = GetOrCreateQSBWallet(*pwallet);
 
     int ready_count = 0;
     int target_count = 0;
     bool is_running = false;
-    qsb.GetPoolStatus(ready_count, target_count, is_running);
+    h.qsb->GetPoolStatus(ready_count, target_count, is_running);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("ready", ready_count);
@@ -152,18 +180,20 @@ static UniValue createqsbaddress(const JSONRPCRequest& request)
     RPCHelpMan{"createqsbaddress",
         "\nCreates a new Quantum-Safe Bitcoin address from the pre-generation pool.\n"
         "\nThe address is derived from the assembled Config A bare script\n"
-        "(Config A: n=150, t_signed=8 with bonus selections, ~9,650 bytes).\n",
+        "(Config A: n=150, t1=8+1b, t2=7+2b, SHA256, ~9,783 bytes).\n"
+        "\nWARNING: Key material is currently stored in RAM only (not persisted to wallet.dat).\n",
         {
-            {"config", RPCArg::Type::STR, RPCArg::Default{"Config_A"}, "QSB config name (default: \"Config_A\")"},
+            {"config", RPCArg::Type::STR, RPCArg::Default{"Config_A"}, "QSB config name (currently only \"Config_A\" is supported)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
             {
-                {RPCResult::Type::STR, "address", "The QSB address (Bech32 encoded: qs1... for mainnet, qst1... for testnet/signet, qsrt1... for regtest)"},
-                {RPCResult::Type::STR_HEX, "scriptPubKey", "The raw scriptPubKey (hex, ~9650 bytes for Config A)"},
-                {RPCResult::Type::STR, "status", "Address creation status (\"ready\" or \"generating\")"},
+                {RPCResult::Type::STR, "address", "The QSB address (Bech32 encoded: qs1/qst1/qsrt1...)"},
+                {RPCResult::Type::STR_HEX, "scriptPubKey", "The raw scriptPubKey (hex, ~9783 bytes for Config A)"},
+                {RPCResult::Type::STR, "status", "Address creation status (\"ready\")"},
                 {RPCResult::Type::NUM, "pool_ready", "Number of ready outputs remaining in pool"},
                 {RPCResult::Type::NUM, "script_size", "Size of assembled script in bytes"},
+                {RPCResult::Type::STR, "warnings", "Operational warnings (e.g. RAM-only material persistence)"},
             }
         },
         RPCExamples{
@@ -174,26 +204,35 @@ static UniValue createqsbaddress(const JSONRPCRequest& request)
         }
     }.Check(request);
 
-    auto [pwallet, iwallet] = GetQSBWalletForRequest(request);
-    if (!pwallet) {
+    EnsureQSBNetworkAllowed();
+
+    if (request.params.size() > 0 && !request.params[0].isNull()) {
+        const std::string cfg = request.params[0].get_str();
+        if (cfg != "Config_A") {
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                "Unsupported QSB config \"" + cfg + "\" (only \"Config_A\" is supported)");
+        }
+    }
+
+    auto h = GetQSBWalletForRequest(request);
+    if (!h.pwallet || !h.qsb) {
         throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet not found or not loaded");
     }
 
-    wallet::EnsureWalletIsUnlocked(*pwallet);
+    wallet::EnsureWalletIsUnlocked(*h.pwallet);
 
-    QSBWallet& qsb = GetOrCreateQSBWallet(*pwallet);
-
-    // Wait briefly if the lazily-started pool is still warming its first entry
     uint160 qsbId;
     CScript scriptPubKey;
-    if (!qsb.CreateQSBAddress(qsbId, scriptPubKey, /*timeout_ms=*/5000)) {
-        throw JSONRPCError(RPC_MISC_ERROR, "Failed to create QSB address. Pool may be exhausted. Try again in a few moments.");
+    if (!h.qsb->CreateQSBAddress(qsbId, scriptPubKey, /*timeout_ms=*/5000)) {
+        throw JSONRPCError(RPC_MISC_ERROR,
+            "Failed to create QSB address. Pool may be warming up or pending material cap (" +
+            std::to_string(QSBWallet::MAX_PENDING_MATERIAL) + ") reached.");
     }
 
     int ready_count = 0;
     int target_count = 0;
     bool is_running = false;
-    qsb.GetPoolStatus(ready_count, target_count, is_running);
+    h.qsb->GetPoolStatus(ready_count, target_count, is_running);
 
     QSBHash qsbHash(qsbId);
     std::string address = EncodeDestination(qsbHash);
@@ -204,31 +243,36 @@ static UniValue createqsbaddress(const JSONRPCRequest& request)
     result.pushKV("status", "ready");
     result.pushKV("pool_ready", ready_count);
     result.pushKV("script_size", static_cast<int>(scriptPubKey.size()));
+    result.pushKV("warnings", kRamOnlyWarning);
 
     return result;
 }
 
 /**
- * Creates a QSB spending transaction.
+ * Creates a QSB spending transaction (including wallet signing of helper input vin[0]).
  */
 static UniValue createqsbspend(const JSONRPCRequest& request)
 {
     RPCHelpMan{"createqsbspend",
         "\nCreates a spending transaction for a QSB-locked UTXO.\n"
         "\nRequires that the QSB material has been stored for this outpoint\n"
-        "(via fundqsbaddress or registerqsbfunding).\n",
+        "(via fundqsbaddress or registerqsbfunding). Automatically signs helper\n"
+        "input 0 via the wallet and enforces one-time HORS material consumption.\n",
         {
             {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The txid of the QSB UTXO"},
             {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The vout index of the QSB UTXO"},
             {"destination", RPCArg::Type::STR, RPCArg::Optional::NO, "The destination address"},
-            {"locktime", RPCArg::Type::NUM, RPCArg::Optional::NO, "nLockTime from GPU pinning search"},
+            {"locktime", RPCArg::Type::NUM, RPCArg::Optional::NO, "nLockTime from GPU pinning search (0..4294967295)"},
             {"round1_indices", RPCArg::Type::ARR, RPCArg::Optional::NO, "Selected HORS indices for round 1",
                 {{"index", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "A HORS index"}}},
             {"round2_indices", RPCArg::Type::ARR, RPCArg::Optional::NO, "Selected HORS indices for round 2",
                 {{"index", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "A HORS index"}}},
             {"omni_payload", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Optional Omni OP_RETURN payload (hex)"},
-            {"helper_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Explicit helper UTXO txid (Config A input 0). Omit to auto-select from wallet"},
+            {"helper_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Explicit helper UTXO txid (Config A input 0). Omit to auto-select smallest wallet UTXO"},
             {"helper_vout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "Helper UTXO vout index (required if helper_txid is set)"},
+            {"sequence", RPCArg::Type::NUM, RPCArg::Default{4294967294}, "nSequence for the QSB input (from GPU pinning search, 0..4294967295)"},
+            {"allow_reuse", RPCArg::Type::BOOL, RPCArg::Default{false}, "Allow rebuilding a spend for an outpoint whose one-time HORS material was already used"},
+            {"allow_unsolved_template", RPCArg::Type::BOOL, RPCArg::Default{false}, "Allow building a structural template when GPU EC puzzles are not solved (testing only; NOT broadcastable)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -236,7 +280,9 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
                 {RPCResult::Type::STR_HEX, "txid", "The transaction id"},
                 {RPCResult::Type::STR_HEX, "rawtx", "The raw transaction hex"},
                 {RPCResult::Type::NUM, "size", "Transaction size in bytes"},
+                {RPCResult::Type::BOOL, "helper_signed", "Whether helper input 0 was signed by the wallet"},
                 {RPCResult::Type::STR, "status", "success"},
+                {RPCResult::Type::STR, "warnings", /*optional=*/true, "Warnings (e.g. unsolved template or non-standard relay notice)"},
             }
         },
         RPCExamples{
@@ -246,12 +292,14 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
         }
     }.Check(request);
 
-    auto [pwallet, iwallet] = GetQSBWalletForRequest(request);
-    if (!pwallet || !iwallet) {
+    EnsureQSBNetworkAllowed();
+
+    auto h = GetQSBWalletForRequest(request);
+    if (!h.pwallet || !h.iwallet || !h.qsb) {
         throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet not found");
     }
 
-    wallet::EnsureWalletIsUnlocked(*pwallet);
+    wallet::EnsureWalletIsUnlocked(*h.pwallet);
 
     // Parse outpoint
     uint256 txid = ParseHashV(request.params[0], "txid");
@@ -274,8 +322,12 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Destination address does not map to a spendable scriptPubKey");
     }
 
-    // Parse locktime
-    uint32_t locktime = static_cast<uint32_t>(request.params[3].getInt<int64_t>());
+    // Parse locktime with strict uint32_t bounds check (no silent wraparound)
+    int64_t locktime_raw = request.params[3].getInt<int64_t>();
+    if (locktime_raw < 0 || locktime_raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "locktime must be in range [0, 4294967295]");
+    }
+    uint32_t locktime = static_cast<uint32_t>(locktime_raw);
 
     // Parse round indices
     std::vector<int> r1_indices, r2_indices;
@@ -296,10 +348,13 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
 
     // Optional explicit helper outpoint (params 7/8: helper_txid, helper_vout)
     std::optional<COutPoint> helperOutpoint;
-    if (request.params.size() > 7 && !request.params[7].isNull()) {
-        if (request.params.size() <= 8 || request.params[8].isNull()) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "helper_txid provided without helper_vout");
-        }
+    const bool has_helper_txid = (request.params.size() > 7 && !request.params[7].isNull() &&
+                                  (!request.params[7].isStr() || !request.params[7].get_str().empty()));
+    const bool has_helper_vout = (request.params.size() > 8 && !request.params[8].isNull());
+    if (has_helper_txid != has_helper_vout) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "helper_txid and helper_vout must be provided together");
+    }
+    if (has_helper_txid) {
         uint256 helperTxid = ParseHashV(request.params[7], "helper_txid");
         int helperVout = request.params[8].getInt<int>();
         if (helperVout < 0) {
@@ -308,14 +363,97 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
         helperOutpoint = COutPoint(helperTxid, static_cast<uint32_t>(helperVout));
     }
 
-    QSBWallet& qsb = GetOrCreateQSBWallet(*pwallet);
+    // Optional sequence (param 9)
+    uint32_t qsbSequence = 0xfffffffe;
+    if (request.params.size() > 9 && !request.params[9].isNull()) {
+        int64_t seq_raw = request.params[9].getInt<int64_t>();
+        if (seq_raw < 0 || seq_raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "sequence must be in range [0, 4294967295]");
+        }
+        qsbSequence = static_cast<uint32_t>(seq_raw);
+    }
+
+    // Optional allow_reuse (param 10) & allow_unsolved_template (param 11)
+    bool allowReuse = false;
+    if (request.params.size() > 10 && !request.params[10].isNull()) {
+        allowReuse = request.params[10].get_bool();
+    }
+    bool allowUnsolvedTemplate = false;
+    if (request.params.size() > 11 && !request.params[11].isNull()) {
+        allowUnsolvedTemplate = request.params[11].get_bool();
+    }
 
     CMutableTransaction tx;
     std::string error;
-    if (!qsb.CreateQSBSpendTx(iwallet.get(), outpoint, destScript, omniPayload,
-                              locktime, r1_indices, r2_indices, tx, error,
-                              helperOutpoint)) {
+    if (!h.qsb->CreateQSBSpendTx(h.iwallet.get(), outpoint, destScript, omniPayload,
+                                  locktime, r1_indices, r2_indices, tx, error,
+                                  helperOutpoint, qsbSequence, /*feeSat=*/0,
+                                  allowReuse, /*requireSolvedPuzzles=*/!allowUnsolvedTemplate)) {
         throw JSONRPCError(RPC_MISC_ERROR, error);
+    }
+
+    // Sign helper input 0 via the wallet without touching QSB input 1's scriptSig.
+    // Because QSB input 1 uses legacy SigVersion::BASE SignatureHash (which blanks
+    // all inputs' scriptSigs and ignores witnesses), signing vin[0] preserves vin[1]'s
+    // pinning and round sighashes identically.
+    bool helper_signed = false;
+    {
+        LOCK(h.pwallet->cs_wallet);
+        const COutPoint& hp = tx.vin[0].prevout;
+        const wallet::CWalletTx* hwtx = h.pwallet->GetWalletTx(hp.hash);
+        if (!hwtx || !hwtx->tx || hp.n >= hwtx->tx->vout.size()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Failed to locate helper UTXO in wallet for signing");
+        }
+        const CTxOut& helperOut = hwtx->tx->vout[hp.n];
+        std::map<COutPoint, Coin> coins;
+        coins.emplace(hp, Coin(helperOut, /*nHeightIn=*/1, hwtx->IsCoinBase()));
+
+        // Also provide input 1's Coin when available so Taproot (BIP 341) helper
+        // UTXOs have complete spent_outputs for sighash computation.
+        CTxOut qsbOut;
+        bool have_qsb_out = false;
+        if (const wallet::CWalletTx* qwtx = h.pwallet->GetWalletTx(outpoint.hash);
+            qwtx && qwtx->tx && outpoint.n < qwtx->tx->vout.size()) {
+            qsbOut = qwtx->tx->vout[outpoint.n];
+            coins.emplace(outpoint, Coin(qsbOut, /*nHeightIn=*/1, qwtx->IsCoinBase()));
+            have_qsb_out = true;
+        } else {
+            CTransactionRef qtxRef;
+            int qHeight = 0;
+            if (::GetTransaction(outpoint.hash, qtxRef, qHeight) && qtxRef && outpoint.n < qtxRef->vout.size()) {
+                qsbOut = qtxRef->vout[outpoint.n];
+                coins.emplace(outpoint, Coin(qsbOut, /*nHeightIn=*/1, qtxRef->IsCoinBase()));
+                have_qsb_out = true;
+            }
+        }
+
+        const CScript saved_qsb_scriptsig = tx.vin[1].scriptSig;
+        std::map<int, bilingual_str> input_errors;
+        h.pwallet->SignTransaction(tx, coins, SIGHASH_ALL, input_errors);
+        tx.vin[1].scriptSig = saved_qsb_scriptsig;
+
+        // Verify vin[0] directly via VerifyScript (CWallet::SignTransaction iterates
+        // across all ScriptPubKeyMans and may leave a stale input_errors[0] entry
+        // from non-owning managers even after the owning manager signs vin[0]).
+        PrecomputedTransactionData txdata;
+        if (have_qsb_out) {
+            txdata.Init(tx, std::vector<CTxOut>{helperOut, qsbOut});
+        } else {
+            txdata.Init(tx, std::vector<CTxOut>{});
+        }
+        ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+        MutableTransactionSignatureChecker checker(&tx, 0, helperOut.nValue, txdata, MissingDataBehavior::FAIL);
+        helper_signed = VerifyScript(
+            tx.vin[0].scriptSig,
+            helperOut.scriptPubKey,
+            &tx.vin[0].scriptWitness,
+            STANDARD_SCRIPT_VERIFY_FLAGS,
+            checker,
+            &serror);
+        if (!helper_signed) {
+            throw JSONRPCError(RPC_WALLET_ERROR,
+                std::string("Failed to sign helper input 0: ") + ScriptErrorString(serror));
+        }
     }
 
     CTransaction finalTx(tx);
@@ -324,7 +462,11 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
     result.pushKV("txid", finalTx.GetHash().ToString());
     result.pushKV("rawtx", EncodeHexTx(finalTx));
     result.pushKV("size", static_cast<int>(::GetSerializeSize(finalTx, PROTOCOL_VERSION)));
+    result.pushKV("helper_signed", helper_signed);
     result.pushKV("status", "success");
+    if (allowUnsolvedTemplate) {
+        result.pushKV("warnings", "Built with allow_unsolved_template=true: QSB EC puzzles are NOT solved; transaction is NOT consensus-spendable.");
+    }
     return result;
 }
 
@@ -335,20 +477,26 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
 {
     RPCHelpMan{"fundqsbaddress",
         "\nFunds a Quantum-Safe Bitcoin address with a full bare-script output.\n"
-        "\nCoin selection, change output, and fee estimation are handled by the\n"
-        "wallet. The funding outpoint is registered automatically so that\n"
-        "createqsbspend can spend the UTXO.\n",
+        "\nPre-validates mempool acceptance before committing wallet state so\n"
+        "standardness/policy rejections never lock wallet coins or burn pending\n"
+        "one-time QSB material. Requires -acceptnonstdtxn=1 on test/signet nodes\n"
+        "where default mempool policy rejects non-standard bare QSB outputs.\n"
+        "\nWARNING: Key material is stored in RAM only (not persisted to wallet.dat).\n",
         {
             {"qsb_id", RPCArg::Type::STR, RPCArg::Optional::NO, "The QSB address (qs1/qst1/qsrt1...) to fund"},
-            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount to spend in " + CURRENCY_UNIT},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount to fund in " + CURRENCY_UNIT},
+            {"subtractfeefromamount", RPCArg::Type::BOOL, RPCArg::Default{false}, "Deduct transaction fee from the funded QSB amount (default: false)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
             {
                 {RPCResult::Type::STR_HEX, "txid", "The funding transaction id"},
                 {RPCResult::Type::NUM, "vout", "The output index carrying the QSB script"},
+                {RPCResult::Type::STR_AMOUNT, "amount", "Actual funded QSB output amount in " + CURRENCY_UNIT},
+                {RPCResult::Type::STR_AMOUNT, "fee", "Transaction fee paid in " + CURRENCY_UNIT},
                 {RPCResult::Type::NUM, "script_size", "Assembled script size in bytes"},
                 {RPCResult::Type::STR, "status", "success"},
+                {RPCResult::Type::STR, "warnings", "Operational warnings (RAM-only persistence)"},
             }
         },
         RPCExamples{
@@ -357,16 +505,12 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
         }
     }.Check(request);
 
-    auto [pwallet, iwallet] = GetQSBWalletForRequest(request);
-    if (!pwallet) {
-        throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet not found or not loaded");
+    EnsureQSBNetworkAllowed();
+
+    auto h = GetQSBWalletForRequest(request);
+    if (!h.pwallet || !h.qsb || !h.node || !h.node->chainman) {
+        throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet or chainstate not found");
     }
-
-    pwallet->BlockUntilSyncedToCurrentChain();
-
-    LOCK(pwallet->cs_wallet);
-
-    wallet::EnsureWalletIsUnlocked(*pwallet);
 
     uint160 qsbId;
     std::string decodeError;
@@ -379,63 +523,108 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount for fund");
     }
 
-    QSBWallet& qsb = GetOrCreateQSBWallet(*pwallet);
+    bool fSubtractFeeFromAmount = false;
+    if (request.params.size() > 2 && !request.params[2].isNull()) {
+        fSubtractFeeFromAmount = request.params[2].get_bool();
+    }
 
-    // Non-destructive probe first so failed attempts never consume pending material.
+    h.pwallet->BlockUntilSyncedToCurrentChain();
+
+    // Atomically reserve pending material as in-flight so concurrent fundqsbaddress /
+    // registerqsbfunding calls cannot race. Released automatically if any pre-commit step fails.
     QSBScriptMaterial material;
     CScript qsbScript;
-    if (!qsb.PeekPendingMaterial(qsbId, material, qsbScript)) {
+    if (!h.qsb->ReservePendingMaterial(qsbId, material, qsbScript)) {
         throw JSONRPCError(RPC_MISC_ERROR,
-            "No pending QSB material for this address. Call createqsbaddress first "
-            "(pending material exists only between createqsbaddress and a successful fund).");
+            "No pending QSB material for this address (or funding already in flight). "
+            "Call createqsbaddress first.");
     }
 
-    const CAmount curBalance = wallet::GetBalance(*pwallet, /*min_depth=*/0, /*avoid_reuse=*/false).m_mine_trusted;
-    if (nAmount > curBalance) {
-        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Insufficient funds");
+    struct PendingReservationGuard {
+        std::shared_ptr<QSBWallet> qsb;
+        uint160 id;
+        bool active{true};
+        ~PendingReservationGuard() {
+            if (active && qsb) qsb->ReleasePendingMaterial(id);
+        }
+    } guard{h.qsb, qsbId, true};
+
+    // Dust check for the ~9.78 KB bare QSB scriptPubKey
+    CTxOut dustProbe(nAmount, qsbScript);
+    if (IsDust(dustProbe, CFeeRate(DUST_RELAY_TX_FEE))) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+            "Funding amount is below dust threshold for bare QSB scriptPubKey (" +
+            std::to_string(GetDustThreshold(dustProbe, CFeeRate(DUST_RELAY_TX_FEE))) + " sats)");
     }
 
-    std::vector<wallet::CRecipient> vecSend;
-    wallet::CRecipient recipient = {qsbScript, nAmount, /*fSubtractFeeFromAmount=*/true};
-    vecSend.push_back(recipient);
-
-    wallet::CCoinControl coin_control;
-    constexpr int RANDOM_CHANGE_POSITION = -1;
-    auto res = wallet::CreateTransaction(*pwallet, vecSend, RANDOM_CHANGE_POSITION, coin_control, /*sign=*/true);
-    if (!res) {
-        throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
-    }
-    const CTransactionRef& txRef = res->tx;
-
-    // Find the QSB output index (the full-script output).
+    CTransactionRef txRef;
+    CAmount txFee = 0;
     int qsb_vout = -1;
-    for (size_t i = 0; i < txRef->vout.size(); ++i) {
-        if (txRef->vout[i].scriptPubKey == qsbScript) {
-            qsb_vout = static_cast<int>(i);
-            break;
+    {
+        LOCK(h.pwallet->cs_wallet);
+        wallet::EnsureWalletIsUnlocked(*h.pwallet);
+
+        const CAmount curBalance = wallet::GetBalance(*h.pwallet, /*min_depth=*/0, /*avoid_reuse=*/false).m_mine_trusted;
+        if (nAmount > curBalance) {
+            throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Insufficient funds");
+        }
+
+        std::vector<wallet::CRecipient> vecSend;
+        vecSend.push_back(wallet::CRecipient{qsbScript, nAmount, fSubtractFeeFromAmount});
+
+        wallet::CCoinControl coin_control;
+        constexpr int RANDOM_CHANGE_POSITION = -1;
+        auto res = wallet::CreateTransaction(*h.pwallet, vecSend, RANDOM_CHANGE_POSITION, coin_control, /*sign=*/true);
+        if (!res) {
+            throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+        }
+        txRef = res->tx;
+        txFee = res->fee;
+
+        for (size_t i = 0; i < txRef->vout.size(); ++i) {
+            if (txRef->vout[i].scriptPubKey == qsbScript) {
+                qsb_vout = static_cast<int>(i);
+                break;
+            }
+        }
+        if (qsb_vout < 0) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Internal error: QSB output missing from funding tx");
         }
     }
-    if (qsb_vout < 0) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Internal error: QSB output missing from funding tx");
+
+    // Pre-validate mempool acceptance BEFORE CommitTransaction so policy rejection
+    // (e.g. scriptpubkey when -acceptnonstdtxn=0) never locks wallet coins or burns
+    // one-time QSB pending material. (Respects cs_main lock order without cs_wallet.)
+    {
+        LOCK(cs_main);
+        const MempoolAcceptResult accept_res = h.node->chainman->ProcessTransaction(txRef, /*test_accept=*/true);
+        if (accept_res.m_result_type != MempoolAcceptResult::ResultType::VALID) {
+            throw JSONRPCError(RPC_VERIFY_REJECTED,
+                "Funding transaction rejected by mempool policy (" + accept_res.m_state.ToString() +
+                "). Start node with -acceptnonstdtxn=1 on regtest/signet to relay bare QSB outputs.");
+        }
     }
 
-    pwallet->CommitTransaction(txRef, /*mapValue=*/{}, /*orderForm=*/{});
-
-    // Consume pending entry and store it against the ACTUAL funding outpoint.
-    if (!qsb.TakePendingMaterial(qsbId, material, qsbScript)) {
-        throw JSONRPCError(RPC_MISC_ERROR,
-            "Pending QSB material vanished during funding (concurrent fund attempt?)");
+    {
+        LOCK(h.pwallet->cs_wallet);
+        h.pwallet->CommitTransaction(txRef, /*mapValue=*/{}, /*orderForm=*/{});
     }
+
     const uint256 fundingTxid = txRef->GetHash();
-    qsb.StoreMaterial(COutPoint(fundingTxid, static_cast<uint32_t>(qsb_vout)),
-                      material, QSBConfig::ConfigA(), qsbScript,
-                      txRef->vout[qsb_vout].nValue);
+    const CAmount fundedAmount = txRef->vout[qsb_vout].nValue;
+    if (!h.qsb->CommitReservedMaterial(qsbId, COutPoint(fundingTxid, static_cast<uint32_t>(qsb_vout)), fundedAmount)) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Internal error: failed to commit reserved QSB material");
+    }
+    guard.active = false;
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("txid", fundingTxid.ToString());
     result.pushKV("vout", qsb_vout);
+    result.pushKV("amount", ValueFromAmount(fundedAmount));
+    result.pushKV("fee", ValueFromAmount(txFee));
     result.pushKV("script_size", static_cast<int>(qsbScript.size()));
     result.pushKV("status", "success");
+    result.pushKV("warnings", kRamOnlyWarning);
     return result;
 }
 
@@ -467,12 +656,14 @@ static UniValue registerqsbfunding(const JSONRPCRequest& request)
         }
     }.Check(request);
 
-    auto [pwallet, iwallet] = GetQSBWalletForRequest(request);
-    if (!pwallet) {
+    EnsureQSBNetworkAllowed();
+
+    auto h = GetQSBWalletForRequest(request);
+    if (!h.pwallet || !h.qsb || !h.iwallet) {
         throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet not found or not loaded");
     }
 
-    wallet::EnsureWalletIsUnlocked(*pwallet);
+    wallet::EnsureWalletIsUnlocked(*h.pwallet);
 
     uint160 qsbId;
     std::string decodeError;
@@ -486,12 +677,21 @@ static UniValue registerqsbfunding(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "vout must be non-negative");
     }
 
-    // Look up the funding transaction from the wallet first, then fall back to
-    // chain/mempool lookup via mastercore::GetTransaction.
+    // Look up the funding transaction from the wallet first (rejecting abandoned/conflicted/spent),
+    // then fall back to chain/mempool lookup via ::GetTransaction.
     CTransactionRef txRef;
     {
-        LOCK(pwallet->cs_wallet);
-        if (const wallet::CWalletTx* wtx = pwallet->GetWalletTx(txid)) {
+        LOCK(h.pwallet->cs_wallet);
+        if (const wallet::CWalletTx* wtx = h.pwallet->GetWalletTx(txid)) {
+            if (wtx->isAbandoned()) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Funding transaction is abandoned in wallet");
+            }
+            if (h.pwallet->GetTxDepthInMainChain(*wtx) < 0) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Funding transaction is conflicted in wallet");
+            }
+            if (h.pwallet->IsSpent(COutPoint(txid, static_cast<uint32_t>(vout)))) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Funding outpoint is already spent");
+            }
             txRef = wtx->tx;
         }
     }
@@ -507,24 +707,26 @@ static UniValue registerqsbfunding(const JSONRPCRequest& request)
             "or vout out of range for this transaction");
     }
     CAmount amount = txRef->vout[vout].nValue;
-
-    QSBWallet& qsb = GetOrCreateQSBWallet(*pwallet);
-
-    // Security hardening: verify the registered outpoint carries the pending QSB script.
-    {
-        QSBScriptMaterial probe_material;
-        CScript probe_script;
-        if (qsb.PeekPendingMaterial(qsbId, probe_material, probe_script)
-            && txRef->vout[vout].scriptPubKey != probe_script) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
-                "Funding outpoint scriptPubKey does not match the pending QSB material");
-        }
+    if (amount <= 0) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Funding outpoint has non-positive value");
     }
 
-    if (!qsb.RegisterFunding(qsbId, COutPoint(txid, static_cast<uint32_t>(vout)), amount)) {
+    // Reserve atomically so script verification and registration have no TOCTOU race
+    QSBScriptMaterial reserved_material;
+    CScript reserved_script;
+    if (!h.qsb->ReservePendingMaterial(qsbId, reserved_material, reserved_script)) {
         throw JSONRPCError(RPC_MISC_ERROR,
-            "No pending QSB material for this address. "
+            "No pending QSB material for this address (or funding already in flight). "
             "Pending material exists only between createqsbaddress and registration.");
+    }
+    if (txRef->vout[vout].scriptPubKey != reserved_script) {
+        h.qsb->ReleasePendingMaterial(qsbId);
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+            "Funding outpoint scriptPubKey does not match the pending QSB material");
+    }
+    if (!h.qsb->CommitReservedMaterial(qsbId, COutPoint(txid, static_cast<uint32_t>(vout)), amount)) {
+        h.qsb->ReleasePendingMaterial(qsbId);
+        throw JSONRPCError(RPC_MISC_ERROR, "Failed to register funding outpoint");
     }
 
     UniValue result(UniValue::VOBJ);
@@ -539,9 +741,9 @@ static const CRPCCommand commands[] =
   //  -------------------  --------------------  --------------------  ----------
     { "qsb",               "qsbpoolstatus",      &qsbpoolstatus,       {} },
     { "qsb",               "createqsbaddress",   &createqsbaddress,    {"config"} },
-    { "qsb",               "fundqsbaddress",     &fundqsbaddress,      {"qsb_id", "amount"} },
+    { "qsb",               "fundqsbaddress",     &fundqsbaddress,      {"qsb_id", "amount", "subtractfeefromamount"} },
     { "qsb",               "registerqsbfunding", &registerqsbfunding,  {"qsb_id", "txid", "vout"} },
-    { "qsb",               "createqsbspend",     &createqsbspend,      {"txid", "vout", "destination", "locktime", "round1_indices", "round2_indices", "omni_payload", "helper_txid", "helper_vout"} },
+    { "qsb",               "createqsbspend",     &createqsbspend,      {"txid", "vout", "destination", "locktime", "round1_indices", "round2_indices", "omni_payload", "helper_txid", "helper_vout", "sequence", "allow_reuse", "allow_unsolved_template"} },
 };
 
 void RegisterQSBRPCCommands(CRPCTable &tableRPC)

@@ -30,13 +30,13 @@ BOOST_AUTO_TEST_CASE(config_defaults)
 BOOST_AUTO_TEST_CASE(config_custom)
 {
     LumerinTransportConfig config;
-    config.base_url = "http://test.example.com:8080";
+    config.base_url = "https://test.example.com:8080";
     config.api_key = "test-api-key-12345";
     config.max_retries = 5;
 
     QSBLumerinTransport transport(config);
-    BOOST_CHECK_EQUAL(transport.GetConfig().base_url, "http://test.example.com:8080");
-    BOOST_CHECK_EQUAL(transport.GetConfig().api_key, "test-api-key-12345");
+    BOOST_CHECK_EQUAL(transport.GetConfig().base_url, "https://test.example.com:8080");
+    BOOST_CHECK_EQUAL(transport.GetConfig().api_key, "[REDACTED]");
 }
 
 // ---------------------------------------------------------------------------
@@ -516,7 +516,7 @@ BOOST_AUTO_TEST_CASE(error_message_includes_url_and_status)
     };
 
     LumerinTransportConfig config;
-    config.base_url = "http://test.example.com/api";
+    config.base_url = "https://test.example.com/api";
     config.max_retries = 0;  // Don't retry
 
     QSBLumerinTransport transport(config);
@@ -528,8 +528,132 @@ BOOST_AUTO_TEST_CASE(error_message_includes_url_and_status)
 
     BOOST_CHECK(job_id.empty());
     BOOST_CHECK_EQUAL(error.http_status, 500);
-    BOOST_CHECK(error.message.find("http://test.example.com/api/v1/jobs") != std::string::npos);
+    BOOST_CHECK(error.message.find("https://test.example.com/api/v1/jobs") != std::string::npos);
     BOOST_CHECK(error.message.find("500") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(adversarial_transport_security_hardening)
+{
+    // 1. Plaintext http:// to remote host is rejected; loopback is allowed
+    {
+        LumerinTransportConfig bad;
+        bad.base_url = "http://remote.attacker.invalid:3333";
+        BOOST_CHECK_THROW(QSBLumerinTransport t(bad), std::invalid_argument);
+    }
+    {
+        LumerinTransportConfig ok;
+        ok.base_url = "http://127.0.0.1:3333";
+        BOOST_CHECK_NO_THROW(QSBLumerinTransport t(ok));
+    }
+
+    // 2. CRLF / whitespace in api_key or base_url rejected (header injection defense)
+    {
+        LumerinTransportConfig bad_key;
+        bad_key.api_key = "token\r\nX-Injected: evil";
+        BOOST_CHECK_THROW(QSBLumerinTransport t(bad_key), std::invalid_argument);
+    }
+
+    // 3. Path traversal / query injection in job_id rejected before HTTP call
+    {
+        QSBLumerinTransport transport;
+        bool http_called = false;
+        transport.SetHTTPBackend(
+            [](const std::string&, const std::string&, const std::string&) {
+                LumerinHTTPResponse r;
+                r.status_code = 201;
+                r.body = R"({"job_id":"../admin?x=1"})";
+                return r;
+            },
+            [&http_called](const std::string&, const std::string&) {
+                http_called = true;
+                LumerinHTTPResponse r;
+                r.status_code = 200;
+                r.body = R"({"status":"completed"})";
+                return r;
+            });
+
+        // Submit rejecting malicious remote job_id
+        LumerinTransportError err;
+        UniValue payload(UniValue::VOBJ);
+        BOOST_CHECK(transport.SubmitJob(payload, err).empty());
+        BOOST_CHECK(err.kind == LumerinErrorKind::PARSE_ERROR);
+
+        // Poll rejecting path traversal without invoking HTTP backend
+        UniValue poll_res = transport.PollJob("../../etc/passwd", err);
+        BOOST_CHECK(poll_res.isNull());
+        BOOST_CHECK(err.kind == LumerinErrorKind::PERMANENT);
+        BOOST_CHECK(!http_called);
+    }
+
+    // 4. Non-string job_id / status JSON values must not throw uncaught exceptions
+    {
+        QSBLumerinTransport transport;
+        transport.SetHTTPBackend(
+            [](const std::string&, const std::string&, const std::string&) {
+                LumerinHTTPResponse r;
+                r.status_code = 201;
+                r.body = R"({"job_id": 12345})";
+                return r;
+            },
+            [](const std::string&, const std::string&) {
+                LumerinHTTPResponse r;
+                r.status_code = 200;
+                r.body = R"({"status": {"nested": true}})";
+                return r;
+            });
+
+        LumerinTransportError err;
+        UniValue payload(UniValue::VOBJ);
+        BOOST_CHECK(transport.SubmitJob(payload, err).empty());
+        BOOST_CHECK(err.kind == LumerinErrorKind::PARSE_ERROR);
+
+        UniValue poll_res = transport.PollJob("valid-job-1", err);
+        BOOST_CHECK(poll_res.isNull());
+        BOOST_CHECK(err.kind == LumerinErrorKind::PARSE_ERROR);
+    }
+
+    // 5. HTTP 500 is retried consistently with ClassifyHTTPStatus(500) == TRANSIENT
+    {
+        int attempts = 0;
+        LumerinTransportConfig cfg;
+        cfg.max_retries = 2;
+        cfg.initial_backoff_ms = 0;
+        cfg.max_backoff_ms = 0;
+        QSBLumerinTransport transport(cfg);
+        transport.SetHTTPBackend(
+            [&attempts](const std::string&, const std::string&, const std::string&) {
+                ++attempts;
+                LumerinHTTPResponse r;
+                r.status_code = (attempts < 3) ? 500 : 201;
+                r.body = (attempts < 3) ? "" : R"({"job_id":"ok-after-500"})";
+                return r;
+            },
+            [](const std::string&, const std::string&) { return LumerinHTTPResponse{}; });
+
+        LumerinTransportError err;
+        UniValue payload(UniValue::VOBJ);
+        BOOST_CHECK_EQUAL(transport.SubmitJob(payload, err), "ok-after-500");
+        BOOST_CHECK_EQUAL(attempts, 3);
+    }
+
+    // 6. Backoff calculation never overflows signed int and handles negative inputs
+    BOOST_CHECK_EQUAL(QSBLumerinTransport::CalculateBackoff(60, 1000, 30000), 30000);
+    BOOST_CHECK_EQUAL(QSBLumerinTransport::CalculateBackoff(-5, 1000, 30000), 1000);
+    BOOST_CHECK_EQUAL(QSBLumerinTransport::CalculateBackoff(2, 0, 30000), 0);
+
+    // 7. CreateEscrow caps length to exact 66 chars even on long input strings
+    {
+        QSBLumerinTransport transport;
+        std::string escrow = transport.CreateEscrow(std::string(200, '9'));
+        BOOST_CHECK_EQUAL(escrow.size(), 66u);
+        BOOST_CHECK(escrow.rfind("0x", 0) == 0);
+    }
+
+    // 8. Null HTTP backend rejected
+    {
+        QSBLumerinTransport transport;
+        BOOST_CHECK_THROW(transport.SetHTTPBackend(nullptr, nullptr), std::invalid_argument);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

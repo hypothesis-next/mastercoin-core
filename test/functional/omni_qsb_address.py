@@ -4,6 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test QSB Bech32 (qs1/qst1/qsrt1) address validation and non-payable RPC safety (PR-2)."""
 
+from test_framework.descriptors import descsum_create
 from test_framework.segwit_addr import bech32_encode, convertbits, Encoding
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -110,6 +111,17 @@ class OmniQSBAddressTest(BitcoinTestFramework):
         node.createwallet(wallet_name="legacy_w", descriptors=False)
         legacy_w = node.get_wallet_rpc("legacy_w")
         assert_raises_rpc_error(-5, "QSB", legacy_w.importaddress, qsb_regtest, "", False)
+
+        # 8. Descriptors addr(qsrt1...) must refuse QSB (cannot construct anyone-can-spend empty script)
+        qsb_desc = f"addr({qsb_regtest})"
+        qsb_desc_csum = descsum_create(qsb_desc)
+        assert_raises_rpc_error(-5, "QSB", node.getdescriptorinfo, qsb_desc)
+        assert_raises_rpc_error(-5, "QSB", node.deriveaddresses, qsb_desc_csum)
+        assert_raises_rpc_error(-5, "QSB", self.generatetodescriptor, node, 1, qsb_desc_csum)
+        assert_raises_rpc_error(-5, "Invalid address or descriptor", self.generateblock, node, qsb_desc_csum, [])
+        import_res = wallet.importdescriptors([{"desc": qsb_desc_csum, "timestamp": "now"}])
+        assert_equal(import_res[0]["success"], False)
+        assert "QSB" in import_res[0]["error"]["message"]
 
 
 if __name__ == "__main__":

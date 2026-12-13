@@ -298,7 +298,13 @@ static void MutateTxAddOutAddr(CMutableTransaction& tx, const std::string& strIn
     if (!IsValidDestination(destination)) {
         throw std::runtime_error("invalid TX output address");
     }
+    if (std::holds_alternative<QSBHash>(destination)) {
+        throw std::runtime_error("QSB addresses cannot be paid via outaddr without their full bare script");
+    }
     CScript scriptPubKey = GetScriptForDestination(destination);
+    if (scriptPubKey.empty()) {
+        throw std::runtime_error("TX output address does not map to a spendable scriptPubKey");
+    }
 
     // construct TxOut, append to transaction output list
     CTxOut txout(value, scriptPubKey);

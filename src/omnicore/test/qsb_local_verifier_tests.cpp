@@ -139,6 +139,34 @@ BOOST_AUTO_TEST_CASE(pubkey_invalid_prefix)
     BOOST_CHECK(!IsValidCompressedPubKey(pubkey));
 }
 
+BOOST_AUTO_TEST_CASE(pubkey_rejects_off_curve_point)
+{
+    // x = 5 has no square root for x^3 + 7 mod p on secp256k1 (off-curve)
+    std::vector<unsigned char> off_curve(33, 0x00);
+    off_curve[0] = 0x02;
+    off_curve[32] = 0x05;
+    BOOST_CHECK(!IsValidCompressedPubKey(off_curve));
+}
+
+BOOST_AUTO_TEST_CASE(der_sig_rejects_high_s_and_zero_r)
+{
+    // High-S: S = N - 1 (must be rejected by low-S enforcement)
+    std::vector<unsigned char> high_s = {
+        0x30, 0x28,
+        0x02, 0x01, 0x01,
+        0x02, 0x21, 0x00,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+        0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B,
+        0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x40
+    };
+    BOOST_CHECK(!IsValidDERSignature(high_s));
+
+    // Zero R: 0x30 0x06 0x02 0x01 0x00 0x02 0x01 0x01
+    std::vector<unsigned char> zero_r = {0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01};
+    BOOST_CHECK(!IsValidDERSignature(zero_r));
+}
+
 // ---------------------------------------------------------------------------
 // Pinning verification tests
 // ---------------------------------------------------------------------------
