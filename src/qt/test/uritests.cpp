@@ -12,6 +12,7 @@
 #include <qt/walletmodel.h>
 #ifdef ENABLE_WALLET
 #include <qt/commercedialog.h>
+#include <qt/qsbdialog.h>
 #include <qt/shieldeddialog.h>
 #endif
 
@@ -87,5 +88,13 @@ void URITests::uriTests()
     QVERIFY(CommerceDialog::isLocalhostUrl(QUrl("http://[::1]:8090")));
     QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl("http://10.0.0.5:8090")));
     QVERIFY(!CommerceDialog::isLocalhostUrl(QUrl("https://example.com")));
+
+    // QSB HORS index parser checks
+    std::vector<int> qsbIdx;
+    QVERIFY(QsbDialog::parseIndicesList("0, 5, 12 41", qsbIdx));
+    QVERIFY(qsbIdx == (std::vector<int>{0, 5, 12, 41}));
+    QVERIFY(!QsbDialog::parseIndicesList("", qsbIdx));
+    QVERIFY(!QsbDialog::parseIndicesList("1, -2, 3", qsbIdx));
+    QVERIFY(!QsbDialog::parseIndicesList("1, abc, 3", qsbIdx));
 #endif
 }

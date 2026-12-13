@@ -15,6 +15,7 @@ class ClientModel;
 class CommerceDialog;
 class OverviewPage;
 class PlatformStyle;
+class QsbDialog;
 class ReceiveCoinsDialog;
 class SendCoinsDialog;
 class SendMPDialog;
@@ -78,6 +79,7 @@ private:
     QWidget *toolboxPage;
     ShieldedDialog *shieldedPage;
     CommerceDialog *commercePage;
+    QsbDialog *qsbPage;
     ReceiveCoinsDialog *receiveCoinsPage;
     AddressBookPage *usedSendingAddressesPage;
     AddressBookPage *usedReceivingAddressesPage;
@@ -123,6 +125,8 @@ public Q_SLOTS:
     void gotoShieldedPage();
     /** Switch to commerce & swap page */
     void gotoCommercePage();
+    /** Switch to Quantum (QSB) page */
+    void gotoQsbPage();
 
     /** Show Sign/Verify Message dialog and switch to sign message tab */
     void gotoSignMessageTab(QString addr = "");

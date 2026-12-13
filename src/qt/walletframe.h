@@ -85,6 +85,8 @@ public Q_SLOTS:
     void gotoShieldedPage();
     /** Switch to commerce & swap page */
     void gotoCommercePage();
+    /** Switch to Quantum (QSB) page */
+    void gotoQsbPage();
     /** Switch to receive coins page */
     void gotoReceiveCoinsPage();
     /** Switch to send coins page */

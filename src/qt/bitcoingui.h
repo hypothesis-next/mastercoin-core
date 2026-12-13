@@ -143,6 +143,7 @@ private:
     QAction* toolboxAction = nullptr;
     QAction* shieldedAction = nullptr;
     QAction* commerceAction = nullptr;
+    QAction* qsbAction = nullptr;
     QAction* exchangeAction = nullptr;
     QAction* sendCoinsAction = nullptr;
     QAction* usedSendingAddressesAction = nullptr;
@@ -299,6 +300,8 @@ public Q_SLOTS:
     void gotoShieldedPage();
     /** Switch to commerce & swap page */
     void gotoCommercePage();
+    /** Switch to Quantum (QSB) page */
+    void gotoQsbPage();
     /** Switch to exchange page */
     void gotoExchangePage();
     /** Switch to receive coins page */
