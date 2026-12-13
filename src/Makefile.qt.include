@@ -201,7 +201,8 @@ BITCOIN_QT_H = \
   qt/omnicore_qtutils.h \
   qt/shieldeddialog.h \
   qt/commercedialog.h \
-  qt/qsbdialog.h
+  qt/qsbdialog.h \
+  qt/mastercointheme.h
 
 QT_RES_FONTS = \
   qt/res/fonts/RobotoMono-Bold.ttf
@@ -280,6 +281,7 @@ BITCOIN_QT_BASE_CPP = \
   qt/guiutil.cpp \
   qt/initexecutor.cpp \
   qt/intro.cpp \
+  qt/mastercointheme.cpp \
   qt/modaloverlay.cpp \
   qt/networkstyle.cpp \
   qt/notificator.cpp \

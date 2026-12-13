@@ -12,6 +12,7 @@
 #include <qt/test/apptests.h>
 #include <qt/test/optiontests.h>
 #include <qt/test/rpcnestedtests.h>
+#include <qt/test/themetests.h>
 #include <qt/test/uritests.h>
 #include <test/util/setup_common.h>
 
@@ -89,6 +90,9 @@ int main(int argc, char* argv[])
 
     AppTests app_tests(app);
     num_test_failures += QTest::qExec(&app_tests);
+
+    ThemeTests theme_tests;
+    num_test_failures += QTest::qExec(&theme_tests);
 
     OptionTests options_tests(app.node());
     num_test_failures += QTest::qExec(&options_tests);

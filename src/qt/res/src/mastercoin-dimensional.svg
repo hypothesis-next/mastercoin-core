@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Mastercoin Core Logo">
+  <defs>
+    <!-- Primary sapphire-to-deep-cobalt coin gradient -->
+    <radialGradient id="coin-bg" cx="34%" cy="24%" r="82%" fx="30%" fy="20%">
+      <stop offset="0%" stop-color="#0A9FE3"/>
+      <stop offset="48%" stop-color="#0066AC"/>
+      <stop offset="100%" stop-color="#002D69"/>
+    </radialGradient>
+
+    <!-- Subtle metallic rim bevel -->
+    <linearGradient id="rim-bevel" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6DD5FA" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#001233" stop-opacity="0.55"/>
+    </linearGradient>
+
+    <!-- Subtle inner sheen on the white emblem -->
+    <linearGradient id="emblem-white" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EAF4FC"/>
+    </linearGradient>
+
+    <!-- Crisp soft elevation shadow for ring and M+O emblem -->
+    <filter id="emblem-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#00183D" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+
+  <!-- Outer circular coin badge (transparent background outside) -->
+  <circle cx="256" cy="256" r="244" fill="url(#coin-bg)"/>
+  <circle cx="256" cy="256" r="242" fill="none" stroke="url(#rim-bevel)" stroke-width="4"/>
+
+  <!-- Concentric inner white ring -->
+  <circle cx="256" cy="256" r="212" fill="none" stroke="url(#emblem-white)" stroke-width="10" filter="url(#emblem-shadow)"/>
+
+  <!-- Iconic geometric Mastercoin M + O emblem -->
+  <g fill="url(#emblem-white)" filter="url(#emblem-shadow)">
+    <!-- Left M wing with exact circular negative-space arc around the central orb -->
+    <path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z"/>
+    <!-- Right M wing (exact mirror across x = 256) -->
+    <path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z"/>
+    <!-- Central O orb -->
+    <circle cx="256" cy="286" r="61"/>
+  </g>
+</svg>

@@ -21,6 +21,7 @@
 #include <qt/guiutil.h>
 #include <qt/initexecutor.h>
 #include <qt/intro.h>
+#include <qt/mastercointheme.h>
 #include <qt/networkstyle.h>
 #include <qt/optionsmodel.h>
 #include <qt/platformstyle.h>
@@ -507,6 +508,7 @@ static void SetupUIArgs(ArgsManager& argsman)
     argsman.AddArg("-min", "Start minimized", ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
     argsman.AddArg("-resetguisettings", "Reset all settings changed in the GUI", ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
     argsman.AddArg("-splash", strprintf("Show splash screen on startup (default: %u)", DEFAULT_SPLASHSCREEN), ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
+    argsman.AddArg("-theme=<dark|light|system>", "Select Mastercoin-Qt UI theme (dark, light, or system; default: dark)", ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
     argsman.AddArg("-uiplatform", strprintf("Select platform to customize UI for (one of windows, macosx, other; default: %s)", BitcoinGUI::DEFAULT_UIPLATFORM), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::GUI);
     argsman.AddArg("-showdex", "Show exchange page (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OMNI);
 }
@@ -574,6 +576,18 @@ int GuiMain(int argc, char* argv[])
     QApplication::setOrganizationName(QAPP_ORG_NAME);
     QApplication::setOrganizationDomain(QAPP_ORG_DOMAIN);
     QApplication::setApplicationName(QAPP_APP_NAME_DEFAULT);
+
+    // Apply modern Mastercoin Blue theme (CLI `-theme` > saved QSettings > Mastercoin Dark default)
+    {
+        QSettings settings;
+        const QString savedTheme = gArgs.GetBoolArg("-resetguisettings", false)
+            ? QStringLiteral("dark")
+            : settings.value(MastercoinTheme::SETTINGS_KEY_THEME, QStringLiteral("dark")).toString();
+        const QString effectiveTheme = gArgs.IsArgSet("-theme")
+            ? QString::fromStdString(gArgs.GetArg("-theme", "dark"))
+            : savedTheme;
+        MastercoinTheme::apply(app, MastercoinTheme::parseMode(effectiveTheme));
+    }
 
     /// 4. Initialization of translations, so that intro dialog is in user's language
     // Now that QSettings are accessible, initialize translations

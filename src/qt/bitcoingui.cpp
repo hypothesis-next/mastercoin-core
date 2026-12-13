@@ -9,6 +9,7 @@
 #include <qt/createwalletdialog.h>
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
+#include <qt/mastercointheme.h>
 #include <qt/modaloverlay.h>
 #include <qt/networkstyle.h>
 #include <qt/notificator.h>
@@ -193,7 +194,7 @@ BitcoinGUI::BitcoinGUI(interfaces::Node& node, const PlatformStyle *_platformSty
     framePendingLayout->setSpacing(3);
     framePendingLayout->addStretch();
     labelOmniPendingIcon = new QLabel();
-    labelOmniPendingText = new QLabel("You have Omni transactions awaiting confirmation.");
+    labelOmniPendingText = new QLabel("You have Mastercoin transactions awaiting confirmation.");
     framePendingLayout->addWidget(labelOmniPendingIcon);
     framePendingLayout->addWidget(labelOmniPendingText);
     framePendingLayout->addStretch();
@@ -579,6 +580,26 @@ void BitcoinGUI::createMenuBar()
         settings->addAction(m_mask_values_action);
         settings->addSeparator();
     }
+    QMenu* theme_menu = settings->addMenu(tr("&Theme"));
+    QActionGroup* theme_group = new QActionGroup(this);
+    theme_group->setExclusive(true);
+    const QString active_theme = QSettings().value(MastercoinTheme::SETTINGS_KEY_THEME, QStringLiteral("dark")).toString().toLower();
+    auto add_theme_action = [&](const QString& label, const QString& key) {
+        QAction* act = theme_menu->addAction(label);
+        act->setCheckable(true);
+        act->setChecked(active_theme == key);
+        theme_group->addAction(act);
+        connect(act, &QAction::triggered, this, [key]() {
+            QSettings().setValue(MastercoinTheme::SETTINGS_KEY_THEME, key);
+            if (QApplication* app = qobject_cast<QApplication*>(QCoreApplication::instance())) {
+                MastercoinTheme::apply(*app, MastercoinTheme::parseMode(key));
+            }
+        });
+    };
+    add_theme_action(tr("Mastercoin &Dark (Default)"), QStringLiteral("dark"));
+    add_theme_action(tr("Mastercoin &Light"), QStringLiteral("light"));
+    add_theme_action(tr("&Classic System"), QStringLiteral("system"));
+    settings->addSeparator();
     settings->addAction(optionsAction);
 
     QMenu* window_menu = appMenuBar->addMenu(tr("&Window"));
@@ -642,10 +663,47 @@ void BitcoinGUI::createToolBars()
 {
     if(walletFrame)
     {
-        QToolBar *toolbar = addToolBar(tr("Tabs toolbar"));
+        QToolBar *toolbar = new QToolBar(tr("Navigation"), this);
+        toolbar->setObjectName(QStringLiteral("mastercoinSidebar"));
+        addToolBar(Qt::LeftToolBarArea, toolbar);
         appToolBar = toolbar;
+        toolbar->setOrientation(Qt::Vertical);
         toolbar->setMovable(false);
+        toolbar->setFloatable(false);
+        toolbar->setIconSize(QSize(18, 18));
         toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+
+        // Brand Crest Header at top of the Mastercoin Sidebar
+        QWidget* brandHeader = new QWidget(toolbar);
+        QHBoxLayout* brandLayout = new QHBoxLayout(brandHeader);
+        brandLayout->setContentsMargins(10, 10, 10, 14);
+        brandLayout->setSpacing(10);
+
+        QLabel* logoLabel = new QLabel(brandHeader);
+        const QPixmap logoPix = m_network_style->getAppIcon().pixmap(36, 36);
+        logoLabel->setPixmap(logoPix);
+        logoLabel->setFixedSize(36, 36);
+        brandLayout->addWidget(logoLabel);
+
+        QWidget* titleCol = new QWidget(brandHeader);
+        QVBoxLayout* titleLayout = new QVBoxLayout(titleCol);
+        titleLayout->setContentsMargins(0, 0, 0, 0);
+        titleLayout->setSpacing(1);
+        QLabel* nameLabel = new QLabel(QStringLiteral("MASTERCOIN"), titleCol);
+        nameLabel->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 700; letter-spacing: 1.2px; color: #ffffff;"));
+        const QString netTag = m_network_style->getTitleAddText().trimmed().isEmpty()
+            ? QStringLiteral("MAINNET")
+            : m_network_style->getTitleAddText().trimmed().remove(QLatin1Char('[')).remove(QLatin1Char(']')).toUpper();
+        QLabel* netLabel = new QLabel(netTag, titleCol);
+        netLabel->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; letter-spacing: 1px; color: #67d4ff;"));
+        titleLayout->addWidget(nameLabel);
+        titleLayout->addWidget(netLabel);
+        brandLayout->addWidget(titleCol);
+        brandLayout->addStretch();
+
+        toolbar->addWidget(brandHeader);
+        toolbar->addSeparator();
+
         toolbar->addAction(overviewAction);
         toolbar->addAction(balancesAction);
         toolbar->addAction(sendCoinsAction);
@@ -653,6 +711,7 @@ void BitcoinGUI::createToolBars()
         toolbar->addAction(exchangeAction);
         toolbar->addAction(historyAction);
         toolbar->addAction(toolboxAction);
+        toolbar->addSeparator();
         toolbar->addAction(shieldedAction);
         toolbar->addAction(commerceAction);
         toolbar->addAction(qsbAction);
@@ -660,7 +719,7 @@ void BitcoinGUI::createToolBars()
 
 #ifdef ENABLE_WALLET
         QWidget *spacer = new QWidget();
-        spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        spacer->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
         toolbar->addWidget(spacer);
 
         m_wallet_selector = new QComboBox();
@@ -668,7 +727,8 @@ void BitcoinGUI::createToolBars()
         connect(m_wallet_selector, qOverload<int>(&QComboBox::currentIndexChanged), this, &BitcoinGUI::setCurrentWalletBySelectorIndex);
 
         m_wallet_selector_label = new QLabel();
-        m_wallet_selector_label->setText(tr("Wallet:") + " ");
+        m_wallet_selector_label->setText(tr("Active Wallet:"));
+        m_wallet_selector_label->setContentsMargins(8, 4, 8, 2);
         m_wallet_selector_label->setBuddy(m_wallet_selector);
 
         m_wallet_selector_label_action = appToolBar->addWidget(m_wallet_selector_label);
@@ -1494,7 +1554,7 @@ void BitcoinGUI::setOmniPendingStatus(bool pending)
         labelOmniPendingIcon->show();
         labelOmniPendingText->show();
         labelOmniPendingIcon->setPixmap(QIcon(":/icons/omni_hourglass").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
-        labelOmniPendingIcon->setToolTip(tr("You have Omni transactions awaiting confirmation."));
+        labelOmniPendingIcon->setToolTip(tr("You have Mastercoin transactions awaiting confirmation."));
     }
 }
 

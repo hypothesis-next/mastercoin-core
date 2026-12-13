@@ -84,7 +84,7 @@ QString BitcoinUnits::description(Unit unit)
     case uBTC: return QString("Micro-Bitcoins (bits) (1 / 1" THIN_SP_UTF8 "000" THIN_SP_UTF8 "000)");
     case SAT: return QString("Satoshi (sat) (1 / 100" THIN_SP_UTF8 "000" THIN_SP_UTF8 "000)");
     }
-    return QString("Omni layer token");
+    return QString("Mastercoin token");
 }
 
 qint64 BitcoinUnits::factor(Unit unit)

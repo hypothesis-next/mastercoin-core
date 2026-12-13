@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600" width="600" height="600">
+  <defs>
+    <linearGradient id="mscBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#016fa2"/>
+      <stop offset="52%" stop-color="#045c95"/>
+      <stop offset="100%" stop-color="#084987"/>
+    </linearGradient>
+    <mask id="mscWingCutout">
+      <rect x="0" y="0" width="600" height="600" fill="#ffffff"/>
+      <circle cx="300" cy="331.5" r="95" fill="#000000"/>
+    </mask>
+  </defs>
+  <!-- Outer Mastercoin Blue circle -->
+  <circle cx="300" cy="300" r="270" fill="url(#mscBlue)"/>
+  <!-- Concentric white inner ring -->
+  <circle cx="300" cy="300" r="232.5" fill="none" stroke="#ffffff" stroke-width="9"/>
+  <!-- Symmetrical geometric M wings with concentric circular cutout -->
+  <polygon points="130,389 247,164 300,278 353,164 470,389 300,352" fill="#ffffff" mask="url(#mscWingCutout)"/>
+  <!-- Center white disc -->
+  <circle cx="300" cy="331.5" r="65.5" fill="#ffffff"/>
+</svg>
