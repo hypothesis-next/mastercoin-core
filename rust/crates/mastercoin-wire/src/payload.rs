@@ -343,10 +343,14 @@ impl OmniPayload {
         address: &str,
     ) -> Result<Self, WireError> {
         let addr = Address::parse(address)?;
+        let address_bytes = addr
+            .to_omni_witness_address_bytes()
+            .map(|b| b.to_vec())
+            .unwrap_or_else(|| addr.to_omni_address_bytes().to_vec());
         Ok(OmniPayload::FreezeTokens {
             property_id,
             amount,
-            address_bytes: addr.to_omni_address_bytes().to_vec(),
+            address_bytes,
         })
     }
 
@@ -356,10 +360,14 @@ impl OmniPayload {
         address: &str,
     ) -> Result<Self, WireError> {
         let addr = Address::parse(address)?;
+        let address_bytes = addr
+            .to_omni_witness_address_bytes()
+            .map(|b| b.to_vec())
+            .unwrap_or_else(|| addr.to_omni_address_bytes().to_vec());
         Ok(OmniPayload::UnfreezeTokens {
             property_id,
             amount,
-            address_bytes: addr.to_omni_address_bytes().to_vec(),
+            address_bytes,
         })
     }
 
@@ -1696,5 +1704,26 @@ mod tests {
         }
         .encode();
         assert!(OmniPayload::decode(&dup_oracles).is_err());
+
+        // 6. P2WPKH (21B) and P2WSH (33B) freeze/unfreeze_tokens_for_address must not panic
+        let p2wpkh_freeze = OmniPayload::freeze_tokens_for_address(
+            3,
+            0,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        )
+        .unwrap();
+        let p2wpkh_enc = p2wpkh_freeze.encode();
+        assert_eq!(p2wpkh_enc.len(), 37);
+        assert_eq!(OmniPayload::decode(&p2wpkh_enc).unwrap(), p2wpkh_freeze);
+
+        let p2wsh_unfreeze = OmniPayload::unfreeze_tokens_for_address(
+            3,
+            0,
+            "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+        )
+        .unwrap();
+        let p2wsh_enc = p2wsh_unfreeze.encode();
+        assert_eq!(p2wsh_enc.len(), 49);
+        assert_eq!(OmniPayload::decode(&p2wsh_enc).unwrap(), p2wsh_unfreeze);
     }
 }

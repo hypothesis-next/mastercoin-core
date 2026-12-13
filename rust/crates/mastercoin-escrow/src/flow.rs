@@ -262,6 +262,13 @@ fn estimate_escrow_spend_vsize(
                 let weight = non_witness * 4 + witness;
                 weight.div_ceil(4)
             }
+            SpendingKind::P2wpkh => {
+                // Non-witness: 36 + 1 + 0 + 4 = 41 bytes; witness: 109 bytes
+                let non_witness = base_overhead + multisig_in_bytes + 41 + outs_bytes;
+                let witness = 2 + 1 + 109;
+                let weight = non_witness * 4 + witness;
+                weight.div_ceil(4)
+            }
         },
     }
 }
@@ -673,6 +680,7 @@ pub fn finalize_escrow_spend(
         match fu.kind {
             SpendingKind::P2shP2wpkh => sign_p2sh_p2wpkh_input(&mut tx, 1, fu.value_sats, sk)?,
             SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, 1, sk)?,
+            SpendingKind::P2wpkh => mastercoin_tx::sign_p2wpkh_input(&mut tx, 1, fu.value_sats, sk)?,
         }
     }
 

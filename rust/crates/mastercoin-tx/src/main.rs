@@ -5,27 +5,40 @@ use std::env;
 use std::process::ExitCode;
 
 use mastercoin_tx::{
-    build_class_c_tx, build_simple_send, sign_p2pkh_input, sign_p2sh_p2wpkh_input,
-    BuildClassCRequest, BuildSimpleSendRequest, SecretKey, SpendingKind, UtxoInput,
+    build_class_c_tx, build_send_to_many, build_simple_send, sign_p2pkh_input,
+    sign_p2sh_p2wpkh_input, sign_p2wpkh_input, BuildClassCRequest, BuildSendToManyRequest,
+    BuildSimpleSendRequest, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
-use mastercoin_wire::{hex, Address, OmniPayload, OutPoint, Transaction};
+use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
 
 fn usage() {
     eprintln!(
         "mastercoin-tx — offline Mastercoin Class C transaction builder & signer
 
 Usage:
+  mastercoin-tx derive-address --wif <wif> [--network <mainnet|testnet|regtest>]
   mastercoin-tx payload simple-send --property <id> --amount <willets>
   mastercoin-tx payload decode <payload_hex>
-  mastercoin-tx estimate-fee --inputs <p2sh-p2wpkh[,p2pkh,...]> --rate <sat/vB> [--payload-bytes <n>]
+  mastercoin-tx estimate-fee --inputs <p2wpkh|p2sh-p2wpkh|p2pkh[,...]> --rate <sat/vB> [--payload-bytes <n>]
   mastercoin-tx build-send \\
       --property <id> --amount <willets> --to <address> \\
       --utxo <txid:vout:sats:kind[:wif]> [--utxo ...] \\
       [--fee-utxo <txid:vout:sats:kind[:wif]>] \\
       --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>]
+  mastercoin-tx build-send-to-many \\
+      --property <id> --to <address:willets> [--to <address:willets> ...] \\
+      --utxo <txid:vout:sats:kind[:wif]> [--fee-utxo <...>] \\
+      --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--allow-large-op-return]
+  mastercoin-tx build-add-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-remove-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-send-nft --property <id> --start <u64> --end <u64> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-swap ...
+  mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
+  mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh> [--sats <n>] --wif <wif>
   mastercoin-tx decode-tx <raw_tx_hex>
 "
     );
@@ -383,6 +396,12 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
             }
             sign_p2sh_p2wpkh_input(&mut tx, index, sats, &sk)?;
         }
+        SpendingKind::P2wpkh => {
+            if sats == 0 {
+                return Err("--sats is required for p2wpkh signing".to_string());
+            }
+            sign_p2wpkh_input(&mut tx, index, sats, &sk)?;
+        }
     }
     let signed_hex = hex::encode(&tx.serialize());
     println!(
@@ -614,6 +633,495 @@ fn cmd_build_activate_feature(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_derive_address(args: &[String]) -> Result<(), String> {
+    let mut wif: Option<String> = None;
+    let mut net_override: Option<Network> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wif" => {
+                i += 1;
+                wif = Some(args.get(i).ok_or("missing --wif")?.clone());
+            }
+            "--network" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --network")?;
+                net_override = Some(match s.to_ascii_lowercase().as_str() {
+                    "mainnet" | "main" => Network::Mainnet,
+                    "testnet" | "test" => Network::Testnet,
+                    "regtest" | "reg" => Network::Regtest,
+                    other => {
+                        return Err(format!(
+                            "unknown --network '{}' (use mainnet, testnet, or regtest)",
+                            other
+                        ))
+                    }
+                });
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let sk = SecretKey::from_wif(&wif.ok_or("--wif is required")?)?;
+    if !sk.compressed {
+        return Err(
+            "derive-address requires a compressed WIF (SegWit requires compressed public keys)"
+                .to_string(),
+        );
+    }
+    let network = net_override.unwrap_or(sk.network);
+    let pk = sk.compressed_pubkey();
+    let p2pkh = Address::p2pkh_from_pubkey(&pk, network).encode();
+    let p2sh_p2wpkh = Address::p2sh_p2wpkh_from_pubkey(&pk, network).encode();
+    let p2wpkh = Address::p2wpkh_from_pubkey(&pk, network).encode();
+    println!(
+        "{{\"p2pkh\":\"{}\",\"p2sh_p2wpkh\":\"{}\",\"p2wpkh\":\"{}\",\"pubkey_hex\":\"{}\"}}",
+        p2pkh,
+        p2sh_p2wpkh,
+        p2wpkh,
+        hex::encode(&pk)
+    );
+    Ok(())
+}
+
+fn cmd_build_send_to_many(args: &[String]) -> Result<(), String> {
+    let mut property_id: Option<u32> = None;
+    let mut recipients: Vec<SendToManyRecipient> = Vec::new();
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_address: Option<Address> = None;
+    let mut rate: u64 = 10;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+    let mut allow_large_op_return = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--to" => {
+                i += 1;
+                let spec = args.get(i).ok_or("missing --to")?;
+                let (addr_str, amt_str) = spec
+                    .split_once(':')
+                    .ok_or_else(|| format!("invalid --to '{}' (expected address:willets)", spec))?;
+                let address = Address::parse(addr_str).map_err(|e| e.to_string())?;
+                let amount = amt_str
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid willets amount '{}'", amt_str))?;
+                recipients.push(SendToManyRecipient {
+                    address,
+                    amount,
+                    reference_amount_sats: None,
+                });
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_address = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb")?;
+            }
+            "--allow-large-op-return" => {
+                allow_large_op_return = true;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let req = BuildSendToManyRequest {
+        property_id: property_id.ok_or("--property is required")?,
+        recipients,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_address.ok_or("--change is required")?,
+        fee_rate_sat_vb: rate,
+        min_relay_fee_sat_kvb: min_relay_kvb,
+        allow_large_op_return,
+    };
+    let built = build_send_to_many(&req)?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"recipients\":{},\"reference_sats\":{},\"change_sats\":{},\"fee_sats\":{},\"modeled_vsize\":{},\"actual_vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        req.recipients.len(),
+        built.reference_sats,
+        built.change_sats,
+        built.fee_sats,
+        built.modeled_vsize,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+fn cmd_build_delegate(args: &[String], add: bool) -> Result<(), String> {
+    let mut property_id: Option<u32> = None;
+    let mut delegate: Option<Address> = None;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--delegate" => {
+                i += 1;
+                delegate = Some(
+                    Address::parse(args.get(i).ok_or("missing --delegate")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let pid = property_id.ok_or("--property is required")?;
+    let payload = if add {
+        OmniPayload::AddDelegate { property_id: pid }
+    } else {
+        OmniPayload::RemoveDelegate { property_id: pid }
+    };
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload,
+        recipient: Some(delegate.ok_or("--delegate is required")?),
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+fn cmd_build_send_nft(args: &[String]) -> Result<(), String> {
+    let mut property_id: Option<u32> = None;
+    let mut token_start: Option<u64> = None;
+    let mut token_end: Option<u64> = None;
+    let mut recipient: Option<Address> = None;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--start" => {
+                i += 1;
+                token_start = Some(
+                    args.get(i)
+                        .ok_or("missing --start")?
+                        .parse()
+                        .map_err(|_| "invalid --start")?,
+                );
+            }
+            "--end" => {
+                i += 1;
+                token_end = Some(
+                    args.get(i)
+                        .ok_or("missing --end")?
+                        .parse()
+                        .map_err(|_| "invalid --end")?,
+                );
+            }
+            "--to" => {
+                i += 1;
+                recipient = Some(
+                    Address::parse(args.get(i).ok_or("missing --to")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let start = token_start.ok_or("--start is required")?;
+    let end = token_end.ok_or("--end is required")?;
+    if start == 0 || end < start || end > i64::MAX as u64 {
+        return Err(format!(
+            "NFT token range requires 1 <= start <= end <= {}",
+            i64::MAX
+        ));
+    }
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload: OmniPayload::SendNonFungible {
+            property_id: property_id.ok_or("--property is required")?,
+            token_start: start,
+            token_end: end,
+        },
+        recipient: Some(recipient.ok_or("--to is required")?),
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+fn cmd_build_set_nft_data(args: &[String]) -> Result<(), String> {
+    let mut property_id: Option<u32> = None;
+    let mut token_start: Option<u64> = None;
+    let mut token_end: Option<u64> = None;
+    let mut issuer_data: Option<bool> = None;
+    let mut data: Option<String> = None;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--start" => {
+                i += 1;
+                token_start = Some(
+                    args.get(i)
+                        .ok_or("missing --start")?
+                        .parse()
+                        .map_err(|_| "invalid --start")?,
+                );
+            }
+            "--end" => {
+                i += 1;
+                token_end = Some(
+                    args.get(i)
+                        .ok_or("missing --end")?
+                        .parse()
+                        .map_err(|_| "invalid --end")?,
+                );
+            }
+            "--issuer-data" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --issuer-data")?;
+                issuer_data = Some(match s.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid --issuer-data '{}' (use true or false)",
+                            other
+                        ))
+                    }
+                });
+            }
+            "--data" => {
+                i += 1;
+                data = Some(args.get(i).ok_or("missing --data")?.clone());
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let start = token_start.ok_or("--start is required")?;
+    let end = token_end.ok_or("--end is required")?;
+    if start == 0 || end < start || end > i64::MAX as u64 {
+        return Err(format!(
+            "NFT token range requires 1 <= start <= end <= {}",
+            i64::MAX
+        ));
+    }
+    let data_str = data.ok_or("--data is required")?;
+    if data_str.contains('\0') {
+        return Err("--data cannot contain NUL bytes".to_string());
+    }
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload: OmniPayload::SetNonFungibleData {
+            property_id: property_id.ok_or("--property is required")?,
+            token_start: start,
+            token_end: end,
+            issuer: if issuer_data.ok_or("--issuer-data is required")? {
+                1
+            } else {
+                0
+            },
+            data: data_str,
+        },
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -621,9 +1129,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let res = match args[1].as_str() {
+        "derive-address" => cmd_derive_address(&args[2..]),
         "payload" => cmd_payload(&args[2..]),
         "estimate-fee" => cmd_estimate_fee(&args[2..]),
         "build-send" => cmd_build_send(&args[2..]),
+        "build-send-to-many" => cmd_build_send_to_many(&args[2..]),
+        "build-add-delegate" => cmd_build_delegate(&args[2..], true),
+        "build-remove-delegate" => cmd_build_delegate(&args[2..], false),
+        "build-send-nft" => cmd_build_send_nft(&args[2..]),
+        "build-set-nft-data" => cmd_build_set_nft_data(&args[2..]),
         "build-swap" => cmd_build_swap(&args[2..]),
         "build-activate-feature" => cmd_build_activate_feature(&args[2..]),
         "sign-input" => cmd_sign_input(&args[2..]),

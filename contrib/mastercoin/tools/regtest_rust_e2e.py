@@ -245,7 +245,7 @@ def main() -> int:
     )
     try:
         # 1. Start non-custodial omnicored -regtest
-        print(f"[1/9] Starting omnicored -regtest on 127.0.0.1:{rpc_port} (datadir={tmpdir})")
+        print(f"[1/10] Starting omnicored -regtest on 127.0.0.1:{rpc_port} (datadir={tmpdir})")
         node_log_path = tmpdir / "omnicored.stderr.log"
         node_log_fh = open(node_log_path, "wb")
         log_handles.append(node_log_fh)
@@ -286,7 +286,7 @@ def main() -> int:
         rpc_auth_file = tmpdir / "backend.rpcauth"
         rpc_auth_file.write_text(f"{rpc_user}:{rpc_pass}\n", encoding="utf-8")
 
-        print(f"[2/9] Starting mastercoin-proxy on 127.0.0.1:{proxy_port}")
+        print(f"[2/10] Starting mastercoin-proxy on 127.0.0.1:{proxy_port}")
         proxy_log_path = tmpdir / "proxy.stderr.log"
         proxy_log_fh = open(proxy_log_path, "wb")
         log_handles.append(proxy_log_fh)
@@ -320,7 +320,7 @@ def main() -> int:
         )
 
         # 3. Verify proxy security live against omnicored
-        print("[3/9] Verifying mastercoin-proxy auth & allowlist against live omnicored")
+        print("[3/10] Verifying mastercoin-proxy auth & allowlist against live omnicored")
         st, _ = rpc_call(proxy_url, "omni_getinfo", [])
         assert st == 401, f"expected 401 without key, got {st}"
 
@@ -336,7 +336,7 @@ def main() -> int:
         assert st == 200 and "result" in info, f"omni_getinfo failed: {st} {info}"
 
         # 4. Mine 101 regtest blocks to ISSUER_ADDR (zero wallet needed)
-        print(f"[4/9] Mining 101 regtest blocks to {ISSUER_ADDR}")
+        print(f"[4/10] Mining 101 regtest blocks to {ISSUER_ADDR}")
         mine_blocks(backend_url, backend_headers, 101, ISSUER_ADDR)
 
         st, blk1_hash = rpc_call(proxy_url, "getblockhash", [1], headers=ro_headers)
@@ -349,7 +349,7 @@ def main() -> int:
         assert coinbase_sats == 5_000_000_000, f"unexpected coinbase sats: {coinbase_sats}"
 
         # 5. mastercoin-issuer issue-managed (Type 54) -> broadcast via proxy -> mine 1 block
-        print("[5/9] Issuing managed divisible property via mastercoin-issuer -> mastercoin-proxy")
+        print("[5/10] Issuing managed divisible property via mastercoin-issuer -> mastercoin-proxy")
         issue_res = run_cli(
             [
                 str(issuer_bin),
@@ -400,7 +400,7 @@ def main() -> int:
         issuer_vout, issuer_sats = find_output_by_value_or_index(issue_raw["result"], ISSUER_ADDR)
 
         # 6. mastercoin-issuer mint (Type 55 Grant) -> USER_ADDR -> broadcast via proxy -> mine 1 block
-        print(f"[6/9] Minting 5.00000000 RegtestUSD (#{prop_id}) to {USER_ADDR}")
+        print(f"[6/10] Minting 5.00000000 RegtestUSD (#{prop_id}) to {USER_ADDR}")
         mint_res = run_cli(
             [
                 str(issuer_bin),
@@ -441,7 +441,7 @@ def main() -> int:
 
         # 7. mastercoin-tx build-send (Type 0 SimpleSend) with --fee-utxo sponsor rule!
         print(
-            f"[7/9] Sending 1.25000000 RegtestUSD from {USER_ADDR} -> {ISSUER_ADDR} "
+            f"[7/10] Sending 1.25000000 RegtestUSD from {USER_ADDR} -> {ISSUER_ADDR} "
             "using mastercoin-tx --fee-utxo sponsor + verifying mastercoin-issuer report"
         )
         send_res = run_cli(
@@ -494,7 +494,7 @@ def main() -> int:
 
         # 8. Live 2-phase non-custodial mastercoin-sponsor gasless relay + Web UI check!
         print(
-            f"[8/9] Verifying mastercoin-sponsor non-custodial gasless relay & Web UI on 127.0.0.1:{sponsor_port}"
+            f"[8/10] Verifying mastercoin-sponsor non-custodial gasless relay & Web UI on 127.0.0.1:{sponsor_port}"
         )
         # Mint 1.00000000 more RegtestUSD to USER_ADDR so USER_ADDR gets a fresh 1,638-sat dust anchor
         st, send_raw = rpc_call(
@@ -645,7 +645,7 @@ def main() -> int:
 
         # 9. Live Gasless MetaDEx Orderbook Quote + Swap Match + Dust-Anchor Preservation!
         print(
-            "[9/9] Verifying live MetaDEx orderbook quote (/api/v1/dex/quote) "
+            "[9/10] Verifying live MetaDEx orderbook quote (/api/v1/dex/quote) "
             "& zero-BTC gasless Type 25 MetaDEx swap"
         )
         sponsor_proc.terminate()
@@ -978,9 +978,201 @@ def main() -> int:
             f"expected preserved user dust anchor at vout[2], got vout={u_anchor_vout} sats={u_anchor_sats}"
         )
 
+        # 10. Phase 3 live verification: Native SegWit (bcrt1q) + FEATURE_AMOUNTBOUNDS (21)
+        #     + Send-to-Many (Type 7) 3-recipient batch + Delegated Issuance (Type 73 AddDelegate + delegate mint)
         print(
-            f"PASS: All 9 live regtest e2e stages passed "
-            f"(#{prop_id} <-> #{eur_prop_id} gasless MetaDEx swap matched live on L1, user dust anchor preserved)."
+            "[10/10] Verifying Phase 3 live on regtest: Native SegWit (bcrt1q) + FEATURE_AMOUNTBOUNDS (21) "
+            "+ Send-to-Many (Type 7) + Delegated Issuance (Type 73)"
+        )
+        issuer_addrs = run_cli([str(tx_bin), "derive-address", "--wif", ISSUER_WIF, "--network", "regtest"])
+        user_addrs = run_cli([str(tx_bin), "derive-address", "--wif", USER_WIF, "--network", "regtest"])
+        issuer_p2wpkh = issuer_addrs["p2wpkh"]
+        user_p2wpkh = user_addrs["p2wpkh"]
+        assert issuer_p2wpkh.startswith("bcrt1q") and user_p2wpkh.startswith("bcrt1q"), (
+            issuer_addrs,
+            user_addrs,
+        )
+
+        # 10a. Activate FEATURE_AMOUNTBOUNDS (feature 21) on regtest
+        st, blk_info = rpc_call(proxy_url, "omni_getinfo", [], headers=ro_headers)
+        assert st == 200, blk_info
+        act21_height = int(blk_info["result"]["block"]) + 8
+        sw_issuer_vout, sw_issuer_sats = find_output_by_value_or_index(sw_raw["result"], ISSUER_ADDR)
+        act21_tx = run_cli(
+            [
+                str(tx_bin),
+                "build-activate-feature",
+                "--feature",
+                "21",
+                "--activation-block",
+                str(act21_height),
+                "--min-version",
+                "999",
+                "--utxo",
+                f"{sw_fin['txid']}:{sw_issuer_vout}:{sw_issuer_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+            ]
+        )
+        st, act21_bcast = rpc_call(
+            proxy_url, "sendrawtransaction", [act21_tx["raw_tx_hex"]], headers=rw_headers
+        )
+        assert st == 200 and act21_bcast.get("result") == act21_tx["txid"], act21_bcast
+        mine_blocks(backend_url, backend_headers, 10, ISSUER_ADDR)
+
+        st, act21_raw = rpc_call(
+            proxy_url, "getrawtransaction", [act21_tx["txid"], True], headers=ro_headers
+        )
+        assert st == 200, act21_raw
+        a21_vout, a21_sats = find_output_by_value_or_index(act21_raw["result"], ISSUER_ADDR)
+
+        # 10b. Fund ISSUER_P2WPKH (bcrt1q...) with 1.00000000 RegtestUSD + 50,000 sats BTC
+        fund_segwit = run_cli(
+            [
+                str(tx_bin),
+                "build-send",
+                "--property",
+                str(prop_id),
+                "--amount",
+                "100000000",
+                "--to",
+                issuer_p2wpkh,
+                "--ref-sats",
+                "50000",
+                "--utxo",
+                f"{act21_tx['txid']}:{a21_vout}:{a21_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+            ]
+        )
+        assert fund_segwit["signed"] is True, fund_segwit
+        st, fs_bcast = rpc_call(
+            proxy_url, "sendrawtransaction", [fund_segwit["raw_tx_hex"]], headers=rw_headers
+        )
+        assert st == 200 and fs_bcast.get("result") == fund_segwit["txid"], fs_bcast
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
+
+        st, ipw_bal = rpc_call(
+            proxy_url, "omni_getbalance", [issuer_p2wpkh, prop_id], headers=ro_headers
+        )
+        assert st == 200 and ipw_bal["result"]["balance"] == "1.00000000", ipw_bal
+
+        st, fs_raw = rpc_call(
+            proxy_url, "getrawtransaction", [fund_segwit["txid"], True], headers=ro_headers
+        )
+        assert st == 200, fs_raw
+        ipw_vout, ipw_sats = find_output_by_value_or_index(fs_raw["result"], issuer_p2wpkh)
+        iss_after_fs_vout, iss_after_fs_sats = find_output_by_value_or_index(fs_raw["result"], ISSUER_ADDR)
+
+        # 10c. Native SegWit (p2wpkh) + Send-to-Many (Type 7) 3-recipient batch transfer
+        stm_tx = run_cli(
+            [
+                str(tx_bin),
+                "build-send-to-many",
+                "--property",
+                str(prop_id),
+                "--to",
+                f"{user_p2wpkh}:25000000",
+                "--to",
+                f"{USER_ADDR}:15000000",
+                "--to",
+                f"{ISSUER_ADDR}:10000000",
+                "--utxo",
+                f"{fund_segwit['txid']}:{ipw_vout}:{ipw_sats}:p2wpkh:{ISSUER_WIF}",
+                "--change",
+                issuer_p2wpkh,
+                "--rate",
+                "5",
+            ]
+        )
+        assert stm_tx["signed"] is True and stm_tx["recipients"] == 3, stm_tx
+        st, stm_bcast = rpc_call(
+            proxy_url, "sendrawtransaction", [stm_tx["raw_tx_hex"]], headers=rw_headers
+        )
+        assert st == 200 and stm_bcast.get("result") == stm_tx["txid"], f"STM broadcast failed: {st} {stm_bcast}"
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
+
+        st, b_ipw = rpc_call(proxy_url, "omni_getbalance", [issuer_p2wpkh, prop_id], headers=ro_headers)
+        st2, b_upw = rpc_call(proxy_url, "omni_getbalance", [user_p2wpkh, prop_id], headers=ro_headers)
+        st3, b_u = rpc_call(proxy_url, "omni_getbalance", [USER_ADDR, prop_id], headers=ro_headers)
+        st4, b_i = rpc_call(proxy_url, "omni_getbalance", [ISSUER_ADDR, prop_id], headers=ro_headers)
+        assert st == 200 and b_ipw["result"]["balance"] == "0.50000000", b_ipw
+        assert st2 == 200 and b_upw["result"]["balance"] == "0.25000000", b_upw
+        assert st3 == 200 and b_u["result"]["balance"] == "3.15000000", b_u
+        assert st4 == 200 and b_i["result"]["balance"] == "3.10000000", b_i
+
+        # 10d. Delegated Issuance (Type 73 AddDelegate) + live delegate mint by USER_ADDR to USER_P2WPKH
+        add_del = run_cli(
+            [
+                str(tx_bin),
+                "build-add-delegate",
+                "--property",
+                str(prop_id),
+                "--delegate",
+                USER_ADDR,
+                "--utxo",
+                f"{fund_segwit['txid']}:{iss_after_fs_vout}:{iss_after_fs_sats}:p2pkh:{ISSUER_WIF}",
+                "--change",
+                ISSUER_ADDR,
+                "--rate",
+                "5",
+            ]
+        )
+        assert add_del["signed"] is True, add_del
+        st, ad_bcast = rpc_call(
+            proxy_url, "sendrawtransaction", [add_del["raw_tx_hex"]], headers=rw_headers
+        )
+        assert st == 200 and ad_bcast.get("result") == add_del["txid"], ad_bcast
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
+
+        st, ad_raw = rpc_call(
+            proxy_url, "getrawtransaction", [add_del["txid"], True], headers=ro_headers
+        )
+        assert st == 200, ad_raw
+        u_del_vout, u_del_sats = find_output_by_value_or_index(ad_raw["result"], USER_ADDR)
+
+        # Delegate USER_ADDR mints 0.50000000 RegtestUSD directly to USER_P2WPKH (bcrt1q...)
+        del_mint = run_cli(
+            [
+                str(issuer_bin),
+                "mint",
+                "--property",
+                str(prop_id),
+                "--amount",
+                "50000000",
+                "--to",
+                user_p2wpkh,
+                "--utxo",
+                f"{sw_fin['txid']}:{u_anchor_vout}:{u_anchor_sats}:p2pkh:{USER_WIF}",
+                "--utxo",
+                f"{add_del['txid']}:{u_del_vout}:{u_del_sats}:p2pkh:{USER_WIF}",
+                "--change",
+                USER_ADDR,
+                "--rate",
+                "2",
+                "--proxy",
+                f"127.0.0.1:{proxy_port}",
+                "--api-key",
+                rw_api_key,
+                "--broadcast",
+            ]
+        )
+        assert del_mint["broadcast"]["http_status"] == 200, del_mint
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
+
+        st, b_upw_after = rpc_call(
+            proxy_url, "omni_getbalance", [user_p2wpkh, prop_id], headers=ro_headers
+        )
+        assert st == 200 and b_upw_after["result"]["balance"] == "0.75000000", b_upw_after
+
+        print(
+            f"PASS: All 10 live regtest e2e stages passed "
+            f"(#{prop_id} <-> #{eur_prop_id} gasless MetaDEx swap + Phase 3 Native SegWit bcrt1q, "
+            f"Send-to-Many Type 7, and Delegated Issuance Type 73 verified live on L1)."
         )
         return 0
     finally:

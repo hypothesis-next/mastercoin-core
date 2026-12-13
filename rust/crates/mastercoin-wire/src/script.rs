@@ -58,6 +58,20 @@ pub fn p2sh_p2wpkh_redeem_script(pubkey_hash: &[u8; 20]) -> Vec<u8> {
     s
 }
 
+/// Standard native SegWit v0 P2WPKH scriptPubKey: `OP_0 <20>` (22 bytes).
+pub fn p2wpkh_script_pubkey(pubkey_hash: &[u8; 20]) -> Vec<u8> {
+    p2sh_p2wpkh_redeem_script(pubkey_hash)
+}
+
+/// Standard native SegWit v0 P2WSH scriptPubKey: `OP_0 <32>` (34 bytes).
+pub fn p2wsh_script_pubkey(script_hash: &[u8; 32]) -> Vec<u8> {
+    let mut s = Vec::with_capacity(34);
+    s.push(OP_0);
+    s.push(32);
+    s.extend_from_slice(script_hash);
+    s
+}
+
 /// scriptSig for spending a P2SH-P2WPKH input: `<22-byte redeemScript>` (23 bytes).
 pub fn p2sh_p2wpkh_script_sig(pubkey_hash: &[u8; 20]) -> Vec<u8> {
     let mut s = Vec::with_capacity(23);

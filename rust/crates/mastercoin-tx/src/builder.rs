@@ -19,7 +19,7 @@ use mastercoin_wire::vsize::{estimate_vsize, fee_sats, output_size_for_script, I
 use mastercoin_wire::{Address, AddressKind, OmniPayload};
 
 use crate::crypto::SecretKey;
-use crate::sighash::{sign_p2pkh_input, sign_p2sh_p2wpkh_input};
+use crate::sighash::{sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2wpkh_input};
 
 /// Mainnet and testnet/regtest Exodus marker HASH160s (`src/omnicore/omnicore.cpp:980`).
 /// `omnicored` skips `ExodusAddress()` during Class C reference identification, so sending
@@ -29,14 +29,14 @@ const EXODUS_MAINNET_PKH: [u8; 20] = [
     0x23, 0x39, 0xd2, 0x42,
 ];
 const EXODUS_TESTNET_PKH: [u8; 20] = [
-    0x64, 0x47, 0xa4, 0x66, 0x45, 0x3a, 0x23, 0x19, 0x8a, 0x0f, 0x88, 0x8c, 0x93, 0x6a, 0x21, 0x6f,
-    0x03, 0x86, 0x42, 0xab,
+    0x64, 0x3c, 0xe1, 0x2b, 0x15, 0x90, 0x63, 0x30, 0x77, 0xb8, 0x62, 0x03, 0x16, 0xf4, 0x3a, 0x93,
+    0x62, 0xef, 0x18, 0xe5,
 ];
 
 fn is_exodus_address(addr: &Address) -> bool {
     match addr.kind {
         AddressKind::P2pkh(h) => h == EXODUS_MAINNET_PKH || h == EXODUS_TESTNET_PKH,
-        AddressKind::P2sh(_) => false,
+        AddressKind::P2sh(_) | AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) => false,
     }
 }
 
@@ -44,6 +44,7 @@ fn is_exodus_address(addr: &Address) -> bool {
 pub enum SpendingKind {
     P2shP2wpkh,
     P2pkh,
+    P2wpkh,
 }
 
 impl SpendingKind {
@@ -51,8 +52,9 @@ impl SpendingKind {
         match s.to_ascii_lowercase().as_str() {
             "p2sh-p2wpkh" | "p2sh_p2wpkh" | "wrapped-segwit" | "p2sh" => Ok(SpendingKind::P2shP2wpkh),
             "p2pkh" | "legacy" => Ok(SpendingKind::P2pkh),
+            "p2wpkh" | "bech32" | "segwit" | "native-segwit" => Ok(SpendingKind::P2wpkh),
             other => Err(format!(
-                "unsupported input kind '{}' (use 'p2sh-p2wpkh' or 'p2pkh'; native witness is not active on Omni mainnet)",
+                "unsupported input kind '{}' (use 'p2sh-p2wpkh', 'p2pkh', or 'p2wpkh')",
                 other
             )),
         }
@@ -62,6 +64,7 @@ impl SpendingKind {
         match self {
             SpendingKind::P2shP2wpkh => InputType::P2shP2wpkh,
             SpendingKind::P2pkh => InputType::P2pkh,
+            SpendingKind::P2wpkh => InputType::P2wpkh,
         }
     }
 }
@@ -289,6 +292,9 @@ fn build_op_return_tx(
                 SpendingKind::P2pkh => {
                     sign_p2pkh_input(&mut tx, idx, sk)?;
                 }
+                SpendingKind::P2wpkh => {
+                    sign_p2wpkh_input(&mut tx, idx, u.value_sats, sk)?;
+                }
             }
             signed_count += 1;
         }
@@ -322,7 +328,7 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
     match &req.payload {
         OmniPayload::SendToMany { .. } => {
             return Err(
-                "SendToMany (Type 7) requires positional vout mapping and cannot use single-recipient build_class_c_tx"
+                "SendToMany (Type 7) requires positional vout mapping; use build_send_to_many"
                     .to_string(),
             );
         }
@@ -381,6 +387,250 @@ pub fn build_simple_send(req: &BuildSimpleSendRequest) -> Result<BuiltTransactio
         fee_rate_sat_vb: req.fee_rate_sat_vb,
         min_relay_fee_sat_kvb: req.min_relay_fee_sat_kvb,
         reference_amount_sats: req.reference_amount_sats,
+    })
+}
+
+/// One recipient leg in a Class C Type 7 `SendToMany` batch transfer.
+#[derive(Debug, Clone)]
+pub struct SendToManyRecipient {
+    pub address: Address,
+    pub amount: u64,
+    /// Optional explicit BTC reference output amount (defaults to `omni_dust_threshold`).
+    pub reference_amount_sats: Option<u64>,
+}
+
+/// Request for building an Omni Class C Type 7 `SendToMany` multi-recipient transaction.
+///
+/// Output layout (invariant with or without change):
+/// - `vout[0]`: `OP_RETURN` carrying `"omni" || Type 7 payload` with `(1, amt_1), ..., (N, amt_N)`
+/// - `vout[1..=N]`: recipient reference outputs (matching `omnicore.cpp:986` `addValidStmAddress(n, addr)`)
+/// - `vout[N+1]` (optional): BTC change output (`>= get_dust_threshold`)
+#[derive(Debug, Clone)]
+pub struct BuildSendToManyRequest {
+    pub property_id: u32,
+    pub recipients: Vec<SendToManyRecipient>,
+    pub sender_inputs: Vec<UtxoInput>,
+    pub fee_inputs: Vec<UtxoInput>,
+    pub change_address: Address,
+    pub fee_rate_sat_vb: u64,
+    pub min_relay_fee_sat_kvb: u64,
+    /// When false (default), enforces Bitcoin Core 24.1 `MAX_OP_RETURN_RELAY` (83 bytes, max 7 recipients).
+    pub allow_large_op_return: bool,
+}
+
+/// Assemble (and optionally offline-sign) an Omni Class C Type 7 `SendToMany` transaction.
+pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransaction, String> {
+    const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
+
+    if req.property_id == 0 {
+        return Err("SendToMany property_id must be >= 1".to_string());
+    }
+    if req.recipients.is_empty() {
+        return Err("SendToMany requires at least one recipient".to_string());
+    }
+    if req.recipients.len() > 254 {
+        return Err(format!(
+            "SendToMany supports at most 254 recipients (got {}, vout indices 1..=254)",
+            req.recipients.len()
+        ));
+    }
+    if req.sender_inputs.is_empty() {
+        return Err("at least one sender UTXO is required".to_string());
+    }
+    if req.fee_rate_sat_vb == 0 {
+        return Err("fee_rate_sat_vb must be >= 1".to_string());
+    }
+
+    let mut payload_outputs: Vec<(u8, u64)> = Vec::with_capacity(req.recipients.len());
+    let mut recipient_txouts: Vec<TxOut> = Vec::with_capacity(req.recipients.len());
+    let mut total_token_amount: u64 = 0;
+    let mut total_ref_sats: u64 = 0;
+
+    for (idx, r) in req.recipients.iter().enumerate() {
+        if is_exodus_address(&r.address) {
+            return Err(format!(
+                "recipient[{}] cannot be ExodusAddress (omnicored skips Exodus outputs in addValidStmAddress)",
+                idx
+            ));
+        }
+        if r.amount == 0 || r.amount > MAX_INT_8_BYTES {
+            return Err(format!(
+                "recipient[{}] token amount {} out of FEATURE_AMOUNTBOUNDS range (1..={})",
+                idx, r.amount, MAX_INT_8_BYTES
+            ));
+        }
+        total_token_amount = total_token_amount
+            .checked_add(r.amount)
+            .filter(|&sum| sum <= MAX_INT_8_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "SendToMany total token amount exceeds MAX_INT_8_BYTES ({})",
+                    MAX_INT_8_BYTES
+                )
+            })?;
+
+        let spk = r.address.script_pubkey();
+        let min_ref_dust = omni_dust_threshold(&spk, req.min_relay_fee_sat_kvb);
+        let ref_sats = match r.reference_amount_sats {
+            Some(v) if v < min_ref_dust => {
+                return Err(format!(
+                    "recipient[{}] reference output {} sat is below Omni dust threshold {} sat",
+                    idx, v, min_ref_dust
+                ));
+            }
+            Some(v) if v > MAX_MONEY_SATS => {
+                return Err(format!(
+                    "recipient[{}] reference output {} sat exceeds MAX_MONEY",
+                    idx, v
+                ));
+            }
+            Some(v) => v,
+            None => min_ref_dust,
+        };
+        total_ref_sats = total_ref_sats
+            .checked_add(ref_sats)
+            .filter(|&sum| sum <= MAX_MONEY_SATS)
+            .ok_or_else(|| "SendToMany reference outputs exceed MAX_MONEY".to_string())?;
+
+        // vout[0] is OP_RETURN, so recipient idx lives at vout = idx + 1.
+        payload_outputs.push(((idx + 1) as u8, r.amount));
+        recipient_txouts.push(TxOut {
+            value: ref_sats,
+            script_pubkey: spk,
+        });
+    }
+
+    let payload = OmniPayload::SendToMany {
+        property_id: req.property_id,
+        outputs: payload_outputs,
+    };
+    let payload_bytes = payload.encode();
+    let op_return_script =
+        omni_class_c_script(&payload_bytes, !req.allow_large_op_return).map_err(|e| e.to_string())?;
+
+    let change_spk = req.change_address.script_pubkey();
+    let min_change_dust = get_dust_threshold(&change_spk, req.min_relay_fee_sat_kvb);
+
+    let mut all_inputs: Vec<&UtxoInput> =
+        Vec::with_capacity(req.sender_inputs.len() + req.fee_inputs.len());
+    for u in &req.sender_inputs {
+        all_inputs.push(u);
+    }
+    for u in &req.fee_inputs {
+        all_inputs.push(u);
+    }
+
+    let total_in: u64 = all_inputs
+        .iter()
+        .try_fold(0u64, |acc, u| acc.checked_add(u.value_sats))
+        .ok_or_else(|| "input value overflow".to_string())?;
+    if total_in > MAX_MONEY_SATS {
+        return Err(format!(
+            "total input value {} sat exceeds MAX_MONEY",
+            total_in
+        ));
+    }
+
+    let input_types: Vec<InputType> = all_inputs
+        .iter()
+        .map(|u| u.kind.to_vsize_input_type())
+        .collect();
+
+    let mut base_out_sizes = Vec::with_capacity(1 + recipient_txouts.len());
+    base_out_sizes.push(output_size_for_script(op_return_script.len()));
+    for txo in &recipient_txouts {
+        base_out_sizes.push(output_size_for_script(txo.script_pubkey.len()));
+    }
+    let mut with_change_sizes = base_out_sizes.clone();
+    with_change_sizes.push(output_size_for_script(change_spk.len()));
+
+    let vsize_with_change =
+        estimate_vsize(&input_types, &with_change_sizes).map_err(|e| e.to_string())?;
+    let fee_with_change = fee_sats(vsize_with_change, req.fee_rate_sat_vb);
+
+    let (outputs, change_sats, actual_fee, modeled_vsize) = if total_in
+        >= total_ref_sats
+            .saturating_add(fee_with_change)
+            .saturating_add(min_change_dust)
+    {
+        let change = total_in - total_ref_sats - fee_with_change;
+        let mut outs = Vec::with_capacity(2 + recipient_txouts.len());
+        outs.push(TxOut {
+            value: 0,
+            script_pubkey: op_return_script,
+        });
+        outs.extend(recipient_txouts);
+        outs.push(TxOut {
+            value: change,
+            script_pubkey: change_spk,
+        });
+        (outs, change, fee_with_change, vsize_with_change)
+    } else {
+        let vsize_no_change =
+            estimate_vsize(&input_types, &base_out_sizes).map_err(|e| e.to_string())?;
+        let min_fee_no_change = fee_sats(vsize_no_change, req.fee_rate_sat_vb);
+        let required = total_ref_sats.saturating_add(min_fee_no_change);
+        if total_in < required {
+            return Err(format!(
+                "insufficient funds for SendToMany: total_in={} sat, required={} sat (refs={} + fee={} at {} sat/vB for {} vB)",
+                total_in, required, total_ref_sats, min_fee_no_change, req.fee_rate_sat_vb, vsize_no_change
+            ));
+        }
+        let fee = total_in - total_ref_sats;
+        let mut outs = Vec::with_capacity(1 + recipient_txouts.len());
+        outs.push(TxOut {
+            value: 0,
+            script_pubkey: op_return_script,
+        });
+        outs.extend(recipient_txouts);
+        (outs, 0, fee, vsize_no_change)
+    };
+
+    let mut tx = Transaction {
+        version: 2,
+        inputs: all_inputs
+            .iter()
+            .map(|u| TxIn {
+                previous_output: u.outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            })
+            .collect(),
+        outputs,
+        lock_time: 0,
+    };
+
+    let mut signed_count = 0usize;
+    for (idx, u) in all_inputs.iter().enumerate() {
+        if let Some(ref sk) = u.secret_key {
+            match u.kind {
+                SpendingKind::P2shP2wpkh => {
+                    sign_p2sh_p2wpkh_input(&mut tx, idx, u.value_sats, sk)?;
+                }
+                SpendingKind::P2pkh => {
+                    sign_p2pkh_input(&mut tx, idx, sk)?;
+                }
+                SpendingKind::P2wpkh => {
+                    sign_p2wpkh_input(&mut tx, idx, u.value_sats, sk)?;
+                }
+            }
+            signed_count += 1;
+        }
+    }
+
+    let signed = signed_count == all_inputs.len();
+    let actual_vsize = tx.vsize();
+
+    Ok(BuiltTransaction {
+        tx,
+        payload_hex: mastercoin_wire::hex::encode(&payload_bytes),
+        signed,
+        reference_sats: total_ref_sats,
+        change_sats,
+        fee_sats: actual_fee,
+        modeled_vsize,
+        actual_vsize,
     })
 }
 
@@ -773,5 +1023,270 @@ mod tests {
         assert!(ok_legacy.signed);
         // Uncompressed P2PKH scriptSig pushes a 65-byte SEC1 pubkey
         assert!(ok_legacy.tx.inputs[0].script_sig.len() >= 1 + 70 + 1 + 65);
+    }
+
+    #[test]
+    fn test_native_segwit_p2wpkh_simple_send_and_172_vb_model() {
+        let sender_sk = test_key(51, Network::Regtest);
+        let sender_pk = sender_sk.compressed_pubkey();
+        let sender_addr = Address::p2wpkh_from_pubkey(&sender_pk, Network::Regtest);
+        assert!(sender_addr.encode().starts_with("bcrt1q"));
+
+        let recip_sk = test_key(52, Network::Regtest);
+        let recip_addr = Address::p2wpkh_from_pubkey(&recip_sk.compressed_pubkey(), Network::Regtest);
+        assert!(recip_addr.encode().starts_with("bcrt1q"));
+
+        let utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x51u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(sender_sk.clone()),
+        };
+
+        let built = build_simple_send(&BuildSimpleSendRequest {
+            property_id: 3,
+            amount: 50_000_000,
+            recipient: recip_addr.clone(),
+            sender_inputs: vec![utxo],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .expect("build native SegWit P2WPKH simple send");
+
+        assert!(built.signed);
+        assert!(built.tx.inputs[0].script_sig.is_empty());
+        assert_eq!(built.tx.inputs[0].witness.len(), 2);
+        assert_eq!(built.tx.inputs[0].witness[1].as_slice(), &sender_pk);
+        assert!(
+            built.actual_vsize <= 172,
+            "expected native P2WPKH simple send <= 172 vB, got {}",
+            built.actual_vsize
+        );
+        // Output ordering: [0] OP_RETURN, [1] change, [2] recipient reference (882 sats = 3 * 294 Omni dust)
+        assert_eq!(built.tx.outputs.len(), 3);
+        assert_eq!(built.tx.outputs[0].value, 0);
+        assert_eq!(built.tx.outputs[1].script_pubkey, sender_addr.script_pubkey());
+        assert_eq!(built.tx.outputs[2].script_pubkey, recip_addr.script_pubkey());
+        assert_eq!(built.reference_sats, 882);
+
+        // Uncompressed key must be rejected for native P2WPKH
+        let mut uncomp = test_key(53, Network::Regtest);
+        uncomp.compressed = false;
+        let bad_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x52u8; 32]), 0).unwrap(),
+            value_sats: 50_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(uncomp),
+        };
+        assert!(build_simple_send(&BuildSimpleSendRequest {
+            property_id: 3,
+            amount: 100,
+            recipient: recip_addr,
+            sender_inputs: vec![bad_utxo],
+            fee_inputs: vec![],
+            change_address: sender_addr,
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn test_send_to_many_vout_layout_and_amount_bounds() {
+        let sender_sk = test_key(61, Network::Regtest);
+        let sender_addr =
+            Address::p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
+        let r1 = Address::p2wpkh_from_pubkey(&test_key(62, Network::Regtest).compressed_pubkey(), Network::Regtest);
+        let r2 = Address::p2sh_p2wpkh_from_pubkey(&test_key(63, Network::Regtest).compressed_pubkey(), Network::Regtest);
+        let r3 = Address::p2pkh_from_pubkey(&test_key(64, Network::Regtest).compressed_pubkey(), Network::Regtest);
+
+        let utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x61u8; 32]), 0).unwrap(),
+            value_sats: 500_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(sender_sk.clone()),
+        };
+
+        // 1. 3-recipient batch: vout[0]=OP_RETURN, vout[1..=3]=recipients, vout[4]=change
+        let built3 = build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: vec![
+                SendToManyRecipient {
+                    address: r1.clone(),
+                    amount: 100_000_000,
+                    reference_amount_sats: None,
+                },
+                SendToManyRecipient {
+                    address: r2.clone(),
+                    amount: 200_000_000,
+                    reference_amount_sats: None,
+                },
+                SendToManyRecipient {
+                    address: r3.clone(),
+                    amount: 300_000_000,
+                    reference_amount_sats: None,
+                },
+            ],
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .expect("3-recipient SendToMany");
+
+        assert!(built3.signed);
+        assert_eq!(built3.tx.outputs.len(), 5);
+        assert_eq!(built3.tx.outputs[0].value, 0);
+        assert_eq!(built3.tx.outputs[1].script_pubkey, r1.script_pubkey());
+        assert_eq!(built3.tx.outputs[2].script_pubkey, r2.script_pubkey());
+        assert_eq!(built3.tx.outputs[3].script_pubkey, r3.script_pubkey());
+        assert_eq!(built3.tx.outputs[4].script_pubkey, sender_addr.script_pubkey());
+        let decoded = OmniPayload::decode(&hex::decode(&built3.payload_hex).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            OmniPayload::SendToMany {
+                property_id: 3,
+                outputs: vec![(1, 100_000_000), (2, 200_000_000), (3, 300_000_000)],
+            }
+        );
+
+        // 2. 7-recipient batch (max standard 83-byte OP_RETURN relay)
+        let seven: Vec<SendToManyRecipient> = (0..7u8)
+            .map(|k| SendToManyRecipient {
+                address: Address::p2wpkh_from_pubkey(
+                    &test_key(70 + k, Network::Regtest).compressed_pubkey(),
+                    Network::Regtest,
+                ),
+                amount: 1_000 * (k as u64 + 1),
+                reference_amount_sats: None,
+            })
+            .collect();
+        let built7 = build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: seven.clone(),
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .expect("7-recipient standard relay SendToMany");
+        assert!(built7.tx.outputs[0].script_pubkey.len() <= 83);
+        assert!(
+            built7.actual_vsize <= 415,
+            "expected 7-recipient P2WPKH STM <= 415 vB, got {}",
+            built7.actual_vsize
+        );
+
+        // 3. 8 recipients rejected by default (exceeds 83B MAX_OP_RETURN_RELAY), allowed with opt-in
+        let mut eight = seven;
+        eight.push(SendToManyRecipient {
+            address: r1.clone(),
+            amount: 9_000,
+            reference_amount_sats: None,
+        });
+        assert!(build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: eight.clone(),
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .is_err());
+        assert!(build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: eight,
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: true,
+        })
+        .is_ok());
+
+        // 4. Negative FEATURE_AMOUNTBOUNDS & Exodus checks
+        // Zero amount
+        assert!(build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: vec![SendToManyRecipient {
+                address: r1.clone(),
+                amount: 0,
+                reference_amount_sats: None,
+            }],
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .is_err());
+        // Single leg > i64::MAX
+        assert!(build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: vec![SendToManyRecipient {
+                address: r1.clone(),
+                amount: (i64::MAX as u64) + 1,
+                reference_amount_sats: None,
+            }],
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .is_err());
+        // Combined sum > i64::MAX
+        assert!(build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: vec![
+                SendToManyRecipient {
+                    address: r1.clone(),
+                    amount: i64::MAX as u64,
+                    reference_amount_sats: None,
+                },
+                SendToManyRecipient {
+                    address: r2.clone(),
+                    amount: 1,
+                    reference_amount_sats: None,
+                },
+            ],
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .is_err());
+        // Exodus recipient rejected
+        let exodus_test = Address::parse("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv").unwrap();
+        assert!(build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: vec![SendToManyRecipient {
+                address: exodus_test,
+                amount: 100,
+                reference_amount_sats: None,
+            }],
+            sender_inputs: vec![utxo],
+            fee_inputs: vec![],
+            change_address: sender_addr,
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .is_err());
     }
 }

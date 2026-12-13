@@ -120,6 +120,40 @@ pub fn sign_p2sh_p2wpkh_input(
     Ok(())
 }
 
+/// Sign a native SegWit v0 P2WPKH (`bc1q` / `tb1q` / `bcrt1q`) input in-place and self-verify.
+pub fn sign_p2wpkh_input(
+    tx: &mut Transaction,
+    input_index: usize,
+    amount_sats: u64,
+    sk: &SecretKey,
+) -> Result<(), String> {
+    if input_index >= tx.inputs.len() {
+        return Err(format!(
+            "input index {} out of bounds (tx has {} inputs)",
+            input_index,
+            tx.inputs.len()
+        ));
+    }
+    if !sk.compressed {
+        return Err(
+            "BIP-141 witness v0 (P2WPKH) requires a compressed public key".to_string(),
+        );
+    }
+    let pubkey = sk.compressed_pubkey();
+    let pkh = hash160(&pubkey);
+    let sighash = bip143_p2wpkh_sighash(tx, input_index, &pkh, amount_sats);
+    let der = sk.sign_ecdsa_der(&sighash);
+    if !verify_ecdsa_der(&pubkey, &sighash, &der)? {
+        return Err("internal self-verify failed for P2WPKH signature".to_string());
+    }
+    let mut sig_with_hashtype = der;
+    sig_with_hashtype.push(SIGHASH_ALL as u8);
+
+    tx.inputs[input_index].script_sig.clear();
+    tx.inputs[input_index].witness = vec![sig_with_hashtype, pubkey.to_vec()];
+    Ok(())
+}
+
 /// Sign a legacy P2PKH input in-place (supporting both compressed 33-byte and uncompressed 65-byte WIF keys)
 /// and self-verify the produced signature.
 pub fn sign_p2pkh_input(

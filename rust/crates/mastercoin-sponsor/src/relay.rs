@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mastercoin_issuer::ProxyRpcClient;
 use mastercoin_tx::sighash::{
     bip143_p2wpkh_sighash, legacy_p2pkh_sighash, sign_p2pkh_input, sign_p2sh_p2wpkh_input,
-    SIGHASH_ALL,
+    sign_p2wpkh_input, SIGHASH_ALL,
 };
 use mastercoin_tx::{
     build_class_c_tx, verify_ecdsa_der, BuildClassCRequest, SecretKey, SpendingKind, UtxoInput,
@@ -118,6 +118,7 @@ impl GaslessRelay {
         let sponsor_change_address = match sponsor_kind {
             SpendingKind::P2pkh => Address::p2pkh_from_pubkey(&pubkey, network),
             SpendingKind::P2shP2wpkh => Address::p2sh_p2wpkh_from_pubkey(&pubkey, network),
+            SpendingKind::P2wpkh => Address::p2wpkh_from_pubkey(&pubkey, network),
         };
         Ok(Self {
             network,
@@ -174,10 +175,14 @@ impl GaslessRelay {
             .map_err(|e| format!("invalid sender_address: {}", e))?;
         let recipient_addr = Address::parse(&req.recipient_address)
             .map_err(|e| format!("invalid recipient_address: {}", e))?;
-        let relay_is_main = self.network == Network::Mainnet;
-        if (sender_addr.network == Network::Mainnet) != relay_is_main
-            || (recipient_addr.network == Network::Mainnet) != relay_is_main
-        {
+        let addr_matches_net = |a: &Address| {
+            if a.is_witness() {
+                a.network == self.network
+            } else {
+                (a.network == Network::Mainnet) == (self.network == Network::Mainnet)
+            }
+        };
+        if !addr_matches_net(&sender_addr) || !addr_matches_net(&recipient_addr) {
             return Err("sender and recipient addresses must match relay network".to_string());
         }
 
@@ -536,6 +541,9 @@ impl GaslessRelay {
             SpendingKind::P2shP2wpkh => {
                 sign_p2sh_p2wpkh_input(&mut tx, 1, lease.sponsor_utxo.value_sats, &self.sponsor_key)
             }
+            SpendingKind::P2wpkh => {
+                sign_p2wpkh_input(&mut tx, 1, lease.sponsor_utxo.value_sats, &self.sponsor_key)
+            }
         };
         if let Err(e) = sign_res {
             let mut guard = self.inner.lock().unwrap();
@@ -804,6 +812,32 @@ pub fn verify_user_vin0_signature(
             if inp.script_sig != p2sh_p2wpkh_script_sig(&pkh) {
                 return Err("vin[0] scriptSig does not match P2SH-P2WPKH redeemScript".to_string());
             }
+            let der = &sig_with_ht[..sig_with_ht.len() - 1];
+            let sighash = bip143_p2wpkh_sighash(tx, 0, &pkh, sender_value_sats);
+            if !verify_ecdsa_der(&pubkey, &sighash, der)? {
+                return Err("vin[0] BIP143 ECDSA signature verification failed".to_string());
+            }
+            Ok(())
+        }
+        SpendingKind::P2wpkh => {
+            if !inp.script_sig.is_empty() {
+                return Err("P2WPKH vin[0] must have empty scriptSig".to_string());
+            }
+            if inp.witness.len() != 2 || inp.witness[1].len() != 33 {
+                return Err("P2WPKH vin[0] must have 2-item witness [sig, 33B pubkey]".to_string());
+            }
+            let sig_with_ht = &inp.witness[0];
+            if sig_with_ht.is_empty() || *sig_with_ht.last().unwrap() != SIGHASH_ALL as u8 {
+                return Err("vin[0] witness signature must use SIGHASH_ALL".to_string());
+            }
+            let mut pubkey = [0u8; 33];
+            pubkey.copy_from_slice(&inp.witness[1]);
+
+            let derived = Address::p2wpkh_from_pubkey(&pubkey, sender_addr.network);
+            if &derived != sender_addr {
+                return Err("vin[0] witness pubkey does not match sender_address".to_string());
+            }
+            let pkh = hash160(&pubkey);
             let der = &sig_with_ht[..sig_with_ht.len() - 1];
             let sighash = bip143_p2wpkh_sighash(tx, 0, &pkh, sender_value_sats);
             if !verify_ecdsa_der(&pubkey, &sighash, der)? {
