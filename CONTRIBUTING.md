@@ -8,17 +8,17 @@ developed again. This document describes how work actually happens here. It
 is adapted from the Bitcoin Core and Omni Core contributing guides, shortened
 to what a contributor to this repository needs.
 
-The short version: pull requests target the `maintained` branch, consensus
+The short version: pull requests target the `main` branch, consensus
 work starts as a design discussion, every commit carries a DCO sign-off, and
 the maintainer's word on direction, activation, and merges is final.
 
 Which branch?
 -------------
 
-`maintained` is the integration branch. It runs Bitcoin Core 24.1 with
+`main` is the default and integration branch. It runs Bitcoin Core 24.1 with
 Omni Core v0.12.0.1 consensus rules, and it must stay consensus-compatible
-with that release line. Open pull requests against `maintained`. The `main`
-branch mirrors `maintained` and is not a development target.
+with that release line. Open pull requests against `main` (`maintained` was
+the legacy name of this branch and is no longer a development target).
 
 Builds and releases ship user-facing **`mastercoin-qt`**, **`mastercoind`**,
 and **`mastercoin-cli`** binaries/aliases alongside the backward-compatible
@@ -69,7 +69,7 @@ Testing
 
 A pull request must build, and the unit and functional suites must pass on
 its head. Report suite counts in the pull request body. When failures exist,
-state whether they are identical on the unmodified `maintained` baseline —
+state whether they are identical on the unmodified `main` baseline —
 the baseline note in PR #52 is the pattern to follow. "Zero new failures
 versus baseline" is an acceptable result when the baseline itself is not
 clean; an unexamined failure is not.

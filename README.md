@@ -41,7 +41,7 @@ alongside them.
 
 ### Mastercoin Core vs. Legacy Omni Core
 
-| Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`maintained`) |
+| Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`main`) |
 | --- | --- | --- |
 | **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` in progress) |
 | **Mainnet L1 consensus** | Omni `v0.12.0.1` | 100% compatible with Omni `v0.12.0.1` (new L1 activations stay parked at `NEVER_ACTIVATED_BLOCK` until explicitly activated) |
@@ -101,7 +101,7 @@ layer), and documentation. You do not need permission to start:
 
 - Open an issue on this repository, or comment on an existing one, and
   say what you are picking up.
-- Pull requests go against `maintained` (feature work on its own branch
+- Pull requests go against `main` (feature work on its own branch
   first). Sign off your commits (`git commit -s`, DCO).
 - Consensus changes are never merged casually: they need tests, review,
   and a stated activation story.
@@ -112,9 +112,9 @@ come back and help finish it.
 
 ## Status
 
-The default branch, `maintained`, is based on upstream `develop`
-(`9352212e8`), an integration tree on Bitcoin Core 24.1. It is not a tagged
-release. On mainnet it is meant to follow the same consensus rules as the
+The default branch, `main` (formerly `maintained`), is based on upstream
+`develop` (`9352212e8`), an integration tree on Bitcoin Core 24.1. It is not a
+tagged release. On mainnet it is meant to follow the same consensus rules as the
 latest upstream release, `v0.12.0.1`. That is a goal, not a proven result:
 the Stage 0 mainnet replay that would prove it is still in progress
 (reindexing on the Mac), so consensus compatibility with `v0.12.0.1`
@@ -227,12 +227,12 @@ Without BDB, using the SQLite wallet (the local GCC 13, 14 and 15 builds):
 
 ## Branches
 
-- `maintained` (default): the maintained line described above.
+- `main` (default): the maintained Core 24.1 + Omni `v0.12.0.1` line described above.
+- `maintained`: legacy transition pointer to `main` (being retired; open new PRs against `main`).
+- `port/core-v32.1`: Bitcoin Core 32.1 CMake port line.
 - `master`: upstream `master` (v0.11.0), unchanged.
-- `muse/mastercoin-docs-rebrand`: unmerged docs rebrand to the Mastercoin name.
-- `cursor/mastercoin-layer-design-e10b`: design notes for later work.
 
-A port to Bitcoin Core 32.1 is planned and will start from `maintained`.
+A port to Bitcoin Core 32.1 is in progress on `port/core-v32.1`.
 
 ## Security
 

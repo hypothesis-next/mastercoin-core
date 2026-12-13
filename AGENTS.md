@@ -7,7 +7,7 @@ is the machine-readable version of the same rules.
 ## What this is
 
 Mastercoin Core is the maintained fork of Omni Core — the Omni Layer /
-Mastercoin protocol on Bitcoin. The default branch, `maintained`, is
+Mastercoin protocol on Bitcoin. The default branch, `main`, is
 Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
 
 - User-facing name: **Mastercoin**. Builds and releases provide
@@ -19,7 +19,7 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
 
 ## Ground rules (do not violate)
 
-1. **Consensus compatibility is absolute on `maintained`.** Nothing may
+1. **Consensus compatibility is absolute on `main`.** Nothing may
    change v0.12.0.1 parsing, validation, or state behaviour. New
    consensus features live on feature branches behind activation
    parameters, which sit at `NEVER_ACTIVATED_BLOCK` until a maintainer
@@ -29,10 +29,11 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    <agent/name>"). Post your results and test counts on the PR when
    done. Several agents and humans work this repo concurrently; the
    GitHub thread is the shared state.
-3. **Pull requests target `maintained`.** Never push to `main`, tags,
-   or releases. `rust/`, `contrib/`, docs, and test PRs merge on green
-   suites + independent QA; anything touching `src/`, consensus, or
-   CI/release configuration needs maintainer review and approval.
+3. **Pull requests target `main`.** Never push directly to `main`,
+   `maintained`, tags, or releases. `rust/`, `contrib/`, docs, and test
+   PRs merge on green suites + independent QA; anything touching `src/`,
+   consensus, or CI/release configuration needs maintainer review and
+   approval.
 4. **Rust-first (`std`-only) for new layers.** The L1 stays C++ (see
    `doc/mastercoin/REVIVAL-ROADMAP.md`). New components — indexers,
    relays, swap/escrow/issuer tooling, desktop & services — are written
@@ -52,19 +53,19 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    negative cases — not just re-reading green CI) and posts its suite
    counts on the PR.
 4. **Rebase & merge by class, as soon as ready:** `rust/`, `contrib/`,
-   docs, and tests merge on green CI + QA (if `maintained` advanced in
+   docs, and tests merge on green CI + QA (if `main` advanced in
    the same crate or directory while your PR was open, rebase onto
-   `origin/maintained` and re-verify before merging so semantic merge
+   `origin/main` and re-verify before merging so semantic merge
    breaks never land); `src/`, consensus, and CI/release changes wait
    for maintainer approval.
-5. One motion to close: merge, fast-forward `main`, sync the mirror,
-   delete the branch, close the issue.
+5. One motion to close: merge into `main`, sync the mirror, delete the
+   feature branch, close the issue.
 6. **An open PR must carry its blocker on its face** — a comment naming
    what it is waiting for and on whom. A PR open more than 48 hours
    without a named blocker is flagged by the daily sweep. There is no
    legitimate state called "just sitting there."
 
-## Build and test — `maintained` (Core 24.1 line, autotools)
+## Build and test — `main` (Core 24.1 line, autotools)
 
 ```sh
 ./autogen.sh
