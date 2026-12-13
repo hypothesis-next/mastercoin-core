@@ -1029,6 +1029,168 @@ fn dispatch_omni_method(
             );
             (200, rpc_ok(id_json, &res))
         }
+        "omni_gettransaction" => {
+            if params.len() != 1 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_gettransaction requires [txid]"),
+                );
+            }
+            let Some(txid_raw) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "txid must be a string"));
+            };
+            let txid = txid_raw.trim().to_ascii_lowercase();
+            if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return (500, rpc_err(id_json, -8, "Invalid transaction id"));
+            }
+            let Some(rec) = state.tx_history.get(&txid) else {
+                return (
+                    500,
+                    rpc_err(id_json, -5, "No information available about transaction"),
+                );
+            };
+            let confirmations: u64 = if state.tip_height >= rec.block_height {
+                u64::from(state.tip_height - rec.block_height) + 1
+            } else {
+                0
+            };
+            let mut fields = vec![
+                format!("\"txid\":\"{}\"", json_escape(&rec.txid)),
+                format!(
+                    "\"sendingaddress\":\"{}\"",
+                    json_escape(&rec.sending_address)
+                ),
+            ];
+            if let Some(ref r) = rec.reference_address {
+                fields.push(format!("\"referenceaddress\":\"{}\"", json_escape(r)));
+            }
+            fields.push("\"ismine\":false".to_string());
+            fields.push(format!("\"version\":{}", rec.version));
+            fields.push(format!("\"type_int\":{}", rec.type_int));
+            fields.push(format!("\"type\":\"{}\"", json_escape(&rec.type_name)));
+            if let Some(pid) = rec.property_id {
+                fields.push(format!("\"propertyid\":{}", pid));
+            }
+            if let Some(div) = rec.divisible {
+                fields.push(format!("\"divisible\":{}", div));
+            }
+            if let Some(amt) = rec.amount_willets {
+                let amt_str = match rec.property_id {
+                    Some(pid) => state.format_balance(pid, amt),
+                    None => amt.to_string(),
+                };
+                fields.push(format!("\"amount\":\"{}\"", amt_str));
+            }
+            fields.push(format!("\"valid\":{}", rec.valid));
+            if let Some(ref reason) = rec.invalid_reason {
+                fields.push(format!("\"invalidreason\":\"{}\"", json_escape(reason)));
+            }
+            fields.push(format!("\"block\":{}", rec.block_height));
+            fields.push(format!("\"positioninblock\":{}", rec.position_in_block));
+            fields.push(format!("\"confirmations\":{}", confirmations));
+            (200, rpc_ok(id_json, &format!("{{{}}}", fields.join(","))))
+        }
+        "omni_listblocktransactions" => {
+            if params.len() != 1 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_listblocktransactions requires [height]",
+                    ),
+                );
+            }
+            let Some(height) = params[0].as_u32() else {
+                return (500, rpc_err(id_json, -32602, "height must be a u32"));
+            };
+            let items: Vec<String> = state
+                .block_txs
+                .get(&height)
+                .map(|v| {
+                    v.iter()
+                        .map(|t| format!("\"{}\"", json_escape(t)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_getactivemarkets" => {
+            if !params.is_empty() {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_getactivemarkets takes no parameters"),
+                );
+            }
+            let mut markets: std::collections::BTreeMap<(u32, u32), (usize, u128, u128)> =
+                std::collections::BTreeMap::new();
+            for o in state.metadex_orders.values() {
+                if o.remaining_for_sale == 0 {
+                    continue;
+                }
+                let rem_desired = (u128::from(o.remaining_for_sale) * u128::from(o.amount_desired))
+                    / u128::from(o.amount_for_sale.max(1));
+                let entry = markets
+                    .entry((o.property_for_sale, o.property_desired))
+                    .or_insert((0, 0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(u128::from(o.remaining_for_sale));
+                entry.2 = entry.2.saturating_add(rem_desired);
+            }
+            let fmt_u128 = |pid: u32, w: u128| -> String {
+                let div = state
+                    .properties
+                    .get(&pid)
+                    .map(|p| p.property_type == 2)
+                    .unwrap_or(true);
+                if div {
+                    format!("{}.{:08}", w / 100_000_000, w % 100_000_000)
+                } else {
+                    w.to_string()
+                }
+            };
+            let mut items = Vec::with_capacity(markets.len());
+            for ((p_sale, p_des), (count, total_sale, total_des)) in markets {
+                items.push(format!(
+                    "{{\"propertyid\":{},\"desiredpropertyid\":{},\"activeorders\":{},\"amountforsale\":\"{}\",\"amountdesired\":\"{}\"}}",
+                    p_sale,
+                    p_des,
+                    count,
+                    fmt_u128(p_sale, total_sale),
+                    fmt_u128(p_des, total_des),
+                ));
+            }
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_getactivations" => {
+            if !params.is_empty() {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_getactivations takes no parameters"),
+                );
+            }
+            let is_regtest = matches!(state.network, mastercoin_wire::Network::Regtest);
+            let mut completed = vec![
+                "{\"featureid\":1,\"featurename\":\"Class C transaction encoding\",\"activationblock\":0,\"minimumversion\":1000000}".to_string(),
+                "{\"featureid\":2,\"featurename\":\"Distributed Meta Token Exchange\",\"activationblock\":0,\"minimumversion\":1000000}".to_string(),
+                "{\"featureid\":5,\"featurename\":\"DEx Purchase validation switch\",\"activationblock\":0,\"minimumversion\":1000000}".to_string(),
+                "{\"featureid\":6,\"featurename\":\"Sender pays DEx fees\",\"activationblock\":0,\"minimumversion\":1000000}".to_string(),
+                "{\"featureid\":7,\"featurename\":\"MetaDEx trade pairs\",\"activationblock\":0,\"minimumversion\":1000000}".to_string(),
+                "{\"featureid\":8,\"featurename\":\"AnySender transactions\",\"activationblock\":0,\"minimumversion\":1000000}".to_string(),
+                "{\"featureid\":14,\"featurename\":\"Activate the waiting period for enabling freezing\",\"activationblock\":0,\"minimumversion\":1000000}".to_string(),
+            ];
+            if is_regtest {
+                completed.push("{\"featureid\":16,\"featurename\":\"Non-Fungible Tokens\",\"activationblock\":0,\"minimumversion\":1200000}".to_string());
+                completed.push("{\"featureid\":17,\"featurename\":\"Delegated Issuance\",\"activationblock\":0,\"minimumversion\":1200000}".to_string());
+                completed.push("{\"featureid\":19,\"featurename\":\"Send To Many\",\"activationblock\":0,\"minimumversion\":1200000}".to_string());
+                completed.push("{\"featureid\":21,\"featurename\":\"Amount Bounds\",\"activationblock\":0,\"minimumversion\":1200000}".to_string());
+            }
+            let res = format!(
+                "{{\"pendingactivations\":[],\"completedactivations\":[{}]}}",
+                completed.join(",")
+            );
+            (200, rpc_ok(id_json, &res))
+        }
         other => (
             404,
             rpc_err(id_json, -32601, &format!("Method not found: {}", other)),
@@ -1298,5 +1460,157 @@ fn extract_params_array(obj: &str) -> Result<Vec<JsonParam>, String> {
         } else {
             return Err("expected ',' or ']' in params".to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod history_rpc_tests {
+    use super::*;
+    use crate::parse::ParsedOmniTx;
+    use mastercoin_wire::{Network, OmniPayload};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn test_tx_history_block_txs_active_markets_and_activations_rpcs() {
+        let mut state = OmniState::new(Network::Regtest);
+        state.tip_height = 120;
+        let tx_issue = "11".repeat(32);
+        let tx_invalid = "22".repeat(32);
+        let tx_trade = "33".repeat(32);
+
+        // 1. Valid managed issuance at height 105
+        let res_issue = state.apply_tx(
+            &ParsedOmniTx {
+                txid: tx_issue.clone(),
+                sender: "alice".to_string(),
+                reference: None,
+                stm_outputs: BTreeMap::new(),
+                payload: OmniPayload::IssuanceManaged {
+                    ecosystem: 1,
+                    property_type: 2,
+                    previous_property_id: 0,
+                    category: "Finance".to_string(),
+                    subcategory: "USD".to_string(),
+                    name: "TestUSD".to_string(),
+                    url: String::new(),
+                    data: String::new(),
+                },
+            },
+            105,
+        );
+        assert!(res_issue.valid);
+
+        // 2. Invalid simple send at height 105 (alice has 0 balance)
+        let res_inv = state.apply_tx(
+            &ParsedOmniTx {
+                txid: tx_invalid.clone(),
+                sender: "alice".to_string(),
+                reference: Some("bob".to_string()),
+                stm_outputs: BTreeMap::new(),
+                payload: OmniPayload::SimpleSend {
+                    property_id: 3,
+                    amount: 100_000_000,
+                },
+            },
+            105,
+        );
+        assert!(!res_inv.valid);
+
+        // 3. Grant + resting MetaDEx order at height 106
+        let _ = state.apply_tx(
+            &ParsedOmniTx {
+                txid: "44".repeat(32),
+                sender: "alice".to_string(),
+                reference: Some("alice".to_string()),
+                stm_outputs: BTreeMap::new(),
+                payload: OmniPayload::Grant {
+                    property_id: 3,
+                    amount: 500_000_000,
+                    info: String::new(),
+                },
+            },
+            106,
+        );
+        let res_trade = state.apply_tx(
+            &ParsedOmniTx {
+                txid: tx_trade.clone(),
+                sender: "alice".to_string(),
+                reference: None,
+                stm_outputs: BTreeMap::new(),
+                payload: OmniPayload::MetaDexTrade {
+                    property_for_sale: 3,
+                    amount_for_sale: 200_000_000,
+                    property_desired: 1,
+                    amount_desired: 100_000_000,
+                },
+            },
+            106,
+        );
+        assert!(res_trade.valid);
+
+        // omni_gettransaction on valid issuance (with uppercase hex normalization)
+        let (st, body) = dispatch_omni_method(
+            "omni_gettransaction",
+            &[JsonParam::Str(tx_issue.to_ascii_uppercase())],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"valid\":true"), "got: {body}");
+        assert!(body.contains("\"propertyid\":3"), "got: {body}");
+        assert!(body.contains("\"confirmations\":16"), "got: {body}");
+
+        // omni_gettransaction on invalid send
+        let (st, body) = dispatch_omni_method(
+            "omni_gettransaction",
+            &[JsonParam::Str(tx_invalid.clone())],
+            "2",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"valid\":false"), "got: {body}");
+        assert!(body.contains("\"invalidreason\":"), "got: {body}");
+
+        // omni_gettransaction on unknown txid -> -5; malformed txid -> -8
+        let (st, body) = dispatch_omni_method(
+            "omni_gettransaction",
+            &[JsonParam::Str("ff".repeat(32))],
+            "3",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-5"), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_gettransaction",
+            &[JsonParam::Str("not-a-txid".to_string())],
+            "4",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-8"), "got: {body}");
+
+        // omni_listblocktransactions
+        let (st, body) = dispatch_omni_method(
+            "omni_listblocktransactions",
+            &[JsonParam::Num("105".to_string())],
+            "5",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_issue) && body.contains(&tx_invalid), "got: {body}");
+
+        // omni_getactivemarkets
+        let (st, body) = dispatch_omni_method("omni_getactivemarkets", &[], "6", &state);
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"propertyid\":3"), "got: {body}");
+        assert!(body.contains("\"desiredpropertyid\":1"), "got: {body}");
+        assert!(body.contains("\"amountforsale\":\"2.00000000\""), "got: {body}");
+
+        // omni_getactivations
+        let (st, body) = dispatch_omni_method("omni_getactivations", &[], "7", &state);
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"completedactivations\""), "got: {body}");
+        assert!(body.contains("\"featureid\":21"), "got: {body}");
     }
 }

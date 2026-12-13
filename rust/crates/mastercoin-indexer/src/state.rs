@@ -99,8 +99,26 @@ pub struct IndexedTxResult {
     pub reason: Option<String>,
 }
 
-/// Full deterministic Omni L1 state snapshot.
+/// Recorded per-transaction metadata for `omni_gettransaction` and `omni_listblocktransactions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedTxRecord {
+    pub txid: String,
+    pub sending_address: String,
+    pub reference_address: Option<String>,
+    pub version: u16,
+    pub type_int: u16,
+    pub type_name: String,
+    pub property_id: Option<u32>,
+    pub divisible: Option<bool>,
+    pub amount_willets: Option<u64>,
+    pub valid: bool,
+    pub invalid_reason: Option<String>,
+    pub block_height: u32,
+    pub position_in_block: usize,
+}
+
+/// Full deterministic Omni L1 state snapshot.
+#[derive(Debug, Clone)]
 pub struct OmniState {
     pub network: Network,
     pub tip_height: u32,
@@ -125,7 +143,34 @@ pub struct OmniState {
     pub next_order_seq: u64,
     pub tx_count: u64,
     pub valid_tx_count: u64,
+    /// Query-index transaction history keyed by txid (excluded from consensus `state_hash`).
+    pub tx_history: BTreeMap<String, IndexedTxRecord>,
+    /// Query-index list of indexed Omni txids per block height (excluded from consensus `state_hash`).
+    pub block_txs: BTreeMap<u32, Vec<String>>,
 }
+
+impl PartialEq for OmniState {
+    fn eq(&self, other: &Self) -> bool {
+        self.network == other.network
+            && self.tip_height == other.tip_height
+            && self.tip_hash == other.tip_hash
+            && self.next_main_property_id == other.next_main_property_id
+            && self.next_test_property_id == other.next_test_property_id
+            && self.properties == other.properties
+            && self.crowdsales == other.crowdsales
+            && self.balances == other.balances
+            && self.reserved == other.reserved
+            && self.frozen == other.frozen
+            && self.metadex_orders == other.metadex_orders
+            && self.nft_ranges == other.nft_ranges
+            && self.pegs == other.pegs
+            && self.next_order_seq == other.next_order_seq
+            && self.tx_count == other.tx_count
+            && self.valid_tx_count == other.valid_tx_count
+    }
+}
+
+impl Eq for OmniState {}
 
 impl OmniState {
     pub fn new(network: Network) -> Self {
@@ -184,6 +229,8 @@ impl OmniState {
             next_order_seq: 1,
             tx_count: 0,
             valid_tx_count: 0,
+            tx_history: BTreeMap::new(),
+            block_txs: BTreeMap::new(),
         }
     }
 
@@ -413,26 +460,66 @@ impl OmniState {
     /// Invalid transactions are recorded as invalid without mutating balances/properties.
     pub fn apply_tx(&mut self, tx: &ParsedOmniTx, block_height: u32) -> IndexedTxResult {
         self.tx_count += 1;
+        // Move ephemeral query-index maps out before cloning consensus state so apply_tx stays O(1).
+        let mut tx_history = std::mem::take(&mut self.tx_history);
+        let mut block_txs = std::mem::take(&mut self.block_txs);
+        let prev_main_id = self.next_main_property_id;
+        let prev_test_id = self.next_test_property_id;
+
         let snapshot = self.clone();
-        match self.apply_tx_inner(tx, block_height) {
+        let (valid, reason) = match self.apply_tx_inner(tx, block_height) {
             Ok(()) => {
                 self.valid_tx_count += 1;
-                IndexedTxResult {
-                    txid: tx.txid.clone(),
-                    block_height,
-                    valid: true,
-                    reason: None,
-                }
+                (true, None)
             }
-            Err(reason) => {
+            Err(r) => {
                 *self = snapshot;
-                IndexedTxResult {
-                    txid: tx.txid.clone(),
-                    block_height,
-                    valid: false,
-                    reason: Some(reason),
-                }
+                (false, Some(r))
             }
+        };
+
+        let (version, type_int, type_name, mut property_id, amount_willets) =
+            describe_payload(&tx.payload);
+        if valid && property_id.is_none() {
+            if self.next_main_property_id > prev_main_id {
+                property_id = Some(prev_main_id);
+            } else if self.next_test_property_id > prev_test_id {
+                property_id = Some(prev_test_id);
+            }
+        }
+        let divisible = property_id
+            .and_then(|pid| self.properties.get(&pid))
+            .map(|p| p.property_type == 2);
+
+        let block_list = block_txs.entry(block_height).or_default();
+        let position_in_block = block_list.len();
+        block_list.push(tx.txid.clone());
+        tx_history.insert(
+            tx.txid.clone(),
+            IndexedTxRecord {
+                txid: tx.txid.clone(),
+                sending_address: tx.sender.clone(),
+                reference_address: tx.reference.clone(),
+                version,
+                type_int,
+                type_name: type_name.to_string(),
+                property_id,
+                divisible,
+                amount_willets,
+                valid,
+                invalid_reason: reason.clone(),
+                block_height,
+                position_in_block,
+            },
+        );
+        self.tx_history = tx_history;
+        self.block_txs = block_txs;
+
+        IndexedTxResult {
+            txid: tx.txid.clone(),
+            block_height,
+            valid,
+            reason,
         }
     }
 
@@ -2259,7 +2346,61 @@ impl OmniState {
             next_order_seq,
             tx_count,
             valid_tx_count,
+            tx_history: BTreeMap::new(),
+            block_txs: BTreeMap::new(),
         })
+    }
+}
+
+/// Extract `(version, type_int, type_name, property_id, amount_willets)` from an `OmniPayload`.
+fn describe_payload(payload: &OmniPayload) -> (u16, u16, &'static str, Option<u32>, Option<u64>) {
+    match payload {
+        OmniPayload::SimpleSend { property_id, amount } => (0, 0, "Simple Send", Some(*property_id), Some(*amount)),
+        OmniPayload::SendToOwners { property_id, amount, distribution_property } => {
+            let ver = if *distribution_property != *property_id { 1 } else { 0 };
+            (ver, 3, "Send To Owners", Some(*property_id), Some(*amount))
+        }
+        OmniPayload::SendAll { .. } => (0, 4, "Send All", None, None),
+        OmniPayload::SendNonFungible { property_id, token_start, token_end } => {
+            let count = token_end.checked_sub(*token_start).and_then(|d| d.checked_add(1));
+            (0, 5, "Send Non-Fungible Tokens", Some(*property_id), count)
+        }
+        OmniPayload::SendToMany { property_id, outputs } => {
+            let total = outputs.iter().fold(0u64, |acc, (_, amt)| acc.saturating_add(*amt));
+            (0, 7, "Send To Many", Some(*property_id), Some(total))
+        }
+        OmniPayload::DexSell { property_id, amount_for_sale, .. } => (1, 20, "DEx Sell Offer", Some(*property_id), Some(*amount_for_sale)),
+        OmniPayload::DexAccept { property_id, amount } => (0, 22, "DEx Accept Offer", Some(*property_id), Some(*amount)),
+        OmniPayload::MetaDexTrade { property_for_sale, amount_for_sale, .. } => (0, 25, "MetaDEx trade", Some(*property_for_sale), Some(*amount_for_sale)),
+        OmniPayload::MetaDexCancelPrice { property_for_sale, amount_for_sale, .. } => (0, 26, "MetaDEx cancel-price", Some(*property_for_sale), Some(*amount_for_sale)),
+        OmniPayload::MetaDexCancelPair { property_for_sale, .. } => (0, 27, "MetaDEx cancel-pair", Some(*property_for_sale), None),
+        OmniPayload::MetaDexCancelEcosystem { .. } => (0, 28, "MetaDEx cancel-ecosystem", None, None),
+        OmniPayload::IssuanceFixed { amount, .. } => (0, 50, "Create Property - Fixed", None, Some(*amount)),
+        OmniPayload::IssuanceVariable { .. } => (0, 51, "Create Property - Variable", None, None),
+        OmniPayload::CloseCrowdsale { property_id } => (0, 53, "Close Crowdsale", Some(*property_id), None),
+        OmniPayload::IssuanceManaged { .. } => (0, 54, "Create Property - Manual", None, None),
+        OmniPayload::Grant { property_id, amount, .. } => (0, 55, "Grant Property Tokens", Some(*property_id), Some(*amount)),
+        OmniPayload::Revoke { property_id, amount, .. } => (0, 56, "Revoke Property Tokens", Some(*property_id), Some(*amount)),
+        OmniPayload::IssuanceManagedPegged { .. } => (0, 54, "Create Property - Pegged", None, None),
+        OmniPayload::BondDeposit { property_id, amount } => (0, 57, "Peg Bond Deposit", Some(*property_id), Some(*amount)),
+        OmniPayload::IssueAgainstBond { property_id, amount } => (0, 58, "Peg Issue Against Bond", Some(*property_id), Some(*amount)),
+        OmniPayload::RedeemRequest { property_id, amount } => (0, 59, "Peg Redeem Request", Some(*property_id), Some(*amount)),
+        OmniPayload::BondWithdraw { property_id, amount, .. } => (0, 60, "Peg Bond Withdraw", Some(*property_id), Some(*amount)),
+        OmniPayload::PriceAttestation { property_id, .. } => (0, 61, "Peg Price Attestation", Some(*property_id), None),
+        OmniPayload::OracleSetUpdate { property_id, .. } => (0, 62, "Peg Oracle Set Update", Some(*property_id), None),
+        OmniPayload::ChangeIssuer { property_id } => (0, 70, "Change Issuer Address", Some(*property_id), None),
+        OmniPayload::EnableFreezing { property_id } => (0, 71, "Enable Freezing", Some(*property_id), None),
+        OmniPayload::DisableFreezing { property_id } => (0, 72, "Disable Freezing", Some(*property_id), None),
+        OmniPayload::AddDelegate { property_id } => (0, 73, "Add Delegate", Some(*property_id), None),
+        OmniPayload::RemoveDelegate { property_id } => (0, 74, "Remove Delegate", Some(*property_id), None),
+        OmniPayload::FreezeTokens { property_id, amount, .. } => (0, 185, "Freeze Property Tokens", Some(*property_id), Some(*amount)),
+        OmniPayload::UnfreezeTokens { property_id, amount, .. } => (0, 186, "Unfreeze Property Tokens", Some(*property_id), Some(*amount)),
+        OmniPayload::AnyData { .. } => (0, 200, "AnyData", None, None),
+        OmniPayload::SetNonFungibleData { property_id, .. } => (0, 201, "Set Non-Fungible Token Data", Some(*property_id), None),
+        OmniPayload::DeactivateFeature { .. } => (0, 65533, "Feature Deactivation", None, None),
+        OmniPayload::ActivateFeature { .. } => (0, 65534, "Feature Activation", None, None),
+        OmniPayload::OmniCoreAlert { .. } => (0, 65535, "Omni Core Alert", None, None),
+        OmniPayload::Unknown { version, tx_type, .. } => (*version, *tx_type, "Unknown", None, None),
     }
 }
 

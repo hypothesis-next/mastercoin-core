@@ -1456,6 +1456,17 @@ def main() -> int:
         )
         assert st_aa == 200 and all_addr_res["result"][0]["balance"] == "0.12000000", all_addr_res
 
+        # Verify omni_getactivemarkets & omni_getactivations (available immediately from snapshot state)
+        st_am, am_res = rpc_call(
+            idx_srv_url, "omni_getactivemarkets", [], headers=idx_headers
+        )
+        assert st_am == 200 and isinstance(am_res["result"], list), am_res
+
+        st_ac, ac_res = rpc_call(
+            idx_srv_url, "omni_getactivations", [], headers=idx_headers
+        )
+        assert st_ac == 200 and len(ac_res["result"]["completedactivations"]) >= 7, ac_res
+
         # Verify allowlisted Bitcoin L1 RPC passthrough (getblockcount) works transparently
         st_bc, bc_res = rpc_call(idx_srv_url, "getblockcount", [], headers=idx_headers)
         assert st_bc == 200 and bc_res["result"] == idx_res["tip_height"], bc_res
@@ -1669,6 +1680,24 @@ def main() -> int:
         st_o2, o2 = rpc_call(proxy_url, "omni_getbalance", [issuer_p2tr, prop_id], headers=ro_headers)
         assert st_o1 == 200 and o1["result"]["balance"] == "0.10000000", o1
         assert st_o2 == 200 and o2["result"]["balance"] == "0.07000000", o2
+
+        # Verify omni_gettransaction & omni_listblocktransactions on the live-indexed Taproot tx
+        live_tr_txid = fin_tr["txid"]
+        st_ltx, ltx_res = rpc_call(
+            idx_srv_url, "omni_gettransaction", [live_tr_txid], headers=idx_headers
+        )
+        assert st_ltx == 200 and ltx_res["result"]["valid"] is True, ltx_res
+        assert ltx_res["result"]["propertyid"] == prop_id, ltx_res
+        assert ltx_res["result"]["amount"] == "0.02000000", ltx_res
+        assert ltx_res["result"]["sendingaddress"] == user_p2tr, ltx_res
+        assert ltx_res["result"]["referenceaddress"] == issuer_p2tr, ltx_res
+        st_lbt, lbt_res = rpc_call(
+            idx_srv_url,
+            "omni_listblocktransactions",
+            [ltx_res["result"]["block"]],
+            headers=idx_headers,
+        )
+        assert st_lbt == 200 and live_tr_txid in lbt_res["result"], lbt_res
 
         print(
             f"PASS: All 14 live regtest e2e stages passed "
