@@ -248,15 +248,22 @@
     const lt = $("wiz-locktime").value.trim();
     const r1 = $("wiz-r1").value.trim();
     const r2 = $("wiz-r2").value.trim();
-    if (!seq || !lt || !r1 || !r2) {
+    if (!/^\d+$/.test(seq) || !/^\d+$/.test(lt) || !r1 || !r2) {
       return null;
     }
+    let cleanR1, cleanR2;
     try {
       const p1 = JSON.parse(r1);
       const p2 = JSON.parse(r2);
-      if (!Array.isArray(p1) || !Array.isArray(p2) || p1.length === 0 || p2.length === 0) {
+      const validIdx = (arr) =>
+        Array.isArray(arr) &&
+        arr.length > 0 &&
+        arr.every((x) => Number.isInteger(x) && x >= 0 && x <= 1024);
+      if (!validIdx(p1) || !validIdx(p2)) {
         return null;
       }
+      cleanR1 = JSON.stringify(p1);
+      cleanR2 = JSON.stringify(p2);
     } catch (_) {
       return null;
     }
@@ -265,8 +272,8 @@
       "  --bundle grind_bundle.json \\\n" +
       "  --sequence " + seq + " \\\n" +
       "  --locktime " + lt + " \\\n" +
-      "  --round1-indices '" + r1 + "' \\\n" +
-      "  --round2-indices '" + r2 + "' \\\n" +
+      "  --round1-indices '" + cleanR1 + "' \\\n" +
+      "  --round2-indices '" + cleanR2 + "' \\\n" +
       "  --test-accept"
     );
   }
