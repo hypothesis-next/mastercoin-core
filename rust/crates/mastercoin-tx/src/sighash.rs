@@ -17,6 +17,60 @@ pub struct PrevOut {
     pub script_pubkey: Vec<u8>,
 }
 
+/// Compute BIP 143 `SIGHASH_ALL` digest for a P2WSH / P2SH-P2WSH input (`input_index`)
+/// using its exact `witness_script` as `scriptCode`.
+pub fn bip143_p2wsh_sighash(
+    tx: &Transaction,
+    input_index: usize,
+    witness_script: &[u8],
+    amount_sats: u64,
+) -> Result<[u8; 32], String> {
+    if input_index >= tx.inputs.len() {
+        return Err(format!(
+            "input_index {} out of bounds (len {})",
+            input_index,
+            tx.inputs.len()
+        ));
+    }
+    if witness_script.is_empty() {
+        return Err("witness_script must not be empty".to_string());
+    }
+    let mut prevouts = Vec::with_capacity(tx.inputs.len() * 36);
+    let mut sequences = Vec::with_capacity(tx.inputs.len() * 4);
+    for inp in &tx.inputs {
+        prevouts.extend_from_slice(&inp.previous_output.txid);
+        prevouts.extend_from_slice(&inp.previous_output.vout.to_le_bytes());
+        sequences.extend_from_slice(&inp.sequence.to_le_bytes());
+    }
+    let hash_prevouts = sha256d(&prevouts);
+    let hash_sequence = sha256d(&sequences);
+
+    let mut outputs = Vec::new();
+    for txo in &tx.outputs {
+        outputs.extend_from_slice(&txo.value.to_le_bytes());
+        write_compact_size(&mut outputs, txo.script_pubkey.len());
+        outputs.extend_from_slice(&txo.script_pubkey);
+    }
+    let hash_outputs = sha256d(&outputs);
+
+    let inp = &tx.inputs[input_index];
+    let mut preimage = Vec::with_capacity(160 + witness_script.len());
+    preimage.extend_from_slice(&tx.version.to_le_bytes());
+    preimage.extend_from_slice(&hash_prevouts);
+    preimage.extend_from_slice(&hash_sequence);
+    preimage.extend_from_slice(&inp.previous_output.txid);
+    preimage.extend_from_slice(&inp.previous_output.vout.to_le_bytes());
+    write_compact_size(&mut preimage, witness_script.len());
+    preimage.extend_from_slice(witness_script);
+    preimage.extend_from_slice(&amount_sats.to_le_bytes());
+    preimage.extend_from_slice(&inp.sequence.to_le_bytes());
+    preimage.extend_from_slice(&hash_outputs);
+    preimage.extend_from_slice(&tx.lock_time.to_le_bytes());
+    preimage.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
+
+    Ok(sha256d(&preimage))
+}
+
 /// Compute BIP 143 `SIGHASH_ALL` digest for a P2SH-P2WPKH input (`input_index`).
 pub fn bip143_p2wpkh_sighash(
     tx: &Transaction,

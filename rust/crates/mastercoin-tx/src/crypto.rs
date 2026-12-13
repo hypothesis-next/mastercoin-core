@@ -1015,6 +1015,377 @@ pub fn verify_ecdsa_der(pubkey: &[u8; 33], msg_hash: &[u8; 32], der: &[u8]) -> R
     verify_ecdsa_der_sec1(pubkey, msg_hash, der)
 }
 
+/// Domain tag for Chaum-Pedersen DLEQ proof in multiplicative secp256k1 ECDSA adaptor signatures.
+pub const ECDSA_ADAPTOR_DLEQ_TAG: &str = "Mastercoin:ECDSA:Adaptor:DLEQ:v1";
+
+/// Multiplicative secp256k1 ECDSA adaptor signature with Chaum-Pedersen DLEQ proof
+/// (`doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md` §2.1 & §3.2 Mode A1).
+///
+/// Proves `R = k * G`, `R' = k * T`, and `s_hat = k^-1 * (z + x(R') * sk) mod n`.
+/// Revealing `t` (`T = t * G`) decrypts `s = s_hat * t^-1 mod n` (BIP-62 low-S normalized)
+/// into a standard valid Bitcoin ECDSA DER signature accepted by Bitcoin Core & `omnicored`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcdsaAdaptorSig {
+    /// Unadapted nonce point `R = k * G` (33-byte compressed SEC1).
+    pub r_point: [u8; 33],
+    /// Adapted nonce point `R' = k * T` (33-byte compressed SEC1).
+    pub r_adapted: [u8; 33],
+    /// Pre-signature scalar `s_hat = k^-1 * (z + r * sk) mod n`.
+    pub s_hat: [u8; 32],
+    /// Chaum-Pedersen DLEQ challenge scalar `c`.
+    pub dleq_c: [u8; 32],
+    /// Chaum-Pedersen DLEQ response scalar `z = (w + c * k) mod n`.
+    pub dleq_z: [u8; 32],
+}
+
+fn parse_nonzero_scalar_lt_n(bytes: &[u8; 32], label: &str) -> Result<U256, String> {
+    let v = U256::from_be_bytes(bytes);
+    if v.is_zero() || v.cmp_u256(&N) != std::cmp::Ordering::Less {
+        return Err(format!("{} must be in 1..n", label));
+    }
+    Ok(v)
+}
+
+fn dleq_challenge(
+    t_bytes: &[u8; 33],
+    r_bytes: &[u8; 33],
+    r_adapted_bytes: &[u8; 33],
+    a1_bytes: &[u8; 33],
+    a2_bytes: &[u8; 33],
+) -> U256 {
+    let g_bytes = Point::generator()
+        .to_compressed()
+        .expect("generator is finite");
+    let mut preimage = Vec::with_capacity(33 * 6);
+    preimage.extend_from_slice(&g_bytes);
+    preimage.extend_from_slice(t_bytes);
+    preimage.extend_from_slice(r_bytes);
+    preimage.extend_from_slice(r_adapted_bytes);
+    preimage.extend_from_slice(a1_bytes);
+    preimage.extend_from_slice(a2_bytes);
+    let h = tagged_hash(ECDSA_ADAPTOR_DLEQ_TAG, &preimage);
+    U256::reduce_mod(U256::from_be_bytes(&h), N)
+}
+
+/// Produce a deterministic secp256k1 ECDSA adaptor signature encrypted under `adaptor_point_t` (`T = t * G`).
+pub fn ecdsa_adaptor_sign(
+    sk: &SecretKey,
+    msg_hash: &[u8; 32],
+    adaptor_point_t: &[u8; 33],
+) -> Result<EcdsaAdaptorSig, String> {
+    let t_pt = Point::from_compressed(adaptor_point_t)?;
+    let d = U256::from_be_bytes(&sk.bytes);
+    let z_msg = U256::reduce_mod(U256::from_be_bytes(msg_hash), N);
+
+    for counter in 0u32..1024 {
+        let mut nonce_in = Vec::with_capacity(34 + 32 + 33 + 4);
+        nonce_in.extend_from_slice(b"Mastercoin:ECDSA:Adaptor:Nonce:v1\0");
+        nonce_in.extend_from_slice(msg_hash);
+        nonce_in.extend_from_slice(adaptor_point_t);
+        nonce_in.extend_from_slice(&counter.to_be_bytes());
+        let k_bytes = hmac_sha256(&sk.bytes, &nonce_in);
+        let k = U256::from_be_bytes(&k_bytes);
+        if k.is_zero() || k.cmp_u256(&N) != std::cmp::Ordering::Less {
+            continue;
+        }
+
+        let r_pt = Point::generator().mul_scalar(k);
+        let r_adapted_pt = t_pt.mul_scalar(k);
+        let (Some(r_bytes), Some(r_adapted_bytes), Some((rx_prime, _))) = (
+            r_pt.to_compressed(),
+            r_adapted_pt.to_compressed(),
+            r_adapted_pt.to_affine(),
+        ) else {
+            continue;
+        };
+        let r = U256::reduce_mod(rx_prime, N);
+        if r.is_zero() {
+            continue;
+        }
+
+        let k_inv = U256::inv_mod(k, N);
+        let s_hat = U256::mul_mod(k_inv, U256::add_mod(z_msg, U256::mul_mod(r, d, N), N), N);
+        if s_hat.is_zero() {
+            continue;
+        }
+
+        // Chaum-Pedersen DLEQ proof: log_G(R) == log_T(R')
+        for w_ctr in 0u32..64 {
+            let mut w_in = Vec::with_capacity(38 + 32 + 33 * 3 + 4);
+            w_in.extend_from_slice(b"Mastercoin:ECDSA:Adaptor:DLEQNonce:v1\0");
+            w_in.extend_from_slice(&k_bytes);
+            w_in.extend_from_slice(adaptor_point_t);
+            w_in.extend_from_slice(&r_bytes);
+            w_in.extend_from_slice(&r_adapted_bytes);
+            w_in.extend_from_slice(&w_ctr.to_be_bytes());
+            let w_bytes = hmac_sha256(&sk.bytes, &w_in);
+            let w = U256::from_be_bytes(&w_bytes);
+            if w.is_zero() || w.cmp_u256(&N) != std::cmp::Ordering::Less {
+                continue;
+            }
+            let a1 = Point::generator().mul_scalar(w);
+            let a2 = t_pt.mul_scalar(w);
+            let (Some(a1_bytes), Some(a2_bytes)) = (a1.to_compressed(), a2.to_compressed()) else {
+                continue;
+            };
+            let c = dleq_challenge(adaptor_point_t, &r_bytes, &r_adapted_bytes, &a1_bytes, &a2_bytes);
+            if c.is_zero() {
+                continue;
+            }
+            let dleq_z = U256::add_mod(w, U256::mul_mod(c, k, N), N);
+            if dleq_z.is_zero() {
+                continue;
+            }
+            return Ok(EcdsaAdaptorSig {
+                r_point: r_bytes,
+                r_adapted: r_adapted_bytes,
+                s_hat: s_hat.to_be_bytes(),
+                dleq_c: c.to_be_bytes(),
+                dleq_z: dleq_z.to_be_bytes(),
+            });
+        }
+    }
+    Err("failed to derive non-degenerate ECDSA adaptor signature".to_string())
+}
+
+/// Verify an `EcdsaAdaptorSig` (both Chaum-Pedersen DLEQ proof and ECDSA pre-signature equation).
+pub fn ecdsa_adaptor_verify(
+    pubkey: &[u8; 33],
+    msg_hash: &[u8; 32],
+    adaptor_point_t: &[u8; 33],
+    sig: &EcdsaAdaptorSig,
+) -> Result<bool, String> {
+    let p_pt = Point::from_compressed(pubkey)?;
+    let t_pt = Point::from_compressed(adaptor_point_t)?;
+    let r_pt = Point::from_compressed(&sig.r_point)?;
+    let r_adapted_pt = Point::from_compressed(&sig.r_adapted)?;
+
+    let s_hat = match parse_nonzero_scalar_lt_n(&sig.s_hat, "s_hat") {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let c = match parse_nonzero_scalar_lt_n(&sig.dleq_c, "dleq_c") {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let dleq_z = match parse_nonzero_scalar_lt_n(&sig.dleq_z, "dleq_z") {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+
+    let Some((rx_prime, _)) = r_adapted_pt.to_affine() else {
+        return Ok(false);
+    };
+    let r = U256::reduce_mod(rx_prime, N);
+    if r.is_zero() {
+        return Ok(false);
+    }
+
+    // 1. Verify Chaum-Pedersen DLEQ: A1 = z*G - c*R, A2 = z*T - c*R'
+    let neg_c = U256::sub_mod(U256::ZERO, c, N);
+    let a1 = Point::generator()
+        .mul_scalar(dleq_z)
+        .add(&r_pt.mul_scalar(neg_c));
+    let a2 = t_pt
+        .mul_scalar(dleq_z)
+        .add(&r_adapted_pt.mul_scalar(neg_c));
+    let (Some(a1_bytes), Some(a2_bytes)) = (a1.to_compressed(), a2.to_compressed()) else {
+        return Ok(false);
+    };
+    let expected_c = dleq_challenge(
+        adaptor_point_t,
+        &sig.r_point,
+        &sig.r_adapted,
+        &a1_bytes,
+        &a2_bytes,
+    );
+    if expected_c != c {
+        return Ok(false);
+    }
+
+    // 2. Verify pre-signature point equality: s_hat^-1 * (z_msg * G + r * P) == R
+    let z_msg = U256::reduce_mod(U256::from_be_bytes(msg_hash), N);
+    let s_hat_inv = U256::inv_mod(s_hat, N);
+    let u1 = U256::mul_mod(z_msg, s_hat_inv, N);
+    let u2 = U256::mul_mod(r, s_hat_inv, N);
+    let r_check = Point::generator().mul_scalar(u1).add(&p_pt.mul_scalar(u2));
+    Ok(r_check.to_compressed() == Some(sig.r_point))
+}
+
+/// Decrypt an `EcdsaAdaptorSig` using `adaptor_secret_t` (`T = t * G`) into a strict BIP-66
+/// low-S DER-encoded Bitcoin ECDSA signature, failing closed if the secret or signature is invalid.
+pub fn ecdsa_adaptor_decrypt(
+    pubkey: &[u8; 33],
+    msg_hash: &[u8; 32],
+    adaptor_point_t: &[u8; 33],
+    sig: &EcdsaAdaptorSig,
+    adaptor_secret_t: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let t = parse_nonzero_scalar_lt_n(adaptor_secret_t, "adaptor_secret")?;
+    let derived_t = Point::generator().mul_scalar(t).to_compressed();
+    if derived_t != Some(*adaptor_point_t) {
+        return Err("adaptor secret does not match adaptor_point_t".to_string());
+    }
+    if !ecdsa_adaptor_verify(pubkey, msg_hash, adaptor_point_t, sig)? {
+        return Err("ECDSA adaptor signature failed verification before decrypt".to_string());
+    }
+    let r_adapted_pt = Point::from_compressed(&sig.r_adapted)?;
+    let (rx_prime, _) = r_adapted_pt
+        .to_affine()
+        .ok_or("adapted nonce point is infinity")?;
+    let r = U256::reduce_mod(rx_prime, N);
+    let s_hat = parse_nonzero_scalar_lt_n(&sig.s_hat, "s_hat")?;
+    let mut s = U256::mul_mod(s_hat, U256::inv_mod(t, N), N);
+    if s.is_zero() {
+        return Err("decrypted ECDSA s scalar is zero".to_string());
+    }
+    // BIP-62 / BIP-146 low-S normalization
+    if s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater {
+        s = U256::sub_mod(U256::ZERO, s, N);
+    }
+    let der = encode_der_sig(&r.to_be_bytes(), &s.to_be_bytes());
+    if !verify_ecdsa_der(pubkey, msg_hash, &der)? {
+        return Err("decrypted ECDSA DER signature failed self-verification".to_string());
+    }
+    Ok(der)
+}
+
+/// Extract the adaptor secret `t` (`T = t * G`) from an adaptor pre-signature and its
+/// corresponding published final Bitcoin DER signature.
+pub fn ecdsa_adaptor_extract(
+    sig: &EcdsaAdaptorSig,
+    final_der_sig: &[u8],
+    adaptor_point_t: &[u8; 33],
+) -> Result<[u8; 32], String> {
+    let _ = Point::from_compressed(adaptor_point_t)?;
+    let r_adapted_pt = Point::from_compressed(&sig.r_adapted)?;
+    let (rx_prime, _) = r_adapted_pt
+        .to_affine()
+        .ok_or("adapted nonce point is infinity")?;
+    let expected_r = U256::reduce_mod(rx_prime, N);
+    let s_hat = parse_nonzero_scalar_lt_n(&sig.s_hat, "s_hat")?;
+    let (r_fin, s_fin) = decode_der_sig(final_der_sig)?;
+    if r_fin != expected_r || s_fin.is_zero() || s_fin.cmp_u256(&N) != std::cmp::Ordering::Less {
+        return Err("final DER signature does not match adaptor pre-signature r".to_string());
+    }
+
+    let t_cand = U256::mul_mod(s_hat, U256::inv_mod(s_fin, N), N);
+    if !t_cand.is_zero()
+        && Point::generator().mul_scalar(t_cand).to_compressed() == Some(*adaptor_point_t)
+    {
+        return Ok(t_cand.to_be_bytes());
+    }
+    let t_neg = U256::sub_mod(U256::ZERO, t_cand, N);
+    if !t_neg.is_zero()
+        && Point::generator().mul_scalar(t_neg).to_compressed() == Some(*adaptor_point_t)
+    {
+        return Ok(t_neg.to_be_bytes());
+    }
+    Err("failed to extract adaptor secret matching adaptor_point_t".to_string())
+}
+
+/// Compute `scalar * G` as a 33-byte compressed secp256k1 point (rejecting `scalar == 0 || >= n`).
+pub fn secp_point_from_scalar(scalar: &[u8; 32]) -> Result<[u8; 33], String> {
+    let k = parse_nonzero_scalar_lt_n(scalar, "scalar")?;
+    Point::generator()
+        .mul_scalar(k)
+        .to_compressed()
+        .ok_or_else(|| "scalar multiplication yielded point at infinity".to_string())
+}
+
+/// Add two 33-byte compressed secp256k1 points (`A + B`), rejecting the point at infinity.
+pub fn secp_point_add(a: &[u8; 33], b: &[u8; 33]) -> Result<[u8; 33], String> {
+    let pa = Point::from_compressed(a)?;
+    let pb = Point::from_compressed(b)?;
+    pa.add(&pb)
+        .to_compressed()
+        .ok_or_else(|| "secp256k1 point addition yielded point at infinity".to_string())
+}
+
+/// Compute Schnorr DLC anticipated outcome point `S_i = R_O + e_i * P_O`
+/// (`doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md` §3.1).
+pub fn secp_schnorr_outcome_point(
+    nonce_pub_r: &[u8; 33],
+    oracle_pub_p: &[u8; 33],
+    challenge_e: &[u8; 32],
+) -> Result<[u8; 33], String> {
+    let r_pt = Point::from_compressed(nonce_pub_r)?;
+    let p_pt = Point::from_compressed(oracle_pub_p)?;
+    let e = U256::reduce_mod(U256::from_be_bytes(challenge_e), N);
+    if e.is_zero() {
+        return Err("Schnorr oracle challenge reduced to zero mod n".to_string());
+    }
+    r_pt.add(&p_pt.mul_scalar(e))
+        .to_compressed()
+        .ok_or_else(|| "anticipated outcome point S_i is point at infinity".to_string())
+}
+
+/// Compute Schnorr DLC oracle attestation scalar `s_i = (r_O + e_i * sk_O) mod n`
+/// (`doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md` §3.3).
+pub fn secp_schnorr_attest_scalar(
+    nonce_sk_r: &[u8; 32],
+    oracle_sk: &SecretKey,
+    challenge_e: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let r = parse_nonzero_scalar_lt_n(nonce_sk_r, "nonce_sk")?;
+    let d = parse_nonzero_scalar_lt_n(&oracle_sk.bytes, "oracle_sk")?;
+    let e = U256::reduce_mod(U256::from_be_bytes(challenge_e), N);
+    if e.is_zero() {
+        return Err("Schnorr oracle challenge reduced to zero mod n".to_string());
+    }
+    let s = U256::add_mod(r, U256::mul_mod(e, d, N), N);
+    if s.is_zero() {
+        return Err("oracle attestation scalar reduced to zero".to_string());
+    }
+    Ok(s.to_be_bytes())
+}
+
+/// Sum one or more non-zero secp256k1 scalars modulo `n` (for `t`-of-`n` oracle quorum aggregation).
+pub fn secp_scalar_add_mod_n(scalars: &[[u8; 32]]) -> Result<[u8; 32], String> {
+    if scalars.is_empty() {
+        return Err("cannot sum empty scalar list".to_string());
+    }
+    let mut acc = U256::ZERO;
+    for sc in scalars {
+        let v = parse_nonzero_scalar_lt_n(sc, "scalar")?;
+        acc = U256::add_mod(acc, v, N);
+    }
+    if acc.is_zero() {
+        return Err("summed scalar reduced to zero mod n".to_string());
+    }
+    Ok(acc.to_be_bytes())
+}
+
+/// Extract a dishonest oracle's private key `sk_O = (s_1 - s_2) * (e_1 - e_2)^-1 mod n`
+/// from two conflicting valid attestations signed under the same event nonce `R_O`
+/// (`doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md` §5.2).
+pub fn secp_extract_equivocation_key(
+    e1: &[u8; 32],
+    s1: &[u8; 32],
+    e2: &[u8; 32],
+    s2: &[u8; 32],
+    expected_pubkey: &[u8; 33],
+) -> Result<[u8; 32], String> {
+    let _ = Point::from_compressed(expected_pubkey)?;
+    let e1_n = U256::reduce_mod(U256::from_be_bytes(e1), N);
+    let e2_n = U256::reduce_mod(U256::from_be_bytes(e2), N);
+    if e1_n == e2_n {
+        return Err("equivocation extraction requires distinct challenges e1 != e2".to_string());
+    }
+    let s1_n = parse_nonzero_scalar_lt_n(s1, "s1")?;
+    let s2_n = parse_nonzero_scalar_lt_n(s2, "s2")?;
+    let ds = U256::sub_mod(s1_n, s2_n, N);
+    let de = U256::sub_mod(e1_n, e2_n, N);
+    let sk = U256::mul_mod(ds, U256::inv_mod(de, N), N);
+    if sk.is_zero() {
+        return Err("extracted equivocation scalar is zero".to_string());
+    }
+    if Point::generator().mul_scalar(sk).to_compressed() != Some(*expected_pubkey) {
+        return Err("extracted scalar does not match oracle public key".to_string());
+    }
+    Ok(sk.to_be_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1164,5 +1535,52 @@ mod tests {
             blind_schnorr_blind_challenge(&issuer_pk, &issuer_r, &msg_hash, &alpha, &[0u8; 32])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_ecdsa_adaptor_dleq_roundtrip_tamper_rejection_and_extraction() {
+        let mut sk_bytes = [0u8; 32];
+        sk_bytes[31] = 0x2a;
+        let sk = SecretKey::from_bytes(sk_bytes, Network::Regtest).unwrap();
+        let pk = sk.compressed_pubkey();
+
+        let mut t_bytes = [0u8; 32];
+        t_bytes[0] = 0x77;
+        t_bytes[31] = 0x3b;
+        let t_pt = secp_point_from_scalar(&t_bytes).unwrap();
+        let msg_hash = sha256(b"mastercoin-dlc-cet-sighash-001");
+
+        let sig = ecdsa_adaptor_sign(&sk, &msg_hash, &t_pt).unwrap();
+        assert!(ecdsa_adaptor_verify(&pk, &msg_hash, &t_pt, &sig).unwrap());
+
+        // Tampered DLEQ challenge / response / s_hat / wrong msg / wrong adaptor point all rejected
+        let mut bad_c = sig.clone();
+        bad_c.dleq_c[31] ^= 0x01;
+        assert!(!ecdsa_adaptor_verify(&pk, &msg_hash, &t_pt, &bad_c).unwrap());
+
+        let mut bad_z = sig.clone();
+        bad_z.dleq_z[31] ^= 0x01;
+        assert!(!ecdsa_adaptor_verify(&pk, &msg_hash, &t_pt, &bad_z).unwrap());
+
+        let mut bad_s = sig.clone();
+        bad_s.s_hat[31] ^= 0x01;
+        assert!(!ecdsa_adaptor_verify(&pk, &msg_hash, &t_pt, &bad_s).unwrap());
+
+        let wrong_msg = sha256(b"mastercoin-dlc-cet-sighash-002");
+        assert!(!ecdsa_adaptor_verify(&pk, &wrong_msg, &t_pt, &sig).unwrap());
+
+        let mut wrong_t = t_bytes;
+        wrong_t[31] ^= 0x01;
+        let wrong_t_pt = secp_point_from_scalar(&wrong_t).unwrap();
+        assert!(!ecdsa_adaptor_verify(&pk, &msg_hash, &wrong_t_pt, &sig).unwrap());
+        assert!(ecdsa_adaptor_decrypt(&pk, &msg_hash, &t_pt, &sig, &wrong_t).is_err());
+
+        // Decrypt with t -> valid strict BIP-66 low-S Bitcoin DER ECDSA signature
+        let der = ecdsa_adaptor_decrypt(&pk, &msg_hash, &t_pt, &sig, &t_bytes).unwrap();
+        assert!(verify_ecdsa_der(&pk, &msg_hash, &der).unwrap());
+
+        // Extract t back from (sig, der, T)
+        let extracted = ecdsa_adaptor_extract(&sig, &der, &t_pt).unwrap();
+        assert_eq!(extracted, t_bytes);
     }
 }
