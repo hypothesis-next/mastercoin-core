@@ -4,21 +4,22 @@ A dead-simple, end-to-end guide for testing **Quantum-Safe Bitcoin (QSB)** and *
 
 > **Safety & Network Reminder**
 > - Everything in this guide runs on **Signet** (free test coins, zero real BTC at risk).
-> - **Zero private keys or HORS preimages ever touch any GPU or AI.** Cloud GPUs only grind a public `nLockTime` nonce, and `mastercoin-mcp` keeps RPC/wallet secrets locally in memory and defaults to **dry-run previews** before spending.
-> - **Keep Mastercoin-Qt / `omnicored` running** from `createqsbaddress` through `createqsbspend` (QSB pending/funded material currently lives in wallet RAM until PR-4 encrypted `wallet.dat` persistence lands).
+> - **Zero private keys or HORS preimages ever touch any GPU or AI.** Cloud GPUs only grind a public `nLockTime` nonce, `exportqsbgrind` works even while an encrypted wallet stays **locked**, and `mastercoin-mcp` keeps RPC/wallet secrets locally in memory and defaults to **dry-run previews** before spending.
+> - **Durable `wallet.dat` persistence (PR-4) is enabled:** QSB pending and funded key material now persists across restarts in `wallet.dat` (AES-256-CBC encrypted when your wallet is encrypted). Run `encryptwallet` and back up `wallet.dat` after creating/funding QSB addresses.
+> - **Note on binary naming:** The Mastercoin-Qt full-node GUI built from this repo keeps the technical filename `omnicore-qt` (`Mastercoin-Qt.app` on macOS) for drop-in compatibility with scripts and CI — it **is** Mastercoin-Qt (with the **Quantum**, **Shielded**, and **Commerce** tabs), not legacy Omni Core.
 
 ---
 
 ## Part 1 — For Antony (Receiver · Mastercoin-Qt GUI)
 
 ### Step 1: Launch Mastercoin-Qt on Signet
-Launch **Mastercoin-Qt** with Signet + non-standard transaction acceptance enabled (needed locally for ~9.78 KB bare QSB scripts):
+Launch **Mastercoin-Qt** (compiled binary `omnicore-qt`) with Signet + non-standard transaction acceptance enabled (needed locally for ~9.78 KB bare QSB scripts; `-txindex=1` is optional because `registerqsbfunding` now reads confirmed outputs directly from the UTXO set):
 
 - **macOS / Linux:**
   ```sh
-  ./omnicore-qt -signet -txindex=1 -acceptnonstdtxn=1
+  ./omnicore-qt -signet -acceptnonstdtxn=1
   ```
-- **Windows:** Create a shortcut to `omnicore-qt.exe` and add `-signet -txindex=1 -acceptnonstdtxn=1` to the Target field.
+- **Windows:** Create a shortcut to `omnicore-qt.exe` and add `-signet -acceptnonstdtxn=1` to the Target field.
 
 Create or open a Signet wallet (e.g. `qsb_signet`) when prompted.
 
@@ -30,17 +31,17 @@ Create or open a Signet wallet (e.g. `qsb_signet`) when prompted.
    - https://signet.bc-2.jp/
 3. Wait 1 Signet block (~10 min) and check **Overview** to confirm your sBTC arrived.
 
-### Step 3: Generate Your Addresses & Share With David
+### Step 3: Generate Your Single-String Addresses & Share With David (Zero JSON!)
 1. **Your Standard Signet Address (for receiving David's first QSB → classical spend):**
    - Copy your `tb1q...` address from the **Receive** tab.
-2. **Your Quantum-Safe Receiving Address (`qst1...`, optional for QSB → QSB):**
-   - Open the **Quantum** tab (`Alt+0`) → click **Refresh Pool Status** until `ready >= 1` → click **Create QSB Address** → click **Copy Address**.
-3. **Your Shielded Hybrid-PQ Address (for instant private sends, 0 GPU):**
-   - Open the **Shielded** tab (`Alt+8`) → click **Start Local Daemon** (zero-config, auto-generates a 256-bit loopback token) → click **Copy Address JSON**.
+2. **Your Quantum-Safe Payment Code (`qsbt1...`, for receiving a direct QSB → QSB transfer or external QSB funding):**
+   - Open the **Quantum** tab (`Alt+0`) → click **Refresh Pool Status** until `ready >= 1` → click **Create QSB Address** → click **Copy QSB Payment Code (qsb1...)** (checksummed single string, no JSON).
+3. **Your Shielded Hybrid-PQ Unified Address (`mscs1...`, for instant private sends, 0 GPU):**
+   - Open the **Shielded** tab (`Alt+8`) → click **Start Local Daemon** (zero-config, auto-generates a 256-bit loopback token) → click **Copy Shielded Address (`mscs1...`)** (checksummed single string, no JSON).
 
-Send David:
-- Your `tb1q...` Signet address (for the QSB spend test)
-- Your Shielded Address JSON (for the instant private transfer test)
+Send David whichever single-string address matches your test:
+- Your `tb1q...` Signet address (for QSB → classical spend), **or** your `qsbt1...` QSB Payment Code (for QSB → external QSB spend)
+- Your `mscs1...` Shielded Unified Address (for the instant private post-quantum transfer test)
 
 ---
 
@@ -50,9 +51,9 @@ Everything from getting free Signet sBTC to wiring up your GPUs and sending Anto
 
 ### Step 1: Launch Mastercoin Core on Signet
 
-| Mastercoin-Qt (GUI) | CLI (`omnicored`) |
+| Mastercoin-Qt (GUI — binary `omnicore-qt`) | CLI (`omnicored`) |
 | --- | --- |
-| Run `./omnicore-qt -signet -txindex=1 -acceptnonstdtxn=1` (Windows: `omnicore-qt.exe -signet -txindex=1 -acceptnonstdtxn=1`) and create wallet `qsb_signet`. | `omnicored -signet -txindex=1 -acceptnonstdtxn=1 -daemon`<br>`omnicore-cli -signet createwallet qsb_signet` |
+| Run `./omnicore-qt -signet -acceptnonstdtxn=1` (Windows: `omnicore-qt.exe -signet -acceptnonstdtxn=1`) and create wallet `qsb_signet`. | `omnicored -signet -acceptnonstdtxn=1 -daemon`<br>`omnicore-cli -signet createwallet qsb_signet` |
 
 Wait for Signet headers/blocks to finish syncing.
 
@@ -70,11 +71,13 @@ Why 2 UTXOs? Config A spends use **2 inputs**: `vin[0]` is a small classical hel
 | --- | --- |
 | 1. Click the **Quantum** tab (`Alt+0`).<br>2. Click **Refresh Pool Status** until `ready >= 1`.<br>3. Click **Create QSB Address** (auto-fills your `qst1...` address into the Fund box).<br>4. Set **Amount (BTC)** to `0.001` (100,000 sats — safely above the ~29,826 sat QSB dust threshold) and click **Fund QSB Address**.<br>5. Save the returned `txid` and `vout` (auto-filled into Section 4). | `omnicore-cli -signet -rpcwallet=qsb_signet qsbpoolstatus`<br>`omnicore-cli -signet -rpcwallet=qsb_signet createqsbaddress`<br>`omnicore-cli -signet -rpcwallet=qsb_signet fundqsbaddress <YOUR_QST1_ADDR> 0.001` |
 
+*(You can also paste another person's `qsbt1...` payment code directly into Step 3 to fund their QSB address.)*
+
 Wait for `<FUND_TXID>` to confirm on Signet (note: because bare ~9.78 KB QSB scripts are non-standard under default mempool policy, public Signet peers may require submitting to a cooperating Signet miner or a custom Signet; see `doc/mastercoin/QSB-SIGNET-MILESTONE-65.md`).
 
 ### Step 4: Export the Public-Only GPU Grind Bundle (Zero Private Keys Leave Your Machine)
 
-Run this locally against your Signet node (works whether you used Mastercoin-Qt with `-server=1` or `omnicored`):
+Either click **Export Public-Only GPU Grind Bundle → Save `grind_bundle.json`...** directly in Mastercoin-Qt (`Alt+0`, works even while your encrypted wallet stays locked), or run via CLI (accepts either Antony's `tb1q...` address OR Antony's `qsbt1...` QSB Payment Code):
 
 ```sh
 python3 contrib/mastercoin/qsb/qsb_signet_grind.py prepare \
@@ -82,7 +85,7 @@ python3 contrib/mastercoin/qsb/qsb_signet_grind.py prepare \
   --rpcwallet qsb_signet \
   --txid <FUND_TXID> \
   --vout <FUND_VOUT> \
-  --destination <ANTONY_TB1Q_ADDRESS> \
+  --destination <ANTONY_TB1Q_OR_QSBT1_PAYMENT_CODE> \
   --fee-sat 31000 \
   --out grind_bundle.json
 ```
@@ -162,7 +165,7 @@ Never trust any remote GPU blindly — verify all 3 puzzles locally first, then 
 
 | Mastercoin-Qt (GUI) | CLI (`qsb_signet_grind.py`) |
 | --- | --- |
-| 1. Open **Quantum** tab (`Alt+0`) → **4. Build Quantum-Safe Spend**.<br>2. Enter `QSB UTXO` (`txid` + `vout`), Antony's `Destination`, `nLockTime`, `Round 1 Indices`, and `Round 2 Indices`.<br>3. Click **Build Quantum-Safe Spend**.<br>4. Broadcast the resulting `rawtx` in **Window → Console** (`sendrawtransaction "<RAWTX>"`). | `python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \`<br>`  --cli "omnicore-cli -signet" --rpcwallet qsb_signet \`<br>`  --bundle grind_bundle.json \`<br>`  --sequence <SOLVED_SEQUENCE> --locktime <SOLVED_LOCKTIME> \`<br>`  --round1-indices '[...]' --round2-indices '[...]' \`<br>`  --test-accept --broadcast` |
+| 1. Open **Quantum** tab (`Alt+0`) → **4. Export GPU Grind Bundle, Build & Broadcast Quantum-Safe Spend**.<br>2. Click **Load GPU Solution JSON...** (or enter `nLockTime`, `nSequence`, `Round 1 Indices`, and `Round 2 Indices` manually).<br>3. Click **Build Quantum-Safe Spend** → click **Test Mempool Accept** → click **Broadcast Spend TX**.<br>4. If you paid Antony's `qsbt1...` payment code, share the resulting `txid:vout` with Antony so he can click **Register Funding Outpoint** in Step 3. | `python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \`<br>`  --cli "omnicore-cli -signet" --rpcwallet qsb_signet \`<br>`  --bundle grind_bundle.json \`<br>`  --sequence <SOLVED_SEQUENCE> --locktime <SOLVED_LOCKTIME> \`<br>`  --round1-indices '[...]' --round2-indices '[...]' \`<br>`  --test-accept --broadcast` |
 
 Send Antony the confirmed Signet `txid` — and post it on **Issue #65** with your GPU model, wall time, and cost!
 
@@ -174,12 +177,12 @@ Want to send **privately** (hiding sender, recipient, amount, asset, and memo wi
 
 1. **In Mastercoin-Qt:**
    - Open the **Shielded** tab (`Alt+8`) → click **Start Local Daemon** (zero-config).
-   - Paste the other person's Shielded Address JSON, pick Asset ID + Amount + optional Encrypted Memo, and click **Prove & Send Privately**.
+   - Paste the other person's single-string **`mscs1...` Shielded Unified Address** (zero JSON), pick Asset ID + Amount + optional Encrypted Memo, and click **Prove & Send Privately**.
 2. **Or in Mastercoin Desktop (Dark-Mode Shell):**
    ```sh
    mastercoin-desktop --managed --open
    ```
-   - Save each other in **Contacts** (storing L1 + Shielded PQ + QSB under one name).
+   - Save each other in **Contacts** (storing L1 + Shielded PQ `mscs1...` + QSB `qsbt1...` under one name).
    - Open **Send Studio**, select **Private & Post-Quantum**, check the live **Security & Cost Receipt** (`0 sat`, `POST-QUANTUM ENCRYPTED`), and click **Prove & Send Privately**.
 
 ---

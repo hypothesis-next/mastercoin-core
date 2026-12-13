@@ -29,9 +29,23 @@ underneath — private by default.
 This fork was `voantony/omnicore` until 11 Dec 2026; the old URL redirects here.
 
 The software keeps its Omni technical names, so wallets, scripts and upstream
-merges keep working. The daemon is still `omnicored`, the GUI is still
-`omnicore-qt`, the RPC commands are still `omni_*`, and the transaction marker
-is still "omni". The deep renames have not been done.
+merges keep working. The daemon is still `omnicored`, the GUI binary is still
+`omnicore-qt` (**Mastercoin-Qt** — packaged as `Mastercoin-Qt.app` on macOS),
+the RPC commands are still `omni_*`, and the transaction marker is still
+`"omni"`. Keeping those filenames does **not** mean it is legacy Omni Core:
+the `omnicore-qt` and `omnicored` binaries built from this repository are
+**Mastercoin Core** with all Mastercoin features built in.
+
+### Mastercoin Core vs. Legacy Omni Core
+
+| Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`maintained`) |
+| --- | --- | --- |
+| **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` in progress) |
+| **Mainnet L1 consensus** | Omni `v0.12.0.1` | 100% compatible with Omni `v0.12.0.1` (new L1 activations stay parked at `NEVER_ACTIVATED_BLOCK` until explicitly activated) |
+| **Desktop GUI (`omnicore-qt`)** | Classic Bitcoin/Omni tabs only | **Mastercoin-Qt**: adds **Quantum (QSB)** (`Alt+0`), **Shielded** (`Alt+8`), and **Commerce** tabs, QSB address/tx inspection, and zero-JSON address copy/paste |
+| **Quantum-Safe Bitcoin (QSB)** | Not supported | Built-in QSB Config A support on regtest/testnet/signet: `qs1`/`qst1`/`qsrt1` addresses, JSON-free `qsb1`/`qsbt1`/`qsbrt1` payment codes, durable AES-256-CBC encrypted `wallet.dat` persistence, public-only GPU grind export + crash-proof Colab/CLI checkpoint resume |
+| **Privacy Layer** | None (all L1 transfers in the clear) | Hybrid Post-Quantum Shielded Layer (`ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych`), JSON-free `mscs1...` unified addresses, Tor/SOCKS5 2-of-3 operator quorum, and `MSC1` L1 checkpoint anchors |
+| **Tooling & Ecosystem (`rust/`)** | None | `std`-only Rust workspace (zero external `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot BIP-340/341/350), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-swap`, `mastercoin-mcp`, and `mastercoin-desktop` |
 
 This is experimental software. Use it on mainnet at your own risk.
 
