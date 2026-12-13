@@ -611,18 +611,58 @@ impl fmt::Debug for AdaptorSecret {
     }
 }
 
-fn read_urandom(n: usize) -> Vec<u8> {
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+///
+/// Uses Win32 `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) on Windows
+/// (`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`) and `/dev/urandom` on
+/// Unix / non-Windows platforms, keeping the crate zero-dependency.
+#[cfg(windows)]
+pub fn fill_os_random(buf: &mut [u8]) {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    for chunk in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `chunk` is a valid mutable slice whose length fits in `u32`,
+        // and `h_algorithm` is NULL as required by `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert!(
+            status >= 0,
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fill_os_random(buf: &mut [u8]) {
     use std::fs::File;
     use std::io::Read;
+    if buf.is_empty() {
+        return;
+    }
     let mut f = File::open("/dev/urandom").expect("open /dev/urandom");
-    let mut buf = vec![0u8; n];
-    f.read_exact(&mut buf).expect("read /dev/urandom");
-    buf
+    f.read_exact(buf).expect("read /dev/urandom");
 }
 
 fn random_nonce_250() -> U256 {
-    let raw = read_urandom(32);
-    let mut b: [u8; 32] = raw.try_into().unwrap();
+    let mut b = [0u8; 32];
+    fill_os_random(&mut b);
     b[0] &= 0x03;
     U256::from_be_bytes(&b)
 }
@@ -630,9 +670,8 @@ fn random_nonce_250() -> U256 {
 /// Generate a fresh 192-bit cross-curve adaptor secret `t` and `(T_secp_33B, T_ed_32B)`.
 pub fn generate_adaptor_secret() -> (AdaptorSecret, [u8; 33], [u8; 32]) {
     loop {
-        let raw = read_urandom(24);
         let mut b = [0u8; 32];
-        b[8..32].copy_from_slice(&raw);
+        fill_os_random(&mut b[8..32]);
         if let Some(t) = AdaptorSecret::from_be_bytes(&b) {
             let t_secp = mul_g_ct(t.to_secp_scalar()).to_compressed_bytes();
             let t_ed = ed_point_to_bytes(ed_mul_g_ct(t.to_u256()));
@@ -793,4 +832,32 @@ pub fn verify_cross_curve_dleq(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fill_os_random_nonzero_and_distinct() {
+        fill_os_random(&mut []);
+
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_os_random(&mut a);
+        fill_os_random(&mut b);
+
+        assert_ne!(a, [0u8; 32], "OS CSPRNG returned all zeros");
+        assert_ne!(b, [0u8; 32], "OS CSPRNG returned all zeros");
+        assert_ne!(a, b, "OS CSPRNG returned identical 32-byte outputs");
+    }
+
+    #[test]
+    fn test_generate_adaptor_secret_distinct() {
+        let (t1, secp1, ed1) = generate_adaptor_secret();
+        let (t2, secp2, ed2) = generate_adaptor_secret();
+        assert_ne!(t1, t2);
+        assert_ne!(secp1, secp2);
+        assert_ne!(ed1, ed2);
+    }
 }

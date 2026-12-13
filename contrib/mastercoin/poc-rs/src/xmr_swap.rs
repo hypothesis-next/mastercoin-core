@@ -95,8 +95,8 @@ use std::sync::OnceLock;
 
 use crate::keccak::shake256;
 use crate::secp256k1::{
-    from_be_bytes, hash_scalar, mul_g, mul_g_ct, point_add, scalar_mul, to_be_bytes, AffinePoint,
-    Scalar,
+    fill_os_random, from_be_bytes, hash_scalar, mul_g, mul_g_ct, point_add, scalar_mul,
+    to_be_bytes, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
 use crate::shielded::SchnorrProof;
@@ -677,18 +677,9 @@ impl fmt::Debug for AdaptorSecret {
     }
 }
 
-fn read_urandom_bytes(n: usize) -> Vec<u8> {
-    use std::fs::File;
-    use std::io::Read;
-    let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
-    let mut buf = vec![0u8; n];
-    f.read_exact(&mut buf).expect("failed to read /dev/urandom");
-    buf
-}
-
 fn random_nonce_250() -> U256 {
-    let raw = read_urandom_bytes(32);
-    let mut b: [u8; 32] = raw.try_into().unwrap();
+    let mut b = [0u8; 32];
+    fill_os_random(&mut b);
     b[0] &= 0x03; // mask to 250 bits: uniform on [0, 2^250)
     U256::from_be_bytes(&b)
 }
@@ -698,9 +689,8 @@ fn random_nonce_250() -> U256 {
 /// both curves. Mirrors Python `generate_adaptor_secret`.
 pub fn generate_adaptor_secret() -> (AdaptorSecret, [u8; 33], [u8; 32]) {
     loop {
-        let raw = read_urandom_bytes(24);
         let mut b = [0u8; 32];
-        b[8..32].copy_from_slice(&raw);
+        fill_os_random(&mut b[8..32]);
         if let Some(t) = AdaptorSecret::from_be_bytes(&b) {
             let t_secp = mul_g_ct(t.to_secp_scalar()).to_bytes();
             let t_ed = ed_point_to_bytes(ed_mul_g_ct(t.to_u256()));
@@ -939,7 +929,8 @@ pub fn adaptor_pre_sign_with_nonce(
 /// secret/message binding means repeated randomness alone can no
 /// longer force nonce reuse.
 fn hedged_adaptor_nonce(sk: Scalar, t_secp_bytes: &[u8], msg: &[u8]) -> Scalar {
-    let rand = read_urandom_bytes(32);
+    let mut rand = [0u8; 32];
+    fill_os_random(&mut rand);
     hash_scalar(
         b"Mastercoin:AdaptorNonce:v1",
         &[&sk.to_be_bytes(), msg, t_secp_bytes, &rand],
@@ -1699,5 +1690,14 @@ mod tests {
         assert_ne!(comp_a.r_point, comp_b.r_point);
         assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp_a));
         assert!(verify_completed_adaptor_sig(&pub_bytes, msg, &comp_b));
+    }
+
+    #[test]
+    fn test_generate_adaptor_secret_os_random_distinct() {
+        let (t1, secp1, ed1) = generate_adaptor_secret();
+        let (t2, secp2, ed2) = generate_adaptor_secret();
+        assert_ne!(t1, t2);
+        assert_ne!(secp1, secp2);
+        assert_ne!(ed1, ed2);
     }
 }
