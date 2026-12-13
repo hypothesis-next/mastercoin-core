@@ -1,6 +1,6 @@
 # Rate-Limited Addresses — L1 Protocol Design
 
-**Status:** Design specification (Stage 1 — docs only, no `src/` changes, no mainnet or testnet activation).  
+**Status:** Design specification (Stage 1 — docs only, no `src/` changes, no mainnet or testnet activation). All §12 design questions were **decided by Antony Vo on 2026-12-13** (the A12 decisions); the spec text below reflects those decisions.  
 **Target branch for implementation (Stage 2):** `feature/rate-limited-addresses` (cut from `maintained`, Bitcoin Core 24.1 / Omni Core v0.12.0.1 consensus line).  
 **Companion specification:** [REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md)  
 **Prior art reconciled:**
@@ -18,7 +18,7 @@ This specification elevates the PR #45 sketch (`doc/mastercoin/RATE-LIMITED-ADDR
 
 An address owner self-limits outbound spending of a specific Omni property `P` from address `S` using transaction type **12 (`MSC_TYPE_RATELIMITED_MARK`)**, specifying a maximum outflow `cap` (in base units) over a rolling block window `window_blocks`:
 
-1. **Immediate tightening, delayed loosening/removal:** Setting a new mark or tightening an existing mark (`cap_new <= cap_old` and `window_new >= window_old`) takes effect immediately in the confirming block and cancels any pending removal/loosening. Loosening a mark via Type 12 (`cap_new > cap_old` or `window_new < window_old`) or requesting full removal via **Type 14 (`MSC_TYPE_RATELIMITED_REMOVE`)** takes effect only after `RATELIMIT_REMOVAL_DELAY` blocks, at the start of `effective_block` (in `COmniValidationInterface::BeginProcessTx`).
+1. **Immediate tightening, delayed loosening/removal:** Setting a new mark or tightening an existing mark (`cap_new <= cap_old` and `window_new >= window_old`) takes effect immediately in the confirming block and cancels any pending removal/loosening. Loosening a mark via Type 12 (`cap_new > cap_old` or `window_new < window_old`) or requesting full removal via **Type 14 (`MSC_TYPE_RATELIMITED_REMOVE`)** takes effect only after the mark's own per-mark `removal_delay` blocks (decided — §12, OPEN-1), at the start of `effective_block` (in `COmniValidationInterface::BeginProcessTx`).
 2. **Rolling-window enforcement:** At any block `H`, every consensus-level outbound debit of property `P` from `S` is checked *before* state mutation against the rolling sum of counted debits in `(H - window_blocks, H]`. Any transaction that would push the rolling sum strictly above `cap` is consensus-invalid (never partially applied) and ignored by the Omni parser.
 3. **Zero new cryptography, zero tally-bucket changes:** Rate limiting introduces no new `TallyType` and requires no changes to Bitcoin script validation. It is a deterministic parser-state rule persisted in `MP_persist/ratelimits-<blockhash>.dat` and committed to `GetConsensusHash()` only when non-empty.
 4. **Regtest-only activation:** Gated by **`FEATURE_RATELIMIT = 24`** (`MSC_RATELIMIT_BLOCK`), set to **`NEVER_ACTIVATED_BLOCK`** (`std::numeric_limits<int>::max()`) on **mainnet and testnet**, and enabled (`0`) **only on regtest**. Mainnet replay consensus hashes are byte-for-byte unchanged while inactive.
@@ -32,7 +32,7 @@ An address owner self-limits outbound spending of a specific Omni property `P` f
 | **PR #45 (`doc/mastercoin/RATE-LIMITED-ADDRESSES.md`)** | Type IDs `MSC_TYPE_RATELIMITED_MARK = 12` (existing enum) and `MSC_TYPE_RATELIMITED_REMOVE = 14` (new enum); per-`(address, property)` self-limitation; rolling window `(H - window, H]`; reject-not-partial-fill; immediate tightening + delayed loosening/removal with first-announcement-wins; no budget refund on DEx/MetaDEx cancel; self-send counts as spend; Type 11 Compromised cancels pending removal. | **1. DEx Accept (Type 22) corrected:** does **not** debit any Omni token `BALANCE` (`dex.cpp:366,587-588`); removed from counted-debit set. **2. Pre-mutation check hooks specified for `DEx_offerUpdate` (`dex.cpp:300`) and `MetaDEx_ADD` (`mdex.cpp:484`)** so rejected updates never destroy existing offers or partially match resting orders. **3. STO `transferFee` (`tx.cpp:1458`) counted** against `feeProperty` (while MetaDEx 0.05% fee is deducted from receipts, never from `BALANCE`). **4. Send All (Type 4) specified as atomic all-or-nothing pre-pass** (reconciling PR #45 §2.1 & §2.2). **5. Activation staging updated:** `NEVER_ACTIVATED_BLOCK` on mainnet and testnet, `0` on regtest (mirroring `MSC_NFT_BLOCK`). **6. Deactivation semantics fixed** so emergency deactivation cannot permanently lock existing rate-limited addresses out of Type 14 removal! **7. Block-aggregated `spent_by_block` map** replaces per-tx spend lists. | Direct source audit of `src/omnicore/dex.cpp`, `mdex.cpp`, `tx.cpp`, `rules.cpp`, and `persistence.cpp` revealed mutation-order hazards (`DEx_offerUpdate`, `MetaDEx_ADD`), a factual discrepancy in Type 22's debit direction, an STO fee-burn bypass vector, and a permanent-lockout hazard if deactivation rejects Type 14 while continuing to enforce existing marks. |
 | **PR #17 (`contrib/mastercoin/poc/vault.py`)** | Per-property outflow cap enforcement before balance mutation; decoupled safety check that rejects over-cap outflows atomically. | **1. Rolling block window** instead of discrete fixed epochs (`withdrawn_by_epoch`). **2. Independent from Savings/Guardian marks** at L1 (composable via `FEATURE_SAVINGS` + `FEATURE_RATELIMIT`, rather than bundled into a single vault object). **3. Transparent L1 balances** instead of shielded Pedersen/PQ notes. | Fixed epochs suffer from boundary-doubling attacks (spending `cap` at the last block of epoch `k` and `cap` again at the first block of epoch `k+1`, moving `2 * cap` in 2 blocks). A rolling window `(H - W, H]` eliminates boundary doubling completely. |
 | **Original Whitepaper & `omnicore.h:62`** | Reserved `MSC_TYPE_RATELIMITED_MARK = 12` (`omnicore.h:62`, `"Rate-Limiting"` at `tx.cpp:53`) and companion Type `14` from Omni Spec v0.5. | Per-property cap & block-based rolling window with delayed removal (Type 14). | Different tokens on the same address have different numeric scales (e.g. divisible OMNI vs indivisible SPTs), so per-property caps are essential. |
-| **[REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md)** | Cumulative enforcement when an address carries both marks; reversible sends count against the rate limit at initiation (not expiry); clawback does not refund budget; Type 11 `COMPROMISED_SWEEP` cancels pending Type 14 removals. | Explicit reconciliation on emergency `COMPROMISED_SWEEP` bypassing `S`'s rate limit only during full vault retirement (OPEN-4 in both docs). | Prevents a key thief from exhausting `S`'s rate-limit budget first to trap remaining funds against guardian rescue. |
+| **[REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md)** | Cumulative enforcement when an address carries both marks; reversible sends count against the rate limit at initiation (not expiry); clawback does not refund budget; Type 11 `COMPROMISED_SWEEP` cancels pending Type 14 removals. | Explicit reconciliation on emergency `COMPROMISED_SWEEP` bypassing `S`'s rate limit only during full vault retirement (decided — OPEN-4 in both docs). | Prevents a key thief from exhausting `S`'s rate-limit budget first to trap remaining funds against guardian rescue. |
 
 ---
 
@@ -54,11 +54,11 @@ Error code namespace reserved in `src/omnicore/omnicore.h` and mapped in `src/om
 
 ## 4. Payload Wire Layouts and Validation Rules
 
-All multi-byte integers are **big-endian** (`SwapByteOrder16/32/64`), matching `src/omnicore/createpayload.cpp`. Both payloads are tiny fixed-size binary packets that fit easily in standard Class C `OP_RETURN` and single-packet Class B multisig encodings. Exact packet sizes are enforced (`pkt_size == 20` and `pkt_size == 8`) to prevent trailing-byte malleability.
+All multi-byte integers are **big-endian** (`SwapByteOrder16/32/64`), matching `src/omnicore/createpayload.cpp`. Both payloads are tiny fixed-size binary packets that fit easily in standard Class C `OP_RETURN` and single-packet Class B multisig encodings. Exact packet sizes are enforced (`pkt_size == 24` and `pkt_size == 8`) to prevent trailing-byte malleability.
 
 ### 4.1 Type 12 — `MSC_TYPE_RATELIMITED_MARK` (`version = 0`)
 
-Fixed size: **20 bytes** (`pkt_size == 20`):
+Fixed size: **24 bytes** (`pkt_size == 24`):
 
 | Byte Offset | Size | Field | Type | Description |
 |---|---|---|---|---|
@@ -67,6 +67,7 @@ Fixed size: **20 bytes** (`pkt_size == 20`):
 | `4..7` | 4 | `property` | `uint32` BE | Valid existing Omni property (`IsPropertyIdValid(property)`). `0` (`OMNI_PROPERTY_BTC`) is rejected (`allowWildcard = false` in `rules.cpp`). |
 | `8..15` | 8 | `cap` | `uint64` BE | Maximum cumulative outflow (in smallest representable unit of `property`) over `window_blocks`. Must satisfy `1 <= cap <= MAX_INT_8_BYTES` (`9223372036854775807`). `0` is rejected (full freezes belong to issuer freezing Types 185/186). |
 | `16..19` | 4 | `window_blocks` | `uint32` BE | Rolling window length in blocks. Must satisfy `params.RATELIMIT_MIN_WINDOW <= window_blocks <= params.RATELIMIT_MAX_WINDOW`. |
+| `20..23` | 4 | `removal_delay` | `uint32` BE | Per-mark removal/loosening delay in blocks, chosen by the owner at mark creation (decided — §12, OPEN-1). Must satisfy `params.RATELIMIT_REMOVAL_DELAY_MIN <= removal_delay <= params.RATELIMIT_REMOVAL_DELAY_MAX` (`[144, 4320]` on mainnet/testnet; regtest relaxes the lower bound so small values, e.g. `5`, are permitted). Wallet default when the user does not choose: `1008` (~1 week). |
 
 Reference output (`tx.receiver`): ignored in v0 (self-limitation only: `sender` limits itself).
 
@@ -75,9 +76,10 @@ Validation & state transition rules:
 2. Check `IsPropertyIdValid(property)` (`PKT_ERROR_RATELIMIT -24`).
 3. Check `1 <= cap <= MAX_INT_8_BYTES` (`PKT_ERROR_RATELIMIT -23`).
 4. Check `params.RATELIMIT_MIN_WINDOW <= window_blocks <= params.RATELIMIT_MAX_WINDOW` (`PKT_ERROR_RATELIMIT -25`).
-5. **If `(sender, property)` has NO active mark:**
-   - Insert `RateLimitMark { cap, window_blocks, marked_block = block, pending_change = nullopt, spent_by_block = {} }`. Takes effect immediately for all subsequent transactions in the same block and future blocks.
-6. **If `(sender, property)` HAS an active mark `(cap_old, win_old)`:**
+5. Check `params.RATELIMIT_REMOVAL_DELAY_MIN <= removal_delay <= params.RATELIMIT_REMOVAL_DELAY_MAX` (`PKT_ERROR_RATELIMIT -25`).
+6. **If `(sender, property)` has NO active mark:**
+   - Insert `RateLimitMark { cap, window_blocks, removal_delay, marked_block = block, pending_change = nullopt, spent_by_block = {} }`. Takes effect immediately for all subsequent transactions in the same block and future blocks.
+7. **If `(sender, property)` HAS an active mark `(cap_old, win_old)`:**
    - **Tighten or Re-affirm (`cap <= cap_old && window_blocks >= win_old`):**
      - Apply `cap` and `window_blocks` **immediately**.
      - Clear any `pending_change` (this is the canonical way for an owner to cancel an unauthorized Type 14 removal or loosening announcement!).
@@ -85,8 +87,11 @@ Validation & state transition rules:
      - *Determinism note on increasing `window_blocks`:* Previously pruned entries older than `block - win_old` are not resurrected from chain history; only retained live entries carry forward. Because pruning is deterministic across all nodes (§5.2), every node maintains the exact same `spent_by_block` map.
    - **Loosen (`cap > cap_old || window_blocks < win_old`):**
      - If `mark.pending_change.has_value()`: **REJECT** (`PKT_ERROR_RATELIMIT -26`, first-announcement-wins — prevents clock-reset or parameter-overwrite races; owner must first cancel with a re-affirming Type 12 mark).
-     - Schedule `mark.pending_change = PendingRateLimitChange { is_removal = false, new_cap = cap, new_window = window_blocks, announced_block = block, effective_block = block + params.RATELIMIT_REMOVAL_DELAY }`.
+     - Schedule `mark.pending_change = PendingRateLimitChange { is_removal = false, new_cap = cap, new_window = window_blocks, new_removal_delay = removal_delay, announced_block = block, effective_block = block + mark.removal_delay }` (the mark's **current** delay governs).
      - Existing `(cap_old, win_old)` remains fully enforced until `effective_block`.
+   - **Changing `removal_delay` itself (decided safety rule, OPEN-1):**
+     - **Lengthening** (`removal_delay > mark.removal_delay`) takes effect **immediately**, like a tightening.
+     - **Shortening** (`removal_delay < mark.removal_delay`) is itself a loosening: it is scheduled through `pending_change` and takes effect only after the **current** `removal_delay` has elapsed — so a key thief cannot shorten the delay and then strip the limit. If the same Type 12 also loosens `cap`/`window_blocks`, all changes share the one `pending_change` and the current delay.
 
 *(Note on `interpretPacket()` freeze check at `tx.cpp:1135`: Because `isAddressFrozen(sender, property)` rejects all transactions from a frozen address for `property` before dispatch, a frozen address cannot add or modify a rate limit on its frozen property until unfrozen. That is safe and consistent with all other Omni transaction types.)*
 
@@ -106,7 +111,7 @@ Validation & state transition rules:
 1. Check `IsTransactionTypeAllowed(block, property, type, version)` (`PKT_ERROR_RATELIMIT -22`).
 2. Check `(sender, property)` exists in `mapRateLimits` (`PKT_ERROR_RATELIMIT -27`, no active rate limit).
 3. Check `!mark.pending_change.has_value()` (`PKT_ERROR_RATELIMIT -26`, pending removal/loosening already exists; first announcement wins).
-4. Schedule `mark.pending_change = PendingRateLimitChange { is_removal = true, new_cap = 0, new_window = 0, announced_block = block, effective_block = block + params.RATELIMIT_REMOVAL_DELAY }`.
+4. Schedule `mark.pending_change = PendingRateLimitChange { is_removal = true, new_cap = 0, new_window = 0, new_removal_delay = mark.removal_delay, announced_block = block, effective_block = block + mark.removal_delay }`.
 5. Current `(cap, window_blocks)` remains fully enforced during `[block, effective_block)`.
 
 ### 4.3 Proposed Error Codes (`src/omnicore/errors.h`)
@@ -116,7 +121,7 @@ Validation & state transition rules:
 | `PKT_ERROR_RATELIMIT -22` | Transaction type or version not permitted (`FEATURE_RATELIMIT` inactive) |
 | `PKT_ERROR_RATELIMIT -23` | Rate-limit cap out of range or zero (`1 .. MAX_INT_8_BYTES`) |
 | `PKT_ERROR_RATELIMIT -24` | Property does not exist |
-| `PKT_ERROR_RATELIMIT -25` | `window_blocks` out of consensus range `[RATELIMIT_MIN_WINDOW, RATELIMIT_MAX_WINDOW]` |
+| `PKT_ERROR_RATELIMIT -25` | `window_blocks` out of consensus range `[RATELIMIT_MIN_WINDOW, RATELIMIT_MAX_WINDOW]`, or `removal_delay` out of consensus range `[RATELIMIT_REMOVAL_DELAY_MIN, RATELIMIT_REMOVAL_DELAY_MAX]` |
 | `PKT_ERROR_RATELIMIT -26` | A pending rate-limit removal or loosening is already scheduled for this address and property |
 | `PKT_ERROR_RATELIMIT -27` | Address has no active rate limit for this property |
 | `PKT_ERROR_RATELIMIT -28` | Outbound spend exceeds address rate limit for property in rolling window |
@@ -134,6 +139,7 @@ struct PendingRateLimitChange {
     bool is_removal{false};       // true -> delete mark; false -> apply new_cap & new_window
     int64_t new_cap{0};
     uint32_t new_window{0};
+    uint32_t new_removal_delay{0};
     int announced_block{0};
     int effective_block{0};
 };
@@ -141,6 +147,7 @@ struct PendingRateLimitChange {
 struct RateLimitMark {
     int64_t cap{0};               // 1 .. MAX_INT_8_BYTES
     uint32_t window_blocks{0};    // [RATELIMIT_MIN_WINDOW, RATELIMIT_MAX_WINDOW]
+    uint32_t removal_delay{0};    // per-mark, [RATELIMIT_REMOVAL_DELAY_MIN, RATELIMIT_REMOVAL_DELAY_MAX]
     int marked_block{0};
     std::optional<PendingRateLimitChange> pending_change;
     // Block-aggregated counted spends within the active rolling window:
@@ -199,7 +206,7 @@ ProcessRateLimitBlockBegin(pindex->nHeight);
 - Iterate `mapRateLimits` in deterministic key order:
   1. If `mark.pending_change` has `effective_block <= nBlock`:
      - If `is_removal`: erase entry from `mapRateLimits` (discarding `spent_by_block`) and continue.
-     - Else (matured loosening): set `mark.cap = new_cap`, `mark.window_blocks = new_window`, reset `mark.pending_change`.
+     - Else (matured loosening): set `mark.cap = new_cap`, `mark.window_blocks = new_window`, `mark.removal_delay = new_removal_delay`, reset `mark.pending_change`.
   2. Call `PruneWindow(mark, nBlock)` so expired spend buckets are deterministically pruned at block boundaries (ensuring `GetConsensusHash()` and persistence snapshots never depend on whether an address happened to transact again!).
 
 *(Deterministic pruning in `BeginProcessTx` is essential: without it, two nodes comparing state or `GetConsensusHash()` after a quiet block could differ if one pruned lazily during an RPC query and the other did not.)*
@@ -210,7 +217,7 @@ ProcessRateLimitBlockBegin(pindex->nHeight);
   - Add `FILETYPE_RATELIMITS` (`"ratelimits"`) to `enum FILETYPES` and `statePrefix[]` (`persistence.cpp:46-63`).
   - Bump `DB_VERSION` in `src/omnicore/omnicore.h:38` (e.g., `9 -> 10` or coordinated with Savings).
   - Line format in `ratelimits-<blockhash>.dat` (written in deterministic `std::map` key order, sealed with `!<double-sha256>`):
-    `address|propertyId|cap|windowBlocks|markedBlock|hasPending|isRemoval|newCap|newWindow|announcedBlock|effectiveBlock|b1:a1,b2:a2,...`
+    `address|propertyId|cap|windowBlocks|removalDelay|markedBlock|hasPending|isRemoval|newCap|newWindow|newRemovalDelay|announcedBlock|effectiveBlock|b1:a1,b2:a2,...`
   - On `RestoreInMemoryState(..., FILETYPE_RATELIMITS, true)`: clear `mapRateLimits`, parse and validate every line (`cap >= 1`, `windowBlocks >= 1`, non-empty address, monotonic `spent_by_block` sums `<= cap`).
 - **Clear & Reorg:**
   - Add `ClearRateLimitState()` to `clear_all_state()` (`omnicore.cpp:1349-1379`).
@@ -227,8 +234,8 @@ How this is guaranteed:
 2. **Add Stage 8 — Rate-Limit State** (after Stage 7 Savings State, before `hasher.Finalize(...)`):
    - Iterate `mapRateLimits` in its deterministic sorted `(address, propertyId)` order.
    - For each active entry, construct:
-     `"RATELIMIT|%s|%u|%d|%u|%d|%d|%d|%d|%u|%d|%s"`
-     (`address|propertyId|cap|windowBlocks|markedBlock|hasPending|isRemoval|newCap|newWindow|effectiveBlock|b1:a1,b2:a2,...`)
+     `"RATELIMIT|%s|%u|%d|%u|%u|%d|%d|%d|%d|%u|%u|%d|%s"`
+     (`address|propertyId|cap|windowBlocks|removalDelay|markedBlock|hasPending|isRemoval|newCap|newWindow|newRemovalDelay|effectiveBlock|b1:a1,b2:a2,...`)
      where `b1:a1,b2:a2,...` are the pruned `spent_by_block` entries in ascending block order (empty string if none).
    - Write to `hasher`.
 3. **Zero-byte inactivity proof:** Whenever `mapRateLimits.empty()` (guaranteed on mainnet/testnet while `MSC_RATELIMIT_BLOCK == NEVER_ACTIVATED_BLOCK`), Stage 8 writes **0 bytes** to `CSHA256 hasher`. Mainnet consensus hashes are byte-for-byte identical to `maintained`.
@@ -242,7 +249,7 @@ Every `BALANCE`-debiting call site in `src/omnicore/` was audited directly (`tx.
 | Transaction Type | Counts Against Rate Limit? | Exact Hook & Atomicity Rule |
 |---|---|---|
 | **Simple Send (Type 0, v0 & v1)** (`tx.cpp:1315`) | **Yes** | Check `CheckRateLimit(sender, property, nValue, block)` after balance check and before debiting `BALANCE`. Record `nValue` upon debit (including when routed into `SAVINGS_RESERVE` under `FEATURE_SAVINGS`). |
-| **Send To Owners (Type 3, v0 & v1)** (`tx.cpp:1366`) | **Yes** (distribution amount + STO `transferFee` — see §7.1 & OPEN-4) | Check after computing `receiversSet` and `transferFee`, **before** `tx.cpp:1458`: if `property == feeProperty`, check `nValue + transferFee` against `(sender, property)`; else check `nValue` against `(sender, property)` AND `transferFee` against `(sender, feeProperty)`. Record after success. |
+| **Send To Owners (Type 3, v0 & v1)** (`tx.cpp:1366`) | **Yes** (distribution amount + STO `transferFee` — see §7.1; decided, OPEN-4) | Check after computing `receiversSet` and `transferFee`, **before** `tx.cpp:1458`: if `property == feeProperty`, check `nValue + transferFee` against `(sender, property)`; else check `nValue` against `(sender, property)` AND `transferFee` against `(sender, feeProperty)`. Record after success. |
 | **Send All (Type 4)** (`tx.cpp:1498`) | **Yes** (atomic all-or-nothing — see §7.2) | Run a read-only pre-pass over every eligible (non-frozen, non-NFT if `FEATURE_NONFUNGIBLE_ISSUER`) property with `moneyAvailable > 0` in `ecosystem`. If **any** property fails `CheckRateLimit(sender, propertyId, moneyAvailable, block)`, reject the entire Type 4 tx (`PKT_ERROR_RATELIMIT -28`) before moving any tokens! Otherwise execute moves and record each debited property. |
 | **Unique / NFT Send (Type 5)** (`tx.cpp:1571`) | **Yes** (by token count `amount = end - start + 1`) | Check `CheckRateLimit(sender, property, amount, block)` after ownership check (`tx.cpp:1625`) and before `tx.cpp:1641`. Record `amount` on success. |
 | **DEx Sell Offer (Type 20)** (`tx.cpp:1748`, `dex.cpp:190,300`) | **Yes, at reserve time (`NEW` / `UPDATE`)**; **No refund on `CANCEL`** | **Critical mutation-order rule (§7.3):** Check *before* `update_tally_map` in `DEx_offerCreate` (on post-amendment `amountOffered` if `!FEATURE_DEXMATH`) and *before* `DEx_offerDestroy` in `DEx_offerUpdate`! On `UPDATE`, check/record only the net increase `max(0, newAmount - oldReserved)` (or full `newAmount` — see §7.3). `CANCEL` (`subaction = 3`) and expired accepts returning funds to `BALANCE` **never** refund window budget. |
@@ -255,14 +262,14 @@ Every `BALANCE`-debiting call site in `src/omnicore/` was audited directly (`tx.
 | **Freezing (Types 71, 72, 185, 186)** | **Orthogonal** | Frozen addresses cannot spend (`tx.cpp:1135`); freezing/unfreezing does not alter or clear a rate-limit mark or its rolling-window history. |
 | **Change Issuer (70), Delegates (73, 74), AnyData (200), NFT Data (201)** | **No** | No balance debit. |
 | **All other active or future outbound balance-debiting interpreters** | **Yes** | Any consensus interpreter that debits `sender`'s `BALANCE` for an Omni property must invoke `CheckRateLimit` before mutation and `RecordRateLimitSpend` upon success. |
-| **Savings / Reversible Sends (Types 10, 11)** | **Composable** | Reversible send counts against rate limit at initiation block `h` (moving `BALANCE -> SAVINGS_RESERVE`); clawback does **not** refund budget; Type 11 `COMPROMISED_SWEEP` cancels any pending Type 14 removal / Type 12 loosening on `S` and (per OPEN-4 in `REVERSIBLE-SENDS.md`) evacuates `S` without being trapped by `S`'s own rate limit. |
+| **Savings / Reversible Sends (Types 10, 11)** | **Composable** | Reversible send counts against rate limit at initiation block `h` (moving `BALANCE -> SAVINGS_RESERVE`); clawback does **not** refund budget; Type 11 `COMPROMISED_SWEEP` cancels any pending Type 14 removal / Type 12 loosening on `S` and (per Decision OPEN-4 in `REVERSIBLE-SENDS.md`) evacuates `S` without being trapped by `S`'s own rate limit. |
 
 ### 7.1 Protocol Fees and STO Fee-Burn Griefing
 
 In Omni Core v0.12.0.1, there are two distinct protocol fees:
 1. **MetaDEx non-Omni pair fee (`FEATURE_FEES`, `mdex.cpp:266-287`):** Deducted from the *received* amount (`buyer_amountGotAfterFee`), never as an extra debit from `BALANCE`. It therefore never consumes rate-limit budget regardless of policy.
 2. **Send To Owners per-owner fee (`tx.cpp:1424-1458`):** Explicitly debited from `sender`'s `BALANCE` of OMNI (main eco) or TOMNI (test eco), initiated voluntarily by `sender`.
-   - **Recommended rule (resolving PR #45 OPEN-4):** Count `transferFee` against `(sender, feeProperty)`. Why: otherwise a thief who steals the key of a rate-limited OMNI address could execute a 1-satoshi STO of an un-limited dust token to 100,000 holders and burn the victim's entire OMNI balance as STO fees! Because STO is always sender-initiated, third parties cannot trigger this fee against a victim's budget.
+   - **Decided rule (Antony, 2026-12-13; resolving PR #45 OPEN-4):** Count `transferFee` against `(sender, feeProperty)`. Why: otherwise a thief who steals the key of a rate-limited OMNI address could execute a 1-satoshi STO of an un-limited dust token to 100,000 holders and burn the victim's entire OMNI balance as STO fees! Because STO is always sender-initiated, third parties cannot trigger this fee against a victim's budget.
 
 ### 7.2 Send All (Type 4) Atomicity
 
@@ -288,7 +295,7 @@ In `logicMath_MetaDExTrade` (`tx.cpp:1936+`), check `CheckRateLimit(sender, prop
 
 1. **Key Theft on a Rate-Limited Address:**
    - Thief tries to drain immediately → capped at `cap` over `window_blocks`.
-   - Thief tries Type 14 removal or Type 12 loosening → delayed by `RATELIMIT_REMOVAL_DELAY` blocks; monitoring wallet alerts owner, who cancels the removal via a re-affirming Type 12 mark (`cap <= cap_old, window >= win_old`) or escalates to a Savings Guardian (if also savings-marked).
+   - Thief tries Type 14 removal or Type 12 loosening → delayed by the mark's own `removal_delay` blocks; monitoring wallet alerts owner, who cancels the removal via a re-affirming Type 12 mark (`cap <= cap_old, window >= win_old`) or escalates to a Savings Guardian (if also savings-marked).
    - Thief tries to split across 100 transactions in the same block or across consecutive blocks → `spent_by_block` sums every debit across `(H - W, H]`; rejected as soon as cumulative spend exceeds `cap`.
    - Thief tries boundary doubling (spend `cap` at block `W`, spend `cap` at block `W+1`) → defeated by **rolling** window `(H - W, H]` (unlike fixed epochs).
    - Thief tries DEx/MetaDEx place-and-cancel laundering → cancels never refund budget.
@@ -330,21 +337,26 @@ Following `src/omnicore/rpcpayload.cpp`, `rpctx.cpp`, `rpc.cpp`, and `rpctxobjec
 
 | RPC | Arguments | Returns |
 |---|---|---|
-| `omni_createpayload_ratelimitmark` | `propertyid` (num), `cap` (str, formatted per divisibility), `windowblocks` (num) | Hex payload (Type 12, 20 bytes) |
+| `omni_createpayload_ratelimitmark` | `propertyid` (num), `cap` (str, formatted per divisibility), `windowblocks` (num), `removaldelay` (num) | Hex payload (Type 12, 24 bytes) |
 | `omni_createpayload_ratelimitremove` | `propertyid` (num) | Hex payload (Type 14, 8 bytes) |
 
 ### 9.2 Wallet Send RPCs (`rpctx.cpp`)
 
 | RPC | Arguments | Notes |
 |---|---|---|
-| `omni_sendratelimitmark` | `fromaddress`, `propertyid`, `cap`, `windowblocks`, `[redeemaddress]` | Builds and broadcasts Type 12; verifies `IsFeatureActivated(FEATURE_RATELIMIT, GetHeight())` and property existence. |
+| `omni_sendratelimitmark` | `fromaddress`, `propertyid`, `cap`, `windowblocks`, `[removaldelay=1008]`, `[redeemaddress]` | Builds and broadcasts Type 12; verifies `IsFeatureActivated(FEATURE_RATELIMIT, GetHeight())` and property existence. `removaldelay` defaults to the wallet default `1008` when the user does not choose one. |
 | `omni_sendratelimitremove` | `fromaddress`, `propertyid`, `[redeemaddress]` | Builds and broadcasts Type 14; checks active mark exists and no pending removal is already queued. |
 
-### 9.3 Read-Only Query RPCs (`rpc.cpp`) & Tx Decoding (`rpctxobject.cpp`)
+### 9.3 Wallet Notes (NFT Warning and Protect-All-Holdings)
+
+- **Warn before marking an address that holds NFTs.** NFT (Type 5) sends count against a mark by token count, and a mark placed without considering NFT holdings can surprise the user; wallets MUST warn before a Type 12 mark is broadcast from an address holding NFTs (and, per [REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md) §9.4, before a `COMPROMISED_SWEEP` of an address holding NFTs, since sweeps skip NFTs in v1).
+- **Offer a "protect all holdings" action.** Because marks are per-property only (decided — OPEN-3), the wallet SHOULD offer one action that creates a per-token (per-property) Type 12 limit for every property the address holds, instead of making the user place each mark by hand.
+
+### 9.4 Read-Only Query RPCs (`rpc.cpp`) & Tx Decoding (`rpctxobject.cpp`)
 
 | RPC | Arguments | Returns |
 |---|---|---|
-| `omni_getratelimit` | `address`, `propertyid` | `{ "limited": bool, "propertyid": int, "divisible": bool, "cap": str, "windowblocks": int, "markedblock": int, "spent_in_window": str, "remaining_budget": str, "next_budget_release_block": int | null, "pending_change": { "type": "remove" | "loosen", "new_cap": str | null, "new_windowblocks": int | null, "announced_block": int, "effective_block": int, "blocks_remaining": int } | null }` |
+| `omni_getratelimit` | `address`, `propertyid` | `{ "limited": bool, "propertyid": int, "divisible": bool, "cap": str, "windowblocks": int, "removaldelay": int, "markedblock": int, "spent_in_window": str, "remaining_budget": str, "next_budget_release_block": int | null, "pending_change": { "type": "remove" | "loosen", "new_cap": str | null, "new_windowblocks": int | null, "announced_block": int, "effective_block": int, "blocks_remaining": int } | null }` |
 | `omni_listratelimits` | `[address]` | Array of `omni_getratelimit` objects for `address` (or all wallet addresses / all active marks if omitted). |
 | `omni_gettransaction` / `omni_decodetransaction` *(extended)* | `txid` / `rawtx` | Decodes Types 12 and 14 (`propertyid`, `cap`, `windowblocks`, `effect`: `"set" | "tighten" | "schedule_loosen" | "schedule_remove"`, `effectiveblock` when delayed). |
 
@@ -360,16 +372,18 @@ In `src/omnicore/rules.h`:
   - `int MSC_RATELIMIT_BLOCK;`
   - `uint32_t RATELIMIT_MIN_WINDOW;`
   - `uint32_t RATELIMIT_MAX_WINDOW;`
-  - `uint32_t RATELIMIT_REMOVAL_DELAY;`
+  - `uint32_t RATELIMIT_REMOVAL_DELAY_MIN;`
+  - `uint32_t RATELIMIT_REMOVAL_DELAY_MAX;`
 
 Per-network defaults in `src/omnicore/rules.cpp` (mirroring `MSC_NFT_BLOCK` at `rules.cpp:266,321,376`):
 
 | Parameter | Mainnet | Testnet | Regtest |
 |---|---|---|---|
 | `MSC_RATELIMIT_BLOCK` | `NEVER_ACTIVATED_BLOCK` | `NEVER_ACTIVATED_BLOCK` | `0` |
-| `RATELIMIT_MIN_WINDOW` | `6` (~1 hour; OPEN-2) | `6` | `1` |
-| `RATELIMIT_MAX_WINDOW` | `52560` (~1 year; OPEN-2) | `52560` | `52560` |
-| `RATELIMIT_REMOVAL_DELAY` | `1008` (~1 week; OPEN-1) | `1008` | `5` |
+| `RATELIMIT_MIN_WINDOW` | `6` (~1 hour; decided — OPEN-2) | `6` | `1` |
+| `RATELIMIT_MAX_WINDOW` | `52560` (~1 year; decided — OPEN-2) | `52560` | `52560` |
+| `RATELIMIT_REMOVAL_DELAY_MIN` | `144` (~1 day; decided — OPEN-1) | `144` | `1` (small values, e.g. `5`, permitted on regtest) |
+| `RATELIMIT_REMOVAL_DELAY_MAX` | `4320` (~30 days; decided — OPEN-1) | `4320` | `4320` |
 
 Consensus table entries in `CConsensusParams::GetRestrictions()` (`rules.cpp:36-89`):
 ```cpp
@@ -383,7 +397,7 @@ Wire `FEATURE_RATELIMIT` into `ActivateFeature`, `DeactivateFeature`, `GetFeatur
 
 PR #45 §6 noted that deactivation semantics must be decided explicitly. A critical hazard exists if deactivation naively sets `MSC_RATELIMIT_BLOCK = NEVER_ACTIVATED_BLOCK` while continuing to enforce existing marks: **Type 14 (`MSC_TYPE_RATELIMITED_REMOVE`) would also be rejected, permanently locking every rate-limited address into its mark forever!**
 
-Two clean, non-trapping options (see OPEN-5):
+Decided (OPEN-5): **Option A** — `RateLimit_SHUTDOWN()` clears marks immediately. The two options considered were:
 - **Option A (Recommended — Emergency Shutoff, mirroring `MetaDEx_SHUTDOWN()` at `tx.cpp:3121`):** On `DeactivateFeature(FEATURE_RATELIMIT, block)`, `RateLimit_SHUTDOWN()` clears `mapRateLimits` and stops enforcing rate limits immediately (`CheckRateLimit` already checks `IsFeatureActivated(FEATURE_RATELIMIT, block)`). Rationale: Type 65533 deactivation exists strictly for emergency exploit mitigation (`rules.cpp:647`); clearing parser-only restrictions guarantees zero stranded funds and immediate recovery from any accounting bug.
 - **Option B (Graceful Wind-Down):** Stop accepting new Type 12 marks, continue enforcing existing marks, AND explicitly exempt Type 14 removal (and matured pending removals in `BeginProcessTx`) from the deactivation gate so existing users can still wind down cleanly. (More complex; higher risk if the bug being mitigated is inside the rate-limit accounting code itself.)
 
@@ -401,21 +415,21 @@ When implemented on `feature/rate-limited-addresses`:
 2. **libFuzzer target (`src/test/fuzz/`):**
    - Fuzz parser coverage for `interpret_RateLimitMark` and `interpret_RateLimitRemove`.
 3. **Regtest functional test (`test/functional/omni_ratelimit.py`):**
-   - Mark `(addr, prop, cap=100, window=6)` → spend 60 (valid) → spend 40 (valid, exact cap) → spend 1 (invalid, ignored) → advance 5 blocks (still rejected) → advance 1 more block (window rolls off, spend 100 valid again) → self-send consumes budget → DEx sell offer consumes budget, DEx cancel does not refund, rejected DEx update preserves existing offer → MetaDEx trade consumes budget upfront → Send All atomic reject when one property exceeds cap → tighten cap immediately → announce Type 14 removal → spend still capped during delay → re-announce rejected → cancel removal with re-affirming Type 12 → re-announce removal and mine `RATELIMIT_REMOVAL_DELAY` blocks → mark removed, unlimited spend succeeds → reorg across removal height restores mark and matches fresh reparse consensus hash.
+   - Mark `(addr, prop, cap=100, window=6)` → spend 60 (valid) → spend 40 (valid, exact cap) → spend 1 (invalid, ignored) → advance 5 blocks (still rejected) → advance 1 more block (window rolls off, spend 100 valid again) → self-send consumes budget → DEx sell offer consumes budget, DEx cancel does not refund, rejected DEx update preserves existing offer → MetaDEx trade consumes budget upfront → Send All atomic reject when one property exceeds cap → tighten cap immediately → announce Type 14 removal → spend still capped during delay → re-announce rejected → cancel removal with re-affirming Type 12 → re-announce removal and mine the mark's `removal_delay` blocks → mark removed, unlimited spend succeeds → reorg across removal height restores mark and matches fresh reparse consensus hash.
 4. **Mainnet replay invariance check:**
    - Full existing Boost + functional suites pass with zero regressions vs `maintained`, and `GetConsensusHash()` is unchanged on mainnet replay (feature inactive).
 
 ---
 
-## 12. Open Design Decisions for Maintainer Sign-Off
+## 12. Design Decisions — Decided (Antony Vo, 2026-12-13)
 
-*(Reconciled from PR #45 §8 OPEN-1..OPEN-5, with concrete recommended defaults.)*
+All twelve A12 open questions across this spec and [REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md) were decided by Antony Vo on 2026-12-13 (the OPEN-1..OPEN-6 below were reconciled from PR #45 §8 OPEN-1..OPEN-5). The former open items are recorded here as decisions, and the spec text above has been made consistent with them.
 
-| ID | Question | Options | Recommended Default |
-|---|---|---|---|
-| **OPEN-1** | `RATELIMIT_REMOVAL_DELAY` on mainnet/testnet (and whether delay should be a fixed consensus constant or chosen per mark at Type 12 creation)? | **(A)** Consensus constant `1008` blocks (~1 week). **(B)** Consensus constant `144` blocks (~1 day). **(C)** Per-mark `removal_delay` field in Type 12 payload (+4 bytes) bounded by `[144, 4320]`. | **(A)** Fixed `1008` blocks (~1 week) on mainnet/testnet (`5` on regtest) — keeps Type 12 at 20 bytes and gives strong theft resistance without user footguns from choosing too short a delay. |
-| **OPEN-2** | Rolling window bounds `[RATELIMIT_MIN_WINDOW, RATELIMIT_MAX_WINDOW]` on mainnet/testnet? | **(A)** `[6, 52560]` (~1 hour to ~1 year). **(B)** `[6, 4320]` (~1 hour to ~30 days). | **(A)** `[6, 52560]` (`[1, 52560]` on regtest) — supports annual/quarterly treasury caps while strictly bounding per-mark memory via block-aggregated `spent_by_block`. |
-| **OPEN-3** | Per-property marks only (v0), or also support an all-properties wildcard mark (`property = 0`)? | **(A)** Per-property only (`property != 0`, `allowWildcard = false`). **(B)** Allow `property = 0` wildcard. | **(A)** Per-property only — different properties have incomparable unit scales and decimals (e.g., divisible OMNI vs indivisible SPTs), making a single numeric `cap` across all properties meaningless. |
-| **OPEN-4** | Count Send To Owners `transferFee` (`tx.cpp:1458`) against `(sender, feeProperty)`? | **(A)** Yes (blocks STO fee-burn griefing on rate-limited OMNI/TOMNI). **(B)** No (exclude STO fee from budget). | **(A)** Yes — STO is strictly sender-initiated (no third-party griefing possible), and counting `transferFee` closes an obvious OMNI-burn bypass. |
-| **OPEN-5** | Emergency deactivation (`FEATURE_RATELIMIT`, Type 65533) behavior for existing marks? | **(A)** `RateLimit_SHUTDOWN()` clears `mapRateLimits` immediately (matching `MetaDEx_SHUTDOWN()`). **(B)** Graceful wind-down (block new Type 12 marks, keep enforcing existing marks, exempt Type 14 removal). | **(A)** `RateLimit_SHUTDOWN()` — simplest, bug-proof emergency shutoff with zero risk of permanently trapping funds. |
-| **OPEN-6** | Guardian-imposed rate limiting (PR #45 OPEN-5): may a Savings Guardian impose a Type 12 mark on a guarded address? | **(A)** Self-limitation only in v0 (`sender` limits itself; guardian has Type 11 `COMPROMISED_SWEEP` under Savings). **(B)** Allow Savings Guardian to submit Type 12 targeting a guarded address. | **(A)** Self-limitation only in v0 — keeps `FEATURE_RATELIMIT` cleanly decoupled from `FEATURE_SAVINGS` and avoids adding a virtual target address to Type 12. |
+| ID | Question | Decision (Antony, 2026-12-13) |
+|---|---|---|
+| **OPEN-1** | Removal delay on mainnet/testnet (fixed consensus constant or chosen per mark at Type 12 creation)? | **Decided: per-mark removal delay.** The owner sets it in the mark, bounded to `[144, 4320]` on mainnet/testnet (regtest may use a small value, e.g. `5`); wallet default `1008`. Safety rule: lengthening a mark's removal delay takes effect immediately; shortening it is itself subject to the current removal delay (so a key thief can't shorten it and strip the limit). (This adopts option (C) over the draft's recommended fixed constant; Type 12 grows to 24 bytes.) |
+| **OPEN-2** | Rolling window bounds `[RATELIMIT_MIN_WINDOW, RATELIMIT_MAX_WINDOW]` on mainnet/testnet? | **Decided: window bounds `[6, 52560]`** (`[1, 52560]` on regtest). |
+| **OPEN-3** | Per-property marks only (v0), or also support an all-properties wildcard mark (`property = 0`)? | **Decided: per-property only** (`allowWildcard = false`). |
+| **OPEN-4** | Count Send To Owners `transferFee` (`tx.cpp:1458`) against `(sender, feeProperty)`? | **Decided: yes** — STO `transferFee` counts against `feeProperty`. |
+| **OPEN-5** | Emergency deactivation (`FEATURE_RATELIMIT`, Type 65533) behavior for existing marks? | **Decided: `RateLimit_SHUTDOWN()` clears marks immediately.** |
+| **OPEN-6** | Guardian-imposed rate limiting (PR #45 OPEN-5): may a Savings Guardian impose a Type 12 mark on a guarded address? | **Decided: self-limitation only in v0.** |

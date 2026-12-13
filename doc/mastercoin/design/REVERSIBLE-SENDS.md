@@ -1,6 +1,6 @@
 # Reversible Sends and Savings Addresses — L1 Protocol Design
 
-**Status:** Design specification (Stage 1 — docs only, no `src/` changes, no mainnet or testnet activation).  
+**Status:** Design specification (Stage 1 — docs only, no `src/` changes, no mainnet or testnet activation). All §12 design questions were **decided by Antony Vo on 2026-12-13** (the A12 decisions); the spec text below reflects those decisions.  
 **Target branch for implementation (Stage 2):** `feature/reversible-sends` (cut from `maintained`, Bitcoin Core 24.1 / Omni Core v0.12.0.1 consensus line).  
 **Companion specification:** [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md)  
 **Prior art reconciled:**
@@ -27,7 +27,7 @@ An address owner marks an address `S` as a **Savings Address** using the already
 3. At the start of block `expiry_block` (in `COmniValidationInterface::BeginProcessTx`), any uncancelled pending send finalizes automatically and deterministically, moving tokens from `S`'s `SAVINGS_RESERVE` to `R`'s `BALANCE`.
 4. Non-conforming outbound value-transfer types (DEx/MetaDEx creation, Send All, Send To Owners, Unique/NFT Send, Revoke) are **rejected** from a savings-marked address so a compromised key cannot bypass the reversal window.
 5. Loosening the window, changing the guardian, or removing a savings mark requires a **delayed change** of at least `max(W_old, SAVINGS_CHANGE_MIN_DELAY)` blocks, cancellable by `S` or `G`.
-6. Optionally (see §12, OPEN-1), **Simple Send v1 (`type = 0, version = 1`)** allows an *unmarked* address (such as a 2-of-3 multisig escrow address from `COMMERCE-PRIMITIVES.md` §2.5) to emit a one-off self-reversible send with an explicit `window_blocks` field, reusing the exact same pending-send engine and `SAVINGS_RESERVE` bucket with zero new transaction type numbers.
+6. **Simple Send v1 (`type = 0, version = 1`)** (decided — see §12, OPEN-1) allows an *unmarked* address (such as a 2-of-3 multisig escrow address from `COMMERCE-PRIMITIVES.md` §2.5) to emit a one-off self-reversible send with an explicit `window_blocks` field, reusing the exact same pending-send engine and `SAVINGS_RESERVE` bucket with zero new transaction type numbers.
 
 The feature is gated by a new consensus feature ID **`FEATURE_SAVINGS = 23`** (`MSC_SAVINGS_BLOCK`), set to **`NEVER_ACTIVATED_BLOCK`** (`std::numeric_limits<int>::max()`) on **mainnet and testnet**, and enabled (`0`) **only on regtest**. Mainnet replay consensus hashes are byte-for-byte unchanged while inactive.
 
@@ -40,7 +40,7 @@ The feature is gated by a new consensus feature ID **`FEATURE_SAVINGS = 23`** (`
 | **Original Whitepaper & `omnicore.h:60-61`** | Reserved type IDs `MSC_TYPE_SAVINGS_MARK = 10` and `MSC_TYPE_SAVINGS_COMPROMISED = 11`; address-level savings mark with guardian key; rejection of non-conforming outbound tx types from savings addresses. | Window is measured in **blocks** (not wall-clock days); Type 10 and Type 11 carry explicit 1-byte `subaction` fields (mirroring `MSC_TYPE_TRADE_OFFER` type 20) to support tighten/loosen/cancel and single-clawback/full-sweep/early-finalize cleanly without consuming extra type IDs. | Block heights are deterministic in L1 consensus (wall-clock timestamps can skew by up to 2 hours); subactions avoid proliferating unreserved type numbers while covering every lifecycle transition. |
 | **PR #42 (`COMMERCE-PRIMITIVES.md` §2)** | Three-state machine (`PENDING_REVERSIBLE -> REVERSED | FINAL`); pending tokens excluded from both `S`'s and `R`'s spendable `BALANCE` (no post-hoc debit); automatic expiry at block `h + W`; mandatory honest wallet display (`"reversible until block N"`); escrow release composition (§2.5). | **1. Unilateral recipient acceptance (§2.3) is REMOVED and replaced by Guardian/Self Early Finalize (Type 11 subaction 3).** **2. Fork 2a resolved to protocol consensus types** (not multisig approximation). **3. Fork 2c unified:** guardian mode (`G != S`) and sender-only mode (`G == S`) are both expressed by Type 10 (and optional Type 0 v1 for unmarked addresses). | **Critical security fix:** allowing recipient `R` to unilaterally finalize a pending send destroys theft protection — a thief who steals `S`'s key sends to their own address `R` and immediately accepts in the next block, reducing the protection window to zero. Only the reversal-rights holder (`G` in guardian mode, or `S` in self-only mode) can safely waive the window early. |
 | **PR #17 (`contrib/mastercoin/poc/vault.py`)** | Core guardian recovery invariant: `guardian_clawback` cancels all unfinalized pending withdrawals, freezes/retires the compromised vault, and sweeps `remaining + pending` atomically to a fresh recovery address; pending amounts are deducted from available balance at initiation. | **1. L1 transparent balances instead of shielded Pedersen/PQ notes.** **2. Automatic block-boundary finalization** (no separate finalize tx required on L1). **3. Decoupled from rate limiting** (Savings = Types 10/11 under `FEATURE_SAVINGS`; Rate-Limiting = Types 12/14 under `FEATURE_RATELIMIT`, composable on the same address). | L1 Omni balances are transparent per-address tallies; automatic expiry matches Omni's existing `eraseExpiredAccepts` / `eraseExpiredCrowdsale` block hooks and avoids forcing recipients to pay an extra Bitcoin transaction fee to claim expired sends. Decoupling keeps each feature independently reviewable and activatable. |
-| **PR #45 (`RATE-LIMITED-ADDRESSES.md` §4)** | Independent, composable marks on the same address; Type 11 Compromised cancels any pending Type 14 rate-limit removal; guardians get no Type 14 shortcut on uncompromised addresses. | Clarifies that an emergency Type 11 `COMPROMISED_SWEEP` (full evacuation + permanent retirement of `S`) bypasses `S`'s rate limit (see §7.9 and OPEN-4). | If `COMPROMISED_SWEEP` were capped by `S`'s rate limit, a thief who steals `S`'s key could exhaust `S`'s rate-limit window first and trap the remaining balance against guardian rescue. |
+| **PR #45 (`RATE-LIMITED-ADDRESSES.md` §4)** | Independent, composable marks on the same address; Type 11 Compromised cancels any pending Type 14 rate-limit removal; guardians get no Type 14 shortcut on uncompromised addresses. | Clarifies that an emergency Type 11 `COMPROMISED_SWEEP` (full evacuation + permanent retirement of `S`) bypasses `S`'s rate limit (see §7 and §12, Decision OPEN-4). | If `COMPROMISED_SWEEP` were capped by `S`'s rate limit, a thief who steals `S`'s key could exhaust `S`'s rate-limit window first and trap the remaining balance against guardian rescue. |
 
 ---
 
@@ -52,7 +52,7 @@ Verified against `src/omnicore/omnicore.h:53-91`, `src/omnicore/rules.cpp:38-86`
 |---|---|---|---|
 | `10` | `MSC_TYPE_SAVINGS_MARK` | Enum exists (`omnicore.h:60`); display string `"Savings"` (`tx.cpp:51`); no parser, interpreter, or rules row. | Mark address `S` as a Savings Address, tighten parameters, request delayed loosening/removal, or cancel a pending change. |
 | `11` | `MSC_TYPE_SAVINGS_COMPROMISED` | Enum exists (`omnicore.h:61`); display string `"Savings COMPROMISED"` (`tx.cpp:52`); no parser, interpreter, or rules row. | Claw back a single pending send (`subaction = 1`), declare full compromise and sweep `S` (`subaction = 2`), or early-finalize a pending send (`subaction = 3`). |
-| `0` (v1) | `MSC_TYPE_SIMPLE_SEND` (`MP_TX_PKT_V1`) | `version = 0` (`MP_TX_PKT_V0`) active on mainnet since block `249498`; `version = 1` is currently unpermitted in `rules.cpp:45`. | **Optional (OPEN-1):** Per-send reversible Simple Send with explicit `window_blocks` from any address (including unmarked escrow addresses), gated by `MSC_SAVINGS_BLOCK`. |
+| `0` (v1) | `MSC_TYPE_SIMPLE_SEND` (`MP_TX_PKT_V1`) | `version = 0` (`MP_TX_PKT_V0`) active on mainnet since block `249498`; `version = 1` is currently unpermitted in `rules.cpp:45`. | **Included (decided, OPEN-1):** Per-send reversible Simple Send with explicit `window_blocks` from any address (including unmarked escrow addresses), gated by `MSC_SAVINGS_BLOCK`. |
 
 No collision exists with existing types (`0, 2, 3, 4, 5, 12, 15, 20, 22, 25–28, 31, 40, 50–56, 70–74, 185–186, 200–201, 65533–65535`), rate-limit removal (`14`), pegged-currency types (`57–62` in `PEG-DESIGN.md`), or e-commerce placeholders (`60–63`).
 
@@ -164,7 +164,7 @@ Validation & effects:
    c. **Cross-feature hook (when `FEATURE_RATELIMIT` is active):** Cancel any pending Type 14 removal or Type 12 loosening on `S` across all properties (reconciling `RATE-LIMITED-ADDRESSES.md` §4).
    d. **Sweep balances from `S` to `R_recovery`:** Iterate `CMPTally` for `S` across all properties (in sorted `propertyId` order):
       - Skip any property where `isAddressFrozen(S, propertyId)` is true (preserves issuer freeze and upholds `assert(!isAddressFrozen(who, propertyId))` at `omnicore.cpp:496`).
-      - Skip non-fungible properties (`isPropertyNonFungible(propertyId)`) in v1 (see OPEN-5): avoids a full range-table scan on `pDbNFT` inside a single consensus transaction; NFTs are already blocked from leaving `S` by Type 5 rejection.
+      - Skip non-fungible properties (`isPropertyNonFungible(propertyId)`) in v1 (decided — see §12, OPEN-5): avoids a full range-table scan on `pDbNFT` inside a single consensus transaction; NFTs are already blocked from leaving `S` by Type 5 rejection.
       - For each non-frozen fungible property with `avail = tally.getMoney(propertyId, BALANCE) > 0`:
         - `update_tally_map(S, propertyId, -avail, BALANCE)`
         - `update_tally_map(R_recovery, propertyId, +avail, BALANCE)`
@@ -173,7 +173,7 @@ Validation & effects:
       - Permanently blocks all future outbound sends and Type 10 modifications from `S`.
       - Because `G` retains sweep authority over a `COMPROMISED` address whenever `S` holds non-zero sweepable `BALANCE` (step 1), late deposits or expired pre-mark DEx/MetaDEx reserves arriving at `S` after retirement can still be recovered by `G`.
 
-### 4.3 Optional: Type 0 v1 — `MSC_TYPE_SIMPLE_SEND` (`version = 1`) *(OPEN-1)*
+### 4.3 Type 0 v1 — `MSC_TYPE_SIMPLE_SEND` (`version = 1`) *(decided: included — OPEN-1)*
 
 Fixed size: **20 bytes** (`pkt_size == 20`):
 
@@ -348,7 +348,7 @@ How this is guaranteed:
 | Existing Type | When Sender `S` Is Savings-Marked | When Receiver `R` Is Savings-Marked | Notes |
 |---|---|---|---|
 | **Simple Send (Type 0, v0)** | **Intercepted → `PENDING_REVERSIBLE`.** Debits `BALANCE` → `SAVINGS_RESERVE`; creates `PendingReversibleSend` with `expiry = block + mark[S].window_blocks`. Crowdsale participation suppressed (§7.1). Self-send rejected. | **Allowed normally.** Credits `R`'s `BALANCE` immediately (deposits into a savings address are never delayed). | Core whitepaper behavior: standard Type 0 wallets work out-of-the-box for savings outflows. |
-| **Simple Send (Type 0, v1, optional)** | **Intercepted → `PENDING_REVERSIBLE`** with `window = max(mark[S].window_blocks, tx.window_blocks)`. | **Allowed** (becomes pending under sender's window; upon expiry credits `R`'s `BALANCE`). | Enables one-off reversible sends from unmarked addresses too. |
+| **Simple Send (Type 0, v1)** | **Intercepted → `PENDING_REVERSIBLE`** with `window = max(mark[S].window_blocks, tx.window_blocks)`. | **Allowed** (becomes pending under sender's window; upon expiry credits `R`'s `BALANCE`). | Enables one-off reversible sends from unmarked addresses too. |
 | **Send To Owners (Type 3, v0/v1)** | **REJECTED** (`PKT_ERROR_SAVINGS -29`). | **Allowed.** `R` receives STO distribution into `BALANCE`; `S`'s `SAVINGS_RESERVE` counts toward `S`'s holder share in `STO_GetReceivers`. | Prevents key thief from draining or fee-burning a savings address via STO. |
 | **Send All (Type 4)** | **REJECTED** (`PKT_ERROR_SAVINGS -29`). | **Allowed.** Credits `R`'s `BALANCE`. | Prevents single-tx multi-property bypass and pending-table explosion; guardian uses Type 11 `COMPROMISED_SWEEP` for emergency all-property sweep. |
 | **Unique / NFT Send (Type 5)** | **REJECTED** (`PKT_ERROR_SAVINGS -29`). | **Allowed.** | Prevents irreversible NFT exfiltration from a savings address. |
@@ -362,7 +362,7 @@ How this is guaranteed:
 | **Change Issuer (70), Enable/Disable Freezing (71/72), Add/Remove Delegate (73/74)** | **REJECTED** (`PKT_ERROR_SAVINGS -29`) for Type 70 and Type 73; Types 71, 72, 74 allowed. | **Allowed** as new issuer/delegate target. | Rejecting Type 70 and Type 73 from savings-marked addresses ensures a stolen savings key cannot transfer issuer or delegate authority instantaneously; administrative issuer keys should remain separate from savings vaults. |
 | **Freeze / Unfreeze Tokens (Types 185, 186)** | If `S` is frozen for property `P`: new sends rejected (`tx.cpp:1135`), `EARLY_FINALIZE` rejected, pending sends expiring while `S` is frozen auto-return to `S`'s frozen `BALANCE`, and `COMPROMISED_SWEEP` skips frozen properties (never violating `omnicore.cpp:496`). | Freezing `R` does not block incoming finalized sends (consistent with Omni's existing freeze rules, which block spending only). | Preserves issuer compliance guarantees and eliminates assertion hazards. |
 | **AnyData (Type 200), NFT Data (Type 201)** | **ALLOWED** (no token outflow). | **Allowed.** | — |
-| **Rate-Limited Addresses (Types 12, 14)** | **Composable.** Both marks apply cumulatively: Type 0 send from `S` must pass rate-limit check at initiation block `h`, enters `SAVINGS_RESERVE` for `W` blocks; clawback does NOT refund rate-limit budget; Type 11 `COMPROMISED_SWEEP` cancels any pending Type 14 removal / Type 12 loosening and evacuates `S` (OPEN-4). | Independent. | Reconciled with [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md) §7. |
+| **Rate-Limited Addresses (Types 12, 14)** | **Composable.** Both marks apply cumulatively: Type 0 send from `S` must pass rate-limit check at initiation block `h`, enters `SAVINGS_RESERVE` for `W` blocks; clawback does NOT refund rate-limit budget; Type 11 `COMPROMISED_SWEEP` cancels any pending Type 14 removal / Type 12 loosening and evacuates `S` (decided — §12, OPEN-4). | Independent. | Reconciled with [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md) §7. |
 
 ### 7.1 Crowdsale Participation Suppression
 
@@ -424,7 +424,7 @@ Following `src/omnicore/rpcpayload.cpp`, `rpctx.cpp`, `rpc.cpp`, and `rpctxobjec
 | `omni_createpayload_savingsclawback` | `targettxid` (hex) | Hex payload (Type 11 subaction 1, 37 bytes) |
 | `omni_createpayload_savingscompromised` | `targetaddress` (str) | Hex payload (Type 11 subaction 2, 26 or 38 bytes) |
 | `omni_createpayload_savingsfinalize` | `targettxid` (hex) | Hex payload (Type 11 subaction 3, 37 bytes) |
-| `omni_createpayload_reversiblesend` *(if OPEN-1 adopted)* | `propertyid`, `amount`, `windowblocks` | Hex payload (Type 0 v1, 20 bytes) |
+| `omni_createpayload_reversiblesend` | `propertyid`, `amount`, `windowblocks` | Hex payload (Type 0 v1, 20 bytes) |
 
 ### 9.2 Wallet Send RPCs (`rpctx.cpp`)
 
@@ -434,7 +434,7 @@ Following `src/omnicore/rpcpayload.cpp`, `rpctx.cpp`, `rpc.cpp`, and `rpctxobjec
 | `omni_sendsavingsclawback` | `fromaddress`, `targettxid`, `[redeemaddress]` | Builds and broadcasts Type 11 subaction 1. |
 | `omni_sendsavingscompromised` | `guardianaddress`, `targetaddress`, `recoveryaddress`, `[redeemaddress]` | Builds and broadcasts Type 11 subaction 2 with `recoveryaddress` as reference output. |
 | `omni_sendsavingsfinalize` | `guardianaddress`, `targettxid`, `[redeemaddress]` | Builds and broadcasts Type 11 subaction 3. |
-| `omni_sendreversible` *(if OPEN-1 adopted)* | `fromaddress`, `toaddress`, `propertyid`, `amount`, `windowblocks`, `[redeemaddress]`, `[referenceamount]` | Builds and broadcasts Type 0 v1. |
+| `omni_sendreversible` | `fromaddress`, `toaddress`, `propertyid`, `amount`, `windowblocks`, `[redeemaddress]`, `[referenceamount]` | Builds and broadcasts Type 0 v1. |
 
 ### 9.3 Read-Only Query RPCs (`rpc.cpp`) & Balance/Tx Extensions
 
@@ -445,7 +445,11 @@ Following `src/omnicore/rpcpayload.cpp`, `rpctx.cpp`, `rpc.cpp`, and `rpctxobjec
 | `omni_getbalance` *(extended)* | `address`, `propertyid` | Keeps `balance`, `reserved`, `frozen` semantics **unchanged** for existing callers; when `FEATURE_SAVINGS` is active (or non-zero), adds `"savings_reserved"` (outgoing reversible from `address`) and `"savings_incoming_pending"` (incoming reversible to `address` — **never** added to `"balance"`!). |
 | `omni_gettransaction` / `omni_decodetransaction` *(extended)* | `txid` / `rawtx` | Decodes Types 10, 11 (and Type 0 v1); for reversible Type 0 sends includes `"reversible": true`, `"expiryblock": N`, and `"reversible_status": "pending" | "finalized" | "clawed_back" | "swept"`. |
 
-### 9.4 Mandatory Honest Wallet Display Rule (Kept from PR #42 §2.4)
+### 9.4 Wallet Notes (NFT Warning)
+
+- **Warn before marking or sweeping an address that holds NFTs.** `COMPROMISED_SWEEP` skips non-fungible properties in v1 (decided — OPEN-5), so NFTs held by `S` are **not** evacuated to `R_recovery` and remain on the retired, `COMPROMISED` address. Wallets MUST warn the user about any NFT holdings on `S` before a savings mark is placed and again before a sweep is broadcast, so the user can move or accept the NFTs staying behind first.
+
+### 9.5 Mandatory Honest Wallet Display Rule (Kept from PR #42 §2.4)
 
 Any conforming GUI (`omnicore-qt` / Mastercoin-Qt) or downstream wallet consuming these RPCs MUST:
 - Display incoming pending reversible sends separately as **"Reversible until block N (~estimate)"**, never inside spendable `balance`.
@@ -471,14 +475,14 @@ Per-network defaults in `src/omnicore/rules.cpp` (mirroring `MSC_NFT_BLOCK` at `
 |---|---|---|---|
 | `MSC_SAVINGS_BLOCK` | `NEVER_ACTIVATED_BLOCK` | `NEVER_ACTIVATED_BLOCK` | `0` |
 | `SAVINGS_MIN_WINDOW` | `6` (~1 hour) | `6` | `1` |
-| `SAVINGS_MAX_WINDOW` | `4320` (~30 days; OPEN-2) | `4320` | `4320` |
-| `SAVINGS_CHANGE_MIN_DELAY` | `144` (~1 day; OPEN-3) | `144` | `5` |
+| `SAVINGS_MAX_WINDOW` | `12960` (~90 days; decided — OPEN-2) | `12960` | `12960` |
+| `SAVINGS_CHANGE_MIN_DELAY` | `144` (~1 day; floor in `max(W_old, 144)` — decided, OPEN-3) | `144` | `5` |
 
 Consensus table entries in `CConsensusParams::GetRestrictions()` (`rules.cpp:36-89`):
 ```cpp
 { MSC_TYPE_SAVINGS_MARK,        MP_TX_PKT_V0, true,  MSC_SAVINGS_BLOCK },
 { MSC_TYPE_SAVINGS_COMPROMISED, MP_TX_PKT_V0, true,  MSC_SAVINGS_BLOCK },
-// If OPEN-1 adopted:
+// Decided (OPEN-1): Type 0 v1 is included alongside Types 10 & 11:
 { MSC_TYPE_SIMPLE_SEND,         MP_TX_PKT_V1, false, MSC_SAVINGS_BLOCK },
 ```
 
@@ -490,7 +494,7 @@ If authorized stewards broadcast an emergency deactivation (`OMNICORE_MESSAGE_TY
 - `MutableConsensusParams().MSC_SAVINGS_BLOCK = NEVER_ACTIVATED_BLOCK` (rejects new Type 10 marks, Type 11 actions, and Type 0 v1 sends).
 - **Critical safety invariant — tokens in `SAVINGS_RESERVE` MUST NOT be bricked:**
   - `Savings_SHUTDOWN()` (invoked from `logicMath_Deactivation()` at `tx.cpp:3121`, directly mirroring `MetaDEx_SHUTDOWN()`):
-    - Returns every active `PendingReversibleSend` from `SAVINGS_RESERVE` back to `pending.sender`'s `BALANCE`, clears `mapPendingReversibleSends`, and clears `mapSavingsMarks` (or see OPEN-6: alternatively, let already-pending sends finish expiring while rejecting new marks).
+    - Returns every active `PendingReversibleSend` from `SAVINGS_RESERVE` back to `pending.sender`'s `BALANCE`, clears `mapPendingReversibleSends`, and clears `mapSavingsMarks`. (Decided — OPEN-6: immediate return on shutdown; the alternative of letting already-pending sends finish expiring was rejected.)
     - **Recommended default:** `Savings_SHUTDOWN()` returns `SAVINGS_RESERVE` to `sender`'s `BALANCE` immediately (matching `MetaDEx_SHUTDOWN()`, guaranteed safe if deactivation was triggered by a bug in the savings state machine, and never sends funds to an unintended party).
 
 ---
@@ -512,13 +516,15 @@ When implemented on `feature/reversible-sends`:
 
 ---
 
-## 12. Open Design Decisions for Maintainer Sign-Off
+## 12. Design Decisions — Decided (Antony Vo, 2026-12-13)
 
-| ID | Question | Options | Recommended Default |
-|---|---|---|---|
-| **OPEN-1** | Include one-off **Simple Send v1 (`type = 0, version = 1`)** alongside Types 10 & 11 so unmarked addresses (e.g., 2-of-3 escrow releases from `COMMERCE-PRIMITIVES.md` §2.5) can make a single reversible send? | **(A)** Include Type 0 v1 (shares the exact same pending-send engine, ~25 LOC). **(B)** Types 10 & 11 only (address-level savings marks only). | **(A)** Include Type 0 v1 — zero new type numbers consumed and completes the PR #42 escrow-release composition cleanly. |
-| **OPEN-2** | Maximum reversal window `SAVINGS_MAX_WINDOW` on mainnet/testnet? | **(A)** `4320` blocks (~30 days). **(B)** `12960` blocks (~90 days). **(C)** `52560` blocks (~1 year). | **(A)** `4320` blocks (~30 days) — ample for cold-storage guardian response while strictly bounding long-lived pending state. |
-| **OPEN-3** | Minimum delay floor `SAVINGS_CHANGE_MIN_DELAY` when loosening/removing a savings mark or rotating guardian? | **(A)** `max(W_old, 144)` (~1 day floor). **(B)** `W_old` alone (no floor above `SAVINGS_MIN_WINDOW`). **(C)** `max(W_old, 1008)` (~1 week floor). | **(A)** `max(W_old, 144)` — prevents a short-window savings address (e.g. `W = 6`) from having its guardian swapped in 1 hour while matching a 1-day monitoring cadence. |
-| **OPEN-4** | When an address has **both** a Savings Mark (with guardian `G != S`) and a Rate Limit (Type 12), should `COMPROMISED_SWEEP` bypass the rate limit? | **(A)** Yes — emergency full evacuation bypasses rate limit (matching `contrib/mastercoin/poc/vault.py`). **(B)** No — even sweep obeys the rate limit. | **(A)** Yes — otherwise a key thief can exhaust the rate-limit window first to trap the remaining funds against guardian recovery. Guardians still get **zero** shortcut to lift/loosen rate limits on uncompromised addresses. |
-| **OPEN-5** | Should `COMPROMISED_SWEEP` also sweep non-fungible tokens (property type 5) held by `S`, or skip NFTs in v1? | **(A)** Skip NFTs in v1 (fungible properties only; document that savings vaults are for fungible assets). **(B)** Sweep NFTs by iterating `pDbNFT` ownership ranges for `S`. | **(A)** Skip NFTs in v1 — avoids expensive range-table scans inside a single consensus tx; NFTs are already blocked from leaving a savings address via Type 5 rejection. |
-| **OPEN-6** | On emergency deactivation (`FEATURE_SAVINGS`, Type 65533), what happens to in-flight `SAVINGS_RESERVE` sends? | **(A)** `Savings_SHUTDOWN()` immediately returns `SAVINGS_RESERVE` to `S`'s `BALANCE` (mirroring `MetaDEx_SHUTDOWN()`). **(B)** Reject new marks/sends, let existing pending sends finish expiring naturally. | **(A)** `Savings_SHUTDOWN()` — simplest, safest recovery if deactivation was triggered by a consensus bug in the savings state machine. |
+All twelve A12 open questions across this spec and [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md) were decided by Antony Vo on 2026-12-13. The former open items are recorded here as decisions, and the spec text above has been made consistent with them.
+
+| ID | Question | Decision (Antony, 2026-12-13) |
+|---|---|---|
+| **OPEN-1** | Include one-off **Simple Send v1 (`type = 0, version = 1`)** alongside Types 10 & 11 so unmarked addresses (e.g., 2-of-3 escrow releases from `COMMERCE-PRIMITIVES.md` §2.5) can make a single reversible send? | **Decided: include** one-off Simple Send v1 alongside Types 10/11. |
+| **OPEN-2** | Maximum reversal window `SAVINGS_MAX_WINDOW` on mainnet/testnet? | **Decided: `SAVINGS_MAX_WINDOW = 12960` blocks (~90 days).** Each address still picks its own window up to this cap. (This overrides the draft's recommended `4320`.) |
+| **OPEN-3** | Minimum delay floor `SAVINGS_CHANGE_MIN_DELAY` when loosening/removing a savings mark or rotating guardian? | **Decided: `SAVINGS_CHANGE_MIN_DELAY = max(W_old, 144)`.** |
+| **OPEN-4** | When an address has **both** a Savings Mark (with guardian `G != S`) and a Rate Limit (Type 12), should `COMPROMISED_SWEEP` bypass the rate limit? | **Decided: yes** — guardian `COMPROMISED_SWEEP` bypasses `S`'s rate limit. |
+| **OPEN-5** | Should `COMPROMISED_SWEEP` also sweep non-fungible tokens (property type 5) held by `S`, or skip NFTs in v1? | **Decided: skip NFTs in `COMPROMISED_SWEEP` v1.** Wallets warn before marking/sweeping an address that holds NFTs (see §9.4). |
+| **OPEN-6** | On emergency deactivation (`FEATURE_SAVINGS`, Type 65533), what happens to in-flight `SAVINGS_RESERVE` sends? | **Decided: `Savings_SHUTDOWN()` immediately returns `SAVINGS_RESERVE` to `S`'s `BALANCE`.** |
