@@ -81,10 +81,65 @@
             " holders)"
         );
       }
+      if (typeof data.live_block_height === "number") {
+        const backendLabel = data.live_backend_indexer
+          ? "mastercoin-indexer (block #" +
+            data.live_block_height +
+            (data.live_state_hash ? " · state " + data.live_state_hash.slice(0, 12) + "…" : "") +
+            ")"
+          : "omnicored (block #" + data.live_block_height + ")";
+        setText("tr-backend-info", backendLabel);
+      } else {
+        setText("tr-backend-info", "No upstream proxy configured");
+      }
     } catch (_e) {
       dot.classList.add("offline");
       setText("relay-status-text", "Offline preview mode");
     }
+  }
+
+  // Panel 3: Live Address Balance Lookup
+  const blForm = document.getElementById("balance-lookup-form");
+  if (blForm) {
+    blForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const errBox = document.getElementById("bl-error");
+      const outBox = document.getElementById("bl-result");
+      errBox.hidden = true;
+      outBox.hidden = true;
+      const addr = (document.getElementById("bl-address").value || "").trim();
+      const prop = parseInt(document.getElementById("bl-property").value, 10);
+      if (!addr || !Number.isFinite(prop) || prop < 1) {
+        errBox.textContent = "Enter a valid address and property ID (>= 1).";
+        errBox.hidden = false;
+        return;
+      }
+      try {
+        const resp = await fetch(
+          "/api/v1/balance?address=" +
+            encodeURIComponent(addr) +
+            "&property=" +
+            encodeURIComponent(String(prop))
+        );
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "HTTP " + resp.status);
+        outBox.textContent =
+          "Property #" +
+          data.property_id +
+          " · " +
+          data.address +
+          "\nAvailable: " +
+          data.balance +
+          " | Reserved (MetaDEx): " +
+          data.reserved +
+          " | Frozen: " +
+          data.frozen;
+        outBox.hidden = false;
+      } catch (e) {
+        errBox.textContent = "Balance lookup failed: " + e.message;
+        errBox.hidden = false;
+      }
+    });
   }
 
   // Panel 1: Gasless Prepare (Single Type 0 or Batch Type 7 Send-to-Many)

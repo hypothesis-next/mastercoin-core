@@ -293,13 +293,33 @@ mod tests {
         );
         assert!(html.starts_with("HTTP/1.1 200 OK"));
         assert!(html.contains("Mastercoin Commerce &amp; Community Dollar"));
+        assert!(html.contains("Address Balance Lookup"));
+        assert!(html.contains("tr-backend-info"));
 
-        // 2. Serves GET /api/v1/status
+        // 2. Serves GET /api/v1/status & validates GET /api/v1/balance
         let st = http_raw(
             srv.listen_addr,
             "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
         assert!(st.contains("\"available_sats\":100000"));
+
+        let bal_bad_addr = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/balance?address=not_an_addr&property=3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(bal_bad_addr.starts_with("HTTP/1.1 400"), "{}", bal_bad_addr);
+
+        let bal_bad_prop = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(bal_bad_prop.starts_with("HTTP/1.1 400"), "{}", bal_bad_prop);
+
+        let bal_no_proxy = http_raw(
+            srv.listen_addr,
+            "GET /api/v1/balance?address=1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P&property=3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(bal_no_proxy.starts_with("HTTP/1.1 503"), "{}", bal_no_proxy);
 
         // 3. Serves POST /api/v1/escrow/draft (2-of-3 split)
         let escrow_body = r#"{"topology":"2of3","property_id":3,"amount":25000000000,"buyer_pubkey":"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","seller_pubkey":"02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5","agent_pubkey":"02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","fee_bps":50,"refund_locktime":890000,"mode":"split","seller_pct":60}"#;

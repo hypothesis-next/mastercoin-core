@@ -239,6 +239,8 @@ def main() -> int:
     proxy_proc = None
     sponsor_proc = None
     indexer_proc = None
+    idx_proxy_proc = None
+    idx_sponsor_proc = None
     log_handles = []
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(
@@ -1458,22 +1460,220 @@ def main() -> int:
         st_bc, bc_res = rpc_call(idx_srv_url, "getblockcount", [], headers=idx_headers)
         assert st_bc == 200 and bc_res["result"] == idx_res["tip_height"], bc_res
 
+        # 14. Full omnicored-free commerce stack backed strictly by mastercoin-indexer serve:
+        #     mastercoin-proxy -> mastercoin-indexer serve, mastercoin-issuer report,
+        #     mastercoin-sponsor (/api/v1/status, /api/v1/balance, gasless Taproot bcrt1p tx),
+        #     and background poller auto-indexing the new block with 100% parity vs omnicored!
+        idx_proxy_port = pick_free_port()
+        idx_sponsor_port = pick_free_port()
         print(
-            f"PASS: All 13 live regtest e2e stages passed "
-            f"(mastercoin-indexer verified {idx_res['verified_balances']} balances across "
-            f"Legacy, bcrt1q, and bcrt1p with 100% willet-for-willet parity vs omnicored + "
-            f"snapshot checkpoint resume + live JSON-RPC server; state_hash={idx_res['state_hash'][:16]}...)."
+            f"[14/14] Proving full commerce stack backed by mastercoin-indexer serve "
+            f"(proxy=127.0.0.1:{idx_proxy_port}, sponsor=127.0.0.1:{idx_sponsor_port})"
+        )
+        idx_rpc_auth_file = tmpdir / "indexer.rpcauth"
+        idx_rpc_auth_file.write_text(f"{idx_user}:{idx_pass}\n", encoding="utf-8")
+        idx_proxy_log_path = tmpdir / "idx_proxy.stderr.log"
+        idx_proxy_log_fh = open(idx_proxy_log_path, "wb")
+        log_handles.append(idx_proxy_log_fh)
+        idx_proxy_proc = subprocess.Popen(
+            [
+                str(proxy_bin),
+                "serve",
+                "--listen",
+                f"127.0.0.1:{idx_proxy_port}",
+                "--backend",
+                f"127.0.0.1:{indexer_port}",
+                "--rpc-auth-file",
+                str(idx_rpc_auth_file),
+                "--key",
+                f"issuer:{rw_hash}:read,broadcast:600:60",
+                "--key",
+                f"auditor:{ro_hash}:read:600:0",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=idx_proxy_log_fh,
+        )
+        wait_for_http_200(
+            f"http://127.0.0.1:{idx_proxy_port}/healthz",
+            proc=idx_proxy_proc,
+            log_path=idx_proxy_log_path,
+        )
+        idx_proxy_url = f"http://127.0.0.1:{idx_proxy_port}/"
+
+        # 14a. mastercoin-issuer report against indexer-backed proxy
+        idx_report = run_cli(
+            [
+                str(issuer_bin),
+                "report",
+                "--property",
+                str(prop_id),
+                "--proxy",
+                f"127.0.0.1:{idx_proxy_port}",
+                "--api-key",
+                ro_api_key,
+            ]
+        )
+        assert (
+            idx_report["property_id"] == prop_id
+            and idx_report["property"]["result"]["name"] == "RegtestUSD"
+            and len(idx_report["balances"]["result"]) >= 6
+        ), idx_report
+
+        # 14b. Start mastercoin-sponsor backed by idx_proxy_proc using mature coinbase UTXO from block 4
+        st_h4, h4_res = rpc_call(idx_proxy_url, "getblockhash", [4], headers=ro_headers)
+        assert st_h4 == 200, h4_res
+        st_b4, b4_res = rpc_call(idx_proxy_url, "getblock", [h4_res["result"], 2], headers=ro_headers)
+        assert st_b4 == 200, b4_res
+        cb4_tx = b4_res["result"]["tx"][0]
+        cb4_txid = cb4_tx["txid"]
+        cb4_sats = round(cb4_tx["vout"][0]["value"] * 100_000_000)
+
+        idx_sp_log_path = tmpdir / "idx_sponsor.stderr.log"
+        idx_sp_log_fh = open(idx_sp_log_path, "wb")
+        log_handles.append(idx_sp_log_fh)
+        idx_sponsor_proc = subprocess.Popen(
+            [
+                str(sponsor_bin),
+                "serve",
+                "--listen",
+                f"127.0.0.1:{idx_sponsor_port}",
+                "--network",
+                "regtest",
+                "--sponsor-wif",
+                ISSUER_WIF,
+                "--utxo",
+                f"{cb4_txid}:0:{cb4_sats}:p2pkh",
+                "--allow-property",
+                str(prop_id),
+                "--rate",
+                "5",
+                "--proxy",
+                f"127.0.0.1:{idx_proxy_port}",
+                "--api-key",
+                rw_api_key,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=idx_sp_log_fh,
+        )
+        wait_for_http_200(
+            f"http://127.0.0.1:{idx_sponsor_port}/healthz",
+            proc=idx_sponsor_proc,
+            log_path=idx_sp_log_path,
+        )
+
+        # 14c. Verify /api/v1/status reports live_backend_indexer=true + state_hash & /api/v1/balance works
+        st_s, s_text = http_request(f"http://127.0.0.1:{idx_sponsor_port}/api/v1/status")
+        s_json = json.loads(s_text)
+        assert st_s == 200 and s_json["live_backend_indexer"] is True, s_json
+        assert s_json["live_state_hash"] == idx_res["state_hash"], s_json
+        assert s_json["live_property_name"] == "RegtestUSD", s_json
+
+        st_bl, bl_text = http_request(
+            f"http://127.0.0.1:{idx_sponsor_port}/api/v1/balance?address={user_p2tr}&property={prop_id}"
+        )
+        bl_json = json.loads(bl_text)
+        assert st_bl == 200 and bl_json["balance"] == "0.12000000", bl_json
+
+        # 14d. Live gasless Taproot (bcrt1p) transfer broadcast through mastercoin-indexer serve!
+        st_tr, tr_raw = rpc_call(
+            idx_proxy_url, "getrawtransaction", [tr_stm["txid"], True], headers=ro_headers
+        )
+        assert st_tr == 200, tr_raw
+        utr_vout, utr_sats = find_output_by_value_or_index(tr_raw["result"], user_p2tr)
+
+        prep_tr_st, prep_tr_text = http_request(
+            f"http://127.0.0.1:{idx_sponsor_port}/api/v1/sponsor/prepare",
+            method="POST",
+            body=json.dumps(
+                {
+                    "sender_address": user_p2tr,
+                    "sender_txid": tr_stm["txid"],
+                    "sender_vout": utr_vout,
+                    "sender_value_sats": utr_sats,
+                    "sender_kind": "p2tr",
+                    "property_id": prop_id,
+                    "amount": 2000000,
+                    "recipient_address": issuer_p2tr,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert prep_tr_st == 200, f"indexer-backed Taproot prepare failed: {prep_tr_st} {prep_tr_text}"
+        prep_tr = json.loads(prep_tr_text)
+
+        signed_tr_in = run_cli(
+            [
+                str(tx_bin),
+                "sign-input",
+                "--tx",
+                prep_tr["unsigned_tx_hex"],
+                "--index",
+                "0",
+                "--kind",
+                "p2tr",
+                "--prevout",
+                f"{utr_sats}:{user_p2tr}",
+                "--prevout",
+                f"{cb4_sats}:{ISSUER_ADDR}",
+                "--wif",
+                USER_WIF,
+            ]
+        )
+        fin_tr_st, fin_tr_text = http_request(
+            f"http://127.0.0.1:{idx_sponsor_port}/api/v1/sponsor/finalize",
+            method="POST",
+            body=json.dumps(
+                {
+                    "lease_id": prep_tr["lease_id"],
+                    "user_signed_tx_hex": signed_tr_in["raw_tx_hex"],
+                    "broadcast": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert fin_tr_st == 200, f"indexer-backed Taproot finalize failed: {fin_tr_st} {fin_tr_text}"
+        fin_tr = json.loads(fin_tr_text)
+        assert fin_tr["broadcasted"] is True, fin_tr
+
+        # Mine 1 block and wait for mastercoin-indexer serve's 200ms background poller to auto-index it
+        mine_blocks(backend_url, backend_headers, 1, ISSUER_ADDR)
+        deadline = time.time() + 10.0
+        post_bal = None
+        while time.time() < deadline:
+            st_pbl, pbl_text = http_request(
+                f"http://127.0.0.1:{idx_sponsor_port}/api/v1/balance?address={user_p2tr}&property={prop_id}"
+            )
+            if st_pbl == 200:
+                pbl = json.loads(pbl_text)
+                if pbl["balance"] == "0.10000000":
+                    post_bal = pbl
+                    break
+            time.sleep(0.15)
+        assert post_bal is not None, "mastercoin-indexer serve poller did not index new Taproot block"
+
+        # Confirm 100% parity against live omnicored on both Taproot addresses
+        st_o1, o1 = rpc_call(proxy_url, "omni_getbalance", [user_p2tr, prop_id], headers=ro_headers)
+        st_o2, o2 = rpc_call(proxy_url, "omni_getbalance", [issuer_p2tr, prop_id], headers=ro_headers)
+        assert st_o1 == 200 and o1["result"]["balance"] == "0.10000000", o1
+        assert st_o2 == 200 and o2["result"]["balance"] == "0.07000000", o2
+
+        print(
+            f"PASS: All 14 live regtest e2e stages passed "
+            f"(mastercoin-indexer verified {idx_res['verified_balances']} balances + "
+            f"snapshot resume + full omnicored-free commerce stack with gasless bcrt1p live indexing; "
+            f"state_hash={idx_res['state_hash'][:16]}...)."
         )
         return 0
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
-        if indexer_proc is not None:
-            indexer_proc.terminate()
-            try:
-                indexer_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                indexer_proc.kill()
-                indexer_proc.wait(timeout=5)
+        for proc in (idx_sponsor_proc, idx_proxy_proc, indexer_proc):
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
         if sponsor_proc is not None:
             sponsor_proc.terminate()
             try:

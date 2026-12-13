@@ -288,9 +288,36 @@
                   <td class="mono-cell" id="tr-live-supply">Connect upstream proxy to query</td>
                   <td><code>mastercoin-issuer</code> compliance report</td>
                 </tr>
+                <tr>
+                  <td>L1 Indexer / Consensus Backend</td>
+                  <td class="mono-cell" id="tr-backend-info">Checking backend…</td>
+                  <td><code>mastercoin-indexer</code> / <code>omnicored</code></td>
+                </tr>
               </tbody>
             </table>
           </div>
+        </div>
+
+        <div class="surface-card" style="margin-top:16px;">
+          <h2>Address Balance Lookup (Legacy · bc1q · bc1p)</h2>
+          <p class="card-lead">Query live available, MetaDEx-reserved, and frozen token balances directly from the connected L1 backend.</p>
+          <form id="balance-lookup-form" class="field-stack">
+            <div class="field-row">
+              <div class="field-group">
+                <label for="bl-address">Bitcoin / Mastercoin Address</label>
+                <input id="bl-address" class="mono-input" type="text" placeholder="1..., 3..., bc1q..., bc1p..., or bcrt1p..." required />
+              </div>
+              <div class="field-group">
+                <label for="bl-property">Property ID</label>
+                <input id="bl-property" type="number" min="1" value="3" required />
+              </div>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn-secondary" id="btn-lookup-balance">Check Live Balance</button>
+            </div>
+          </form>
+          <div id="bl-error" class="error-box" hidden></div>
+          <div id="bl-result" class="code-drawer" style="margin-top:10px;" hidden></div>
         </div>
       </section>
 

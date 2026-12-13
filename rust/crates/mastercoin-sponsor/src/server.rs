@@ -188,29 +188,45 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 .collect::<Vec<_>>()
                 .join(",");
 
-            // Optional live query of the primary whitelisted property if proxy_client is wired
+            // Optional live query of the primary whitelisted property & backend info if proxy_client is wired
             let mut live_extra = String::new();
-            if let (Some(client), Some(&primary_prop)) =
-                (&relay.proxy_client, relay.policy.allowed_properties.first())
-            {
-                if let Ok(prop_resp) = client.get_property(primary_prop) {
-                    if prop_resp.status_code == 200 {
-                        let name = extract_json_str(&prop_resp.body, "name")
-                            .unwrap_or_else(|| "ManagedProperty".to_string());
-                        let tot = extract_json_str(&prop_resp.body, "totaltokens")
-                            .unwrap_or_else(|| "0".to_string());
-                        let holders = client
-                            .get_all_balances_for_id(primary_prop)
-                            .ok()
-                            .map(|b| b.body.matches("\"address\"").count())
-                            .unwrap_or(0);
-                        live_extra = format!(
-                            ",\"live_property_id\":{},\"live_property_name\":\"{}\",\"live_property_total_tokens\":\"{}\",\"live_property_holders\":{}",
-                            primary_prop,
-                            escape_json(&name),
-                            escape_json(&tot),
-                            holders
-                        );
+            if let Some(client) = &relay.proxy_client {
+                if let Ok(info_resp) = client.get_info() {
+                    if info_resp.status_code == 200 {
+                        if let Some(block_h) = extract_json_u64(&info_resp.body, "block") {
+                            live_extra.push_str(&format!(",\"live_block_height\":{}", block_h));
+                        }
+                        let is_idx = extract_json_bool(&info_resp.body, "mastercoin_indexer")
+                            .unwrap_or(false);
+                        live_extra.push_str(&format!(",\"live_backend_indexer\":{}", is_idx));
+                        if let Some(sh) = extract_json_str(&info_resp.body, "state_hash") {
+                            live_extra.push_str(&format!(
+                                ",\"live_state_hash\":\"{}\"",
+                                escape_json(&sh)
+                            ));
+                        }
+                    }
+                }
+                if let Some(&primary_prop) = relay.policy.allowed_properties.first() {
+                    if let Ok(prop_resp) = client.get_property(primary_prop) {
+                        if prop_resp.status_code == 200 {
+                            let name = extract_json_str(&prop_resp.body, "name")
+                                .unwrap_or_else(|| "ManagedProperty".to_string());
+                            let tot = extract_json_str(&prop_resp.body, "totaltokens")
+                                .unwrap_or_else(|| "0".to_string());
+                            let holders = client
+                                .get_all_balances_for_id(primary_prop)
+                                .ok()
+                                .map(|b| b.body.matches("\"address\"").count())
+                                .unwrap_or(0);
+                            live_extra.push_str(&format!(
+                                ",\"live_property_id\":{},\"live_property_name\":\"{}\",\"live_property_total_tokens\":\"{}\",\"live_property_holders\":{}",
+                                primary_prop,
+                                escape_json(&name),
+                                escape_json(&tot),
+                                holders
+                            ));
+                        }
                     }
                 }
             }
@@ -351,6 +367,65 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                     let j = rep.to_json();
                     write_http(&mut stream, 200, "application/json", j.as_bytes())
                 }
+                Err(e) => write_json_error(&mut stream, 502, &e),
+            }
+        }
+        ("GET", "/api/v1/balance") => {
+            let mut address: Option<String> = None;
+            let mut prop_id: Option<u32> = None;
+            for kv in query.split('&') {
+                if let Some(v) = kv.strip_prefix("address=") {
+                    address = Some(v.to_string());
+                } else if let Some(v) = kv.strip_prefix("property=") {
+                    match v.parse::<u32>() {
+                        Ok(id) if id > 0 => prop_id = Some(id),
+                        _ => return write_json_error(&mut stream, 400, "invalid property id"),
+                    }
+                }
+            }
+            let addr = match address {
+                Some(a) if !a.is_empty() => a,
+                _ => return write_json_error(&mut stream, 400, "missing address query parameter"),
+            };
+            if let Err(e) = Address::parse(&addr) {
+                return write_json_error(&mut stream, 400, &format!("invalid address: {}", e));
+            }
+            let pid = prop_id
+                .or_else(|| relay.policy.allowed_properties.first().copied())
+                .unwrap_or(3);
+            let client = match &relay.proxy_client {
+                Some(c) => c,
+                None => {
+                    return write_json_error(
+                        &mut stream,
+                        503,
+                        "no upstream mastercoin-proxy configured on this relay",
+                    )
+                }
+            };
+            match client.get_balance(&addr, pid) {
+                Ok(resp) if resp.status_code == 200 && !resp.body.contains("\"error\":{") => {
+                    let bal = extract_json_str(&resp.body, "balance")
+                        .unwrap_or_else(|| "0".to_string());
+                    let res = extract_json_str(&resp.body, "reserved")
+                        .unwrap_or_else(|| "0".to_string());
+                    let frz = extract_json_str(&resp.body, "frozen")
+                        .unwrap_or_else(|| "0".to_string());
+                    let j = format!(
+                        "{{\"ok\":true,\"address\":\"{}\",\"property_id\":{},\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
+                        escape_json(&addr),
+                        pid,
+                        escape_json(&bal),
+                        escape_json(&res),
+                        escape_json(&frz)
+                    );
+                    write_http(&mut stream, 200, "application/json", j.as_bytes())
+                }
+                Ok(resp) => write_json_error(
+                    &mut stream,
+                    502,
+                    &format!("upstream omni_getbalance failed (HTTP {})", resp.status_code),
+                ),
                 Err(e) => write_json_error(&mut stream, 502, &e),
             }
         }
