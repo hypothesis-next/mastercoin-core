@@ -94,6 +94,11 @@ features, also on testnet and regtest (rules.cpp:307,358), so it cannot even be 
 tests. There is no interpreter, no bet logic and no RPC. The whitepaper's bet/CFD market was
 never built; only the activation plumbing reserves its slot.
 
+*(Follow-up design spec: L1 `FEATURE_BETTING` / Type 40 is permanently retired on L1; non-custodial
+hedging, parametric insurance, and conditional contracts are instead specified on L2 via
+adaptor-signature DLCs and shielded oracle settlement in
+[L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md).)*
+
 ### 8. Data feeds / oracles — PARTIAL
 The spec's data-stream types (30 Register a Data Stream, 31 Publish Data) were never implemented;
 type 31 was repurposed as `MSC_TYPE_NOTIFICATION` (omnicore.h). What exists is generic data
