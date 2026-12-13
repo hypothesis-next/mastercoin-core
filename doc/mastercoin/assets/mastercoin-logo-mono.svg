@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Mastercoin Core Monochrome Logo">
+  <defs>
+    <mask id="cutout">
+      <rect width="512" height="512" fill="#FFFFFF"/>
+      <circle cx="256" cy="256" r="212" fill="none" stroke="#000000" stroke-width="10"/>
+      <path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z" fill="#000000"/>
+      <path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z" fill="#000000"/>
+      <circle cx="256" cy="286" r="61" fill="#000000"/>
+    </mask>
+  </defs>
+  <circle cx="256" cy="256" r="244" fill="currentColor" mask="url(#cutout)"/>
+</svg>
