@@ -645,6 +645,11 @@ fn handle_wallet_http(
             }
         })
         .unwrap_or(0);
+    const MAX_WALLET_BODY_BYTES: usize = 256 * 1024;
+    if content_len > MAX_WALLET_BODY_BYTES {
+        write_wallet_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+        return;
+    }
     let body_start = header_end + 4;
     while raw.len() - body_start < content_len {
         let Ok(n) = stream.read(&mut chunk) else {
@@ -657,6 +662,23 @@ fn handle_wallet_http(
     }
     let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
         .to_string();
+
+    let req_line = headers.lines().next().unwrap_or("");
+
+    // Handle browser CORS preflight before Bearer auth check (browsers omit Authorization on OPTIONS)
+    if req_line.starts_with("OPTIONS ") {
+        let resp = concat!(
+            "HTTP/1.1 204 No Content\r\n",
+            "Access-Control-Allow-Origin: *\r\n",
+            "Access-Control-Allow-Headers: Authorization, Content-Type\r\n",
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+            "Access-Control-Max-Age: 600\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
 
     // Constant-time Bearer auth required on ALL wallet endpoints
     let presented = headers.lines().find_map(|line| {
@@ -676,7 +698,6 @@ fn handle_wallet_http(
         return;
     }
 
-    let req_line = headers.lines().next().unwrap_or("");
     if req_line.starts_with("GET /wallet/address ") {
         let w = wallet.lock().unwrap();
         let addr = w.address();
@@ -751,7 +772,12 @@ fn handle_wallet_http(
             write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing send fields"}"#);
             return;
         };
+        let Ok(aid_u32) = u32::try_from(aid) else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"asset_id exceeds u32::MAX"}"#);
+            return;
+        };
         let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
+        let batched = extract_json_bool(&body, "batched").unwrap_or(false);
         let (Ok(sp_v), Ok(xp_v), Ok(ek_v)) =
             (hex::decode(&sp_hex), hex::decode(&xp_hex), hex::decode(&ek_hex))
         else {
@@ -768,12 +794,53 @@ fn handle_wallet_http(
             mlkem768_ek: ek_v,
         };
         let mut w = wallet.lock().unwrap();
-        match w.send_private(&recipient, aid as u32, amt, memo_str.as_bytes()) {
+        let res = if batched {
+            w.send_private_batched(&recipient, aid_u32, amt, memo_str.as_bytes())
+        } else {
+            w.send_private(&recipient, aid_u32, amt, memo_str.as_bytes())
+        };
+        match res {
             Ok(digest) => write_wallet_json(
                 stream,
                 "200 OK",
-                &format!(r#"{{"ok":true,"tx_digest":"{digest}"}}"#),
+                &format!(r#"{{"ok":true,"tx_digest":"{digest}","batched":{batched}}}"#),
             ),
+            Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/pegin-payload ") {
+        let (Some(aid), Some(amt)) = (
+            extract_json_u64(&body, "asset_id"),
+            extract_json_u64(&body, "amount"),
+        ) else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing asset_id or amount"}"#);
+            return;
+        };
+        let Ok(aid_u32) = u32::try_from(aid) else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"asset_id exceeds u32::MAX"}"#);
+            return;
+        };
+        if amt == 0 {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"amount must be > 0"}"#);
+            return;
+        }
+        let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
+        let w = wallet.lock().unwrap();
+        let addr = w.address();
+        let bl = random_scalar_from_urandom();
+        match encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes()) {
+            Ok((note_pk, env)) => {
+                let commit = pedersen_commit_asset(amt, bl, aid_u32);
+                let resp = format!(
+                    r#"{{"commitment":"{}","note_pk":"{}","envelope_hex":"{}"}}"#,
+                    hex::encode(&commit.to_bytes()),
+                    hex::encode(&note_pk),
+                    hex::encode(&env)
+                );
+                write_wallet_json(stream, "200 OK", &resp);
+            }
             Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
         }
         return;
@@ -784,7 +851,7 @@ fn handle_wallet_http(
 
 fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -951,7 +1018,35 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     let colon = rest.find(':')?;
     let after = rest[colon + 1..].trim_start();
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    if let Some(next_ch) = after[digits.len()..].chars().next() {
+        if !matches!(next_ch, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n') {
+            return None;
+        }
+    }
     digits.parse::<u64>().ok()
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?;
+    let val = after_colon.trim_start();
+    if val.starts_with("true") {
+        let next = val[4..].chars().next();
+        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
+            return Some(true);
+        }
+    } else if val.starts_with("false") {
+        let next = val[5..].chars().next();
+        if next.map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n')) {
+            return Some(false);
+        }
+    }
+    None
 }
 
 fn extract_json_u32_array(json: &str, key: &str) -> Vec<u32> {

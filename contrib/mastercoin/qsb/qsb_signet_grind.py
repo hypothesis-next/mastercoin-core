@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Mastercoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""QSB Signet Milestone (#65) GPU Grind Driver & Independent Verifier.
+
+Bridges Mastercoin Core's public-only `exportqsbgrind` RPC with an external
+CUDA GPU solver (e.g., avihu28/Quantum-Safe-Bitcoin-Transactions/config_a/gpu)
+and feeds the cryptographically verified solution back into `createqsbspend`.
+
+Zero secret HORS preimages ever leave `omnicored`.
+
+Credit: QSB designed and led by David Johnston (OmniLayer/Omni-QSB),
+implemented by Bernardo, based on Config A from the QSB paper by Avihu Levy,
+MIT licence, adopted into mastercoin-core with attribution.
+"""
+
+import argparse
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+# secp256k1 curve parameters
+SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+SECP_G = (SECP_GX, SECP_GY)
+
+
+def _point_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % SECP_P == 0:
+            return None
+        lam = (3 * x1 * x1 * pow(2 * y1, SECP_P - 2, SECP_P)) % SECP_P
+    else:
+        lam = ((y2 - y1) * pow(x2 - x1, SECP_P - 2, SECP_P)) % SECP_P
+    x3 = (lam * lam - x1 - x2) % SECP_P
+    y3 = (lam * (x1 - x3) - y1) % SECP_P
+    return (x3, y3)
+
+
+def _point_mul(k, point):
+    k %= SECP_N
+    if k == 0 or point is None:
+        return None
+    result = None
+    addend = point
+    while k:
+        if k & 1:
+            result = _point_add(result, addend)
+        addend = _point_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def compress_pubkey(point) -> bytes:
+    x, y = point
+    prefix = b"\x02" if (y & 1) == 0 else b"\x03"
+    return prefix + x.to_bytes(32, "big")
+
+
+def parse_minimal_der_with_hashtype(sig: bytes):
+    """Strict BIP 66 DER + 1-byte sighash parser returning (r, s, hashtype) or None."""
+    if len(sig) < 9 or len(sig) > 73:
+        return None
+    if sig[0] != 0x30 or sig[1] != len(sig) - 3:
+        return None
+    if sig[2] != 0x02:
+        return None
+    r_len = sig[3]
+    if r_len == 0 or r_len > 33 or 5 + r_len >= len(sig):
+        return None
+    r_bytes = sig[4 : 4 + r_len]
+    if r_bytes[0] & 0x80:
+        return None
+    if r_len > 1 and r_bytes[0] == 0x00 and not (r_bytes[1] & 0x80):
+        return None
+    if r_len == 33 and r_bytes[0] != 0x00:
+        return None
+    s_pos = 4 + r_len
+    if sig[s_pos] != 0x02:
+        return None
+    s_len = sig[s_pos + 1]
+    if s_len == 0 or s_len > 33 or r_len + s_len + 7 != len(sig):
+        return None
+    s_bytes = sig[s_pos + 2 : s_pos + 2 + s_len]
+    if s_bytes[0] & 0x80:
+        return None
+    if s_len > 1 and s_bytes[0] == 0x00 and not (s_bytes[1] & 0x80):
+        return None
+    if s_len == 33 and s_bytes[0] != 0x00:
+        return None
+    r = int.from_bytes(r_bytes, "big")
+    s = int.from_bytes(s_bytes, "big")
+    if r <= 0 or r >= SECP_N or s <= 0 or s >= SECP_N:
+        return None
+    return (r, s, sig[-1])
+
+
+def is_valid_der_low_s_puzzle(puzzle_hash: bytes) -> bool:
+    parsed = parse_minimal_der_with_hashtype(puzzle_hash)
+    if parsed is None:
+        return False
+    _, s, _ = parsed
+    return s <= (SECP_N // 2)
+
+
+def recover_pubkeys(sighash_bytes: bytes, der_sig_with_hashtype: bytes):
+    """Recover all valid compressed secp256k1 pubkeys for recid 0..3."""
+    parsed = parse_minimal_der_with_hashtype(der_sig_with_hashtype)
+    if parsed is None:
+        return []
+    r, s, _ = parsed
+    z = int.from_bytes(sighash_bytes, "big")
+    r_inv = pow(r, SECP_N - 2, SECP_N)
+    neg_z_rinv = (-z * r_inv) % SECP_N
+    s_rinv = (s * r_inv) % SECP_N
+
+    out = []
+    for recid in range(4):
+        x = r + (SECP_N if (recid & 2) else 0)
+        if x >= SECP_P:
+            continue
+        y_sq = (pow(x, 3, SECP_P) + 7) % SECP_P
+        y = pow(y_sq, (SECP_P + 1) // 4, SECP_P)
+        if (y * y) % SECP_P != y_sq:
+            continue
+        if (y & 1) != (recid & 1):
+            y = SECP_P - y
+        q = _point_add(_point_mul(s_rinv, (x, y)), _point_mul(neg_z_rinv, SECP_G))
+        if q is not None:
+            out.append((recid, compress_pubkey(q)))
+    return out
+
+
+def encode_varint(n: int) -> bytes:
+    if n < 0xFD:
+        return bytes([n])
+    if n <= 0xFFFF:
+        return b"\xfd" + struct.pack("<H", n)
+    if n <= 0xFFFFFFFF:
+        return b"\xfe" + struct.pack("<I", n)
+    return b"\xff" + struct.pack("<Q", n)
+
+
+def push_data_bytes(data: bytes) -> bytes:
+    n = len(data)
+    if n < 0x4C:
+        return bytes([n]) + data
+    if n <= 0xFF:
+        return b"\x4c" + bytes([n]) + data
+    if n <= 0xFFFF:
+        return b"\x4d" + struct.pack("<H", n) + data
+    return b"\x4e" + struct.pack("<I", n) + data
+
+
+def find_and_delete(script: bytes, push_bytes: bytes) -> bytes:
+    """Bitcoin Core script opcode-aligned FindAndDelete for a single push."""
+    target = push_data_bytes(push_bytes)
+    tlen = len(target)
+    out = bytearray()
+    i = 0
+    n = len(script)
+    while i < n:
+        if script[i : i + tlen] == target:
+            i += tlen
+            continue
+        op = script[i]
+        step = 1
+        if 1 <= op <= 75:
+            step = 1 + op
+        elif op == 0x4C and i + 1 < n:
+            step = 2 + script[i + 1]
+        elif op == 0x4D and i + 2 < n:
+            step = 3 + int.from_bytes(script[i + 1 : i + 3], "little")
+        elif op == 0x4E and i + 4 < n:
+            step = 5 + int.from_bytes(script[i + 1 : i + 5], "little")
+        out.extend(script[i : i + step])
+        i += step
+    return bytes(out)
+
+
+def dsha256(data: bytes) -> bytes:
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def puzzle_hash(pubkey_bytes: bytes, hash_mode: str) -> bytes:
+    if hash_mode == "sha256":
+        return hashlib.sha256(pubkey_bytes).digest()
+    if hash_mode == "ripemd160":
+        return hashlib.new("ripemd160", pubkey_bytes).digest()
+    raise ValueError(f"Unsupported hash_mode: {hash_mode}")
+
+
+def compute_legacy_sighash_all(bundle: dict, script_code: bytes, qsb_sequence: int, locktime: int) -> bytes:
+    preimage = (
+        struct.pack("<I", bundle["tx_version"])
+        + encode_varint(2)
+        + bytes.fromhex(bundle["txin0_preimage_hex"])
+        + bytes.fromhex(bundle["txin1_prefix_hex"])
+        + encode_varint(len(script_code))
+        + script_code
+        + struct.pack("<I", qsb_sequence)
+        + encode_varint(1)
+        + bytes.fromhex(bundle["serialized_output_hex"])
+        + struct.pack("<I", locktime)
+        + struct.pack("<I", 1)  # SIGHASH_ALL
+    )
+    return dsha256(preimage)
+
+
+def verify_solution(bundle: dict, qsb_sequence: int, locktime: int, r1_indices, r2_indices):
+    """Independently verify Pinning, Round 1, and Round 2 BIP 66 low-S DER puzzles."""
+    full_script = bytes.fromhex(bundle["full_script_hex"])
+    pin_sig = bytes.fromhex(bundle["pin_sig"])
+    sig_r1 = bytes.fromhex(bundle["sig_r1"])
+    sig_r2 = bytes.fromhex(bundle["sig_r2"])
+    hash_mode = bundle["hash_mode"]
+
+    # 1. Pinning check
+    pin_sc = find_and_delete(full_script, pin_sig)
+    pin_sh = compute_legacy_sighash_all(bundle, pin_sc, qsb_sequence, locktime)
+    pin_hit = None
+    for recid, pk in recover_pubkeys(pin_sh, pin_sig):
+        ph = puzzle_hash(pk, hash_mode)
+        if is_valid_der_low_s_puzzle(ph):
+            pin_hit = (recid, pk.hex(), ph.hex())
+            break
+    if pin_hit is None:
+        return False, "Pinning puzzle FAILED: (sequence, locktime) does not yield a BIP 66 low-S DER puzzle hash"
+
+    # 2. Round 1 & Round 2 checks
+    for r_num, sig_r, dummy_key, indices, expected_len in [
+        (1, sig_r1, "round1_dummy_sigs", r1_indices, bundle["t1_signed"] + bundle["t1_bonus"]),
+        (2, sig_r2, "round2_dummy_sigs", r2_indices, bundle["t2_signed"] + bundle["t2_bonus"]),
+    ]:
+        if len(indices) != expected_len or len(set(indices)) != expected_len:
+            return False, f"Round {r_num}: expected {expected_len} unique indices, got {indices}"
+        dummies = bundle[dummy_key]
+        sc = find_and_delete(full_script, sig_r)
+        for idx in indices:
+            if idx < 0 or idx >= len(dummies):
+                return False, f"Round {r_num}: index {idx} out of range [0, {len(dummies)})"
+            sc = find_and_delete(sc, bytes.fromhex(dummies[idx]))
+        sh = compute_legacy_sighash_all(bundle, sc, qsb_sequence, locktime)
+        hit = None
+        for recid, pk in recover_pubkeys(sh, sig_r):
+            ph = puzzle_hash(pk, hash_mode)
+            if is_valid_der_low_s_puzzle(ph):
+                hit = (recid, pk.hex(), ph.hex())
+                break
+        if hit is None:
+            return False, f"Round {r_num} puzzle FAILED: subset {indices} does not yield a BIP 66 low-S DER puzzle hash"
+
+    return True, f"ALL 3 PUZZLES VERIFIED (pin recid={pin_hit[0]}, hash_mode={hash_mode})"
+
+
+def run_cli(cli_args, method, *params):
+    cmd = list(cli_args) + [method] + [str(p) for p in params]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"omnicore-cli {method} failed ({proc.returncode}): {proc.stderr.strip()}")
+    out = proc.stdout.strip()
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return out
+
+
+def cmd_prepare(args):
+    cli = args.cli.split()
+    if args.rpcwallet:
+        cli.append(f"-rpcwallet={args.rpcwallet}")
+    rpc_params = [args.txid, args.vout, args.destination]
+    if args.helper_txid is not None or args.helper_vout is not None:
+        if args.helper_txid is None or args.helper_vout is None:
+            raise SystemExit("ERROR: --helper-txid and --helper-vout must be passed together")
+        rpc_params += ["", args.helper_txid, args.helper_vout, args.fee_sat]
+    else:
+        rpc_params += ["", "null", "null", args.fee_sat]
+
+    # Call exportqsbgrind via -named to avoid positional null ambiguity
+    named_cmd = cli + [
+        "-named",
+        "exportqsbgrind",
+        f"txid={args.txid}",
+        f"vout={args.vout}",
+        f"destination={args.destination}",
+        f"fee_sat={args.fee_sat}",
+    ]
+    if args.helper_txid is not None:
+        named_cmd += [f"helper_txid={args.helper_txid}", f"helper_vout={args.helper_vout}"]
+    proc = subprocess.run(named_cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SystemExit(f"ERROR: exportqsbgrind failed: {proc.stderr.strip()}")
+    bundle = json.loads(proc.stdout)
+
+    if bundle.get("contains_preimages", True) is not False:
+        raise SystemExit("SAFETY ABORT: bundle did not assert contains_preimages=false")
+
+    # Compute EC scalar constants for pin_sig, sig_r1, sig_r2 to feed CUDA kernels directly
+    gpu_constants = {}
+    for label, key in [("pin", "pin_sig"), ("round1", "sig_r1"), ("round2", "sig_r2")]:
+        parsed = parse_minimal_der_with_hashtype(bytes.fromhex(bundle[key]))
+        if parsed is None:
+            raise SystemExit(f"ERROR: invalid DER signature in bundle[{key}]")
+        r, s, hashtype = parsed
+        r_inv = pow(r, SECP_N - 2, SECP_N)
+        neg_r_inv = (-r_inv) % SECP_N
+        u2 = (s * r_inv) % SECP_N
+        y_sq = (pow(r, 3, SECP_P) + 7) % SECP_P
+        y = pow(y_sq, (SECP_P + 1) // 4, SECP_P)
+        if y & 1:
+            y = SECP_P - y
+        u2r = _point_mul(u2, (r, y))
+        gpu_constants[label] = {
+            "r": hex(r),
+            "s": hex(s),
+            "hashtype": hashtype,
+            "r_inv": hex(r_inv),
+            "neg_r_inv": hex(neg_r_inv),
+            "u2R_x": hex(u2r[0]),
+            "u2R_y": hex(u2r[1]),
+        }
+
+    bundle["gpu_ec_constants"] = gpu_constants
+    out_path = Path(args.out)
+    out_path.write_text(json.dumps(bundle, indent=2) + "\n")
+    print(f"Wrote public-only QSB grind bundle to {out_path}")
+    print(f"  funding: {bundle['funding_txid']}:{bundle['funding_vout']} ({bundle['funding_value_sat']} sats)")
+    print(f"  helper:  {bundle['helper_txid']}:{bundle['helper_vout']} ({bundle['helper_value_sat']} sats)")
+    print(f"  dest:    {bundle['dest_address']} (dest_is_qsb={bundle['dest_is_qsb']}, output={bundle['output_value_sat']} sats, fee={bundle['fee_sat']} sats)")
+    print(f"  config:  n={bundle['n']}, R1={bundle['t1_signed']}+{bundle['t1_bonus']}b, R2={bundle['t2_signed']}+{bundle['t2_bonus']}b, hash_mode={bundle['hash_mode']}")
+
+
+def cmd_verify_hit(args):
+    bundle = json.loads(Path(args.bundle).read_text())
+    r1 = json.loads(args.round1_indices)
+    r2 = json.loads(args.round2_indices)
+    ok, msg = verify_solution(bundle, args.sequence, args.locktime, r1, r2)
+    print(msg)
+    sys.exit(0 if ok else 1)
+
+
+def cmd_assemble(args):
+    bundle = json.loads(Path(args.bundle).read_text())
+    r1 = json.loads(args.round1_indices)
+    r2 = json.loads(args.round2_indices)
+    ok, msg = verify_solution(bundle, args.sequence, args.locktime, r1, r2)
+    if not ok:
+        raise SystemExit(f"REFUSING TO ASSEMBLE — local verification failed: {msg}")
+    print(f"Local check passed: {msg}")
+
+    cli = args.cli.split()
+    if args.rpcwallet:
+        cli.append(f"-rpcwallet={args.rpcwallet}")
+    cmd = cli + [
+        "-named",
+        "createqsbspend",
+        f"txid={bundle['funding_txid']}",
+        f"vout={bundle['funding_vout']}",
+        f"destination={bundle['dest_address']}",
+        f"locktime={args.locktime}",
+        f"round1_indices={json.dumps(r1)}",
+        f"round2_indices={json.dumps(r2)}",
+        f"helper_txid={bundle['helper_txid']}",
+        f"helper_vout={bundle['helper_vout']}",
+        f"sequence={args.sequence}",
+        f"fee_sat={bundle['fee_sat']}",
+        "allow_unsolved_template=false",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SystemExit(f"ERROR: createqsbspend failed: {proc.stderr.strip()}")
+    res = json.loads(proc.stdout)
+    print(json.dumps(res, indent=2))
+
+    if args.test_accept:
+        accept = run_cli(cli, "testmempoolaccept", json.dumps([res["rawtx"]]))
+        print("testmempoolaccept:", json.dumps(accept, indent=2))
+    if args.broadcast:
+        txid = run_cli(cli, "sendrawtransaction", res["rawtx"])
+        print("Broadcast txid:", txid)
+        if res.get("dest_is_qsb"):
+            print(
+                f"Next step: omnicore-cli registerqsbfunding "
+                f"{bundle['dest_address']} {txid} {res.get('dest_qsb_vout', 0)}"
+            )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="QSB Signet Milestone (#65) GPU grind driver & verifier")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_prep = sub.add_parser("prepare", help="Export public-only grind bundle from omnicored via exportqsbgrind")
+    p_prep.add_argument("--cli", default="omnicore-cli -signet", help="omnicore-cli command prefix")
+    p_prep.add_argument("--rpcwallet", default="", help="Optional wallet name")
+    p_prep.add_argument("--txid", required=True, help="Funded QSB UTXO txid")
+    p_prep.add_argument("--vout", type=int, required=True, help="Funded QSB UTXO vout")
+    p_prep.add_argument("--destination", required=True, help="Destination address (classical or pending QSB qst1...)")
+    p_prep.add_argument("--helper-txid", default=None, help="Optional explicit helper UTXO txid")
+    p_prep.add_argument("--helper-vout", type=int, default=None, help="Optional explicit helper UTXO vout")
+    p_prep.add_argument("--fee-sat", type=int, default=31000, help="Fee in satoshis (default 31000)")
+    p_prep.add_argument("--out", default="grind_bundle.json", help="Output JSON bundle path")
+    p_prep.set_defaults(func=cmd_prepare)
+
+    p_ver = sub.add_parser("verify-hit", help="Cryptographically verify a GPU solver solution locally")
+    p_ver.add_argument("--bundle", required=True, help="Path to grind_bundle.json")
+    p_ver.add_argument("--sequence", type=int, required=True, help="Solved QSB input nSequence")
+    p_ver.add_argument("--locktime", type=int, required=True, help="Solved nLockTime")
+    p_ver.add_argument("--round1-indices", required=True, help="JSON list of 9 Round 1 indices")
+    p_ver.add_argument("--round2-indices", required=True, help="JSON list of 9 Round 2 indices")
+    p_ver.set_defaults(func=cmd_verify_hit)
+
+    p_asm = sub.add_parser("assemble", help="Verify hit, assemble signed spend tx via createqsbspend, and optionally broadcast")
+    p_asm.add_argument("--cli", default="omnicore-cli -signet", help="omnicore-cli command prefix")
+    p_asm.add_argument("--rpcwallet", default="", help="Optional wallet name")
+    p_asm.add_argument("--bundle", required=True, help="Path to grind_bundle.json")
+    p_asm.add_argument("--sequence", type=int, required=True, help="Solved QSB input nSequence")
+    p_asm.add_argument("--locktime", type=int, required=True, help="Solved nLockTime")
+    p_asm.add_argument("--round1-indices", required=True, help="JSON list of 9 Round 1 indices")
+    p_asm.add_argument("--round2-indices", required=True, help="JSON list of 9 Round 2 indices")
+    p_asm.add_argument("--test-accept", action="store_true", help="Run testmempoolaccept on the signed rawtx")
+    p_asm.add_argument("--broadcast", action="store_true", help="Broadcast via sendrawtransaction")
+    p_asm.set_defaults(func=cmd_assemble)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

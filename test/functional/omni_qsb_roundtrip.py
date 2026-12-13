@@ -162,18 +162,43 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
         )
 
-        # Destination cannot be a QSB address
+        # Unknown QSB destination (not in pending material) must be rejected;
+        # pending QSB address from createqsbaddress IS supported for QSB -> QSB rotation!
         assert_raises_rpc_error(
             -5,
-            "Destination cannot be a QSB address",
+            "no pending material",
             wallet.createqsbspend,
             fund_txid,
             fund_vout,
-            qsb_addr2,
+            qsb_addr2,  # already registered, no longer pending
             700000,
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
         )
+
+        # exportqsbgrind: exports public-only GPU grind bundle (zero preimages) for classical destination
+        grind = wallet.exportqsbgrind(fund_txid, fund_vout, dest_addr)
+        assert_equal(grind["contains_preimages"], False)
+        assert_equal(grind["funding_txid"], fund_txid)
+        assert_equal(grind["funding_vout"], fund_vout)
+        assert_equal(grind["dest_is_qsb"], False)
+        assert_equal(grind["hash_mode"], "sha256")
+        assert_equal(grind["n"], 150)
+        assert_equal(len(grind["round1_dummy_sigs"]), 150)
+        assert_equal(len(grind["round2_dummy_sigs"]), 150)
+        assert_equal(grind["full_script_hex"], qsb_script_hex)
+        assert_equal(len(grind["pin_scriptcode_sha256"]), 64)
+        assert len(grind["pin_prefix_hex"]) > 10000
+
+        # QSB -> pending QSB rotation: create fresh pending destination qsb_addr3,
+        # export its grind bundle, and build a QSB -> QSB spend transaction!
+        created3 = wallet.createqsbaddress()
+        qsb_addr3 = created3["address"]
+        grind_q2q = wallet.exportqsbgrind(fund_txid, fund_vout, qsb_addr3, "", None, None, 25000)
+        assert_equal(grind_q2q["dest_is_qsb"], True)
+        assert_equal(grind_q2q["dest_script_hex"], created3["scriptPubKey"])
+        assert_equal(grind_q2q["fee_sat"], 25000)
+        assert_equal(grind_q2q["contains_preimages"], False)
 
         # Passing only helper_txid without helper_vout must be rejected
         assert_raises_rpc_error(
@@ -317,6 +342,32 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(decoded_spend2["vin"][1]["txid"], ext_txid)
         assert_equal(decoded_spend2["vin"][1]["vout"], ext_vout)
         assert_equal(len(decoded_spend2["vout"]), 1)
+
+        # QSB -> pending QSB spend (pure post-quantum output rotation, custom fee_sat=25000)
+        spend_q2q = wallet.createqsbspend(
+            ext_txid,
+            ext_vout,
+            qsb_addr3,
+            500001,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            explicit_helper["txid"],
+            explicit_helper["vout"],
+            0xfffffffe,
+            True,   # allow_reuse (template test on ext_txid)
+            True,   # allow_unsolved_template
+            25000,  # custom fee_sat matching grind_q2q
+        )
+        assert_equal(spend_q2q["status"], "success")
+        assert_equal(spend_q2q["helper_signed"], True)
+        assert_equal(spend_q2q["dest_is_qsb"], True)
+        assert_equal(spend_q2q["dest_qsb_vout"], 0)
+        decoded_q2q = node.decoderawtransaction(spend_q2q["rawtx"])
+        assert_equal(len(decoded_q2q["vout"]), 1)
+        assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["type"], "qsb_bare")
+        assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["address"], qsb_addr3)
+        assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["hex"], created3["scriptPubKey"])
 
         # 6. Verify clean wallet unload + reload lifecycle (NotifyUnload disconnects cleanly)
         node.unloadwallet("w0")

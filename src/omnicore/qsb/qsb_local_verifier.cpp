@@ -7,7 +7,10 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha256.h>
 #include <hash.h>
+#include <primitives/transaction.h>
 #include <pubkey.h>
+#include <script/interpreter.h>
+#include <script/script.h>
 
 #include <algorithm>
 #include <cstring>
@@ -366,6 +369,75 @@ bool VerifyDigestResult(
                           + "]) does not match commitment[" + std::to_string(idx) + "]";
             return false;
         }
+    }
+
+    return true;
+}
+
+std::vector<unsigned char> ComputeScriptCodeDigest(
+    const CScript& full_script,
+    const std::vector<unsigned char>& sig_to_delete)
+{
+    CScript sc(full_script);
+    if (!sig_to_delete.empty()) {
+        CScript pattern;
+        pattern << sig_to_delete;
+        FindAndDelete(sc, pattern);
+    }
+    std::vector<unsigned char> raw(sc.begin(), sc.end());
+    return ComputeSHA256(raw);
+}
+
+bool VerifyPinningResultWithTx(
+    const QSBPinningResult& result,
+    const CMutableTransaction& unsigned_tx,
+    const CScript& full_script,
+    const std::vector<unsigned char>& pin_sig,
+    unsigned int input_index,
+    QSBVerifyError& error,
+    QSBHashMode hash_mode)
+{
+    if (input_index >= unsigned_tx.vin.size()) {
+        error.code = "INVALID_INPUT_INDEX";
+        error.message = "Pinning input_index out of range for transaction";
+        return false;
+    }
+    if (pin_sig.size() < 9 || pin_sig.size() > 73) {
+        error.code = "INVALID_PIN_SIG";
+        error.message = "pin_sig has invalid length";
+        return false;
+    }
+    std::vector<unsigned char> pin_der(pin_sig.begin(), pin_sig.end() - 1);
+    if (!IsValidDERSignature(pin_der)) {
+        error.code = "INVALID_PIN_SIG";
+        error.message = "pin_sig is not a valid strict BIP 66 low-S DER signature";
+        return false;
+    }
+
+    const std::vector<unsigned char> sc_digest = ComputeScriptCodeDigest(full_script, pin_sig);
+    if (!VerifyPinningResult(result, sc_digest, error, hash_mode)) {
+        return false;
+    }
+
+    CMutableTransaction mtx(unsigned_tx);
+    mtx.vin[input_index].nSequence = result.sequence;
+    mtx.nLockTime = result.locktime;
+    CTransaction ctx(mtx);
+
+    CScript scriptCode(full_script);
+    CScript pattern;
+    pattern << pin_sig;
+    FindAndDelete(scriptCode, pattern);
+
+    const uint8_t hashtype = pin_sig.back();
+    const uint256 sighash = SignatureHash(
+        scriptCode, ctx, input_index, hashtype, 0, SigVersion::BASE, nullptr);
+
+    CPubKey pk(result.recovered_pubkey);
+    if (!pk.Verify(sighash, pin_der)) {
+        error.code = "SIGHASH_BINDING_MISMATCH";
+        error.message = "recovered_pubkey does not verify pin_sig against transaction sighash for (sequence, locktime)";
+        return false;
     }
 
     return true;
