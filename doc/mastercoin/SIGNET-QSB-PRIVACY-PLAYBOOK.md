@@ -136,6 +136,26 @@ Or configure your Morpheus/Lumerin provider endpoint in `omnicored` (`qsb_morphe
    ```
 2. Open the [1-Click Colab QSB Notebook](https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb), paste your `QSB1:...` token into Step 1, and run.
 
+#### Crash Recovery — Resuming After a Colab Disconnect or PC Reboot
+QSB Config A grinding is **resumable by design**:
+- **Colab sessions:** `qsb_colab_grinder.ipynb` sets `ENABLE_DRIVE_CHECKPOINT = True`, saving `grind_checkpoint_<hash>.json` atomically to Google Drive. If Colab disconnects, just re-run Step 1 with the same `QSB1:...` token — it reloads your completed stages automatically.
+- **Local PC / RunPod / Multi-GPU:** Track completed stages and non-overlapping GPU ranges with `qsb_cloud_gpu.py checkpoint`:
+  ```sh
+  # Initialize or check current progress
+  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint init --bundle grind_bundle.json
+  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint status
+
+  # Claim the next non-overlapping range on a restarted (or second) GPU
+  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint claim-range --stage pinning --size 1000000000 --worker rtx4060
+
+  # Save each solved stage immediately (once Stage 1 Pinning is solved, Round 1 & Round 2 can run in parallel!)
+  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit --stage pinning --sequence <SEQ> --locktime <LT>
+
+  # When all 3 stages are solved, emit the exact local assemble command
+  python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint assemble-cmd --bundle grind_bundle.json
+  ```
+- **AI-assisted resume:** Paste your `grind_checkpoint.json` to your AI connected to `mastercoin-mcp` and ask it to call `qsb_resume_checkpoint` — it tells you which stages are done, whether Round 1 & Round 2 can run in parallel, the next non-overlapping range, and the final `assemble` command.
+
 ### Step 6: Verify Locally, Sign & Broadcast to Antony
 
 Never trust any remote GPU blindly — verify all 3 puzzles locally first, then assemble and sign using your local HORS preimages:
@@ -213,3 +233,6 @@ cargo build --release -p mastercoin-mcp --manifest-path rust/Cargo.toml
 
 - **Prompt for Private Send:**
   > "Compare the security and cost of `shielded_pq` vs `qsb_l1` using `estimate_security_and_cost`, sync my shielded wallet, and prepare a dry-run private post-quantum send of 1.0 OMNI (`asset_id=1`, `amount=100000000`) to David's shielded address."
+
+- **Prompt for Resuming a Dropped GPU Grind:**
+  > "Call `qsb_resume_checkpoint` with my `grind_checkpoint.json` contents, tell me which stages are solved, whether I can split Round 1 and Round 2 across two GPUs, and give me the next non-overlapping range (or the final `assemble` command if all 3 stages are solved)."

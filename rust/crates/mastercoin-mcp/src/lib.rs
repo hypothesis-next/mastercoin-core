@@ -380,6 +380,17 @@ fn tool_definitions() -> Vec<Json> {
             ),
         ),
         tool_def(
+            "qsb_resume_checkpoint",
+            "Inspect a grind_checkpoint.json after a Colab disconnect or PC shutdown: reports completed stages, whether Round 1 & Round 2 can run in parallel, next non-overlapping range, and final local assemble command once all 3 stages are solved.",
+            schema_obj(
+                vec![
+                    ("checkpoint_json", prop_str("Raw JSON text of grind_checkpoint.json")),
+                    ("range_size", prop_num("Optional next non-overlapping search chunk size (default: 1000000000)")),
+                ],
+                vec!["checkpoint_json"],
+            ),
+        ),
+        tool_def(
             "shielded_get_wallet",
             "Fetch your local Hybrid Post-Quantum (ML-KEM-768 + X25519) shielded receiving address and shielded asset balances (Bearer token stays server-side).",
             schema_obj(vec![], vec![]),
@@ -430,6 +441,7 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "qsb_fund_address" => tool_qsb_fund_address(args, cfg),
         "qsb_export_grind_bundle" => tool_qsb_export_grind_bundle(args, cfg),
         "qsb_audit_bundle" => tool_qsb_audit_bundle(args),
+        "qsb_resume_checkpoint" => tool_qsb_resume_checkpoint(args),
         "shielded_get_wallet" => tool_shielded_get_wallet(cfg),
         "shielded_sync_pool" => tool_shielded_sync_pool(cfg),
         "shielded_send_private" => tool_shielded_send_private(args, cfg),
@@ -688,6 +700,170 @@ fn tool_qsb_audit_bundle(args: &Json) -> (bool, String) {
         ),
         Err(errs) => (true, format!("AUDIT FAIL: {}", errs.join("; "))),
     }
+}
+
+fn tool_qsb_resume_checkpoint(args: &Json) -> (bool, String) {
+    let Some(raw) = args.get("checkpoint_json").and_then(Json::as_str) else {
+        return (true, "missing required argument 'checkpoint_json'".to_string());
+    };
+    let range_size = args
+        .get("range_size")
+        .and_then(Json::as_u64)
+        .unwrap_or(1_000_000_000)
+        .max(1);
+
+    let ckpt = match parse_json(raw) {
+        Ok(v) => v,
+        Err(e) => return (true, format!("invalid checkpoint JSON: {}", e)),
+    };
+    if ckpt.get("schema").and_then(Json::as_str) != Some("qsb-grind-checkpoint-v1") {
+        return (
+            true,
+            "invalid checkpoint schema (expected 'qsb-grind-checkpoint-v1')".to_string(),
+        );
+    }
+
+    let stage_status = |key: &str| -> String {
+        ckpt.get(key)
+            .and_then(|s| s.get("status"))
+            .and_then(Json::as_str)
+            .unwrap_or("pending")
+            .to_string()
+    };
+    let next_start = |key: &str| -> u64 {
+        let mut mx = 0u64;
+        if let Some(Json::Array(arr)) = ckpt.get(key).and_then(|s| s.get("ranges_claimed")) {
+            for item in arr {
+                if let Some(end) = item.get("end").and_then(Json::as_u64) {
+                    if end > mx {
+                        mx = end;
+                    }
+                }
+            }
+        }
+        mx
+    };
+
+    let s1 = stage_status("stage1_pinning");
+    let s2 = stage_status("stage2_round1");
+    let s3 = stage_status("stage3_round2");
+    let s1_done = s1 == "solved";
+    let s2_done = s2 == "solved";
+    let s3_done = s3 == "solved";
+
+    let mut next_stages = Vec::new();
+    let mut suggested_stage = "";
+    if !s1_done {
+        next_stages.push(Json::Str("pinning".to_string()));
+        suggested_stage = "stage1_pinning";
+    } else {
+        if !s2_done {
+            next_stages.push(Json::Str("round1".to_string()));
+            if suggested_stage.is_empty() {
+                suggested_stage = "stage2_round1";
+            }
+        }
+        if !s3_done {
+            next_stages.push(Json::Str("round2".to_string()));
+            if suggested_stage.is_empty() {
+                suggested_stage = "stage3_round2";
+            }
+        }
+    }
+
+    let ready = s1_done && s2_done && s3_done;
+    let parallel_ok = s1_done && !s2_done && !s3_done;
+    let next_range_start = if suggested_stage.is_empty() {
+        0
+    } else {
+        next_start(suggested_stage)
+    };
+
+    let assemble_cmd = if ready {
+        let Some(seq) = ckpt
+            .get("stage1_pinning")
+            .and_then(|s| s.get("sequence"))
+            .and_then(Json::as_u64)
+            .filter(|&v| v <= u32::MAX as u64)
+        else {
+            return (
+                true,
+                "invalid checkpoint: solved stage1_pinning requires u32 'sequence'".to_string(),
+            );
+        };
+        let Some(lt) = ckpt
+            .get("stage1_pinning")
+            .and_then(|s| s.get("locktime"))
+            .and_then(Json::as_u64)
+            .filter(|&v| v <= u32::MAX as u64)
+        else {
+            return (
+                true,
+                "invalid checkpoint: solved stage1_pinning requires u32 'locktime'".to_string(),
+            );
+        };
+        let parse_hors_indices = |stage_key: &str| -> Result<Vec<u64>, String> {
+            let Some(Json::Array(arr)) = ckpt.get(stage_key).and_then(|s| s.get("indices")) else {
+                return Err(format!("invalid checkpoint: solved {} missing 'indices' array", stage_key));
+            };
+            if arr.len() != 9 {
+                return Err(format!("invalid checkpoint: {} must have exactly 9 HORS indices", stage_key));
+            }
+            let mut out = Vec::with_capacity(9);
+            for v in arr {
+                let Some(idx) = v.as_u64() else {
+                    return Err(format!("invalid checkpoint: {} contains non-integer HORS index", stage_key));
+                };
+                if idx >= 150 {
+                    return Err(format!("invalid checkpoint: {} HORS index {} out of [0, 149]", stage_key, idx));
+                }
+                if out.contains(&idx) {
+                    return Err(format!("invalid checkpoint: {} contains duplicate HORS index {}", stage_key, idx));
+                }
+                out.push(idx);
+            }
+            Ok(out)
+        };
+        let r1_vec = match parse_hors_indices("stage2_round1") {
+            Ok(v) => v,
+            Err(e) => return (true, e),
+        };
+        let r2_vec = match parse_hors_indices("stage3_round2") {
+            Ok(v) => v,
+            Err(e) => return (true, e),
+        };
+        let fmt_indices = |v: &[u64]| -> String {
+            let parts: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+            format!("[{}]", parts.join(","))
+        };
+        format!(
+            "python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble --bundle grind_bundle.json --sequence {} --locktime {} --round1-indices '{}' --round2-indices '{}' --test-accept",
+            seq,
+            lt,
+            fmt_indices(&r1_vec),
+            fmt_indices(&r2_vec)
+        )
+    } else {
+        String::new()
+    };
+
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("stage1_pinning", Json::Str(s1)),
+        ("stage2_round1", Json::Str(s2)),
+        ("stage3_round2", Json::Str(s3)),
+        ("ready_to_assemble", Json::Bool(ready)),
+        ("can_run_round1_round2_in_parallel", Json::Bool(parallel_ok)),
+        ("next_stages", Json::Array(next_stages)),
+        ("next_non_overlapping_start", Json::Number(next_range_start as f64)),
+        (
+            "next_non_overlapping_end",
+            Json::Number(next_range_start.saturating_add(range_size) as f64),
+        ),
+        ("assemble_cmd", Json::Str(assemble_cmd)),
+        ("colab_url", Json::Str(COLAB_NOTEBOOK_URL.to_string())),
+    ]);
+    (false, out.to_json_string())
 }
 
 fn shielded_call(
@@ -997,5 +1173,80 @@ mod tests {
         .unwrap();
         assert!(resp.contains("new_notes"));
         assert!(!resp.contains("tok123"));
+    }
+
+    #[test]
+    fn qsb_resume_checkpoint_reports_parallel_stages_and_final_assemble_cmd() {
+        let cfg = McpConfig::default();
+
+        // After Stage 1 (Pinning) solved, Round 1 & Round 2 can run in parallel
+        let partial_ckpt = r#"{"schema":"qsb-grind-checkpoint-v1","stage1_pinning":{"status":"solved","sequence":123,"locktime":456,"ranges_claimed":[{"start":0,"end":1000}]},"stage2_round1":{"status":"pending","indices":null,"ranges_claimed":[{"start":0,"end":500}]},"stage3_round2":{"status":"pending","indices":null,"ranges_claimed":[]}}"#;
+        let req1 = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(10.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("qsb_resume_checkpoint".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![
+                            ("checkpoint_json", Json::Str(partial_ckpt.to_string())),
+                            ("range_size", Json::Number(250.0)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let resp1 = handle_mcp_line(&req1, &cfg).unwrap();
+        assert!(resp1.contains("can_run_round1_round2_in_parallel\\\":true"));
+        assert!(resp1.contains("next_non_overlapping_start\\\":500"));
+        assert!(resp1.contains("next_non_overlapping_end\\\":750"));
+
+        // When all 3 stages solved, emits exact assemble command
+        let done_ckpt = r#"{"schema":"qsb-grind-checkpoint-v1","stage1_pinning":{"status":"solved","sequence":123,"locktime":456},"stage2_round1":{"status":"solved","indices":[0,1,2,3,4,5,6,7,8]},"stage3_round2":{"status":"solved","indices":[10,11,12,13,14,15,16,17,18]}}"#;
+        let req2 = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(11.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("qsb_resume_checkpoint".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![("checkpoint_json", Json::Str(done_ckpt.to_string()))]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let resp2 = handle_mcp_line(&req2, &cfg).unwrap();
+        assert!(resp2.contains("ready_to_assemble\\\":true"));
+        assert!(resp2.contains("qsb_signet_grind.py assemble"));
+        assert!(resp2.contains("--sequence 123 --locktime 456"));
+
+        // Reject malformed/untrusted indices (command-injection defense)
+        let bad_ckpt = r#"{"schema":"qsb-grind-checkpoint-v1","stage1_pinning":{"status":"solved","sequence":123,"locktime":456},"stage2_round1":{"status":"solved","indices":["'; rm -rf /; '"]},"stage3_round2":{"status":"solved","indices":[10,11,12,13,14,15,16,17,18]}}"#;
+        let req3 = obj(vec![
+            ("jsonrpc", Json::Str("2.0".to_string())),
+            ("id", Json::Number(12.0)),
+            ("method", Json::Str("tools/call".to_string())),
+            (
+                "params",
+                obj(vec![
+                    ("name", Json::Str("qsb_resume_checkpoint".to_string())),
+                    (
+                        "arguments",
+                        obj(vec![("checkpoint_json", Json::Str(bad_ckpt.to_string()))]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let resp3 = handle_mcp_line(&req3, &cfg).unwrap();
+        assert!(resp3.contains("\"isError\":true"));
     }
 }

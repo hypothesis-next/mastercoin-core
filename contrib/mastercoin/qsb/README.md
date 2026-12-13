@@ -46,3 +46,39 @@ python3 contrib/mastercoin/qsb/qsb_signet_grind.py assemble \
   --round2-indices '[...]' \
   --test-accept
 ```
+
+## Crash-Proof Checkpoint & Resume (Colab Disconnects, Reboots, Multi-GPU)
+
+QSB Config A grinding is **stateless** across random nonce ranges and splits cleanly into 3 independent stages:
+
+1. **Stage 1 (`pinning`)**: solves `(sequence, locktime)` (~2^44.2 evals).
+2. **Stage 2 (`round1`)** & **Stage 3 (`round2`)**: independent once Stage 1 is solved — they can run **in parallel** on separate GPUs or resume on a fresh Colab/RunPod/local box without losing any solved stage.
+
+Use `grind_checkpoint.json` (atomically written via `.tmp` + `os.replace`, bound to your `grind_bundle.json` SHA-256, and guarded against secret keys):
+
+```sh
+# 1. Initialize (or verify existing) checkpoint
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint init \
+  --bundle grind_bundle.json --checkpoint grind_checkpoint.json
+
+# 2. Claim the next non-overlapping search range when starting or resuming a GPU
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint claim-range \
+  --checkpoint grind_checkpoint.json --stage pinning --size 1000000000 --worker rtx4060
+
+# 3. Atomically save each stage hit as soon as it finishes
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit \
+  --checkpoint grind_checkpoint.json --stage pinning --sequence <SEQ> --locktime <LT> --worker rtx4060
+
+# After Stage 1 is solved, Round 1 and Round 2 can run in parallel:
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit \
+  --checkpoint grind_checkpoint.json --stage round1 --indices '[0,1,2,3,4,5,6,7,8]' --worker colab-1
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint record-hit \
+  --checkpoint grind_checkpoint.json --stage round2 --indices '[10,20,30,40,50,60,70,80,90]' --worker runpod-1
+
+# 4. Check progress or print the exact local assemble command once all 3 stages are solved
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint status --checkpoint grind_checkpoint.json
+python3 contrib/mastercoin/qsb/qsb_cloud_gpu.py checkpoint assemble-cmd \
+  --checkpoint grind_checkpoint.json --bundle grind_bundle.json
+```
+
+In Google Colab, `qsb_colab_grinder.ipynb` has `ENABLE_DRIVE_CHECKPOINT = True` enabled by default so your checkpoint auto-saves to Google Drive (`MyDrive/mastercoin-qsb/grind_checkpoint_<hash>.json`) and auto-resumes if Colab recycles your session. AI clients connected via `mastercoin-mcp` can also inspect and resume any checkpoint with the `qsb_resume_checkpoint` tool.
