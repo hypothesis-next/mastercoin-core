@@ -14,6 +14,7 @@ pub mod peg;
 pub mod qsb;
 pub mod script;
 pub mod tx;
+pub mod vote;
 pub mod vsize;
 
 pub use address::{Address, AddressKind, Network};
@@ -31,4 +32,11 @@ pub use script::{
     MAX_OMNI_CLASS_C_PAYLOAD, MAX_OP_RETURN_RELAY, MSC1_CHECKPOINT_MARKER, OMNI_MARKER,
 };
 pub use tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS, MAX_SERIALIZED_SIZE};
+pub use vote::{
+    network_tag, offchain_ballot_digest, proposal_id_from_hex, proposal_id_to_hex, McvtMessage,
+    ProposalCreate, ProposalVote, FLAG_ALLOW_OFFCHAIN_BALLOTS, FLAG_INCLUDE_RESERVES,
+    KNOWN_FLAGS_MASK, MAX_BPS, MAX_OPTIONS_COUNT, MAX_VOTE_WINDOW, MCVT_MAGIC, MCVT_VERSION,
+    MIN_OPTIONS_COUNT, MIN_THRESHOLD_BPS, OFFCHAIN_BALLOT_DOMAIN, OPCODE_PROPOSAL_CREATE,
+    OPCODE_PROPOSAL_VOTE, PROPOSAL_CREATE_LEN, PROPOSAL_VOTE_LEN,
+};
 pub use vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};

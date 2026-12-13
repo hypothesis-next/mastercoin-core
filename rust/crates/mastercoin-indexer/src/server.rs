@@ -1191,11 +1191,114 @@ fn dispatch_omni_method(
             );
             (200, rpc_ok(id_json, &res))
         }
+        "omni_listproposals" => {
+            if params.len() > 1 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_listproposals takes [] or [propertyid]"),
+                );
+            }
+            let filter_pid = if params.len() == 1 {
+                let Some(pid) = params[0].as_u32() else {
+                    return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
+                };
+                Some(pid)
+            } else {
+                None
+            };
+            let rows = state.voting.list_proposals(filter_pid, state.tip_height);
+            let items: Vec<String> = rows
+                .iter()
+                .map(|(prop, tally)| format_proposal_json(state, prop, tally))
+                .collect();
+            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+        }
+        "omni_getproposal" => {
+            if params.len() != 1 {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "omni_getproposal requires [proposalid]"),
+                );
+            }
+            let Some(raw_id) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "proposalid must be a string"));
+            };
+            if raw_id.len() != 64 || !raw_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return (
+                    500,
+                    rpc_err(id_json, -8, "proposalid must be a 64-character hex txid"),
+                );
+            }
+            let Some((prop, tally)) = state.voting.compute_tally(raw_id, state.tip_height) else {
+                return (500, rpc_err(id_json, -5, "Proposal not found"));
+            };
+            let obj = format_proposal_json(state, prop, &tally);
+            (200, rpc_ok(id_json, &obj))
+        }
         other => (
             404,
             rpc_err(id_json, -32601, &format!("Method not found: {}", other)),
         ),
     }
+}
+
+fn format_u128_balance(state: &OmniState, pid: u32, willets: u128) -> String {
+    let divisible = state
+        .properties
+        .get(&pid)
+        .map(|p| p.property_type == 2)
+        .unwrap_or(true);
+    if divisible {
+        format!("{}.{:08}", willets / 100_000_000, willets % 100_000_000)
+    } else {
+        willets.to_string()
+    }
+}
+
+fn format_proposal_json(
+    state: &OmniState,
+    p: &crate::voting::IndexedProposal,
+    t: &crate::voting::ProposalTally,
+) -> String {
+    let winning_json = match t.winning_choice {
+        Some(c) => c.to_string(),
+        None => "null".to_string(),
+    };
+    let mut opts = Vec::with_capacity(t.option_weights.len());
+    for (idx, &w) in t.option_weights.iter().enumerate() {
+        opts.push(format!(
+            "{{\"choice\":{},\"weight\":\"{}\"}}",
+            idx,
+            format_u128_balance(state, p.property_id, w)
+        ));
+    }
+    format!(
+        "{{\"proposalid\":\"{}\",\"propertyid\":{},\"proposer\":\"{}\",\"proposalblock\":{},\"snapshotheight\":{},\"closeheight\":{},\"optionscount\":{},\"quorumbps\":{},\"thresholdbps\":{},\"flags\":{},\"allowoffchainballots\":{},\"includereserves\":{},\"proposalhash\":\"{}\",\"minproposerbps\":{},\"status\":\"{}\",\"quorummet\":{},\"winningchoice\":{},\"eligiblesupply\":\"{}\",\"participatingweight\":\"{}\",\"abstainweight\":\"{}\",\"nonabstainweight\":\"{}\",\"votercount\":{},\"totalballots\":{},\"options\":[{}]}}",
+        json_escape(&p.proposal_id),
+        p.property_id,
+        json_escape(&p.proposer),
+        p.proposal_block,
+        p.snapshot_height,
+        p.close_height,
+        p.options_count,
+        p.quorum_bps,
+        p.threshold_bps,
+        p.flags,
+        p.allow_offchain_ballots(),
+        p.include_reserves(),
+        mastercoin_wire::hex::encode(&p.proposal_hash),
+        p.min_proposer_bps,
+        t.status.as_str(),
+        t.quorum_met,
+        winning_json,
+        format_u128_balance(state, p.property_id, t.eligible_supply),
+        format_u128_balance(state, p.property_id, t.participating_weight),
+        format_u128_balance(state, p.property_id, t.abstain_weight),
+        format_u128_balance(state, p.property_id, t.non_abstain_weight),
+        t.voter_count,
+        t.total_ballots,
+        opts.join(","),
+    )
 }
 
 fn format_property_json(state: &OmniState, p: &PropertyInfo) -> String {
@@ -1612,5 +1715,138 @@ mod history_rpc_tests {
         assert_eq!(st, 200, "got: {body}");
         assert!(body.contains("\"completedactivations\""), "got: {body}");
         assert!(body.contains("\"featureid\":21"), "got: {body}");
+    }
+
+    #[test]
+    fn test_rpc_omni_listproposals_and_getproposal() {
+        use mastercoin_wire::vote::{
+            proposal_id_to_hex, McvtMessage, ProposalCreate, ProposalVote,
+            FLAG_ALLOW_OFFCHAIN_BALLOTS,
+        };
+        use mastercoin_wire::{Address, Network, OmniPayload};
+
+        use crate::parse::ParsedOmniTx;
+        use crate::state::ReorgSafeIndexer;
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        let alice = Address::p2pkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
+
+        let mk = |b: u8, payload: OmniPayload| ParsedOmniTx {
+            txid: format!("{:02x}", b).repeat(32),
+            sender: alice.clone(),
+            reference: None,
+            stm_outputs: std::collections::BTreeMap::new(),
+            payload,
+        };
+
+        idx.connect_block(
+            200,
+            "h200".into(),
+            &[mk(
+                0x01,
+                OmniPayload::IssuanceFixed {
+                    ecosystem: 1,
+                    property_type: 2,
+                    previous_property_id: 0,
+                    category: "DAC".into(),
+                    subcategory: "Gov".into(),
+                    name: "RpcDAC".into(),
+                    url: String::new(),
+                    data: String::new(),
+                    amount: 500_0000_0000,
+                },
+            )],
+        );
+
+        let prop_id = [0xab; 32];
+        let prop_hex = proposal_id_to_hex(&prop_id);
+        let create_payload = McvtMessage::ProposalCreate(ProposalCreate {
+            property_id: 3,
+            snapshot_height: 200,
+            close_height: 202,
+            options_count: 2,
+            quorum_bps: 2000,
+            threshold_bps: 5001,
+            flags: FLAG_ALLOW_OFFCHAIN_BALLOTS,
+            proposal_hash: [0x77; 32],
+            min_proposer_bps: 100,
+        })
+        .to_anydata_payload()
+        .unwrap();
+        let vote_payload = McvtMessage::ProposalVote(ProposalVote {
+            proposal_id: prop_id,
+            choice: 1,
+        })
+        .to_anydata_payload()
+        .unwrap();
+
+        idx.connect_block(
+            201,
+            "h201".into(),
+            &[mk(0xab, create_payload), mk(0xac, vote_payload)],
+        );
+
+        // omni_listproposals (unfiltered and filtered)
+        let (st, body) = dispatch_omni_method("omni_listproposals", &[], "10", &idx.state);
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&prop_hex), "got: {body}");
+        assert!(body.contains("\"status\":\"ACTIVE\""), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_listproposals",
+            &[JsonParam::Num("3".to_string())],
+            "11",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&prop_hex), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_listproposals",
+            &[JsonParam::Num("999".to_string())],
+            "12",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+
+        // Close proposal at block 203 -> PASSED
+        idx.connect_block(203, "h203".into(), &[]);
+
+        // omni_getproposal with uppercase hex normalized cleanly
+        let (st, body) = dispatch_omni_method(
+            "omni_getproposal",
+            &[JsonParam::Str(prop_hex.to_uppercase())],
+            "13",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"status\":\"PASSED\""), "got: {body}");
+        assert!(body.contains("\"winningchoice\":1"), "got: {body}");
+        assert!(body.contains("\"eligiblesupply\":\"500.00000000\""), "got: {body}");
+        assert!(body.contains("\"votercount\":1"), "got: {body}");
+
+        // Unknown proposal -> -5; malformed hex -> -8; wrong arity -> -32602
+        let (st, body) = dispatch_omni_method(
+            "omni_getproposal",
+            &[JsonParam::Str("11".repeat(32))],
+            "14",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-5"), "got: {body}");
+
+        let (st, body) = dispatch_omni_method(
+            "omni_getproposal",
+            &[JsonParam::Str("bad".to_string())],
+            "15",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("-8"), "got: {body}");
+
+        let (st, body) = dispatch_omni_method("omni_getproposal", &[], "16", &idx.state);
+        assert_eq!(st, 500);
+        assert!(body.contains("-32602"), "got: {body}");
     }
 }

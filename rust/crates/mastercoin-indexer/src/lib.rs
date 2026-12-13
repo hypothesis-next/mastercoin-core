@@ -9,6 +9,7 @@ pub mod parse;
 pub mod rpc;
 pub mod server;
 pub mod state;
+pub mod voting;
 
 pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
@@ -17,6 +18,7 @@ pub use state::{
     CrowdsaleInfo, IndexedTxResult, MetaDexOrder, NonFungibleRange, OmniState, OracleAttestation,
     PegState, PendingBondWithdraw, PropertyInfo, ReorgSafeIndexer, PROPERTY_TYPE_NONFUNGIBLE,
 };
+pub use voting::{IndexedProposal, IndexedVote, ProposalStatus, ProposalTally, VotingState};
 
 #[cfg(test)]
 mod tests {
