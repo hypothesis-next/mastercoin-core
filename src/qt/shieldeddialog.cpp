@@ -23,10 +23,18 @@
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QTableWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace {
 constexpr int kRequestTimeoutMs = 15000;
+
+void attachTimeout(QNetworkReply* reply, int timeoutMs)
+{
+    QTimer::singleShot(timeoutMs, reply, [reply]() {
+        if (reply->isRunning()) reply->abort();
+    });
+}
 } // namespace
 
 bool ShieldedDialog::isLocalhostUrl(const QUrl& url)
@@ -226,10 +234,9 @@ void ShieldedDialog::onSyncClicked()
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
-
     setStatus(tr("Syncing shielded notes from pool..."));
     QNetworkReply* reply = m_nam->post(req, QByteArray("{}"));
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -252,9 +259,9 @@ void ShieldedDialog::fetchAddress(const QUrl& base, const QString& token)
     url.setPath(QStringLiteral("/wallet/address"));
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
 
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -275,9 +282,9 @@ void ShieldedDialog::fetchBalances(const QUrl& base, const QString& token)
     url.setPath(QStringLiteral("/wallet/balance"));
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
 
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -348,10 +355,10 @@ void ShieldedDialog::onSendClicked()
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(60000);
 
     setStatus(tr("Generating 64-bit Bulletproof + Triptych proof and submitting to pool..."));
     QNetworkReply* reply = m_nam->post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    attachTimeout(reply, 60000);
     connect(reply, &QNetworkReply::finished, this, [this, reply, base, token]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
@@ -388,9 +395,9 @@ void ShieldedDialog::onExportAuditKeyClicked()
     url.setPath(QStringLiteral("/wallet/audit-key"));
     QNetworkRequest req(url);
     req.setRawHeader("Authorization", QStringLiteral("Bearer %1").arg(token).toUtf8());
-    req.setTransferTimeout(kRequestTimeoutMs);
 
     QNetworkReply* reply = m_nam->get(req);
+    attachTimeout(reply, kRequestTimeoutMs);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray data = reply->readAll();
         const auto err = reply->error();
