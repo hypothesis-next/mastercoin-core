@@ -124,7 +124,7 @@ What changed here on top of upstream `develop`:
 
 - `0b0eeba6a` omnicore: keep witness address types disabled on mainnet (plus a test)
 - `e80206aff` `<cstdint>` includes so the tree builds with GCC 15
-- `f4147fec3` Linux CI also runs on pushes to `maintained`
+- `f4147fec3` Linux CI also runs on pushes to `main`
 - `b3f96767b` README-FORK and the fork banner
 - The fixes from the upstream PRs filed from this fork
   [#1323](https://github.com/OmniLayer/omnicore/pull/1323),
@@ -187,7 +187,7 @@ Proven (11 Dec 2026, at `19d903c0f`, the current `maintained` head):
 
 Not proven yet:
 
-- A mainnet replay comparing `maintained` with `v0.12.0.1`. The Stage 0
+- A mainnet replay comparing `main` with `v0.12.0.1`. The Stage 0
   replay is under way (reindexing on the Mac), but until it finishes,
   consensus compatibility with `v0.12.0.1` is not confirmed.
 - Windows and macOS builds.

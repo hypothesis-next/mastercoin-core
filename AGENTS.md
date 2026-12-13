@@ -30,7 +30,7 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    done. Several agents and humans work this repo concurrently; the
    GitHub thread is the shared state.
 3. **Pull requests target `main`.** Never push directly to `main`,
-   `maintained`, tags, or releases. `rust/`, `contrib/`, docs, and test
+   tags, or releases. `rust/`, `contrib/`, docs, and test
    PRs merge on green suites + independent QA; anything touching `src/`,
    consensus, or CI/release configuration needs maintainer review and
    approval.

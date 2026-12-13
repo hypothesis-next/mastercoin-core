@@ -1,8 +1,8 @@
 # Mastercoin Revival Roadmap
 
 Sequenced plan adopted 11 Dec 2026 (the maintainers), reassessed 13 Dec 2026
-against the live `maintained` tree. Each item names its status and its
-gate. The base line is `maintained` (Bitcoin Core 24.1, v0.12.0.1
+against the live `main` tree. Each item names its status and its
+gate. The base line is `main` (Bitcoin Core 24.1, v0.12.0.1
 consensus rules); the stable v0.12.0.1 reference is
 `muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ `4c2d24bb`.
 
@@ -25,7 +25,7 @@ cents; issuers did the arithmetic and left. The design answer is to
 touch the expensive layer only where one fee is amortized over many
 actions: issuance and settlement stay on L1 (rare, large events), and
 everyday circulation moves to L2 rails that net back to Bitcoin
-occasionally (Phase 4/5; core shielded federation built on `maintained`,
+occasionally (Phase 4/5; core shielded federation built on `main`,
 pending external audit and testnet pilot). On L1, Send-to-Many (type 7)
 is planned for Phase 3 (gated on `FEATURE_AMOUNTBOUNDS` and authority
 rotation after completed public disclosure) for modest batch payouts,
@@ -111,9 +111,9 @@ issue #70.
 1. **Ship the 24.1 line properly.** Guix reproducible builds (issue #62)
    plus cross-platform release bundles (Linux, macOS, Windows — PR #119)
    publishing unsigned binaries and GPG-signed `SHA256SUMS` (key in
-   `SECURITY.md`). Gate: green CI on `maintained` + verifiable release
+   `SECURITY.md`). Gate: green CI on `main` + verifiable release
    artifacts.
-2. **Stage 0 mainnet replay proof.** Mainnet replay of `maintained`
+2. **Stage 0 mainnet replay proof.** Mainnet replay of `main`
    capturing `omni_getconsensushash` checkpoints as the authoritative
    consensus oracle against v0.12.0.1. Gate: replay reaches tip;
    consensus hashes published with the release notes.
@@ -290,10 +290,10 @@ maintainer height decision. Activation sequence:
 ## Standing gates
 
 - Aligned with `AGENTS.md` and `CONTRIBUTING.md`: nothing merges to
-  `maintained` without verification on its current head.
+  `main` without verification on its current head.
 - `rust/`, `contrib/`, docs, and test PRs merge on green CI +
   independent fresh-context adversarial QA (rebasing onto
-  `origin/maintained` if concurrent PRs touched the same crate).
+  `origin/main` if concurrent PRs touched the same crate).
 - Any PR touching `src/`, consensus, or CI/release configuration waits
   for explicit maintainer review and approval (`@voantony`).
 - Consensus-touching work lives on feature branches behind
