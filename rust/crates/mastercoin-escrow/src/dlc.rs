@@ -51,13 +51,24 @@ fn validate_dlc_recipient(
     funding: &DlcFundingScript,
     label: &str,
 ) -> Result<(), String> {
-    if addr.network != funding.address.network {
+    let is_witness = matches!(
+        addr.kind,
+        AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
+    );
+    // Bech32/Bech32m HRPs distinguish testnet (`tb`) vs regtest (`bcrt`), whereas Base58 P2PKH/P2SH
+    // share version bytes (0x6f / 0xc4) across testnet and regtest (`Address::parse` yields Testnet).
+    let net_ok = if is_witness {
+        addr.network == funding.address.network
+    } else {
+        (addr.network == Network::Mainnet) == (funding.address.network == Network::Mainnet)
+    };
+    if !net_ok {
         return Err(format!(
             "{} network {:?} does not match DLC funding network {:?}",
             label, addr.network, funding.address.network
         ));
     }
-    if addr == &funding.address {
+    if addr.script_pubkey() == funding.address.script_pubkey() {
         return Err(format!(
             "{} must not equal the DLC 2-of-2 funding address (would self-send/trap tokens)",
             label
@@ -71,12 +82,7 @@ fn validate_dlc_recipient(
             ));
         }
     }
-    if funding.address.network == Network::Mainnet
-        && matches!(
-            addr.kind,
-            AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
-        )
-    {
+    if funding.address.network == Network::Mainnet && is_witness {
         return Err(format!(
             "{} uses native SegWit/Taproot on mainnet, which Omni v0.12.0.1 ignores during Class C reference selection (use P2PKH or P2SH-P2WPKH)",
             label
@@ -1347,16 +1353,25 @@ mod tests {
             value_sats: 10_000,
         };
 
-        // Reject Exodus addresses (mainnet & regtest)
-        assert!(build_single_party_refund_tx(31, 100, &funding_main, &fund_a, &exodus_main, 900_000, 1000).is_err());
-        assert!(build_single_party_refund_tx(31, 100, &funding_reg, &fund_a, &exodus_reg, 900_000, 1000).is_err());
+        // Valid Address::parse-decoded Regtest Base58 address (parsed as Network::Testnet) MUST succeed!
+        let parsed_reg_base58 = Address::parse(&p2pkh_reg.encode()).unwrap();
+        assert_eq!(parsed_reg_base58.network, Network::Testnet);
+        assert!(build_single_party_refund_tx(31, 100, &funding_reg, &fund_a, &parsed_reg_base58, 900_000, 1000).is_ok());
+
+        // Reject Exodus addresses (mainnet & regtest) with explicit Exodus reason (not network error)
+        let e1 = build_single_party_refund_tx(31, 100, &funding_main, &fund_a, &exodus_main, 900_000, 1000).unwrap_err();
+        assert!(e1.contains("Exodus"), "got: {e1}");
+        let e2 = build_single_party_refund_tx(31, 100, &funding_reg, &fund_a, &exodus_reg, 900_000, 1000).unwrap_err();
+        assert!(e2.contains("Exodus"), "got: {e2}");
 
         // Reject Mainnet native-SegWit recipient (Omni v0.12.0.1 ignores witness outputs on mainnet!)
         assert!(build_winner_take_all_cet(31, 100, &funding_main, &fund_a, &fund_b, &native_sw_main, 1000).is_err());
 
-        // Reject cross-network recipient and self-send to funding.address
+        // Reject cross-network recipient and self-send to funding.address (including parsed Base58 Regtest!)
         assert!(build_winner_take_all_cet(31, 100, &funding_main, &fund_a, &fund_b, &p2pkh_reg, 1000).is_err());
-        assert!(build_winner_take_all_cet(31, 100, &funding_main, &fund_a, &fund_b, &funding_main.address, 1000).is_err());
+        let parsed_funding_reg = Address::parse(&funding_reg.address.encode()).unwrap();
+        let e_self = build_winner_take_all_cet(31, 100, &funding_reg, &fund_a, &fund_b, &parsed_funding_reg, 1000).unwrap_err();
+        assert!(e_self.contains("self-send") || e_self.contains("funding address"), "got: {e_self}");
 
         // Reject > i64::MAX Omni token amounts and > MAX_MONEY_SATS BTC inputs
         let over_omni = (i64::MAX as u64) + 1;
