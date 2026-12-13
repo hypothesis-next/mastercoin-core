@@ -151,6 +151,7 @@ fn test_min_batch_size_gate_and_timed_auto_flush() {
     let policy = EpochFlushPolicy {
         min_batch_size: 2,
         flush_interval_secs: 1,
+        batch_only: false,
     };
     let mut pool =
         ShieldedPoolServer::start_with_policy("127.0.0.1:0", state, admin_tok, None, policy)

@@ -262,6 +262,11 @@ pub struct ShieldedWallet {
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
     pub owned_notes: Vec<OwnedNote>,
+    /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
+    pub synced_note_count: usize,
+    /// Cached `(commitment, note_pk)` curve points for all synced pool notes so decoy ring
+    /// construction never needs to re-download historical Hybrid PQ envelopes.
+    cached_ring_points: Vec<(AffinePoint, AffinePoint)>,
 }
 
 impl Drop for ShieldedWallet {
@@ -288,6 +293,8 @@ impl ShieldedWallet {
             pool_addr: pool_addr.into(),
             socks5_proxy: None,
             owned_notes: Vec::new(),
+            synced_note_count: 0,
+            cached_ring_points: Vec::new(),
         }
     }
 
@@ -323,9 +330,20 @@ impl ShieldedWallet {
         out
     }
 
-    /// Scan `pool_notes` and mark any spent nullifiers. Returns number of newly discovered notes.
+    /// Scan `pool_notes` starting at global index `0` and mark any spent nullifiers.
     pub fn scan_notes(
         &mut self,
+        pool_notes: &[PoolNoteRecord],
+        spent_nullifiers: &BTreeSet<[u8; 33]>,
+    ) -> usize {
+        self.scan_notes_from(0, pool_notes, spent_nullifiers)
+    }
+
+    /// Scan an incremental slice of `pool_notes` beginning at global pool index `start_index`,
+    /// decrypting Hybrid PQ envelopes locally and updating spent flags across all owned notes.
+    pub fn scan_notes_from(
+        &mut self,
+        start_index: usize,
         pool_notes: &[PoolNoteRecord],
         spent_nullifiers: &BTreeSet<[u8; 33]>,
     ) -> usize {
@@ -333,7 +351,8 @@ impl ShieldedWallet {
             self.owned_notes.iter().map(|n| n.pool_index).collect();
         let mut newly_found = 0usize;
 
-        for (idx, rec) in pool_notes.iter().enumerate() {
+        for (offset, rec) in pool_notes.iter().enumerate() {
+            let idx = start_index + offset;
             if known_indices.contains(&idx) {
                 continue;
             }
@@ -374,18 +393,46 @@ impl ShieldedWallet {
         newly_found
     }
 
-    /// Sync notes and spent nullifiers from the configured `ShieldedPoolServer` (optionally via SOCKS5/Tor).
+    /// Incrementally sync new notes (`GET /v2/notes?since=<synced_note_count>`) and spent nullifiers
+    /// from the configured `ShieldedPoolServer` (optionally via SOCKS5/Tor). Preserves full-scan
+    /// privacy (pool never learns which notes belong to the wallet) while avoiding redundant
+    /// re-downloads of already-scanned Hybrid PQ envelopes.
     pub fn sync_from_pool(&mut self) -> Result<usize, String> {
+        let path = if self.synced_note_count == 0 {
+            "/v2/notes".to_string()
+        } else {
+            format!("/v2/notes?since={}", self.synced_note_count)
+        };
         let body = http_request_via(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
             "GET",
-            "/v2/notes",
+            &path,
             None,
             None,
         )?;
+        let total_notes = extract_json_u64(&body, "total_notes").map(|v| v as usize);
+        if let Some(total) = total_notes {
+            if total < self.synced_note_count {
+                // Pool state reset or rewound -> reset cursor and perform full resync
+                self.synced_note_count = 0;
+                self.cached_ring_points.clear();
+                self.owned_notes.clear();
+                return self.sync_from_pool();
+            }
+        }
         let (notes, nfs) = parse_pool_notes_json(&body)?;
-        Ok(self.scan_notes(&notes, &nfs))
+        let start_index = self.synced_note_count;
+        let mut new_pts = Vec::with_capacity(notes.len());
+        for n in &notes {
+            let c = AffinePoint::from_bytes(&n.commitment).map_err(|e| e.to_string())?;
+            let p = AffinePoint::from_bytes(&n.note_pk).map_err(|e| e.to_string())?;
+            new_pts.push((c, p));
+        }
+        let newly_found = self.scan_notes_from(start_index, &notes, &nfs);
+        self.cached_ring_points.extend(new_pts);
+        self.synced_note_count = start_index + notes.len();
+        Ok(newly_found)
     }
 
     /// Build, prove (single-nullifier M2 Triptych + 64-bit Bulletproofs + Asset Surjection),
@@ -412,6 +459,14 @@ impl ShieldedWallet {
         self.send_private_to_path(recipient, asset_id, amount, memo, "/v2/epoch/submit")
     }
 
+    /// Generate and queue a valid 1-willet dummy self-send into `/v2/epoch/submit` as cover traffic.
+    /// Indistinguishable on the pool from any real transfer (full M2 Triptych + 64-bit Bulletproofs
+    /// + Hybrid PQ envelope) and preserves the sender's net balance once the epoch flushes.
+    pub fn send_cover_traffic(&mut self, asset_id: u32) -> Result<String, String> {
+        let self_addr = self.address();
+        self.send_private_batched(&self_addr, asset_id, 1, b"cover")
+    }
+
     fn send_private_to_path(
         &mut self,
         recipient: &HybridShieldedAddress,
@@ -423,7 +478,7 @@ impl ShieldedWallet {
         if amount == 0 {
             return Err("amount must be > 0".to_string());
         }
-        // Fetch live pool status & notes (optionally via SOCKS5/Tor)
+        // Fetch live pool status & incrementally sync any new notes (optionally via SOCKS5/Tor)
         let status_body = http_request_via(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
@@ -443,21 +498,13 @@ impl ShieldedWallet {
             as usize;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
 
-        let notes_body = http_request_via(
-            &self.pool_addr,
-            self.socks5_proxy.as_deref(),
-            "GET",
-            "/v2/notes",
-            None,
-            None,
-        )?;
-        let (pool_notes, spent_nfs) = parse_pool_notes_json(&notes_body)?;
-        self.scan_notes(&pool_notes, &spent_nfs);
+        self.sync_from_pool()?;
 
-        if pool_notes.len() < decoy_ring_size {
+        let pool_len = self.cached_ring_points.len();
+        if pool_len < decoy_ring_size {
             return Err(format!(
                 "pool has {} notes, need at least {} for decoy ring",
-                pool_notes.len(),
+                pool_len,
                 decoy_ring_size
             ));
         }
@@ -477,14 +524,8 @@ impl ShieldedWallet {
         // Build strictly ascending recency-weighted decoy ring containing `real_idx`
         // (avoids the naive oldest-note [0,1,2,...] age-correlation leak).
         let (ring_indices, secret_pos_in_ring) =
-            select_decoy_ring_recency_weighted(pool_notes.len(), real_idx, decoy_ring_size)?;
-
-        let mut ring_pts = Vec::with_capacity(pool_notes.len());
-        for n in &pool_notes {
-            let c = AffinePoint::from_bytes(&n.commitment).map_err(|e| e.to_string())?;
-            let p = AffinePoint::from_bytes(&n.note_pk).map_err(|e| e.to_string())?;
-            ring_pts.push((c, p));
-        }
+            select_decoy_ring_recency_weighted(pool_len, real_idx, decoy_ring_size)?;
+        let ring_pts = self.cached_ring_points.clone();
 
         // Prepare recipient output (and optional change output) with pre-chosen (r_a, r_v)
         let mut out_specs = Vec::new();
@@ -804,6 +845,27 @@ fn handle_wallet_http(
                 stream,
                 "200 OK",
                 &format!(r#"{{"ok":true,"tx_digest":"{digest}","batched":{batched}}}"#),
+            ),
+            Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/cover ") {
+        let Some(aid) = extract_json_u64(&body, "asset_id") else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing asset_id"}"#);
+            return;
+        };
+        let Ok(aid_u32) = u32::try_from(aid) else {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"asset_id exceeds u32::MAX"}"#);
+            return;
+        };
+        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        match w.send_cover_traffic(aid_u32) {
+            Ok(digest) => write_wallet_json(
+                stream,
+                "200 OK",
+                &format!(r#"{{"ok":true,"tx_digest":"{digest}","cover":true,"batched":true}}"#),
             ),
             Err(e) => write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
         }
