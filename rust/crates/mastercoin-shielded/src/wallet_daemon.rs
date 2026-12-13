@@ -432,12 +432,15 @@ fn decrypt_hybrid_envelope_inner(
 
 /// Production Rust shielded wallet holding spend & Hybrid PQ keys in zeroized memory.
 pub struct ShieldedWallet {
+    root_seed: SecretBytes<32>,
     spend_sk: SecretScalar,
     pub spend_pk: [u8; 33],
     pq_kp: HybridPQKeypair,
     subaddresses: Option<SubaddressWallet>,
     issued_subaddresses: Vec<(SubaddressIndex, String)>,
     pub pool_addr: String,
+    /// Optional path to the encrypted `MCW1` wallet file backing this daemon (None = ephemeral).
+    persistent_path: Option<std::path::PathBuf>,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
     pub owned_notes: Vec<OwnedNote>,
@@ -469,17 +472,82 @@ impl ShieldedWallet {
         let pq_kp = derive_hybrid_pq_keypair(seed);
         let subaddresses = SubaddressWallet::from_seed(seed).ok();
         Self {
+            root_seed: SecretBytes::new(*seed),
             spend_sk: SecretScalar::new(spend_sk),
             spend_pk,
             pq_kp,
             subaddresses,
             issued_subaddresses: Vec::new(),
             pool_addr: pool_addr.into(),
+            persistent_path: None,
             socks5_proxy: None,
             owned_notes: Vec::new(),
             synced_note_count: 0,
             cached_ring_points: Vec::new(),
         }
+    }
+
+    pub fn with_wallet_file(mut self, path: std::path::PathBuf) -> Self {
+        self.persistent_path = Some(path);
+        self
+    }
+
+    pub fn persistent_path(&self) -> Option<&std::path::Path> {
+        self.persistent_path.as_deref()
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.persistent_path.is_some()
+    }
+
+    pub fn seed_fingerprint(&self) -> String {
+        crate::wallet_store::seed_fingerprint_hex(self.root_seed.as_bytes())
+    }
+
+    pub fn recovery_code(&self) -> String {
+        crate::wallet_store::encode_recovery_code(self.root_seed.as_bytes())
+    }
+
+    pub fn export_seed_hex(&self) -> String {
+        hex::encode(self.root_seed.as_bytes())
+    }
+
+    /// Encrypt the wallet's root seed and pool address as an authenticated `MCW1` backup blob.
+    pub fn export_encrypted_backup_bytes(&self, passphrase: &str) -> Result<Vec<u8>, String> {
+        if passphrase.len() < crate::wallet_store::MIN_BACKUP_PASSPHRASE_LEN {
+            return Err(format!(
+                "backup passphrase must be at least {} characters",
+                crate::wallet_store::MIN_BACKUP_PASSPHRASE_LEN
+            ));
+        }
+        crate::wallet_store::encrypt_wallet_bytes(
+            self.root_seed.as_bytes(),
+            &self.pool_addr,
+            passphrase,
+            crate::wallet_store::DEFAULT_KDF_ROUNDS,
+        )
+    }
+
+    /// Replace the live wallet's deterministic keys from a restored 32-byte seed, scrubbing old
+    /// key material and resetting sync state so the next `Sync Pool` rescans all notes cleanly.
+    pub fn restore_from_seed(&mut self, seed: &[u8; 32], new_pool_addr: Option<String>) {
+        zeroize_bytes(&mut self.pq_kp.x25519_sk);
+        zeroize_bytes(&mut self.pq_kp.mlkem768_dk);
+        let spend_sk = hash_scalar(b"Mastercoin:WalletSpend:v2", &[seed]);
+        let spend_pk = mul_g_ct(spend_sk).to_bytes();
+        let pq_kp = derive_hybrid_pq_keypair(seed);
+        self.root_seed = SecretBytes::new(*seed);
+        self.spend_sk = SecretScalar::new(spend_sk);
+        self.spend_pk = spend_pk;
+        self.pq_kp = pq_kp;
+        if let Some(p) = new_pool_addr {
+            if !p.trim().is_empty() {
+                self.pool_addr = p;
+            }
+        }
+        self.owned_notes.clear();
+        self.synced_note_count = 0;
+        self.cached_ring_points.clear();
     }
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
@@ -1568,6 +1636,204 @@ fn handle_wallet_http(
         return;
     }
 
+    if req_line.starts_with("GET /wallet/status ") {
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let addr = w.address();
+        let unified = addr.encode_unified().unwrap_or_default();
+        let wf = w
+            .persistent_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let resp = format!(
+            r#"{{"persistent":{},"wallet_file":"{}","pool_addr":"{}","address":"{}","seed_fingerprint":"{}","owned_note_count":{},"synced_note_count":{}}}"#,
+            w.is_persistent(),
+            json_escape_str(&wf),
+            json_escape_str(&w.pool_addr),
+            json_escape_str(&unified),
+            w.seed_fingerprint(),
+            w.owned_notes.len(),
+            w.synced_note_count
+        );
+        write_wallet_json(stream, "200 OK", &resp);
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/backup ") {
+        if extract_json_bool(&body, "confirm") != Some(true) {
+            write_wallet_error(
+                stream,
+                "400 Bad Request",
+                "backup requires explicit confirm=true",
+            );
+            return;
+        }
+        let Some(passphrase) = extract_json_str(&body, "passphrase") else {
+            write_wallet_error(
+                stream,
+                "400 Bad Request",
+                "missing required 'passphrase' (min 8 characters)",
+            );
+            return;
+        };
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        match w.export_encrypted_backup_bytes(&passphrase) {
+            Ok(raw_mcw) => {
+                let b64 = crate::wallet_store::encode_base64(&raw_mcw);
+                let sha = hex::encode(&crate::sha256::sha256(&raw_mcw));
+                let fp = w.seed_fingerprint();
+                let resp = format!(
+                    r#"{{"ok":true,"format":"MCW1","filename":"mastercoin-shielded-{fp}.mcw","mcw_base64":"{b64}","bytes":{},"sha256":"{sha}","seed_fingerprint":"{fp}","persistent":{}}}"#,
+                    raw_mcw.len(),
+                    w.is_persistent()
+                );
+                write_wallet_json(stream, "200 OK", &resp);
+            }
+            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
+        }
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/export-seed ") {
+        if extract_json_bool(&body, "confirm_reveal_secret") != Some(true) {
+            write_wallet_error(
+                stream,
+                "400 Bad Request",
+                "export-seed requires explicit confirm_reveal_secret=true",
+            );
+            return;
+        }
+        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let code = w.recovery_code();
+        let seed_hex = w.export_seed_hex();
+        let fp = w.seed_fingerprint();
+        let resp = format!(
+            r#"{{"ok":true,"recovery_code":"{code}","seed_hex":"{seed_hex}","seed_fingerprint":"{fp}","persistent":{},"warning":"KEEP OFFLINE — anyone with this recovery code or hex seed can spend all your shielded funds."}}"#,
+            w.is_persistent()
+        );
+        write_wallet_json(stream, "200 OK", &resp);
+        return;
+    }
+
+    if req_line.starts_with("POST /wallet/restore ") {
+        if extract_json_bool(&body, "confirm_overwrite") != Some(true) {
+            write_wallet_error(
+                stream,
+                "400 Bad Request",
+                "restore requires explicit confirm_overwrite=true",
+            );
+            return;
+        }
+        let mcw_b64 = extract_json_str(&body, "mcw_base64").filter(|s| !s.trim().is_empty());
+        let recovery_code =
+            extract_json_str(&body, "recovery_code").filter(|s| !s.trim().is_empty());
+        let seed_hex_opt = extract_json_str(&body, "seed_hex").filter(|s| !s.trim().is_empty());
+        let supplied_count = [mcw_b64.is_some(), recovery_code.is_some(), seed_hex_opt.is_some()]
+            .iter()
+            .filter(|&&b| b)
+            .count();
+        if supplied_count != 1 {
+            write_wallet_error(
+                stream,
+                "400 Bad Request",
+                "provide exactly one of 'mcw_base64', 'recovery_code', or 'seed_hex'",
+            );
+            return;
+        }
+
+        let passphrase_opt = extract_json_str(&body, "passphrase");
+        let (restored_seed, restored_pool) = if let Some(b64) = mcw_b64 {
+            let Some(ref pass) = passphrase_opt else {
+                write_wallet_error(
+                    stream,
+                    "400 Bad Request",
+                    "restoring from mcw_base64 requires 'passphrase'",
+                );
+                return;
+            };
+            let raw = match crate::wallet_store::decode_base64(
+                &b64,
+                crate::wallet_store::MAX_WALLET_FILE_BYTES,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            };
+            match crate::wallet_store::decrypt_wallet_bytes(&raw, pass) {
+                Ok(stored) => (stored.seed, Some(stored.pool_addr)),
+                Err(e) => {
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            }
+        } else if let Some(code) = recovery_code {
+            match crate::wallet_store::decode_recovery_code(&code) {
+                Ok(s) => (s, None),
+                Err(e) => {
+                    write_wallet_error(stream, "400 Bad Request", &e);
+                    return;
+                }
+            }
+        } else {
+            let sh = seed_hex_opt.unwrap();
+            let trimmed = sh.trim();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                write_wallet_error(
+                    stream,
+                    "400 Bad Request",
+                    "seed_hex must be exactly 64 hex characters",
+                );
+                return;
+            }
+            let Ok(v) = hex::decode(trimmed) else {
+                write_wallet_error(stream, "400 Bad Request", "invalid seed_hex");
+                return;
+            };
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&v);
+            (SecretBytes::new(arr), None)
+        };
+
+        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let preserve_pool = extract_json_bool(&body, "keep_current_pool").unwrap_or(true);
+        let next_pool = if preserve_pool { None } else { restored_pool };
+        w.restore_from_seed(restored_seed.as_bytes(), next_pool);
+
+        let save_pass = extract_json_str(&body, "save_passphrase")
+            .filter(|s| !s.is_empty())
+            .or_else(|| passphrase_opt.filter(|s| !s.is_empty()));
+        let mut persisted_to_disk = false;
+        if let (Some(path), Some(pass)) = (w.persistent_path().map(|p| p.to_path_buf()), save_pass)
+        {
+            if let Err(e) = crate::wallet_store::save_encrypted_wallet(
+                &path,
+                restored_seed.as_bytes(),
+                &w.pool_addr,
+                &pass,
+                crate::wallet_store::DEFAULT_KDF_ROUNDS,
+            ) {
+                write_wallet_error(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("restored in memory, but failed to update wallet file: {e}"),
+                );
+                return;
+            }
+            persisted_to_disk = true;
+        }
+
+        let unified = w.address().encode_unified().unwrap_or_default();
+        let fp = w.seed_fingerprint();
+        let resp = format!(
+            r#"{{"ok":true,"address":"{}","seed_fingerprint":"{fp}","persistent":{},"persisted_to_disk":{persisted_to_disk}}}"#,
+            json_escape_str(&unified),
+            w.is_persistent()
+        );
+        write_wallet_json(stream, "200 OK", &resp);
+        return;
+    }
+
     write_wallet_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
 }
 
@@ -2010,14 +2276,39 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let needle = format!(r#""{key}""#);
     let idx = json.find(&needle)?;
     let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
+    let after_colon = rest.trim_start().strip_prefix(':')?;
+    let after = after_colon.trim_start();
     if !after.starts_with('"') {
         return None;
     }
-    let inner = &after[1..];
-    let end = inner.find('"')?;
-    Some(inner[..end].to_string())
+    let mut out = String::new();
+    let mut chars = after[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex4 = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex4.push(chars.next()?);
+                    }
+                    let cp = u32::from_str_radix(&hex4, 16).ok()?;
+                    out.push(char::from_u32(cp)?);
+                }
+                _ => return None,
+            },
+            c => out.push(c),
+        }
+    }
+    None
 }
 
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
@@ -2286,5 +2577,125 @@ mod unified_addr_tests {
 
         // Truncated must be rejected
         assert!(HybridShieldedAddress::decode_unified(&encoded[..100]).is_err());
+    }
+
+    #[test]
+    fn wallet_http_backup_export_seed_and_restore_roundtrip() {
+        let token = [0x77u8; 32];
+        let tok_hex = hex::encode(&token);
+        let orig_seed = [0x3au8; 32];
+        let w1 = ShieldedWallet::from_seed(&orig_seed, "127.0.0.1:18700");
+        let orig_addr = w1.address().encode_unified().unwrap();
+        let orig_fp = w1.seed_fingerprint();
+        let mut srv1 = ShieldedWalletServer::start("127.0.0.1:0", w1, token).unwrap();
+
+        // Status reports ephemeral when no wallet_file is attached
+        let st_json = http_request(&srv1.bind_addr, "GET", "/wallet/status", Some(&tok_hex), None).unwrap();
+        assert!(st_json.contains("\"persistent\":false"), "got: {st_json}");
+        assert!(st_json.contains(&orig_fp), "got: {st_json}");
+
+        // Fail-closed: backup without confirm or short passphrase rejected
+        assert!(http_request(
+            &srv1.bind_addr,
+            "POST",
+            "/wallet/backup",
+            Some(&tok_hex),
+            Some(r#"{"passphrase":"strong-passphrase"}"#),
+        )
+        .is_err());
+        assert!(http_request(
+            &srv1.bind_addr,
+            "POST",
+            "/wallet/backup",
+            Some(&tok_hex),
+            Some(r#"{"passphrase":"short","confirm":true}"#),
+        )
+        .is_err());
+
+        // Backup with passphrase containing escaped quote & backslash works cleanly
+        let backup_resp = http_request(
+            &srv1.bind_addr,
+            "POST",
+            "/wallet/backup",
+            Some(&tok_hex),
+            Some(r#"{"passphrase":"my\"pass\\phrase!","confirm":true}"#),
+        )
+        .unwrap();
+        assert!(backup_resp.contains("\"format\":\"MCW1\""), "got: {backup_resp}");
+        let mcw_b64 = extract_json_str(&backup_resp, "mcw_base64").unwrap();
+
+        // Fail-closed: export-seed without confirm_reveal_secret rejected
+        assert!(http_request(
+            &srv1.bind_addr,
+            "POST",
+            "/wallet/export-seed",
+            Some(&tok_hex),
+            Some(r#"{}"#),
+        )
+        .is_err());
+        let seed_resp = http_request(
+            &srv1.bind_addr,
+            "POST",
+            "/wallet/export-seed",
+            Some(&tok_hex),
+            Some(r#"{"confirm_reveal_secret":true}"#),
+        )
+        .unwrap();
+        let rec_code = extract_json_str(&seed_resp, "recovery_code").unwrap();
+        assert!(rec_code.starts_with("mscseed1"), "got: {rec_code}");
+
+        // Start a fresh second wallet with a different seed, then restore via MCW1 backup
+        let w2 = ShieldedWallet::from_seed(&[0x99u8; 32], "127.0.0.1:18700");
+        assert_ne!(w2.seed_fingerprint(), orig_fp);
+        let mut srv2 = ShieldedWalletServer::start("127.0.0.1:0", w2, token).unwrap();
+
+        // Wrong passphrase must fail
+        let bad_restore = format!(
+            r#"{{"mcw_base64":"{mcw_b64}","passphrase":"wrong-passphrase","confirm_overwrite":true}}"#
+        );
+        assert!(http_request(
+            &srv2.bind_addr,
+            "POST",
+            "/wallet/restore",
+            Some(&tok_hex),
+            Some(&bad_restore),
+        )
+        .is_err());
+
+        // Correct passphrase with escaped quote & backslash restores exact address & fingerprint
+        let ok_restore = format!(
+            r#"{{"mcw_base64":"{mcw_b64}","passphrase":"my\"pass\\phrase!","confirm_overwrite":true}}"#
+        );
+        let r_resp = http_request(
+            &srv2.bind_addr,
+            "POST",
+            "/wallet/restore",
+            Some(&tok_hex),
+            Some(&ok_restore),
+        )
+        .unwrap();
+        assert!(r_resp.contains(&orig_addr), "got: {r_resp}");
+        assert!(r_resp.contains(&orig_fp), "got: {r_resp}");
+
+        // Also restore via mscseed1... recovery code into a third wallet
+        let w3 = ShieldedWallet::from_seed(&[0x11u8; 32], "127.0.0.1:18700");
+        let mut srv3 = ShieldedWalletServer::start("127.0.0.1:0", w3, token).unwrap();
+        let rc_restore = format!(
+            r#"{{"recovery_code":"{rec_code}","confirm_overwrite":true}}"#
+        );
+        let r3 = http_request(
+            &srv3.bind_addr,
+            "POST",
+            "/wallet/restore",
+            Some(&tok_hex),
+            Some(&rc_restore),
+        )
+        .unwrap();
+        assert!(r3.contains(&orig_addr), "got: {r3}");
+        assert!(r3.contains(&orig_fp), "got: {r3}");
+
+        srv1.stop();
+        srv2.stop();
+        srv3.stop();
     }
 }

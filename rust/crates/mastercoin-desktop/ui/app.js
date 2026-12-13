@@ -1082,8 +1082,234 @@
     $("out-cm-bal").textContent = pretty(res.data);
   });
 
-  $("btn-refresh-all").addEventListener("click", refreshHealth);
+  // Shielded Wallet Backup, Recovery & Persistence Banner
+  let revealedRecoveryCode = "";
+  async function refreshShieldedStatus() {
+    const banner = $("sh-backup-banner");
+    if (!banner) return;
+    const res = await api("GET", "/api/v1/shielded/status");
+    if (!res.ok || !res.data || typeof res.data.persistent !== "boolean") {
+      banner.className = "compliance-box";
+      banner.textContent = "Shielded wallet daemon offline or not connected — start mastercoin-desktop --managed or configure --shielded-token.";
+      return;
+    }
+    const fp = res.data.seed_fingerprint || "unknown";
+    if (res.data.persistent) {
+      banner.className = "compliance-box ok";
+      banner.textContent =
+        "Encrypted Shielded Wallet active on disk (" +
+        (res.data.wallet_file || ".mcw") +
+        ") · Seed fingerprint: " +
+        fp +
+        " · Keep an offline .mcw backup copy too.";
+    } else {
+      banner.className = "compliance-box warn";
+      banner.textContent =
+        "WARNING — EPHEMERAL Shielded Wallet (in-memory only, fingerprint " +
+        fp +
+        "): restarting mastercoin-desktop will wipe these keys unless you download an Encrypted Backup (.mcw) or save your Recovery Code below, or start with --shielded-wallet-file.";
+    }
+  }
+
+  function base64ToUint8Array(b64) {
+    const bin = window.atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return window.btoa(binary);
+  }
+
+  if ($("btn-sh-backup-mcw")) {
+    $("btn-sh-backup-mcw").addEventListener("click", async () => {
+      const p1 = $("sh-bak-pass").value;
+      const p2 = $("sh-bak-pass2").value;
+      if (p1.length < 8) {
+        $("out-sh-backup").textContent = "Backup passphrase must be at least 8 characters.";
+        return;
+      }
+      if (p1 !== p2) {
+        $("out-sh-backup").textContent = "Passphrases do not match.";
+        return;
+      }
+      $("out-sh-backup").textContent = "Encrypting MCW1 backup (100,000-round SHA3-256 KDF)…";
+      const res = await api("POST", "/api/v1/shielded/backup", {
+        passphrase: p1,
+        confirm: true,
+      });
+      $("sh-bak-pass").value = "";
+      $("sh-bak-pass2").value = "";
+      if (!res.ok || !res.data || !res.data.mcw_base64) {
+        $("out-sh-backup").textContent = pretty(res.data);
+        return;
+      }
+      const bytes = base64ToUint8Array(res.data.mcw_base64);
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.data.filename || "mastercoin-shielded-backup.mcw";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      $("out-sh-backup").textContent =
+        "Downloaded encrypted backup: " +
+        a.download +
+        "\nSize: " +
+        res.data.bytes +
+        " bytes\nSeed Fingerprint: " +
+        res.data.seed_fingerprint +
+        "\nSHA-256: " +
+        res.data.sha256 +
+        "\nStore this .mcw file and remember your passphrase offline.";
+    });
+  }
+
+  if ($("btn-sh-export-seed")) {
+    $("btn-sh-export-seed").addEventListener("click", async () => {
+      if (!$("sh-reveal-ack").checked) {
+        $("out-sh-backup").textContent = "Check the 'I am alone' confirmation box before revealing your recovery secret.";
+        return;
+      }
+      if (!window.confirm("Reveal your private Shielded Recovery Code (mscseed1...)? Anyone who sees it can spend all shielded funds.")) {
+        return;
+      }
+      const res = await api("POST", "/api/v1/shielded/export-seed", {
+        confirm_reveal_secret: true,
+      });
+      if (!res.ok || !res.data || !res.data.recovery_code) {
+        $("out-sh-backup").textContent = pretty(res.data);
+        return;
+      }
+      revealedRecoveryCode = res.data.recovery_code;
+      $("btn-sh-copy-seed").style.display = "";
+      $("btn-sh-hide-seed").style.display = "";
+      $("out-sh-backup").textContent =
+        "KEEP OFFLINE — PRIVATE SHIELDED RECOVERY SECRET\n\n" +
+        "Checksummed Recovery Code (preferred):\n" +
+        res.data.recovery_code +
+        "\n\nRaw 256-bit Hex Seed:\n" +
+        res.data.seed_hex +
+        "\n\nSeed Fingerprint: " +
+        res.data.seed_fingerprint;
+    });
+  }
+
+  if ($("btn-sh-copy-seed")) {
+    $("btn-sh-copy-seed").addEventListener("click", async () => {
+      if (!revealedRecoveryCode) return;
+      try {
+        await navigator.clipboard.writeText(revealedRecoveryCode);
+        $("out-sh-backup").textContent += "\n\n[Copied mscseed1... recovery code to clipboard — clear clipboard after saving offline!]";
+      } catch (_) {}
+    });
+  }
+
+  if ($("btn-sh-hide-seed")) {
+    $("btn-sh-hide-seed").addEventListener("click", () => {
+      revealedRecoveryCode = "";
+      $("sh-reveal-ack").checked = false;
+      $("btn-sh-copy-seed").style.display = "none";
+      $("btn-sh-hide-seed").style.display = "none";
+      $("out-sh-backup").textContent = "Recovery secret cleared from display.";
+    });
+  }
+
+  if ($("btn-sh-restore")) {
+    $("btn-sh-restore").addEventListener("click", async () => {
+      if (!$("sh-restore-ack").checked) {
+        $("out-sh-restore").textContent = "Check 'Confirm overwrite' before restoring shielded wallet keys.";
+        return;
+      }
+      const fileInput = $("sh-restore-file");
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      const pass = $("sh-restore-pass").value;
+      const code = $("sh-restore-code").value.trim();
+
+      let payload = { confirm_overwrite: true };
+      if (file && code) {
+        $("out-sh-restore").textContent = "Choose EITHER a .mcw file OR a mscseed1... recovery code, not both.";
+        return;
+      }
+      if (file) {
+        if (!pass) {
+          $("out-sh-restore").textContent = "Enter the passphrase that encrypted this .mcw file.";
+          return;
+        }
+        if (file.size > 65536) {
+          $("out-sh-restore").textContent = "Backup file is too large (max 64 KB).";
+          return;
+        }
+        const buf = await file.arrayBuffer();
+        payload.mcw_base64 = arrayBufferToBase64(buf);
+        payload.passphrase = pass;
+      } else if (code) {
+        if (code.toLowerCase().startsWith("mscseed1")) {
+          payload.recovery_code = code;
+        } else {
+          payload.seed_hex = code;
+        }
+      } else {
+        $("out-sh-restore").textContent = "Select a .mcw backup file or paste a mscseed1... recovery code first.";
+        return;
+      }
+
+      $("out-sh-restore").textContent = "Decrypting and restoring shielded wallet keys…";
+      const res = await api("POST", "/api/v1/shielded/restore", payload);
+      $("sh-restore-pass").value = "";
+      $("sh-restore-code").value = "";
+      $("sh-restore-ack").checked = false;
+      if (fileInput) fileInput.value = "";
+      if (!res.ok) {
+        $("out-sh-restore").textContent = pretty(res.data);
+        return;
+      }
+      $("out-sh-restore").textContent =
+        "Restored shielded wallet!\nSeed Fingerprint: " +
+        (res.data.seed_fingerprint || "") +
+        "\nAddress: " +
+        (res.data.address || "") +
+        "\nSyncing pool now…";
+      await refreshShieldedStatus();
+      await refreshShielded();
+      await api("POST", "/api/v1/shielded/sync", {});
+    });
+  }
+
+  if ($("btn-qsb-backup")) {
+    $("btn-qsb-backup").addEventListener("click", async () => {
+      const dest = $("qsb-backup-dest").value.trim();
+      if (!dest) {
+        $("out-qsb-live").textContent = "Enter an absolute destination file path (e.g. /Users/you/qsb-wallet-backup.dat).";
+        return;
+      }
+      if (!window.confirm("Write a backup copy of your L1 / QSB wallet.dat to:\n" + dest + "?")) {
+        return;
+      }
+      $("out-qsb-live").textContent = "Backing up L1 / QSB wallet.dat via local RPC…";
+      const res = await api("POST", "/api/v1/qsb/backup", {
+        destination: dest,
+        confirm: true,
+      });
+      $("out-qsb-live").textContent = pretty(res.data);
+    });
+  }
+
+  $("btn-refresh-all").addEventListener("click", () => {
+    refreshHealth();
+    refreshShieldedStatus();
+  });
   refreshHealth();
+  refreshShieldedStatus();
   refreshContacts();
   refreshEstimate();
 })();

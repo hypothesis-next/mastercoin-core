@@ -279,6 +279,13 @@
               <button class="btn secondary" id="btn-qsb-hop2-shielded" type="button" style="align-self: flex-end;">Hop 2: Open Private Send to <code>msc1...</code></button>
             </div>
           </div>
+          <div class="row" style="margin-top: 8px;">
+            <label class="field grow">
+              <span>Backup L1 / QSB <code>wallet.dat</code> Destination Path (on local node)</span>
+              <input id="qsb-backup-dest" type="text" placeholder="/path/to/qsb-wallet-backup.dat (absolute path)" />
+            </label>
+            <button class="btn secondary" id="btn-qsb-backup" type="button" style="align-self: flex-end;">Backup L1 / QSB <code>wallet.dat</code></button>
+          </div>
           <pre class="out" id="out-qsb-live">Start with --qsb-rpc-addr 127.0.0.1:38332 --qsb-rpc-wallet qsb_signet for 1-click QSB wallet actions.</pre>
         </article>
 
@@ -448,6 +455,8 @@
           <p>ML-KEM-768 + X25519 stealth envelopes, 64-bit Bulletproofs, Triptych proofs, Shuffled Epoch Batching, and uniform 2-output cover traffic. Bearer auth token stays server-side in <code>mastercoin-desktop</code>.</p>
         </header>
 
+        <div id="sh-backup-banner" class="compliance-box" style="margin-bottom:14px;">Checking shielded wallet persistence &amp; backup status…</div>
+
         <div class="grid-2">
           <article class="card">
             <h3>Shielded Address &amp; Balances</h3>
@@ -507,6 +516,70 @@
           <div id="sh-subaddr-list"></div>
           <pre class="out" id="out-sh-subaddrs">Click “New Private Subaddress” to derive a fresh unlinkable msc1… address.</pre>
         </article>
+
+        <div class="grid-2" style="margin-top:16px;">
+          <article class="card">
+            <div class="card-kicker">Wallet Backup · Encrypted MCW1 &amp; Recovery Code</div>
+            <h3>Back Up Shielded Wallet</h3>
+            <p class="muted">All Shielded spend &amp; Hybrid-PQ keys derive deterministically from your 256-bit seed. Download an authenticated passphrase-encrypted <code>.mcw</code> file (100,000-round SHA3-256 KDF) and/or write down your checksummed <code>mscseed1...</code> recovery code offline.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Backup Passphrase (min 8 chars)</span>
+                <input id="sh-bak-pass" type="password" autocomplete="new-password" placeholder="Strong passphrase for .mcw file" />
+              </label>
+              <label class="field grow">
+                <span>Confirm Passphrase</span>
+                <input id="sh-bak-pass2" type="password" autocomplete="new-password" placeholder="Re-enter passphrase" />
+              </label>
+            </div>
+            <div class="row">
+              <button class="btn" id="btn-sh-backup-mcw" type="button">Download Encrypted Backup (.mcw)</button>
+            </div>
+            <hr class="sep" />
+            <div class="row">
+              <label class="toggle">
+                <input id="sh-reveal-ack" type="checkbox" />
+                <span><strong>I am alone</strong> and will store my recovery secret offline</span>
+              </label>
+            </div>
+            <div class="row" style="margin-top:6px;">
+              <button class="btn secondary" id="btn-sh-export-seed" type="button">Reveal Recovery Code (<code>mscseed1...</code>)</button>
+              <button class="btn secondary" id="btn-sh-copy-seed" type="button" style="display:none;">Copy Recovery Code</button>
+              <button class="btn secondary" id="btn-sh-hide-seed" type="button" style="display:none;">Hide Secret</button>
+            </div>
+            <pre class="out" id="out-sh-backup">Back up your shielded wallet before receiving funds.</pre>
+          </article>
+
+          <article class="card">
+            <div class="card-kicker">Wallet Recovery · Restore from .mcw or mscseed1...</div>
+            <h3>Restore Shielded Wallet</h3>
+            <p class="muted">Restore your shielded keys from an encrypted <code>.mcw</code> backup file or a checksummed <code>mscseed1...</code> recovery code, then automatically rescan the pool.</p>
+            <div class="row">
+              <label class="field grow">
+                <span>Encrypted Backup File (<code>.mcw</code>)</span>
+                <input id="sh-restore-file" type="file" accept=".mcw,application/octet-stream" />
+              </label>
+              <label class="field grow">
+                <span>Backup Passphrase (for <code>.mcw</code>)</span>
+                <input id="sh-restore-pass" type="password" autocomplete="current-password" placeholder="Passphrase used to encrypt .mcw" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Or Paste Checksummed Recovery Code (<code>mscseed1...</code>)</span>
+              <input id="sh-restore-code" type="password" autocomplete="off" placeholder="mscseed1..." />
+            </label>
+            <div class="row">
+              <label class="toggle">
+                <input id="sh-restore-ack" type="checkbox" />
+                <span><strong>Confirm overwrite</strong> of current active shielded keys</span>
+              </label>
+            </div>
+            <div class="row" style="margin-top:6px;">
+              <button class="btn" id="btn-sh-restore" type="button">Restore Shielded Wallet &amp; Sync</button>
+            </div>
+            <pre class="out" id="out-sh-restore">Choose a .mcw file + passphrase, or paste a mscseed1... recovery code.</pre>
+          </article>
+        </div>
       </section>
 
       <!-- PRIVATE COMMERCE & SETTLEMENT -->

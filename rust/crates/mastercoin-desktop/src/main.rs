@@ -19,6 +19,7 @@ fn usage() {
            --proxy-key <key>                 Optional X-API-Key for mastercoin-proxy\n\
            --shielded-addr <127.0.0.1:port>  Local mastercoin-shielded-wallet (default: 127.0.0.1:18710)\n\
            --shielded-token <64hex>          Bearer token for mastercoin-shielded-wallet (kept server-side)\n\
+           --shielded-wallet-file <path>     Encrypted MCW1 wallet file for --managed (uses env MASTERCOIN_SHIELDED_PASSPHRASE)\n\
            --pool-addr <addr:port>           Shielded pool address (loopback or .onion:port with --socks5; default: 127.0.0.1:18700)\n\
            --socks5 <127.0.0.1:port>         Optional local Tor SOCKS5 proxy for .onion pool & WOT mirror routing\n\
            --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
@@ -60,6 +61,13 @@ fn main() {
     let mut cfg = DesktopConfig::default();
     cfg.qsb_rpc_user = std::env::var("MASTERCOIN_RPC_USER").ok();
     cfg.qsb_rpc_pass = std::env::var("MASTERCOIN_RPC_PASS").ok();
+    cfg.shielded_wallet_file = std::env::var("MASTERCOIN_SHIELDED_WALLET_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| std::path::PathBuf::from(s.trim()));
+    cfg.shielded_wallet_passphrase = std::env::var("MASTERCOIN_SHIELDED_PASSPHRASE")
+        .ok()
+        .filter(|s| !s.is_empty());
     cfg.wot_store_path = std::env::var("MASTERCOIN_WOT_STORE")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -140,6 +148,18 @@ fn main() {
                     eprintln!("missing value for --shielded-token");
                     std::process::exit(2);
                 }));
+            }
+            "--shielded-wallet-file" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --shielded-wallet-file");
+                    std::process::exit(2);
+                });
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    eprintln!("--shielded-wallet-file path cannot be empty");
+                    std::process::exit(2);
+                }
+                cfg.shielded_wallet_file = Some(std::path::PathBuf::from(trimmed));
             }
             "--pool-addr" => {
                 pool_addr = args.next().unwrap_or_else(|| {

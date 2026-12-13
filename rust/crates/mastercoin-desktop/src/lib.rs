@@ -51,6 +51,8 @@ pub struct DesktopConfig {
     pub proxy_api_key: Option<String>,
     pub shielded_addr: SocketAddr,
     pub shielded_token_hex: Option<String>,
+    pub shielded_wallet_file: Option<PathBuf>,
+    pub shielded_wallet_passphrase: Option<String>,
     pub sponsor_addr: SocketAddr,
     pub socks5_proxy: Option<SocketAddr>,
     pub wot_store_path: Option<PathBuf>,
@@ -70,6 +72,8 @@ impl Default for DesktopConfig {
             proxy_api_key: None,
             shielded_addr: "127.0.0.1:18710".parse().unwrap(),
             shielded_token_hex: None,
+            shielded_wallet_file: None,
+            shielded_wallet_passphrase: None,
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
             socks5_proxy: None,
             wot_store_path: None,
@@ -441,11 +445,15 @@ fn handle_connection(
         ("POST", "/api/v1/qsb/fund") => handle_qsb_fund(&mut stream, cfg, body),
         ("POST", "/api/v1/qsb/export-grind") => handle_qsb_export_grind(&mut stream, cfg, body),
         ("POST", "/api/v1/qsb/spend") => handle_qsb_spend(&mut stream, cfg, body),
+        ("POST", "/api/v1/qsb/backup") => handle_qsb_backup(&mut stream, cfg, body),
 
         // L1 Mastercoin read-only proxy bridge
         ("POST", "/api/v1/l1/rpc") => handle_l1_rpc(&mut stream, cfg, body),
 
         // Phase 4 Shielded Wallet daemon bridge (token kept server-side; universal msc1... + epoch batching + PQ subaddresses)
+        ("GET", "/api/v1/shielded/status") => {
+            proxy_shielded(&mut stream, cfg, "GET", "/wallet/status", None)
+        }
         ("GET", "/api/v1/shielded/address") => handle_shielded_address(&mut stream, cfg),
         ("POST", "/api/v1/shielded/subaddress") => match validate_subaddress_body(body) {
             Ok(norm) => proxy_shielded(&mut stream, cfg, "POST", "/wallet/subaddress", Some(&norm)),
@@ -471,6 +479,11 @@ fn handle_connection(
         ("GET", "/api/v1/shielded/audit-key") => {
             proxy_shielded(&mut stream, cfg, "GET", "/wallet/audit-key", None)
         }
+        ("POST", "/api/v1/shielded/backup") => handle_shielded_backup(&mut stream, cfg, body),
+        ("POST", "/api/v1/shielded/export-seed") => {
+            handle_shielded_export_seed(&mut stream, cfg, body)
+        }
+        ("POST", "/api/v1/shielded/restore") => handle_shielded_restore(&mut stream, cfg, body),
 
         // Private-by-default Commerce, Ephemeral 2-of-3 Escrow & Private Web of Trust
         ("POST", "/api/v1/commerce/private-escrow") => handle_private_escrow(&mut stream, body),
@@ -1942,6 +1955,211 @@ fn handle_qsb_spend(stream: &mut TcpStream, cfg: &DesktopConfig, body: &str) -> 
         Ok((st, resp)) => write_http(stream, st, "application/json", resp.as_bytes()),
         Err(e) => write_json_error(stream, 503, &e),
     }
+}
+
+fn validate_backup_dest_path(dest: &str) -> Result<&str, String> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("destination path must be 1..=512 characters".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("destination path contains invalid control characters".to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("destination path must be an absolute file path".to_string());
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("destination path must not contain '..' traversal segments".to_string());
+        }
+    }
+    Ok(trimmed)
+}
+
+fn handle_qsb_backup(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let confirmed = fields
+        .iter()
+        .find(|f| f.key == "confirm")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+    if !confirmed {
+        return write_json_error(stream, 400, "wallet backup requires explicit confirm=true");
+    }
+    let dest_raw = match take_unique_str(&fields, "destination") {
+        Ok(Some(v)) => v,
+        _ => return write_json_error(stream, 400, "missing required 'destination' path"),
+    };
+    let dest = match validate_backup_dest_path(dest_raw) {
+        Ok(d) => d,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let params = format!("[\"{}\"]", crate::ux::escape_json(dest));
+    match qsb_rpc_call(cfg, "backupwallet", &params) {
+        Ok((st, resp)) => {
+            if st == 200 && resp.contains("\"error\":null") {
+                let out = format!(
+                    "{{\"ok\":true,\"destination\":\"{}\",\"rpc\":{}}}",
+                    crate::ux::escape_json(dest),
+                    resp
+                );
+                write_http(stream, 200, "application/json", out.as_bytes())
+            } else {
+                write_http(stream, st, "application/json", resp.as_bytes())
+            }
+        }
+        Err(e) => write_json_error(stream, 503, &e),
+    }
+}
+
+fn handle_shielded_backup(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let confirmed = fields
+        .iter()
+        .find(|f| f.key == "confirm")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+    if !confirmed {
+        return write_json_error(stream, 400, "shielded backup requires explicit confirm=true");
+    }
+    let pass = match take_unique_str(&fields, "passphrase") {
+        Ok(Some(p)) if p.len() >= 8 && p.len() <= 512 => p,
+        Ok(Some(_)) => {
+            return write_json_error(stream, 400, "passphrase must be 8..=512 characters");
+        }
+        _ => return write_json_error(stream, 400, "missing required 'passphrase'"),
+    };
+    let norm = format!(
+        "{{\"passphrase\":\"{}\",\"confirm\":true}}",
+        crate::ux::escape_json(pass)
+    );
+    proxy_shielded(stream, cfg, "POST", "/wallet/backup", Some(&norm))
+}
+
+fn handle_shielded_export_seed(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let confirmed = fields
+        .iter()
+        .find(|f| f.key == "confirm_reveal_secret")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+    if !confirmed {
+        return write_json_error(
+            stream,
+            400,
+            "export-seed requires explicit confirm_reveal_secret=true",
+        );
+    }
+    proxy_shielded(
+        stream,
+        cfg,
+        "POST",
+        "/wallet/export-seed",
+        Some(r#"{"confirm_reveal_secret":true}"#),
+    )
+}
+
+fn handle_shielded_restore(
+    stream: &mut TcpStream,
+    cfg: &DesktopConfig,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let confirmed = fields
+        .iter()
+        .find(|f| f.key == "confirm_overwrite")
+        .map(|f| matches!(f.value, JsonValue::Bool(true)))
+        .unwrap_or(false);
+    if !confirmed {
+        return write_json_error(
+            stream,
+            400,
+            "restore requires explicit confirm_overwrite=true",
+        );
+    }
+    let mcw_b64 = match take_unique_str(&fields, "mcw_base64") {
+        Ok(v) => v.filter(|s| !s.trim().is_empty()),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let rec_code = match take_unique_str(&fields, "recovery_code") {
+        Ok(v) => v.filter(|s| !s.trim().is_empty()),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let seed_hex = match take_unique_str(&fields, "seed_hex") {
+        Ok(v) => v.filter(|s| !s.trim().is_empty()),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let supplied = [mcw_b64.is_some(), rec_code.is_some(), seed_hex.is_some()]
+        .iter()
+        .filter(|&&b| b)
+        .count();
+    if supplied != 1 {
+        return write_json_error(
+            stream,
+            400,
+            "provide exactly one of 'mcw_base64', 'recovery_code', or 'seed_hex'",
+        );
+    }
+    let mut parts = vec!["\"confirm_overwrite\":true".to_string()];
+    if let Some(b64) = mcw_b64 {
+        let pass = match take_unique_str(&fields, "passphrase") {
+            Ok(Some(p)) if !p.is_empty() && p.len() <= 512 => p,
+            _ => {
+                return write_json_error(
+                    stream,
+                    400,
+                    "restoring from mcw_base64 requires 'passphrase'",
+                );
+            }
+        };
+        parts.push(format!("\"mcw_base64\":\"{}\"", crate::ux::escape_json(b64)));
+        parts.push(format!("\"passphrase\":\"{}\"", crate::ux::escape_json(pass)));
+    } else if let Some(rc) = rec_code {
+        parts.push(format!(
+            "\"recovery_code\":\"{}\"",
+            crate::ux::escape_json(rc.trim())
+        ));
+    } else if let Some(sh) = seed_hex {
+        parts.push(format!(
+            "\"seed_hex\":\"{}\"",
+            crate::ux::escape_json(sh.trim())
+        ));
+    }
+    if let Ok(Some(sp)) = take_unique_str(&fields, "save_passphrase") {
+        if !sp.is_empty() && sp.len() <= 512 {
+            parts.push(format!(
+                "\"save_passphrase\":\"{}\"",
+                crate::ux::escape_json(sp)
+            ));
+        }
+    }
+    let norm = format!("{{{}}}", parts.join(","));
+    proxy_shielded(stream, cfg, "POST", "/wallet/restore", Some(&norm))
 }
 
 fn proxy_shielded(
@@ -4286,6 +4504,200 @@ mod tests {
 
         srv.stop();
         wallet_thread.join().unwrap();
+    }
+
+    #[test]
+    fn wallet_backup_recovery_and_qsb_backup_guards() {
+        let sh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..5 {
+                if let Ok((mut s, _)) = sh_listener.accept() {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /wallet/status") {
+                        r#"{"persistent":false,"wallet_file":"","pool_addr":"127.0.0.1:18700","address":"msc1qtest","seed_fingerprint":"0123456789abcdef","owned_note_count":0}"#.to_string()
+                    } else if req.starts_with("POST /wallet/backup") {
+                        assert!(req.contains("\"confirm\":true"));
+                        r#"{"ok":true,"format":"MCW1","filename":"mastercoin-shielded-0123456789abcdef.mcw","mcw_base64":"TUNXMWR1bW15","bytes":9,"sha256":"aaaa","seed_fingerprint":"0123456789abcdef","persistent":false}"#.to_string()
+                    } else if req.starts_with("POST /wallet/export-seed") {
+                        assert!(req.contains("\"confirm_reveal_secret\":true"));
+                        r#"{"ok":true,"recovery_code":"mscseed1qqqq","seed_hex":"00","seed_fingerprint":"0123456789abcdef","persistent":false}"#.to_string()
+                    } else if req.starts_with("POST /wallet/restore") {
+                        assert!(req.contains("\"confirm_overwrite\":true"));
+                        r#"{"ok":true,"address":"msc1qrestored","seed_fingerprint":"fedcba9876543210","persistent":false,"persisted_to_disk":false}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let qsb_backup_path = std::env::temp_dir()
+            .join("qsb-backup.dat")
+            .to_string_lossy()
+            .into_owned();
+        let qsb_backup_json = crate::ux::escape_json(&qsb_backup_path);
+        let qsb_expected = qsb_backup_json.clone();
+
+        let qsb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let qsb_addr = qsb_listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = qsb_listener.accept() {
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("backupwallet"));
+                assert!(req.contains(&qsb_expected), "expected {qsb_expected} in {req}");
+                let body = r#"{"result":null,"error":null}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut cfg = DesktopConfig::default();
+        cfg.listen_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.shielded_addr = sh_addr;
+        cfg.shielded_token_hex = Some("bb".repeat(32));
+        cfg.qsb_rpc_addr = Some(qsb_addr);
+        cfg.qsb_rpc_wallet = Some("qsb_signet".to_string());
+        cfg.qsb_rpc_user = Some("u".to_string());
+        cfg.qsb_rpc_pass = Some("p".to_string());
+        let mut srv = spawn_desktop_server(cfg).unwrap();
+
+        // 1. Shielded status
+        let (st, s_body) =
+            http_forward(srv.listen_addr, "GET", "/api/v1/shielded/status", &[], None).unwrap();
+        assert_eq!(st, 200);
+        assert!(s_body.contains("\"persistent\":false"));
+
+        // 2. Shielded backup guards (no confirm / short passphrase rejected) + happy path
+        for bad in [
+            r#"{"passphrase":"longenoughpass"}"#,
+            r#"{"passphrase":"short","confirm":true}"#,
+        ] {
+            let (st, _) = http_forward(
+                srv.listen_addr,
+                "POST",
+                "/api/v1/shielded/backup",
+                &[],
+                Some(bad),
+            )
+            .unwrap();
+            assert_eq!(st, 400, "expected 400 for {bad}");
+        }
+        let (st, b_body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/backup",
+            &[],
+            Some(r#"{"passphrase":"longenoughpass","confirm":true}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(b_body.contains("\"format\":\"MCW1\""));
+
+        // 3. Shielded export-seed guard + happy path
+        let (st, _) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/export-seed",
+            &[],
+            Some("{}"),
+        )
+        .unwrap();
+        assert_eq!(st, 400);
+        let (st, e_body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/export-seed",
+            &[],
+            Some(r#"{"confirm_reveal_secret":true}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(e_body.contains("mscseed1"));
+
+        // 4. Shielded restore guards + happy paths (.mcw and recovery_code)
+        for bad in [
+            r#"{"recovery_code":"mscseed1qqqq"}"#,
+            r#"{"mcw_base64":"TUNXMWR1bW15","confirm_overwrite":true}"#,
+            r#"{"mcw_base64":"TUNXMWR1bW15","recovery_code":"mscseed1qqqq","passphrase":"p","confirm_overwrite":true}"#,
+        ] {
+            let (st, _) = http_forward(
+                srv.listen_addr,
+                "POST",
+                "/api/v1/shielded/restore",
+                &[],
+                Some(bad),
+            )
+            .unwrap();
+            assert_eq!(st, 400, "expected 400 for {bad}");
+        }
+        let (st, r1) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/restore",
+            &[],
+            Some(r#"{"mcw_base64":"TUNXMWR1bW15","passphrase":"longenoughpass","confirm_overwrite":true}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(r1.contains("msc1qrestored"));
+        let (st, r2) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/shielded/restore",
+            &[],
+            Some(r#"{"recovery_code":"mscseed1qqqq","confirm_overwrite":true}"#),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(r2.contains("msc1qrestored"));
+
+        // 5. QSB backupwallet guards (no confirm / relative / traversal rejected) + happy path
+        for bad in [
+            r#"{"destination":"/tmp/qsb-backup.dat"}"#,
+            r#"{"destination":"relative.dat","confirm":true}"#,
+            r#"{"destination":"/tmp/../etc/passwd","confirm":true}"#,
+        ] {
+            let (st, _) = http_forward(
+                srv.listen_addr,
+                "POST",
+                "/api/v1/qsb/backup",
+                &[],
+                Some(bad),
+            )
+            .unwrap();
+            assert_eq!(st, 400, "expected 400 for {bad}");
+        }
+        let happy_qsb_req = format!(
+            r#"{{"destination":"{}","confirm":true}}"#,
+            qsb_backup_json
+        );
+        let (st, q_body) = http_forward(
+            srv.listen_addr,
+            "POST",
+            "/api/v1/qsb/backup",
+            &[],
+            Some(&happy_qsb_req),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(q_body.contains("\"ok\":true"));
+
+        srv.stop();
     }
 }
 

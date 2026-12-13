@@ -144,6 +144,19 @@ impl ManagedDaemons {
                     "--token-hex",
                     tok,
                 ]);
+                if let Some(ref wf) = cfg.shielded_wallet_file {
+                    let pass = cfg
+                        .shielded_wallet_passphrase
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "--shielded-wallet-file requires MASTERCOIN_SHIELDED_PASSPHRASE env"
+                                .to_string()
+                        })?;
+                    cmd.arg("--wallet-file").arg(wf);
+                    // Pass passphrase via environment (never CLI argv / ps table).
+                    cmd.env("MASTERCOIN_SHIELDED_PASSPHRASE", pass);
+                }
                 if use_socks5 {
                     if let Some(socks5) = cfg.socks5_proxy {
                         cmd.args(["--socks5", &socks5.to_string()]);
@@ -156,8 +169,12 @@ impl ManagedDaemons {
                     .spawn()
                 {
                     Ok(child) => {
+                        let persistence_note = match cfg.shielded_wallet_file {
+                            Some(ref wf) => format!(" [encrypted wallet: {}]", wf.display()),
+                            None => " [EPHEMERAL in-memory — use Shielded Layer -> Backup Wallet before closing!]".to_string(),
+                        };
                         println!(
-                            "  [managed] started mastercoin-shielded-wallet (pid {}) on {}{}",
+                            "  [managed] started mastercoin-shielded-wallet (pid {}) on {}{}{}",
                             child.id(),
                             cfg.shielded_addr,
                             if use_socks5 {
@@ -167,6 +184,7 @@ impl ManagedDaemons {
                             } else {
                                 String::new()
                             },
+                            persistence_note,
                         );
                         children.push(("mastercoin-shielded-wallet".to_string(), child));
                     }

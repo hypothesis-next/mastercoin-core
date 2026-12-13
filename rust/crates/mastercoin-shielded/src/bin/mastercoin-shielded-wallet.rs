@@ -20,7 +20,8 @@ fn usage() -> &'static str {
     "mastercoin-shielded-wallet — Rust Localhost Shielded Wallet Daemon & Subaddress CLI\n\n\
 USAGE:\n\
   mastercoin-shielded-wallet --bind <127.0.0.1:port> --pool <host:port> --token-hex <64hex>\n\
-                             [--wallet-file <path> --passphrase <str>] [--socks5 <127.0.0.1:9050>] [--seed-hex <64hex>]\n\
+                             [--wallet-file <path> [--passphrase <str> | env MASTERCOIN_SHIELDED_PASSPHRASE]]\n\
+                             [--socks5 <127.0.0.1:9050>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>]\n\
   mastercoin-shielded-wallet subaddress-verify --address <msc1...>\n\
@@ -252,29 +253,68 @@ fn main() -> ExitCode {
     };
 
     let mut wallet = if let Some(wf) = flag_val(&args, "--wallet-file") {
-        let Some(pass) = flag_val(&args, "--passphrase") else {
-            eprintln!("error: --wallet-file requires --passphrase");
+        let pass_opt = flag_val(&args, "--passphrase")
+            .or_else(|| env::var("MASTERCOIN_SHIELDED_PASSPHRASE").ok())
+            .filter(|s| !s.is_empty());
+        let Some(pass) = pass_opt else {
+            eprintln!(
+                "error: --wallet-file requires --passphrase or MASTERCOIN_SHIELDED_PASSPHRASE env"
+            );
             return ExitCode::FAILURE;
         };
         let path = PathBuf::from(&wf);
         if path.exists() {
             match load_encrypted_wallet(&path, &pass) {
-                Ok(stored) => ShieldedWallet::from_seed(stored.seed.as_bytes(), stored.pool_addr),
+                Ok(stored) => {
+                    let effective_pool = if flag_val(&args, "--pool").is_some() {
+                        pool.clone()
+                    } else {
+                        stored.pool_addr
+                    };
+                    ShieldedWallet::from_seed(stored.seed.as_bytes(), effective_pool)
+                        .with_wallet_file(path)
+                }
                 Err(e) => {
                     eprintln!("error loading encrypted wallet: {e}");
                     return ExitCode::FAILURE;
                 }
             }
         } else {
-            let mut seed = read_os_random_32();
+            let mut seed = if let Some(rc) = flag_val(&args, "--recovery-code") {
+                match mastercoin_shielded::wallet_store::decode_recovery_code(&rc) {
+                    Ok(s) => *s.as_bytes(),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if let Some(sh) = flag_val(&args, "--seed-hex") {
+                match parse_strict_hex32(&sh, "--seed-hex") {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                read_os_random_32()
+            };
             if let Err(e) = save_encrypted_wallet(&path, &seed, &pool, &pass, DEFAULT_KDF_ROUNDS) {
                 zeroize_bytes(&mut seed);
                 eprintln!("error saving encrypted wallet: {e}");
                 return ExitCode::FAILURE;
             }
-            let w = ShieldedWallet::from_seed(&seed, pool);
+            let w = ShieldedWallet::from_seed(&seed, pool).with_wallet_file(path);
             zeroize_bytes(&mut seed);
             w
+        }
+    } else if let Some(rc) = flag_val(&args, "--recovery-code") {
+        match mastercoin_shielded::wallet_store::decode_recovery_code(&rc) {
+            Ok(seed) => ShieldedWallet::from_seed(seed.as_bytes(), pool),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     } else if let Some(sh) = flag_val(&args, "--seed-hex") {
         match parse_strict_hex32(&sh, "--seed-hex") {
