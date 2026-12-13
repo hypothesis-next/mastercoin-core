@@ -269,6 +269,13 @@ fn estimate_escrow_spend_vsize(
                 let weight = non_witness * 4 + witness;
                 weight.div_ceil(4)
             }
+            SpendingKind::P2tr => {
+                // Non-witness: 36 + 1 + 0 + 4 = 41 bytes; witness: 1 (count) + 1 (len) + 64 (sig) = 66 bytes
+                let non_witness = base_overhead + multisig_in_bytes + 41 + outs_bytes;
+                let witness = 2 + 1 + 66;
+                let weight = non_witness * 4 + witness;
+                weight.div_ceil(4)
+            }
         },
     }
 }
@@ -681,6 +688,24 @@ pub fn finalize_escrow_spend(
             SpendingKind::P2shP2wpkh => sign_p2sh_p2wpkh_input(&mut tx, 1, fu.value_sats, sk)?,
             SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, 1, sk)?,
             SpendingKind::P2wpkh => mastercoin_tx::sign_p2wpkh_input(&mut tx, 1, fu.value_sats, sk)?,
+            SpendingKind::P2tr => {
+                let total_out: u64 = tx.outputs.iter().map(|o| o.value).sum();
+                let escrow_sats = total_out
+                    .checked_add(draft.fee_sats)
+                    .and_then(|t| t.checked_sub(fu.value_sats))
+                    .ok_or_else(|| "unable to derive escrow input prevout value for P2TR fee signing".to_string())?;
+                let prevouts = [
+                    mastercoin_tx::PrevOut {
+                        value_sats: escrow_sats,
+                        script_pubkey: draft.escrow_script.script_pubkey.clone(),
+                    },
+                    mastercoin_tx::PrevOut {
+                        value_sats: fu.value_sats,
+                        script_pubkey: mastercoin_wire::script::p2tr_script_pubkey(&sk.taproot_output_xonly()),
+                    },
+                ];
+                mastercoin_tx::sign_p2tr_keypath_input(&mut tx, 1, &prevouts, sk)?;
+            }
         }
     }
 

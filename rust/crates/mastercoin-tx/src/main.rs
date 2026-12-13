@@ -6,11 +6,12 @@ use std::process::ExitCode;
 
 use mastercoin_tx::{
     build_class_c_tx, build_send_to_many, build_simple_send, sign_p2pkh_input,
-    sign_p2sh_p2wpkh_input, sign_p2wpkh_input, BuildClassCRequest, BuildSendToManyRequest,
-    BuildSimpleSendRequest, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
+    sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
+    BuildSendToManyRequest, BuildSimpleSendRequest, PrevOut, SecretKey, SendToManyRecipient,
+    SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
-use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script};
+use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script, p2tr_script_pubkey};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
 use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
 
@@ -345,6 +346,7 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
     let mut kind = SpendingKind::P2pkh;
     let mut sats: u64 = 0;
     let mut wif: Option<String> = None;
+    let mut prevouts_arg: Vec<PrevOut> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -372,6 +374,21 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
                     .ok_or("missing --sats")?
                     .parse()
                     .map_err(|_| "invalid --sats")?;
+            }
+            "--prevout" => {
+                i += 1;
+                let spec = args.get(i).ok_or("missing --prevout")?;
+                let (sats_str, addr_str) = spec
+                    .split_once(':')
+                    .ok_or_else(|| format!("invalid --prevout '{}' (expected sats:address)", spec))?;
+                let value_sats = sats_str
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --prevout sats '{}'", sats_str))?;
+                let addr = Address::parse(addr_str).map_err(|e| e.to_string())?;
+                prevouts_arg.push(PrevOut {
+                    value_sats,
+                    script_pubkey: addr.script_pubkey(),
+                });
             }
             "--wif" => {
                 i += 1;
@@ -401,6 +418,22 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
                 return Err("--sats is required for p2wpkh signing".to_string());
             }
             sign_p2wpkh_input(&mut tx, index, sats, &sk)?;
+        }
+        SpendingKind::P2tr => {
+            let prevouts = if !prevouts_arg.is_empty() {
+                prevouts_arg
+            } else if tx.inputs.len() == 1 && sats > 0 {
+                vec![PrevOut {
+                    value_sats: sats,
+                    script_pubkey: p2tr_script_pubkey(&sk.taproot_output_xonly()),
+                }]
+            } else {
+                return Err(
+                    "p2tr signing requires --prevout <sats:address> for every input (or --sats for single-input tx)"
+                        .to_string(),
+                );
+            };
+            sign_p2tr_keypath_input(&mut tx, index, &prevouts, &sk)?;
         }
     }
     let signed_hex = hex::encode(&tx.serialize());
@@ -676,11 +709,13 @@ fn cmd_derive_address(args: &[String]) -> Result<(), String> {
     let p2pkh = Address::p2pkh_from_pubkey(&pk, network).encode();
     let p2sh_p2wpkh = Address::p2sh_p2wpkh_from_pubkey(&pk, network).encode();
     let p2wpkh = Address::p2wpkh_from_pubkey(&pk, network).encode();
+    let p2tr = Address::p2tr_from_xonly(&sk.taproot_output_xonly(), network).encode();
     println!(
-        "{{\"p2pkh\":\"{}\",\"p2sh_p2wpkh\":\"{}\",\"p2wpkh\":\"{}\",\"pubkey_hex\":\"{}\"}}",
+        "{{\"p2pkh\":\"{}\",\"p2sh_p2wpkh\":\"{}\",\"p2wpkh\":\"{}\",\"p2tr\":\"{}\",\"pubkey_hex\":\"{}\"}}",
         p2pkh,
         p2sh_p2wpkh,
         p2wpkh,
+        p2tr,
         hex::encode(&pk)
     );
     Ok(())

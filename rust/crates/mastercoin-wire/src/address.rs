@@ -55,12 +55,19 @@ impl Network {
 /// Omni witness v0 version byte (`WITNESS_V0_BYTE` in `src/omnicore/rules.h:56`).
 pub const OMNI_WITNESS_V0_BYTE: u8 = 0xFF;
 
+/// Omni witness v1 Taproot version byte (`WITNESS_V1_BYTE` in `src/omnicore/rules.h:57`).
+pub const OMNI_WITNESS_V1_BYTE: u8 = 0xFE;
+
+/// BIP-350 Bech32m checksum constant for witness version >= 1.
+const BECH32M_CONST: u32 = 0x2bc8_30a3;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressKind {
     P2pkh([u8; 20]),
     P2sh([u8; 20]),
     P2wpkh([u8; 20]),
     P2wsh([u8; 32]),
+    P2tr([u8; 32]),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,16 +131,17 @@ fn bech32_convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> 
     Ok(ret)
 }
 
-fn bech32_encode_v0(hrp: &str, program: &[u8]) -> String {
+fn bech32_encode_segwit(hrp: &str, witver: u8, program: &[u8]) -> String {
+    let checksum_const = if witver == 0 { 1u32 } else { BECH32M_CONST };
     let mut data = Vec::with_capacity(1 + (program.len() * 8 + 4) / 5);
-    data.push(0u8); // witness version 0
+    data.push(witver);
     data.extend_from_slice(
         &bech32_convert_bits(program, 8, 5, true).expect("8->5 bit conversion is infallible"),
     );
     let mut values = bech32_hrp_expand(hrp);
     values.extend_from_slice(&data);
     values.extend_from_slice(&[0u8; 6]);
-    let polymod = bech32_polymod(&values) ^ 1;
+    let polymod = bech32_polymod(&values) ^ checksum_const;
     let mut out = String::with_capacity(hrp.len() + 1 + data.len() + 6);
     out.push_str(hrp);
     out.push('1');
@@ -147,7 +155,7 @@ fn bech32_encode_v0(hrp: &str, program: &[u8]) -> String {
     out
 }
 
-fn try_decode_bech32_v0(s: &str) -> Result<Address, WireError> {
+fn try_decode_segwit(s: &str) -> Result<Address, WireError> {
     if s.len() < 14 || s.len() > 90 {
         return Err(WireError::InvalidAddress(format!(
             "invalid bech32 address length {}",
@@ -195,9 +203,10 @@ fn try_decode_bech32_v0(s: &str) -> Result<Address, WireError> {
     }
     let mut values = bech32_hrp_expand(hrp);
     values.extend_from_slice(&data);
-    if bech32_polymod(&values) != 1 {
+    let polymod = bech32_polymod(&values);
+    if polymod != 1 && polymod != BECH32M_CONST {
         return Err(WireError::InvalidAddress(
-            "invalid bech32 checksum".to_string(),
+            "invalid bech32/bech32m checksum".to_string(),
         ));
     }
     let payload_5bit = &data[..data.len() - 6];
@@ -207,15 +216,9 @@ fn try_decode_bech32_v0(s: &str) -> Result<Address, WireError> {
         ));
     }
     let witver = payload_5bit[0];
-    if witver != 0 {
-        return Err(WireError::InvalidAddress(format!(
-            "unsupported witness version {} (only v0 P2WPKH/P2WSH supported)",
-            witver
-        )));
-    }
     let program = bech32_convert_bits(&payload_5bit[1..], 5, 8, false)?;
-    match program.len() {
-        20 => {
+    match (witver, polymod, program.len()) {
+        (0, 1, 20) => {
             let mut h = [0u8; 20];
             h.copy_from_slice(&program);
             Ok(Address {
@@ -223,7 +226,7 @@ fn try_decode_bech32_v0(s: &str) -> Result<Address, WireError> {
                 kind: AddressKind::P2wpkh(h),
             })
         }
-        32 => {
+        (0, 1, 32) => {
             let mut h = [0u8; 32];
             h.copy_from_slice(&program);
             Ok(Address {
@@ -231,9 +234,24 @@ fn try_decode_bech32_v0(s: &str) -> Result<Address, WireError> {
                 kind: AddressKind::P2wsh(h),
             })
         }
-        n => Err(WireError::InvalidAddress(format!(
-            "invalid witness v0 program length {} (expected 20 or 32)",
-            n
+        (1, BECH32M_CONST, 32) => {
+            let mut xonly = [0u8; 32];
+            xonly.copy_from_slice(&program);
+            Ok(Address {
+                network,
+                kind: AddressKind::P2tr(xonly),
+            })
+        }
+        (0, _, _) => Err(WireError::InvalidAddress(
+            "witness v0 requires BIP-173 Bech32 checksum and 20/32-byte program".to_string(),
+        )),
+        (1, _, _) => Err(WireError::InvalidAddress(
+            "witness v1 Taproot requires BIP-350 Bech32m checksum and 32-byte x-only key"
+                .to_string(),
+        )),
+        _ => Err(WireError::InvalidAddress(format!(
+            "unsupported witness version {} (only v0 P2WPKH/P2WSH and v1 P2TR supported)",
+            witver
         ))),
     }
 }
@@ -243,11 +261,11 @@ impl Address {
         let lower_prefix = s.get(..4).map(|p| p.to_ascii_lowercase());
         if matches!(
             lower_prefix.as_deref(),
-            Some("bc1q") | Some("tb1q") | Some("bcrt")
+            Some("bc1q") | Some("tb1q") | Some("bc1p") | Some("tb1p") | Some("bcrt")
         ) || s.get(..3).map_or(false, |p| {
             p.eq_ignore_ascii_case("bc1") || p.eq_ignore_ascii_case("tb1")
         }) {
-            return try_decode_bech32_v0(s);
+            return try_decode_segwit(s);
         }
 
         let payload = base58::decode_check(s)?;
@@ -310,8 +328,17 @@ impl Address {
         }
     }
 
+    /// Encode a Taproot (SegWit v1, BIP-341/350) P2TR (`bc1p...` / `tb1p...` / `bcrt1p...`)
+    /// address from a 32-byte x-only tweaked output public key.
+    pub fn p2tr_from_xonly(xonly_output_key: &[u8; 32], network: Network) -> Self {
+        Address {
+            network,
+            kind: AddressKind::P2tr(*xonly_output_key),
+        }
+    }
+
     /// Encode this address to its canonical string representation (Base58Check for
-    /// P2PKH/P2SH, BIP-173 Bech32 for P2WPKH/P2WSH).
+    /// P2PKH/P2SH, BIP-173 Bech32 for P2WPKH/P2WSH, BIP-350 Bech32m for P2TR).
     pub fn encode(&self) -> String {
         match self.kind {
             AddressKind::P2pkh(h) => {
@@ -326,8 +353,9 @@ impl Address {
                 payload[1..].copy_from_slice(&h);
                 base58::encode_check(&payload)
             }
-            AddressKind::P2wpkh(h) => bech32_encode_v0(self.network.bech32_hrp(), &h),
-            AddressKind::P2wsh(h) => bech32_encode_v0(self.network.bech32_hrp(), &h),
+            AddressKind::P2wpkh(h) => bech32_encode_segwit(self.network.bech32_hrp(), 0, &h),
+            AddressKind::P2wsh(h) => bech32_encode_segwit(self.network.bech32_hrp(), 0, &h),
+            AddressKind::P2tr(x) => bech32_encode_segwit(self.network.bech32_hrp(), 1, &x),
         }
     }
 
@@ -338,7 +366,7 @@ impl Address {
 
     /// Returns the 21-byte `[version || hash160]` encoding used by Omni payloads
     /// (e.g. `CreatePayload_FreezeTokens` / `AddressToBytes` in `createpayload.cpp`).
-    /// For `P2wsh` (32-byte witness program), use [`Address::to_omni_witness_address_bytes`].
+    /// For 32-byte witness programs (`P2wsh`, `P2tr`), use [`Address::to_omni_witness_address_bytes`].
     pub fn to_omni_address_bytes(&self) -> [u8; 21] {
         let mut out = [0u8; 21];
         match self.kind {
@@ -354,20 +382,27 @@ impl Address {
                 out[0] = OMNI_WITNESS_V0_BYTE;
                 out[1..].copy_from_slice(&h);
             }
-            AddressKind::P2wsh(_) => {
-                panic!("P2WSH requires 33-byte witness encoding; use to_omni_witness_address_bytes");
+            AddressKind::P2wsh(_) | AddressKind::P2tr(_) => {
+                panic!("P2WSH/P2TR requires 33-byte witness encoding; use to_omni_witness_address_bytes");
             }
         }
         out
     }
 
-    /// Returns the 33-byte `[WITNESS_V0_BYTE || sha256]` encoding for P2WSH freeze/unfreeze payloads.
+    /// Returns the 33-byte `[WITNESS_V0_BYTE || sha256]` (P2WSH) or
+    /// `[WITNESS_V1_BYTE || xonly]` (P2TR) encoding for Omni freeze/unfreeze payloads.
     pub fn to_omni_witness_address_bytes(&self) -> Option<[u8; 33]> {
         match self.kind {
             AddressKind::P2wsh(h) => {
                 let mut out = [0u8; 33];
                 out[0] = OMNI_WITNESS_V0_BYTE;
                 out[1..].copy_from_slice(&h);
+                Some(out)
+            }
+            AddressKind::P2tr(x) => {
+                let mut out = [0u8; 33];
+                out[0] = OMNI_WITNESS_V1_BYTE;
+                out[1..].copy_from_slice(&x);
                 Some(out)
             }
             _ => None,
@@ -380,6 +415,7 @@ impl Address {
             AddressKind::P2sh(h) => script::p2sh_script_pubkey(&h),
             AddressKind::P2wpkh(h) => script::p2wpkh_script_pubkey(&h),
             AddressKind::P2wsh(h) => script::p2wsh_script_pubkey(&h),
+            AddressKind::P2tr(x) => script::p2tr_script_pubkey(&x),
         }
     }
 
@@ -388,7 +424,10 @@ impl Address {
     }
 
     pub fn is_witness(&self) -> bool {
-        matches!(self.kind, AddressKind::P2wpkh(_) | AddressKind::P2wsh(_))
+        matches!(
+            self.kind,
+            AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
+        )
     }
 }
 
@@ -418,19 +457,58 @@ mod tests {
             p2wsh.encode(),
             "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
         );
-        assert!(p2wsh.to_omni_witness_address_bytes().is_some());
+        assert_eq!(p2wsh.to_omni_witness_address_bytes().unwrap()[0], OMNI_WITNESS_V0_BYTE);
 
-        // Regtest P2WPKH roundtrip
+        // BIP-350 official mainnet Taproot (P2TR) vector
+        let p2tr = Address::parse(
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+        )
+        .unwrap();
+        assert_eq!(p2tr.network, Network::Mainnet);
+        assert!(p2tr.is_witness());
+        assert_eq!(
+            p2tr.encode(),
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+        );
+        assert_eq!(p2tr.script_pubkey().len(), 34);
+        assert_eq!(p2tr.script_pubkey()[0], 0x51);
+        assert_eq!(p2tr.script_pubkey()[1], 32);
+        assert_eq!(p2tr.to_omni_witness_address_bytes().unwrap()[0], OMNI_WITNESS_V1_BYTE);
+
+        // BIP-350 official testnet Taproot (P2TR) vector
+        let tb_p2tr = Address::parse(
+            "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c",
+        )
+        .unwrap();
+        assert_eq!(tb_p2tr.network, Network::Testnet);
+        assert_eq!(
+            tb_p2tr.encode(),
+            "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c"
+        );
+
+        // Regtest P2WPKH & P2TR roundtrips
         let pk = [0x02u8; 33];
         let rt = Address::p2wpkh_from_pubkey(&pk, Network::Regtest);
         let rt_str = rt.encode();
         assert!(rt_str.starts_with("bcrt1q"));
         assert_eq!(Address::parse(&rt_str).unwrap(), rt);
 
-        // Reject mixed case, bad checksum, witness v1 (Bech32m), and multi-byte UTF-8 without panicking
+        let xonly = [0x11u8; 32];
+        let rt_tr = Address::p2tr_from_xonly(&xonly, Network::Regtest);
+        let rt_tr_str = rt_tr.encode();
+        assert!(rt_tr_str.starts_with("bcrt1p"));
+        assert_eq!(Address::parse(&rt_tr_str).unwrap(), rt_tr);
+
+        // Reject mixed case, bad checksum, wrong Bech32/Bech32m checksum for witness version,
+        // unsupported witness v2, and multi-byte UTF-8 without panicking
         assert!(Address::parse("bc1Qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_err());
         assert!(Address::parse("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5").is_err());
-        assert!(Address::parse("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0").is_err());
+        // v1 encoded with legacy Bech32 (const=1) instead of Bech32m must be rejected
+        assert!(Address::parse("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd").is_err());
+        // v0 encoded with Bech32m instead of Bech32 must be rejected
+        assert!(Address::parse("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh").is_err());
+        // Witness v2 unsupported
+        assert!(Address::parse("bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs").is_err());
         assert!(Address::parse("a€").is_err());
         assert!(Address::parse("🦀bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_err());
     }

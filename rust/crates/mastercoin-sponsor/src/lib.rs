@@ -822,4 +822,122 @@ mod tests {
 
         srv.stop();
     }
+
+    #[test]
+    fn gasless_p2tr_taproot_two_phase_relay() {
+        use mastercoin_tx::{sign_p2tr_keypath_input, PrevOut};
+
+        let sponsor_sk = test_key(96);
+        let sponsor_addr =
+            Address::p2tr_from_xonly(&sponsor_sk.taproot_output_xonly(), Network::Regtest);
+        let relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk,
+            SpendingKind::P2tr,
+            vec![SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0x77; 32],
+                    vout: 0,
+                },
+                value_sats: 150_000,
+                kind: SpendingKind::P2tr,
+            }],
+            SponsorPolicy {
+                allowed_properties: vec![3],
+                fee_rate_sat_vb: 5,
+                max_sponsor_cost_sats: 10_000,
+                max_txs_per_sender: 5,
+                window_secs: 3600,
+                lease_ttl_secs: 120,
+            },
+            None,
+        )
+        .unwrap();
+
+        let user_sk = test_key(21);
+        let user_addr = Address::p2tr_from_xonly(&user_sk.taproot_output_xonly(), Network::Regtest);
+        let recip_addr =
+            Address::p2tr_from_xonly(&test_key(22).taproot_output_xonly(), Network::Regtest);
+
+        let prep = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: user_addr.encode(),
+                    sender_txid: "31".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 990,
+                    sender_kind: SpendingKind::P2tr,
+                    property_id: 3,
+                    amount: 50_000_000,
+                    recipient_address: recip_addr.encode(),
+                },
+                1_700_000_100,
+            )
+            .expect("prepare gasless P2TR transfer");
+
+        let mut tx =
+            Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
+        let prevouts = [
+            PrevOut {
+                value_sats: 990,
+                script_pubkey: user_addr.script_pubkey(),
+            },
+            PrevOut {
+                value_sats: 150_000,
+                script_pubkey: sponsor_addr.script_pubkey(),
+            },
+        ];
+        sign_p2tr_keypath_input(&mut tx, 0, &prevouts, &user_sk).unwrap();
+
+        // Tampered 1-bit Schnorr sig must be rejected
+        let mut bad_tx = tx.clone();
+        bad_tx.inputs[0].witness[0][0] ^= 0x01;
+        assert!(relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep.lease_id.clone(),
+                    user_signed_tx_hex: hex::encode(&bad_tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_101,
+            )
+            .is_err());
+
+        // Re-prepare & finalize validly
+        let prep2 = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: user_addr.encode(),
+                    sender_txid: "31".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 990,
+                    sender_kind: SpendingKind::P2tr,
+                    property_id: 3,
+                    amount: 50_000_000,
+                    recipient_address: recip_addr.encode(),
+                },
+                1_700_000_102,
+            )
+            .expect("re-prepare gasless P2TR transfer");
+        let mut tx2 =
+            Transaction::deserialize(&hex::decode(&prep2.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2tr_keypath_input(&mut tx2, 0, &prevouts, &user_sk).unwrap();
+
+        let fin = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep2.lease_id,
+                    user_signed_tx_hex: hex::encode(&tx2.serialize()),
+                    broadcast: false,
+                },
+                1_700_000_103,
+            )
+            .expect("finalize gasless P2TR transfer");
+        let final_tx = Transaction::deserialize(&hex::decode(&fin.raw_tx_hex).unwrap()).unwrap();
+        assert_eq!(final_tx.inputs[0].witness.len(), 1);
+        assert_eq!(final_tx.inputs[0].witness[0].len(), 64);
+        assert_eq!(final_tx.inputs[1].witness.len(), 1);
+        assert_eq!(final_tx.inputs[1].witness[0].len(), 64);
+        assert_eq!(fin.chained_change_vout, Some(1));
+    }
 }

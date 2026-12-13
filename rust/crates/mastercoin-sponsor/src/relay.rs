@@ -14,17 +14,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mastercoin_issuer::ProxyRpcClient;
 use mastercoin_tx::sighash::{
-    bip143_p2wpkh_sighash, legacy_p2pkh_sighash, sign_p2pkh_input, sign_p2sh_p2wpkh_input,
-    sign_p2wpkh_input, SIGHASH_ALL,
+    bip143_p2wpkh_sighash, bip341_keypath_sighash, legacy_p2pkh_sighash, sign_p2pkh_input,
+    sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, PrevOut, SIGHASH_ALL,
 };
 use mastercoin_tx::{
-    build_class_c_tx, build_send_to_many, verify_ecdsa_der, BuildClassCRequest,
-    BuildSendToManyRequest, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
+    build_class_c_tx, build_send_to_many, verify_bip340_schnorr, verify_ecdsa_der,
+    BuildClassCRequest, BuildSendToManyRequest, SecretKey, SendToManyRecipient, SpendingKind,
+    UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::hash160;
 use mastercoin_wire::script::p2sh_p2wpkh_script_sig;
-use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
+use mastercoin_wire::{hex, Address, AddressKind, Network, OmniPayload, OutPoint, Transaction};
 
 use crate::dex::{is_test_ecosystem, parse_omni_amount_str, MAX_OMNI_AMOUNT};
 use crate::policy::{SenderQuotaTracker, SponsorPolicy};
@@ -137,6 +138,7 @@ impl GaslessRelay {
             SpendingKind::P2pkh => Address::p2pkh_from_pubkey(&pubkey, network),
             SpendingKind::P2shP2wpkh => Address::p2sh_p2wpkh_from_pubkey(&pubkey, network),
             SpendingKind::P2wpkh => Address::p2wpkh_from_pubkey(&pubkey, network),
+            SpendingKind::P2tr => Address::p2tr_from_xonly(&sponsor_key.taproot_output_xonly(), network),
         };
         Ok(Self {
             network,
@@ -718,11 +720,22 @@ impl GaslessRelay {
         }
 
         // 2. Cryptographic verification of user's signature on vin[0]
-        if let Err(e) = verify_user_vin0_signature(
+        let prevouts = [
+            PrevOut {
+                value_sats: lease.sender_value_sats,
+                script_pubkey: lease.sender_address.script_pubkey(),
+            },
+            PrevOut {
+                value_sats: lease.sponsor_utxo.value_sats,
+                script_pubkey: self.sponsor_change_address.script_pubkey(),
+            },
+        ];
+        if let Err(e) = verify_user_vin0_signature_with_prevouts(
             &tx,
             &lease.sender_address,
             lease.sender_kind,
             lease.sender_value_sats,
+            Some(&prevouts),
         ) {
             let mut guard = self.inner.lock().unwrap();
             guard.pool.return_utxo(lease.sponsor_utxo);
@@ -737,6 +750,9 @@ impl GaslessRelay {
             }
             SpendingKind::P2wpkh => {
                 sign_p2wpkh_input(&mut tx, 1, lease.sponsor_utxo.value_sats, &self.sponsor_key)
+            }
+            SpendingKind::P2tr => {
+                sign_p2tr_keypath_input(&mut tx, 1, &prevouts, &self.sponsor_key)
             }
         };
         if let Err(e) = sign_res {
@@ -950,6 +966,18 @@ pub fn verify_user_vin0_signature(
     sender_kind: SpendingKind,
     sender_value_sats: u64,
 ) -> Result<(), String> {
+    verify_user_vin0_signature_with_prevouts(tx, sender_addr, sender_kind, sender_value_sats, None)
+}
+
+/// Cryptographically verify the user's signature on `vin[0]` against `sender_addr`,
+/// accepting all input `prevouts` (required for BIP-341 Taproot `SpendingKind::P2tr`).
+pub fn verify_user_vin0_signature_with_prevouts(
+    tx: &Transaction,
+    sender_addr: &Address,
+    sender_kind: SpendingKind,
+    sender_value_sats: u64,
+    prevouts: Option<&[PrevOut]>,
+) -> Result<(), String> {
     let inp = &tx.inputs[0];
     match sender_kind {
         SpendingKind::P2pkh => {
@@ -1036,6 +1064,33 @@ pub fn verify_user_vin0_signature(
             let sighash = bip143_p2wpkh_sighash(tx, 0, &pkh, sender_value_sats);
             if !verify_ecdsa_der(&pubkey, &sighash, der)? {
                 return Err("vin[0] BIP143 ECDSA signature verification failed".to_string());
+            }
+            Ok(())
+        }
+        SpendingKind::P2tr => {
+            if !inp.script_sig.is_empty() {
+                return Err("P2TR vin[0] must have empty scriptSig".to_string());
+            }
+            if inp.witness.len() != 1 || inp.witness[0].len() != 64 {
+                return Err(
+                    "P2TR vin[0] must have 1-item 64-byte BIP-340 SIGHASH_DEFAULT witness"
+                        .to_string(),
+                );
+            }
+            let xonly = match sender_addr.kind {
+                AddressKind::P2tr(x) => x,
+                _ => return Err("sender_address must be a Taproot (P2TR) address".to_string()),
+            };
+            let prevouts = prevouts.ok_or_else(|| {
+                "BIP-341 Taproot verification requires all input prevouts".to_string()
+            })?;
+            let sighash = bip341_keypath_sighash(tx, 0, prevouts)?;
+            let mut sig64 = [0u8; 64];
+            sig64.copy_from_slice(&inp.witness[0]);
+            if !verify_bip340_schnorr(&xonly, &sighash, &sig64)? {
+                return Err(
+                    "vin[0] BIP-341 Taproot Schnorr signature verification failed".to_string(),
+                );
             }
             Ok(())
         }

@@ -19,6 +19,7 @@ pub const OP_0: u8 = 0x00;
 pub const OP_PUSHDATA1: u8 = 0x4c;
 pub const OP_PUSHDATA2: u8 = 0x4d;
 pub const OP_PUSHDATA4: u8 = 0x4e;
+pub const OP_1: u8 = 0x51;
 pub const OP_16: u8 = 0x60;
 pub const OP_RETURN: u8 = 0x6a;
 pub const OP_DUP: u8 = 0x76;
@@ -69,6 +70,15 @@ pub fn p2wsh_script_pubkey(script_hash: &[u8; 32]) -> Vec<u8> {
     s.push(OP_0);
     s.push(32);
     s.extend_from_slice(script_hash);
+    s
+}
+
+/// Standard Taproot (SegWit v1, BIP-341) P2TR scriptPubKey: `OP_1 <32>` (34 bytes).
+pub fn p2tr_script_pubkey(output_key: &[u8; 32]) -> Vec<u8> {
+    let mut s = Vec::with_capacity(34);
+    s.push(OP_1);
+    s.push(32);
+    s.extend_from_slice(output_key);
     s
 }
 

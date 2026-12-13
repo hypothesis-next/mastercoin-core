@@ -13,13 +13,19 @@
 use mastercoin_wire::dust::{
     get_dust_threshold, omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
 };
-use mastercoin_wire::script::{msc1_checkpoint_script, omni_class_c_script};
+use mastercoin_wire::hash::hash160;
+use mastercoin_wire::script::{
+    msc1_checkpoint_script, omni_class_c_script, p2pkh_script_pubkey, p2sh_p2wpkh_redeem_script,
+    p2sh_script_pubkey, p2tr_script_pubkey, p2wpkh_script_pubkey,
+};
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, output_size_for_script, InputType};
 use mastercoin_wire::{Address, AddressKind, OmniPayload};
 
 use crate::crypto::SecretKey;
-use crate::sighash::{sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2wpkh_input};
+use crate::sighash::{
+    sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, PrevOut,
+};
 
 /// Mainnet and testnet/regtest Exodus marker HASH160s (`src/omnicore/omnicore.cpp:980`).
 /// `omnicored` skips `ExodusAddress()` during Class C reference identification, so sending
@@ -36,7 +42,10 @@ const EXODUS_TESTNET_PKH: [u8; 20] = [
 fn is_exodus_address(addr: &Address) -> bool {
     match addr.kind {
         AddressKind::P2pkh(h) => h == EXODUS_MAINNET_PKH || h == EXODUS_TESTNET_PKH,
-        AddressKind::P2sh(_) | AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) => false,
+        AddressKind::P2sh(_)
+        | AddressKind::P2wpkh(_)
+        | AddressKind::P2wsh(_)
+        | AddressKind::P2tr(_) => false,
     }
 }
 
@@ -45,6 +54,7 @@ pub enum SpendingKind {
     P2shP2wpkh,
     P2pkh,
     P2wpkh,
+    P2tr,
 }
 
 impl SpendingKind {
@@ -53,8 +63,9 @@ impl SpendingKind {
             "p2sh-p2wpkh" | "p2sh_p2wpkh" | "wrapped-segwit" | "p2sh" => Ok(SpendingKind::P2shP2wpkh),
             "p2pkh" | "legacy" => Ok(SpendingKind::P2pkh),
             "p2wpkh" | "bech32" | "segwit" | "native-segwit" => Ok(SpendingKind::P2wpkh),
+            "p2tr" | "taproot" | "bech32m" => Ok(SpendingKind::P2tr),
             other => Err(format!(
-                "unsupported input kind '{}' (use 'p2sh-p2wpkh', 'p2pkh', or 'p2wpkh')",
+                "unsupported input kind '{}' (use 'p2sh-p2wpkh', 'p2pkh', 'p2wpkh', or 'p2tr')",
                 other
             )),
         }
@@ -65,8 +76,48 @@ impl SpendingKind {
             SpendingKind::P2shP2wpkh => InputType::P2shP2wpkh,
             SpendingKind::P2pkh => InputType::P2pkh,
             SpendingKind::P2wpkh => InputType::P2wpkh,
+            SpendingKind::P2tr => InputType::P2tr,
         }
     }
+}
+
+fn derive_prevouts_from_inputs(all_inputs: &[&UtxoInput]) -> Result<Vec<PrevOut>, String> {
+    let mut prevouts = Vec::with_capacity(all_inputs.len());
+    for (idx, u) in all_inputs.iter().enumerate() {
+        let sk = u.secret_key.as_ref().ok_or_else(|| {
+            format!(
+                "BIP-341 Taproot signing requires scriptPubKey/key for all inputs (input {} has no secret_key)",
+                idx
+            )
+        })?;
+        let spk = match u.kind {
+            SpendingKind::P2pkh => p2pkh_script_pubkey(&hash160(&sk.sec1_pubkey_bytes())),
+            SpendingKind::P2shP2wpkh => {
+                if !sk.compressed {
+                    return Err("P2SH-P2WPKH requires compressed secret key".to_string());
+                }
+                let redeem = p2sh_p2wpkh_redeem_script(&hash160(&sk.compressed_pubkey()));
+                p2sh_script_pubkey(&hash160(&redeem))
+            }
+            SpendingKind::P2wpkh => {
+                if !sk.compressed {
+                    return Err("P2WPKH requires compressed secret key".to_string());
+                }
+                p2wpkh_script_pubkey(&hash160(&sk.compressed_pubkey()))
+            }
+            SpendingKind::P2tr => {
+                if !sk.compressed {
+                    return Err("P2TR requires compressed secret key".to_string());
+                }
+                p2tr_script_pubkey(&sk.taproot_output_xonly())
+            }
+        };
+        prevouts.push(PrevOut {
+            value_sats: u.value_sats,
+            script_pubkey: spk,
+        });
+    }
+    Ok(prevouts)
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +333,15 @@ fn build_op_return_tx(
         lock_time: 0,
     };
 
+    let has_signed_p2tr = all_inputs
+        .iter()
+        .any(|u| u.kind == SpendingKind::P2tr && u.secret_key.is_some());
+    let prevouts = if has_signed_p2tr {
+        Some(derive_prevouts_from_inputs(&all_inputs)?)
+    } else {
+        None
+    };
+
     let mut signed_count = 0usize;
     for (idx, u) in all_inputs.iter().enumerate() {
         if let Some(ref sk) = u.secret_key {
@@ -294,6 +354,9 @@ fn build_op_return_tx(
                 }
                 SpendingKind::P2wpkh => {
                     sign_p2wpkh_input(&mut tx, idx, u.value_sats, sk)?;
+                }
+                SpendingKind::P2tr => {
+                    sign_p2tr_keypath_input(&mut tx, idx, prevouts.as_ref().unwrap(), sk)?;
                 }
             }
             signed_count += 1;
@@ -601,6 +664,15 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
         lock_time: 0,
     };
 
+    let has_signed_p2tr = all_inputs
+        .iter()
+        .any(|u| u.kind == SpendingKind::P2tr && u.secret_key.is_some());
+    let prevouts = if has_signed_p2tr {
+        Some(derive_prevouts_from_inputs(&all_inputs)?)
+    } else {
+        None
+    };
+
     let mut signed_count = 0usize;
     for (idx, u) in all_inputs.iter().enumerate() {
         if let Some(ref sk) = u.secret_key {
@@ -613,6 +685,9 @@ pub fn build_send_to_many(req: &BuildSendToManyRequest) -> Result<BuiltTransacti
                 }
                 SpendingKind::P2wpkh => {
                     sign_p2wpkh_input(&mut tx, idx, u.value_sats, sk)?;
+                }
+                SpendingKind::P2tr => {
+                    sign_p2tr_keypath_input(&mut tx, idx, prevouts.as_ref().unwrap(), sk)?;
                 }
             }
             signed_count += 1;
@@ -1286,6 +1361,110 @@ mod tests {
             fee_rate_sat_vb: 10,
             min_relay_fee_sat_kvb: 3_000,
             allow_large_op_return: false,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn test_taproot_p2tr_keypath_simple_send_and_send_to_many() {
+        let sender_sk = test_key(81, Network::Regtest);
+        let sender_addr =
+            Address::p2tr_from_xonly(&sender_sk.taproot_output_xonly(), Network::Regtest);
+        assert!(sender_addr.encode().starts_with("bcrt1p"));
+
+        let recip_sk = test_key(82, Network::Regtest);
+        let recip_addr =
+            Address::p2tr_from_xonly(&recip_sk.taproot_output_xonly(), Network::Regtest);
+        assert!(recip_addr.encode().starts_with("bcrt1p"));
+
+        let utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x81u8; 32]), 0).unwrap(),
+            value_sats: 100_000,
+            kind: SpendingKind::P2tr,
+            secret_key: Some(sender_sk.clone()),
+        };
+
+        let built = build_simple_send(&BuildSimpleSendRequest {
+            property_id: 3,
+            amount: 25_000_000,
+            recipient: recip_addr.clone(),
+            sender_inputs: vec![utxo.clone()],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .expect("build Taproot P2TR simple send");
+
+        assert!(built.signed);
+        assert!(built.tx.inputs[0].script_sig.is_empty());
+        assert_eq!(built.tx.inputs[0].witness.len(), 1);
+        assert_eq!(built.tx.inputs[0].witness[0].len(), 64);
+        assert_eq!(built.reference_sats, 990); // 3 * 330 sat Core P2TR dust
+        assert!(
+            built.actual_vsize <= 186,
+            "expected Taproot P2TR simple send <= 186 vB, got {}",
+            built.actual_vsize
+        );
+
+        // Taproot SendToMany (Type 7)
+        let r2 = Address::p2wpkh_from_pubkey(
+            &test_key(83, Network::Regtest).compressed_pubkey(),
+            Network::Regtest,
+        );
+        let stm = build_send_to_many(&BuildSendToManyRequest {
+            property_id: 3,
+            recipients: vec![
+                SendToManyRecipient {
+                    address: recip_addr.clone(),
+                    amount: 10_000_000,
+                    reference_amount_sats: None,
+                },
+                SendToManyRecipient {
+                    address: r2,
+                    amount: 5_000_000,
+                    reference_amount_sats: None,
+                },
+            ],
+            sender_inputs: vec![utxo],
+            fee_inputs: vec![],
+            change_address: sender_addr.clone(),
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            allow_large_op_return: false,
+        })
+        .expect("build Taproot P2TR SendToMany");
+        assert!(stm.signed);
+        assert_eq!(stm.tx.inputs[0].witness.len(), 1);
+        assert_eq!(stm.tx.inputs[0].witness[0].len(), 64);
+        assert_eq!(stm.tx.outputs.len(), 4);
+
+        // P2TR freeze/unfreeze payload encodes 33-byte [0xFE || xonly] (49-byte total payload)
+        let freeze = OmniPayload::freeze_tokens_for_address(3, 0, &recip_addr.encode()).unwrap();
+        let enc = freeze.encode();
+        assert_eq!(enc.len(), 49);
+        assert_eq!(OmniPayload::decode(&enc).unwrap(), freeze);
+
+        // Uncompressed key rejected for P2TR
+        let mut uncomp = test_key(84, Network::Regtest);
+        uncomp.compressed = false;
+        let bad_utxo = UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x84u8; 32]), 0).unwrap(),
+            value_sats: 50_000,
+            kind: SpendingKind::P2tr,
+            secret_key: Some(uncomp),
+        };
+        assert!(build_simple_send(&BuildSimpleSendRequest {
+            property_id: 3,
+            amount: 100,
+            recipient: recip_addr,
+            sender_inputs: vec![bad_utxo],
+            fee_inputs: vec![],
+            change_address: sender_addr,
+            fee_rate_sat_vb: 10,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
         })
         .is_err());
     }
