@@ -7,6 +7,7 @@
 #include <omnicore/tally.h>
 
 #include <arith_uint256.h>
+#include <chainparams.h>
 #include <sync.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
@@ -100,10 +101,32 @@ BOOST_AUTO_TEST_CASE(consensus_string_property_issuer)
 
 BOOST_AUTO_TEST_CASE(get_checkpoints)
 {
-    // There are consensus checkpoints for mainnet:
+    // There are consensus and transaction checkpoints for mainnet:
     BOOST_CHECK(!ConsensusParams("main").GetCheckpoints().empty());
-    // ... but no checkpoints for regtest mode are defined:
+    BOOST_CHECK(!ConsensusParams("main").GetTransactions().empty());
+    // ... but no checkpoints for testnet, signet, or regtest are defined:
+    BOOST_CHECK(ConsensusParams("test").GetCheckpoints().empty());
+    BOOST_CHECK(ConsensusParams("test").GetTransactions().empty());
+    BOOST_CHECK(ConsensusParams("signet").GetCheckpoints().empty());
+    BOOST_CHECK(ConsensusParams("signet").GetTransactions().empty());
     BOOST_CHECK(ConsensusParams("regtest").GetCheckpoints().empty());
+    BOOST_CHECK(ConsensusParams("regtest").GetTransactions().empty());
+}
+
+BOOST_AUTO_TEST_CASE(verify_checkpoint_signet_no_mainnet_fallback)
+{
+    // Mainnet rejects a non-mainnet block hash at checkpoint height 250,000.
+    const uint256 nonMainnetHash = uint256S("0000000000000000000000000000000000000000000000000000000000000001");
+    SelectParams(CBaseChainParams::MAIN);
+    BOOST_CHECK(!VerifyCheckpoint(250000, nonMainnetHash));
+
+    // Signet must not fall back to mainnet checkpoints, so heights >= 250,000 pass.
+    SelectParams(CBaseChainParams::SIGNET);
+    BOOST_CHECK(VerifyCheckpoint(250000, nonMainnetHash));
+    BOOST_CHECK(VerifyCheckpoint(500000, nonMainnetHash));
+    BOOST_CHECK(VerifyCheckpoint(562708, nonMainnetHash));
+
+    SelectParams(CBaseChainParams::MAIN);
 }
 
 

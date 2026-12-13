@@ -369,6 +369,7 @@ BASE_SCRIPTS = [
     'omni_rest.py',
     'omni_rpclogging.py',
     'omni_funded_send.py',
+    'omni_signet.py',
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
 ]
