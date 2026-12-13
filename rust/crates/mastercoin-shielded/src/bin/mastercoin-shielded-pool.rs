@@ -359,6 +359,19 @@ fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
+        if socks5_proxy.is_none() {
+            for ep in &endpoints {
+                if let Some((host, _)) = ep.addr.rsplit_once(':') {
+                    if host.to_ascii_lowercase().ends_with(".onion") {
+                        eprintln!(
+                            "error: operator '{}' uses a .onion address without --socks5 (refusing clearnet DNS leak)",
+                            ep.operator_id
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
         let mut coord = QuorumCoordinator::new(endpoints, quorum);
         if let Some(proxy) = socks5_proxy {
             coord = coord.with_socks5_proxy(proxy);

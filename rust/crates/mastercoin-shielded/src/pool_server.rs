@@ -399,20 +399,21 @@ impl ShieldedPoolServer {
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::Interrupted =>
                     {
-                        if policy.flush_interval_secs > 0
-                            && last_auto_flush.elapsed()
-                                >= Duration::from_secs(policy.flush_interval_secs)
-                        {
-                            let min_needed = policy.min_batch_size.max(1);
-                            let mut st = bg_state.lock().unwrap_or_else(|e| e.into_inner());
-                            if st.pending_epoch_txs.len() >= min_needed {
-                                let _ = st.flush_epoch(coord.as_ref().as_ref());
-                                last_auto_flush = std::time::Instant::now();
-                            }
-                        }
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
+                }
+                if policy.flush_interval_secs > 0
+                    && last_auto_flush.elapsed() >= Duration::from_secs(policy.flush_interval_secs)
+                {
+                    let min_needed = policy.min_batch_size.max(1);
+                    let mut st = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.pending_epoch_txs.len() >= min_needed {
+                        if let Err(e) = st.flush_epoch(coord.as_ref().as_ref()) {
+                            eprintln!("warn: auto-flush epoch failed: {e}");
+                        }
+                        last_auto_flush = std::time::Instant::now();
+                    }
                 }
             }
         });

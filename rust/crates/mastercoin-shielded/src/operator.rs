@@ -304,6 +304,7 @@ impl QuorumCoordinator {
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.socks5_proxy = Some(proxy.into());
+        self.timeout_ms = self.timeout_ms.max(15_000);
         self
     }
 

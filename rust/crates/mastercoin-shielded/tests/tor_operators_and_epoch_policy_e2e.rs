@@ -222,6 +222,17 @@ fn test_min_batch_size_gate_and_timed_auto_flush() {
     assert_eq!(pool.state.lock().unwrap().pending_epoch_txs.len(), 0);
     assert_eq!(pool.state.lock().unwrap().nullifiers.len(), 2);
 
+    // Explicit {"force":true} overrides min_batch_size even with 0 pending txs
+    let forced = http_request(
+        &pool.bind_addr,
+        "POST",
+        "/v2/epoch/flush",
+        Some(&admin_hex),
+        Some(r#"{"force": true}"#),
+    )
+    .expect("forced flush must succeed");
+    assert!(forced.contains(r#""epoch":2"#), "got: {forced}");
+
     pool.stop();
 }
 
@@ -229,6 +240,9 @@ fn test_min_batch_size_gate_and_timed_auto_flush() {
 fn test_pool_cli_socks5_and_batch_flag_validation() {
     let pool_bin = env!("CARGO_BIN_EXE_mastercoin-shielded-pool");
     let admin_tok = hex::encode(&sha256(b"cli-tor-admin"));
+    let sk = Scalar::from_be_bytes_mod_n(&sha256(b"onion-op-sk"));
+    let pk_hex = hex::encode(&mastercoin_shielded::secp256k1::mul_g(sk).to_bytes());
+    let onion_spec = format!("op1,examplehiddenservice.onion:18701,{pk_hex},{admin_tok}");
 
     for bad_args in [
         vec!["--admin-token-hex", &admin_tok, "--socks5", "127.0.0.1:9050"], // requires --operator
@@ -236,6 +250,7 @@ fn test_pool_cli_socks5_and_batch_flag_validation() {
         vec!["--admin-token-hex", &admin_tok, "--min-batch-size", "abc"],
         vec!["--admin-token-hex", &admin_tok, "--flush-interval-secs", "xyz"],
         vec!["--admin-token-hex", &admin_tok, "--min-batch-size", "2", "--min-batch-size", "4"],
+        vec!["--admin-token-hex", &admin_tok, "--operator", &onion_spec], // .onion without --socks5 must fail closed
     ] {
         let out = Command::new(pool_bin).args(&bad_args).output().unwrap();
         assert!(
