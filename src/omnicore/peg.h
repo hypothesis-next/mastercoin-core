@@ -181,12 +181,24 @@ struct PegOracleRound {
     std::map<std::string, std::pair<uint64_t, uint64_t>> attestations;
 };
 
+/**
+ * Conservative Phase B valuation price for collateral-reducing actions (Type 58 issuance
+ * and Type 60 withdrawal execution, PEG-DESIGN.md §8.2): returns min(last_price, pending_price)
+ * whenever a pending price is active so issuers cannot front-run a pending price drop, while
+ * redemption settlement continues to use last_price to preserve the 1-epoch cancel window.
+ */
+uint64_t PegConservativePrice(uint64_t last_price, uint64_t pending_price, int32_t pending_block);
+
 //! Global derived peg runtime state (cleared on reorg/reindex per §6.2 and persisted via pegstate)
 //! Per-peg depositor bond tranches: (pegged_property_id, depositor_address) -> bonded collateral amount.
 //! Strictly isolates collateral bonded to each pegged property even when multiple pegs share
 //! the same underlying bond_property. Sum across all pegs sharing bond_property B for address A
 //! equals mp_tally_map[A].getMoney(B, BOND_RESERVE).
 extern std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_bond_tranches;
+//! Per-depositor STALE_EXIT windfall-sink withdrawable caps (PEG-DESIGN.md §11.10):
+//! (pegged_property_id, depositor_address) -> max withdrawable amount from pre-episode tranches
+//! plus any subsequent fresh deposits. Absence from the map means no windfall cap applies.
+extern std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_windfall_caps;
 extern std::map<PegRedeemKey, int64_t> g_peg_redeem_queue;
 extern std::map<std::pair<uint32_t, std::string>, PegWithdrawRequest> g_peg_withdraw_queue;
 extern std::map<uint32_t, PegOracleRound> g_peg_oracle_rounds;

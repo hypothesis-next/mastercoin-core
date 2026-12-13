@@ -16,6 +16,7 @@ namespace mastercore
 {
 
 std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_bond_tranches;
+std::map<std::pair<uint32_t, std::string>, int64_t> g_peg_windfall_caps;
 std::map<PegRedeemKey, int64_t> g_peg_redeem_queue;
 std::map<std::pair<uint32_t, std::string>, PegWithdrawRequest> g_peg_withdraw_queue;
 std::map<uint32_t, PegOracleRound> g_peg_oracle_rounds;
@@ -29,9 +30,18 @@ int64_t GetPegBondTranche(uint32_t peggedPropertyId, const std::string& address)
 void ClearPegRuntimeState()
 {
     g_peg_bond_tranches.clear();
+    g_peg_windfall_caps.clear();
     g_peg_redeem_queue.clear();
     g_peg_withdraw_queue.clear();
     g_peg_oracle_rounds.clear();
+}
+
+uint64_t PegConservativePrice(uint64_t last_price, uint64_t pending_price, int32_t pending_block)
+{
+    if (pending_block > 0 && pending_price > 0 && last_price > 0) {
+        return std::min(last_price, pending_price);
+    }
+    return last_price;
 }
 
 std::string PegRegimeToString(PegRegime regime)
@@ -362,6 +372,7 @@ void ProcessPegEpochSettlement(int nBlock)
 
                 if (!dueKeys.empty()) {
                     bool canSettle = true;
+                    bool isStaleExit = false;
                     if (sp.peg_mode == PEG_MODE_PHASE_B) {
                         if (sp.last_price == 0 || sp.last_attestation_block == 0) {
                             canSettle = false;
@@ -370,7 +381,9 @@ void ProcessPegEpochSettlement(int nBlock)
                             const int64_t escalation = static_cast<int64_t>(PEG_DEFAULT_STALENESS_BLOCKS) * PEG_STALENESS_ESCALATION_MULT;
                             // Defer if stale unless escalated to STALE_EXIT (with pending-round precedence §8.3)
                             if (age > PEG_DEFAULT_STALENESS_BLOCKS) {
-                                if (!(age > escalation && sp.pending_block == 0)) {
+                                if (age > escalation && sp.pending_block == 0) {
+                                    isStaleExit = true;
+                                } else {
                                     canSettle = false;
                                 }
                             }
@@ -392,6 +405,33 @@ void ProcessPegEpochSettlement(int nBlock)
                             if (kv.first.first == propId && kv.second > 0) {
                                 bondHolders[kv.first.second] = kv.second;
                                 trancheTotal += kv.second;
+                            }
+                        }
+
+                        // §11.10 STALE_EXIT windfall sink: snapshot each depositor's pre-settlement
+                        // withdrawable excess cap monotonically so concentrated haircut windfall
+                        // remains permanent backing and cannot be extracted via Type 60 by the
+                        // issuer or any confederate depositor.
+                        if (isStaleExit && hasBondSP && bondBefore > 0) {
+                            int64_t reqBond = 0;
+                            const bool reqOk = PegComputePhaseBRequiredBond(
+                                supply, sp.isDivisible(), sp.coverage_buffer_bps,
+                                sp.last_price, bondSP.isDivisible(), reqBond);
+                            const int64_t excessTotal = (reqOk && bondBefore > reqBond) ? (bondBefore - reqBond) : 0;
+                            for (const auto& bh : bondHolders) {
+                                int64_t newCap = 0;
+                                if (excessTotal > 0) {
+                                    if (!PegMulDivFloor(excessTotal, bh.second, bondBefore, newCap)) {
+                                        newCap = 0;
+                                    }
+                                }
+                                const auto capKey = std::make_pair(propId, bh.first);
+                                auto capIt = g_peg_windfall_caps.find(capKey);
+                                if (capIt != g_peg_windfall_caps.end()) {
+                                    capIt->second = std::min(capIt->second, newCap);
+                                } else {
+                                    g_peg_windfall_caps.emplace(capKey, newCap);
+                                }
                             }
                         }
 

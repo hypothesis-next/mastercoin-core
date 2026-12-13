@@ -566,4 +566,130 @@ BOOST_AUTO_TEST_CASE(redteam_rule6_bridge_cancel_withdraw_and_breaker_fixes)
     BOOST_CHECK(g_peg_withdraw_queue.count(std::make_pair(pegId, pegIssuer)) == 0);
 }
 
+BOOST_AUTO_TEST_CASE(redteam_conservative_osm_price_and_stale_exit_windfall_sink)
+{
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 10;
+    const std::string bondIssuer  = "1BondIssuerSink0000000000000000001";
+    const std::string pegIssuer   = "1PegIssuerSink00000000000000000002";
+    const std::string confederate = "1ConfederateSink000000000000000003";
+    const std::string oracle1     = "1OracleSink00000000000000000000004";
+    const std::string oracle2     = "1OracleSink00000000000000000000005";
+    const std::string holder      = "1HolderSink00000000000000000000006";
+
+    // Create fixed-supply bond property
+    CMPSPInfo::Entry bondSp;
+    bondSp.issuer = bondIssuer;
+    bondSp.updateIssuer(10, 0, bondIssuer);
+    bondSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    bondSp.name = "FixedBond";
+    bondSp.fixed = true;
+    const uint32_t bondId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, bondSp, 10);
+    BOOST_REQUIRE(update_tally_map(pegIssuer, bondId, 200 * COIN, BALANCE));
+    BOOST_REQUIRE(update_tally_map(confederate, bondId, 200 * COIN, BALANCE));
+
+    // Create Phase B pegged property (epoch=6, buffer=12000, delay=5, 2-of-2 oracles)
+    CMPSPInfo::Entry pegSp;
+    pegSp.issuer = pegIssuer;
+    pegSp.updateIssuer(10, 0, pegIssuer);
+    pegSp.prop_type = MSC_PROPERTY_TYPE_DIVISIBLE;
+    pegSp.name = "SinkUSD";
+    pegSp.manual = true;
+    pegSp.peg_flag = true;
+    pegSp.peg_creation_block = 10;
+    pegSp.peg_mode = PEG_MODE_PHASE_B;
+    pegSp.bond_property = bondId;
+    pegSp.coverage_buffer_bps = 12000;
+    pegSp.epoch_blocks = 6;
+    pegSp.min_redeem = 1 * COIN;
+    pegSp.withdraw_delay_blocks = 5;
+    pegSp.oracle_threshold = 2;
+    pegSp.oracles = {oracle1, oracle2};
+    const uint32_t pegId = pDbSpInfo->putSP(OMNI_PROPERTY_MSC, pegSp, 10);
+
+    auto runTx = [&](const std::string& from, const std::string& to, int blk, std::vector<unsigned char> payload) -> int {
+        CMPTransaction tx;
+        uint256 h;
+        h.SetNull();
+        tx.Set(from, to, 0, h, blk, 1, payload.data(), static_cast<unsigned int>(payload.size()), OMNI_CLASS_C, 0);
+        tx.unlockLogic();
+        return tx.interpretPacket();
+    };
+
+    // 1. Both issuer and confederate deposit 60 COIN each (120 COIN total)
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 10, CreatePayload_BondDeposit(pegId, 60 * COIN)), 0);
+    BOOST_CHECK_EQUAL(runTx(confederate, "", 10, CreatePayload_BondDeposit(pegId, 60 * COIN)), 0);
+
+    // 2. Initial oracle round at block 10 ($1.00), promotes at block 16
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 10, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 10, CreatePayload_PriceAttestation(pegId, 1 * COIN, 0)), 0);
+    ProcessPegEpochSettlement(16);
+
+    // Issue 90 COIN (at $1.00: 120/90 = 13333 bps OPEN)
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 17, CreatePayload_IssueAgainstBond(pegId, 90 * COIN)), 0);
+
+    // 3. Conservative OSM price (§8.2): pending drop to $0.60 (-40%, below 50% breaker) at block 18
+    //    Immediately tightens Type 58 & Type 60 before promotion!
+    BOOST_CHECK_EQUAL(runTx(oracle1, "", 18, CreatePayload_PriceAttestation(pegId, 60000000ULL, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(oracle2, "", 18, CreatePayload_PriceAttestation(pegId, 60000000ULL, 0)), 0);
+    // At stale $1.00, 120/100 = 12000 bps would pass; at conservative $0.60, 72/100 = 7200 bps MUST FAIL!
+    BOOST_CHECK_NE(runTx(pegIssuer, "", 19, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
+    // Request + execute withdrawal at block 19 -> 24: at $1.00 excess=12 COIN, at $0.60 excess=0 -> MUST FAIL!
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 19, CreatePayload_BondWithdraw(pegId, 5 * COIN, 0)), 0);
+    BOOST_CHECK_NE(runTx(pegIssuer, "", 24, CreatePayload_BondWithdraw(pegId, 0, 1)), 0);
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 24, CreatePayload_BondWithdraw(pegId, 0, 2)), 0); // cancel
+
+    // 4. Restore $1.00 active price cleanly, bring supply to 100 COIN (exact 12000 bps -> E_total = 0)
+    CMPSPInfo::Entry sp;
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+    sp.last_price = 1 * COIN;
+    sp.last_attestation_block = 25;
+    sp.pending_price = 0;
+    sp.pending_block = 0;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegId, sp, 25));
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 26, CreatePayload_IssueAgainstBond(pegId, 10 * COIN)), 0);
+    // Transfer 50 COIN to holder and queue redemption in epoch 3 (block 28)
+    BOOST_REQUIRE(update_tally_map(pegIssuer, pegId, -50 * COIN, BALANCE));
+    BOOST_REQUIRE(update_tally_map(holder, pegId, 50 * COIN, BALANCE));
+    BOOST_CHECK_EQUAL(runTx(holder, "", 28, CreatePayload_RedeemRequest(pegId, 50 * COIN)), 0);
+
+    // 5. Simulate STALE_EXIT settlement at epoch boundary 10 + 246*6 = 1486 (age = 1461 > 1440, pending_block == 0)
+    //    Pre-settlement: bond=120, supply=100, price=$1.00, buffer=12000 => E_total = 0 => cap[issuer]=0, cap[confederate]=0.
+    //    Settlement pays holder 50 COIN, leaving bond=70, supply=50 (140% coverage => 10 COIN concentrated windfall!).
+    ProcessPegEpochSettlement(1486);
+    BOOST_CHECK_EQUAL(GetTokenBalance(holder, bondId, BALANCE), 50 * COIN);
+    BOOST_REQUIRE(g_peg_windfall_caps.count(std::make_pair(pegId, pegIssuer)) == 1);
+    BOOST_REQUIRE(g_peg_windfall_caps.count(std::make_pair(pegId, confederate)) == 1);
+    BOOST_CHECK_EQUAL(g_peg_windfall_caps[std::make_pair(pegId, pegIssuer)], 0);
+    BOOST_CHECK_EQUAL(g_peg_windfall_caps[std::make_pair(pegId, confederate)], 0);
+
+    // 6. Revive oracle feed at block 40 ($1.00 fresh); both issuer & confederate try to withdraw windfall -> BLOCKED!
+    BOOST_REQUIRE(pDbSpInfo->getSP(pegId, sp));
+    sp.last_attestation_block = 40;
+    BOOST_REQUIRE(pDbSpInfo->updateSP(pegId, sp, 40));
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 40, CreatePayload_BondWithdraw(pegId, 5 * COIN, 0)), 0);
+    BOOST_CHECK_EQUAL(runTx(confederate, "", 40, CreatePayload_BondWithdraw(pegId, 5 * COIN, 0)), 0);
+    BOOST_CHECK_NE(runTx(pegIssuer, "", 45, CreatePayload_BondWithdraw(pegId, 0, 1)), 0);
+    BOOST_CHECK_NE(runTx(confederate, "", 45, CreatePayload_BondWithdraw(pegId, 0, 1)), 0);
+
+    // 7. Fresh post-episode deposit of 5 COIN by issuer raises issuer's cap to 5 COIN -> withdrawable!
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 46, CreatePayload_BondDeposit(pegId, 5 * COIN)), 0);
+    BOOST_CHECK_EQUAL(g_peg_windfall_caps[std::make_pair(pegId, pegIssuer)], 5 * COIN);
+    BOOST_CHECK_EQUAL(runTx(pegIssuer, "", 46, CreatePayload_BondWithdraw(pegId, 0, 1)), 0);
+    BOOST_CHECK_EQUAL(g_peg_windfall_caps[std::make_pair(pegId, pegIssuer)], 0);
+
+    // 8. Persistence roundtrip preserves C,prop,addr,cap (including 0 caps!)
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    BOOST_REQUIRE(tip != nullptr);
+    BOOST_CHECK_EQUAL(PersistInMemoryState(tip), 0);
+    const std::string pegStateFile = fs::PathToString(
+        pathStateFiles / fs::PathFromString(strprintf("pegstate-%s.dat", tip->GetBlockHash().ToString())));
+    ClearPegRuntimeState();
+    BOOST_CHECK(g_peg_windfall_caps.empty());
+    BOOST_CHECK_EQUAL(RestoreInMemoryState(pegStateFile, FILETYPE_PEGSTATE, true), 0);
+    BOOST_REQUIRE(g_peg_windfall_caps.count(std::make_pair(pegId, pegIssuer)) == 1);
+    BOOST_REQUIRE(g_peg_windfall_caps.count(std::make_pair(pegId, confederate)) == 1);
+    BOOST_CHECK_EQUAL(g_peg_windfall_caps[std::make_pair(pegId, pegIssuer)], 0);
+    BOOST_CHECK_EQUAL(g_peg_windfall_caps[std::make_pair(pegId, confederate)], 0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

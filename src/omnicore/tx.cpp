@@ -3651,7 +3651,17 @@ int CMPTransaction::logicMath_BondDeposit()
 
     assert(update_tally_map(sender, sp.bond_property, -amount, BALANCE));
     assert(update_tally_map(sender, sp.bond_property, amount, BOND_RESERVE));
-    g_peg_bond_tranches[std::make_pair(property, sender)] += amount;
+    const auto trancheKey = std::make_pair(property, sender);
+    g_peg_bond_tranches[trancheKey] += amount;
+    // §11.10 windfall sink: fresh post-episode deposits remain withdrawable
+    auto capIt = g_peg_windfall_caps.find(trancheKey);
+    if (capIt != g_peg_windfall_caps.end()) {
+        if (capIt->second > MAX_INT_8_BYTES - amount) {
+            capIt->second = MAX_INT_8_BYTES;
+        } else {
+            capIt->second += amount;
+        }
+    }
     sp.bond_total += amount;
     sp.update_block = pindex->GetBlockHash();
     assert(pDbSpInfo->updateSP(property, sp, block));
@@ -3706,8 +3716,10 @@ int CMPTransaction::logicMath_IssueAgainstBond()
         if (!PegCheckBackedSupplyTripwire(currentBondSupply, sp.active_backed_supply, sp.is_bridge_bond)) {
             return (PKT_ERROR_TOKENS - 48);
         }
+        // §8.2 conservative OSM valuation: evaluate issuance at min(last_price, pending_price)
+        const uint64_t evalPrice = PegConservativePrice(sp.last_price, sp.pending_price, sp.pending_block);
         if (!PegCheckPhaseBGraduatedIssuance(
-                sp.bond_total, bondSP.isDivisible(), sp.last_price,
+                sp.bond_total, bondSP.isDivisible(), evalPrice,
                 preSupply, delta, sp.isDivisible(), sp.coverage_buffer_bps)) {
             return (PKT_ERROR_TOKENS - 48);
         }
@@ -3825,7 +3837,7 @@ int CMPTransaction::logicMath_BondWithdraw()
             requiredBond = static_cast<int64_t>(req);
         } else {
             // Phase B: fresh heartbeat required, circuit breaker clear, and post-withdrawal
-            // coverage >= coverage_buffer_bps (overflow-free 256-bit arithmetic).
+            // coverage >= coverage_buffer_bps at conservative price min(last_price, pending_price).
             if (sp.last_price == 0 || sp.last_attestation_block == 0 ||
                 block - sp.last_attestation_block > PEG_DEFAULT_STALENESS_BLOCKS ||
                 sp.issuance_breaker_active) {
@@ -3833,19 +3845,29 @@ int CMPTransaction::logicMath_BondWithdraw()
             }
             CMPSPInfo::Entry bondSP;
             if (!pDbSpInfo->getSP(sp.bond_property, bondSP)) return (PKT_ERROR_TOKENS - 24);
+            const uint64_t evalPrice = PegConservativePrice(sp.last_price, sp.pending_price, sp.pending_block);
             if (!PegComputePhaseBRequiredBond(
                     supply, sp.isDivisible(), sp.coverage_buffer_bps,
-                    sp.last_price, bondSP.isDivisible(), requiredBond)) {
+                    evalPrice, bondSP.isDivisible(), requiredBond)) {
                 return (PKT_ERROR_TOKENS - 48);
             }
         }
 
         const int64_t excess = (sp.bond_total > requiredBond) ? (sp.bond_total - requiredBond) : 0;
         const int64_t senderReserve = GetPegBondTranche(property, sender);
-        const int64_t payout = std::min({it->second.amount, excess, senderReserve});
+        int64_t payout = std::min({it->second.amount, excess, senderReserve});
+        // §11.10 STALE_EXIT windfall sink: cap per-depositor withdrawals at their pre-episode
+        // withdrawable excess snapshot plus any fresh post-episode deposits.
+        auto capIt = g_peg_windfall_caps.find(key);
+        if (capIt != g_peg_windfall_caps.end()) {
+            payout = std::min(payout, capIt->second);
+        }
         // Reject before mutating state so failed executions do not erase the request
         if (payout <= 0) return (PKT_ERROR_TOKENS - 48);
         g_peg_withdraw_queue.erase(it);
+        if (capIt != g_peg_windfall_caps.end()) {
+            capIt->second -= payout;
+        }
 
         auto trancheIt = g_peg_bond_tranches.find(std::make_pair(property, sender));
         assert(trancheIt != g_peg_bond_tranches.end() && trancheIt->second >= payout);
