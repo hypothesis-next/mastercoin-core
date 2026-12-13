@@ -60,6 +60,94 @@ Reproducibility is a comparison, not a property of a single build:
    later step, and a signed binary will not hash-match its unsigned
    counterpart.
 
+### Verified Guix build record (24.1 line — `x86_64-linux-gnu`)
+
+The first clean Guix build and clean-checkout reproducibility self-check of
+the `maintained` (Bitcoin Core 24.1 / Omni v0.12.0.1) line was completed on
+13 Dec 2026 (tracking issue #62).
+
+- **Commit built:** `3403aa2906318cca4c302e7bb0f7b07efc7e7e6c` (`maintained`)
+- **Reference timestamp (`SOURCE_DATE_EPOCH`):** `1797118969`
+- **Target (`HOSTS`):** `x86_64-linux-gnu`
+- **Host environment:** Ubuntu 24.04.5 LTS (`x86_64`, 6 vCPU / 12 GiB RAM VM,
+  persistent `/gnu/store`)
+- **Guix bootstrap & channel:** Ubuntu `guix 1.4.0-6build1`, updated via
+  `guix pull --url=https://codeberg.org/guix/guix.git` to
+  `guix (GNU Guix) 3117a4449d978d95e3250035bb8ce7126639f207` (branch `master`)
+- **Pinned `guix time-machine` commit:** `998eda3067c7d21e0d9bb3310d2f5a14b8f1c681`
+  (from `contrib/guix/libexec/prelude.bash`)
+- **Checks passed inside container:** `make test-security-check` (2/2 suites
+  `OK`), `make -C src check-security`, `make -C src check-symbols`, plus
+  extracted binary smoke checks (`omnicored --version` and
+  `omnicore-cli --version` both report `v0.12.0.1`)
+- **Self-reproducibility verdict:** **MATCH** — two independent clean
+  checkouts (`mastercoin-core` and `mastercoin-core-run2`), rebuilding
+  `depends/` from scratch in separate directories while sharing only
+  `/gnu/store` and `SOURCES_PATH`, produced byte-for-byte identical outputs
+  verified by both `diff -u` on `SHA256SUMS.part` and `cmp` on all three
+  archives.
+
+Published hashes (also saved in
+`doc/mastercoin/guix-3403aa290631-SHA256SUMS.part`):
+
+| Artifact | Size (bytes) | SHA-256 |
+|---|---:|---|
+| `dist-archive/omnicore-3403aa290631.tar.gz` | 12,544,241 | `35cbcf001a7709e784402bb199092dca1a701bcd10a7a0171d7615a06fa2b629` |
+| `x86_64-linux-gnu/omnicore-3403aa290631-x86_64-linux-gnu.tar.gz` | 51,414,104 | `2819e3173551d3e5ce3c38955632dbf9c5945b32bfe2180d0e14948e7a043668` |
+| `x86_64-linux-gnu/omnicore-3403aa290631-x86_64-linux-gnu-debug.tar.gz` | 493,767,075 | `3bbaeea9ce64a8732525f1e000638209120f1bd297831f49b2da2dbedd6546df` |
+
+Contents of `omnicore-3403aa290631-x86_64-linux-gnu.tar.gz`:
+`bin/omnicored`, `bin/omnicore-cli`, `bin/omnicore-qt`, `bin/test_omnicore`,
+`bin/bitcoin-tx`, `bin/bitcoin-util`, `bin/bitcoin-wallet`,
+`lib/libbitcoinconsensus.so.0.0.0`, `include/bitcoinconsensus.h`,
+`share/man/man1/*`, `share/rpcauth/`, `bitcoin.conf`, `README.md`.
+
+#### Reproducing `3403aa290631` on an independent machine
+
+To verify these hashes as an independent second builder:
+
+```bash
+git clone https://github.com/mastercoin-MSC/mastercoin-core.git
+cd mastercoin-core
+git checkout 3403aa2906318cca4c302e7bb0f7b07efc7e7e6c
+
+env HOSTS="x86_64-linux-gnu" \
+    JOBS=4 \
+    SUBSTITUTE_URLS="https://bordeaux.guix.gnu.org" \
+    ADDITIONAL_GUIX_TIMEMACHINE_FLAGS="--url=https://codeberg.org/guix/guix.git" \
+    ./contrib/guix/guix-build
+
+diff -u doc/mastercoin/guix-3403aa290631-SHA256SUMS.part \
+        guix-build-3403aa290631/output/x86_64-linux-gnu/SHA256SUMS.part
+```
+
+#### Operational notes for builders (2026)
+
+- **Ubuntu 24.04 AppArmor user namespaces:** Ubuntu 24.04 enables
+  `kernel.apparmor_restrict_unprivileged_userns = 1` by default, which blocks
+  `guix environment --container` (`unshare: write failed /proc/self/uid_map`).
+  On a dedicated build host, allow unprivileged user namespaces (e.g.
+  `kernel.apparmor_restrict_unprivileged_userns = 0` in
+  `/etc/sysctl.d/99-guix-userns.conf`) or add an AppArmor profile permitting
+  `userns` for Guix/Guile binaries in `/gnu/store/`.
+- **Guix git repository mirror:** `https://git.savannah.gnu.org/git/guix.git`
+  redirects and frequently returns HTTP 500 on full clones. GNU Guix's
+  primary repository is now `https://codeberg.org/guix/guix.git`;
+  `contrib/guix/libexec/prelude.bash` now defaults `GUIX_GIT_URL` to
+  Codeberg (while keeping the exact pinned commit
+  `998eda3067c7d21e0d9bb3310d2f5a14b8f1c681`). When building earlier commits
+  such as `3403aa290631`, pass
+  `ADDITIONAL_GUIX_TIMEMACHINE_FLAGS="--url=https://codeberg.org/guix/guix.git"`.
+- **Substitute server reliability:** `https://ci.guix.gnu.org` occasionally
+  drops TLS connections during long builds; setting
+  `SUBSTITUTE_URLS="https://bordeaux.guix.gnu.org"` completed cleanly with
+  `--fallback` building the remaining custom cross-toolchain derivations
+  locally.
+- **`depends/` source fallbacks:** Upstream URLs for `boost_1_77_0.tar.bz2`
+  (JFrog) and `qtbase-everywhere-opensource-src-5.15.5.tar.xz` (Qt) returned
+  mismatch/404; `depends/` automatically fell back to
+  `https://bitcoincore.org/depends-sources` and verified SHA-256 checksums.
+
 ## What the published tarballs are — and are not
 
 The tarballs attached to releases are produced by the
