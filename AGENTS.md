@@ -10,9 +10,11 @@ Mastercoin Core is the maintained fork of Omni Core — the Omni Layer /
 Mastercoin protocol on Bitcoin. The default branch, `maintained`, is
 Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
 
-- User-facing name: **Mastercoin**. Technical names do not change:
-  `omnicored`, `omnicore-qt` (GUI binary is Mastercoin-Qt on macOS),
-  `omni_*` RPCs, the `omnicore` source tree.
+- User-facing name: **Mastercoin**. Builds and releases provide
+  `mastercoin-qt`, `mastercoind`, and `mastercoin-cli` aliases alongside the
+  underlying `omnicore-qt`, `omnicored`, and `omnicore-cli` targets (GUI bundle
+  is `Mastercoin-Qt.app` on macOS). Underlying RPCs (`omni_*`) and the
+  `src/omnicore` tree keep their Omni technical names for compatibility.
 - Licence: MIT. Contributions need a DCO sign-off (`git commit -s`).
 
 ## Ground rules (do not violate)

@@ -20,9 +20,11 @@ Omni Core v0.12.0.1 consensus rules, and it must stay consensus-compatible
 with that release line. Open pull requests against `maintained`. The `main`
 branch mirrors `maintained` and is not a development target.
 
-The software keeps its Omni technical names: the daemon is `omnicored`, the
-RPC commands are `omni_*`, and the transaction marker is "omni". The
-user-facing name is Mastercoin.
+Builds and releases ship user-facing **`mastercoin-qt`**, **`mastercoind`**,
+and **`mastercoin-cli`** binaries/aliases alongside the backward-compatible
+`omnicore-qt`, `omnicored`, and `omnicore-cli` technical names. RPC commands
+stay `omni_*` and the L1 transaction marker stays `"omni"` for consensus and
+ecosystem compatibility. The user-facing name is **Mastercoin**.
 
 Design first for consensus work
 -------------------------------

@@ -1104,3 +1104,54 @@ include Makefile.univalue.include
 # Omni Core
 include Makefile.omnicore.include
 #
+
+# Mastercoin user-facing binary aliases alongside backward-compatible omnicore-* binaries.
+# Uses relative symlinks on Unix (Linux/macOS) and standalone .exe copies on Windows.
+MASTERCOIN_ALIAS_TARGETS =
+if TARGET_WINDOWS
+MASTERCOIN_ALIAS_CMD = cp -f
+else
+MASTERCOIN_ALIAS_CMD = $(LN_S)
+endif
+
+if BUILD_BITCOIND
+MASTERCOIN_ALIAS_TARGETS += mastercoind$(EXEEXT)
+mastercoind$(EXEEXT): omnicored$(EXEEXT)
+	$(AM_V_GEN)rm -f $@ && $(MASTERCOIN_ALIAS_CMD) omnicored$(EXEEXT) $@
+endif
+
+if BUILD_BITCOIN_CLI
+MASTERCOIN_ALIAS_TARGETS += mastercoin-cli$(EXEEXT)
+mastercoin-cli$(EXEEXT): omnicore-cli$(EXEEXT)
+	$(AM_V_GEN)rm -f $@ && $(MASTERCOIN_ALIAS_CMD) omnicore-cli$(EXEEXT) $@
+endif
+
+if ENABLE_QT
+MASTERCOIN_ALIAS_TARGETS += qt/mastercoin-qt$(EXEEXT)
+if TARGET_WINDOWS
+qt/mastercoin-qt$(EXEEXT): qt/omnicore-qt$(EXEEXT)
+	$(AM_V_GEN)rm -f $@ && cp -f $< $@
+else
+qt/mastercoin-qt$(EXEEXT): qt/omnicore-qt$(EXEEXT)
+	$(AM_V_GEN)rm -f $@ && $(LN_S) omnicore-qt$(EXEEXT) $@
+endif
+endif
+
+all-local: $(MASTERCOIN_ALIAS_TARGETS)
+CLEANFILES += $(MASTERCOIN_ALIAS_TARGETS)
+
+install-exec-hook:
+	@for pair in "omnicored:mastercoind" "omnicore-cli:mastercoin-cli" "omnicore-qt:mastercoin-qt"; do \
+	  src_bin="$${pair%%:*}$(EXEEXT)"; \
+	  dst_bin="$${pair##*:}$(EXEEXT)"; \
+	  if test -f "$(DESTDIR)$(bindir)/$$src_bin"; then \
+	    rm -f "$(DESTDIR)$(bindir)/$$dst_bin" && \
+	    (cd "$(DESTDIR)$(bindir)" && $(MASTERCOIN_ALIAS_CMD) "$$src_bin" "$$dst_bin"); \
+	  fi; \
+	done
+
+uninstall-hook:
+	rm -f "$(DESTDIR)$(bindir)/mastercoind$(EXEEXT)" \
+	      "$(DESTDIR)$(bindir)/mastercoin-cli$(EXEEXT)" \
+	      "$(DESTDIR)$(bindir)/mastercoin-qt$(EXEEXT)"
+
