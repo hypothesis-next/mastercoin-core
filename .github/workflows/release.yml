@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 1G
+      CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -76,7 +76,7 @@ jobs:
         run: |
           ./autogen.sh
           ./configure --with-gui=qt5 --disable-bench --disable-tests --with-incompatible-bdb \
-            CC="ccache gcc" CXX="ccache g++"
+            CC="ccache gcc" CXX="ccache g++" CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0"
           make -j"$(nproc)" -C src omnicored omnicore-cli bitcoin-tx bitcoin-wallet qt/omnicore-qt
 
       - name: Build Mastercoin Rust suite (desktop, shielded, sponsor, proxy, swap, tx, issuer)
@@ -121,11 +121,10 @@ jobs:
 
   build-macos-arm64:
     runs-on: macos-latest
-    continue-on-error: true
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 1G
+      CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -179,7 +178,7 @@ jobs:
           ./configure --with-gui=qt5 --disable-bench --disable-tests \
             --without-bdb --with-sqlite=yes --disable-zmq \
             --with-boost-libdir="${BOOST_PREFIX}/lib" \
-            CC="ccache clang" CXX="ccache clang++"
+            CC="ccache clang" CXX="ccache clang++" CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0"
           make -j"$(sysctl -n hw.ncpu)" -C src omnicored omnicore-cli bitcoin-tx bitcoin-wallet qt/omnicore-qt
 
       - name: Build Mastercoin Rust suite (desktop, shielded, sponsor, proxy, swap, tx, issuer)
@@ -224,11 +223,10 @@ jobs:
 
   build-windows-x86_64:
     runs-on: ubuntu-24.04
-    continue-on-error: true
     timeout-minutes: 180
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 1G
+      CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -265,6 +263,7 @@ jobs:
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
 
       - name: Cache depends (x86_64-w64-mingw32)
+        id: cache-depends
         uses: actions/cache@v4
         with:
           path: |
@@ -284,14 +283,20 @@ jobs:
             ccache-release-win64-
 
       - name: Build depends for Windows (x86_64-w64-mingw32)
-        run: make -C depends HOST=x86_64-w64-mingw32 -j"$(nproc)"
+        run: |
+          if [ "${{ steps.cache-depends.outputs.cache-hit }}" = "true" ] && [ -f depends/x86_64-w64-mingw32/share/config.site ]; then
+            echo "Exact Win64 depends cache hit — skipping make -C depends"
+          else
+            make -C depends HOST=x86_64-w64-mingw32 -j"$(nproc)"
+          fi
 
       - name: Configure and build Mastercoin Core + Mastercoin-Qt (win64)
         run: |
           ./autogen.sh
           CONFIG_SITE="$PWD/depends/x86_64-w64-mingw32/share/config.site" \
             ./configure --prefix=/ --disable-bench \
-            CC="ccache x86_64-w64-mingw32-gcc" CXX="ccache x86_64-w64-mingw32-g++"
+            CC="ccache x86_64-w64-mingw32-gcc" CXX="ccache x86_64-w64-mingw32-g++" \
+            CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0"
           make -j"$(nproc)"
           make deploy
           ls -lh omnicore-*-win64-setup.exe
@@ -347,7 +352,6 @@ jobs:
 
   publish:
     needs: [build-linux-x86_64, build-macos-arm64, build-windows-x86_64]
-    if: always() && needs.build-linux-x86_64.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - name: Download all available release artifacts
