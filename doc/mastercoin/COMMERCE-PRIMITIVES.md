@@ -225,26 +225,44 @@ reasons, any one of which is sufficient:
   format (pubkey, fee schedule, optional bond address per §1.5) and
   counterparty-signed receipts referencing a settled escrow `txid`, so
   wallets can consume multiple competing marketplace directories
-  instead of being locked to one. AnyData (type 200) can carry the
-  cards; the convention defines the format, not the trust.
+  instead of being locked to one. The convention is an off-chain data
+  format, not a chain feature: **zero on-chain AnyData (type 200)
+  directory ads or rating transactions** — no agent advertises, and no
+  counterparty rates, on L1. The convention defines the format, not
+  the trust.
 
 **Maintainer caveat — receipts prove participation, not satisfaction.**
 A signed receipt shows a trade settled with that agent involved; it
 does not show the counterparty left satisfied, and receipts are
 wash-farmable by exactly the attack in point 2 above. The mitigation is
 therefore load-bearing and must be specified as such in any directory
-implementation: rank by *distinct-counterparty graph* (web-of-trust
-distance from known anchors), key age, and the §1.5 bond as a
-reputational hostage — never by raw trade counts or volume.
+implementation: rank by *sunk-cost, max-flow graph weighting* — weight
+each counterparty relationship by its non-refunded net economic cost
+(venue fees actually paid or burned, not value recycled), take the
+max-flow from trusted seed accounts through distinct counterparties,
+and collapse repeated A↔B loops to a single unit of weight — together
+with key age and the §1.5 bond as a reputational hostage. Never rank
+by raw trade counts or volume: wash-farming a raw count costs ~$0.80
+a trade, while sunk-cost weighting raises the cost of farming toward
+parity with the theft it is meant to enable.
 
 **Bounding the marketplace failure modes.** The known attacks on this
 design are reputation-harvesting exit scams (farm standing cheaply,
 steal one trade worth more than the farming cost) and marketplace
 capture (a directory listing only agents it secretly controls). The
-bounds: value-tiered 3-of-5 panels (§1.4) above a threshold the parties
-choose, so a single farmed or bribed agent cannot execute an exit scam
-alone; and wallet-overridable agent selection via the agent-card
-convention, so a captured directory can be routed around. These bounds
+bounds: a **bond-cap rule** — wallets and marketplaces warn or block
+when a single trade (or an agent's concurrent open escrows) exceeds
+`max_trade ≤ α · bond`, where `bond` is the agent's unencumbered,
+publicly verifiable L1 bond (§1.5) and `α ≤ 0.25–0.5`, so a rug can
+never pay more than a fraction of the capital the agent must put at
+risk to attempt it; value-tiered 3-of-5 panels (§1.4) above that cap —
+or whenever buyer and seller come from different marketplaces —
+chosen by **split-pick**: the buyer picks one agent, the seller picks
+one, and the third is picked jointly by the two or by directory
+intersection, so a Sybil counterparty and its colluding agent hold
+only 2 of 5 keys and cannot execute an exit scam alone; and
+wallet-overridable agent selection via the agent-card convention, so
+a captured directory can be routed around. These bounds
 reduce the risk; they do not eliminate it, and wallet UI must not claim
 otherwise (the §1.5 honesty rule applies here too).
 
