@@ -139,6 +139,7 @@ private:
     QPushButton* m_saveShareBundleBtn{nullptr};
     QPlainTextEdit* m_createAddrOutput{nullptr};
     QString m_lastCreatedAddress;
+    QString m_lastCreatedPaymentCode;
     QString m_lastCreatedScriptHex;
     QString m_lastCreatedConfig;
     int m_lastCreatedScriptSize{0};
@@ -187,6 +188,7 @@ private:
     QString m_lastSpendTxid;
     QString m_lastSpendDestAddr;
     bool m_lastSpendDestIsQsb{false};
+    bool m_lastSpendDestIsOwnQsb{false};
     int m_lastSpendDestQsbVout{0};
 };
 

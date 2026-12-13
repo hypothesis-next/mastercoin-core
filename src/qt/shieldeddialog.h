@@ -38,6 +38,26 @@ public:
     /** Generates a cryptographically secure 256-bit (64 lowercase hex chars) loopback Bearer token. */
     static QString generateLoopbackTokenHex();
 
+    /**
+     * Encodes a Hybrid PQ shielded address (33B spend_pk, 32B x25519_pk, 1184B mlkem768_ek)
+     * into a single checksummed, JSON-free `mscs1...` unified address string.
+     */
+    static bool encodeUnifiedAddress(const QString& spendPkHex,
+                                     const QString& x25519PkHex,
+                                     const QString& mlkem768EkHex,
+                                     QString& unifiedAddrOut,
+                                     QString& errOut);
+
+    /**
+     * Decodes a recipient shielded address (either the checksummed `mscs1...` unified
+     * string or backward-compatible legacy JSON) into validated hex key components.
+     */
+    static bool decodeRecipientAddress(const QString& input,
+                                       QString& spendPkHexOut,
+                                       QString& x25519PkHexOut,
+                                       QString& mlkem768EkHexOut,
+                                       QString& errOut);
+
 private Q_SLOTS:
     void onToggleDaemonClicked();
     void onSyncClicked();
@@ -65,7 +85,7 @@ private:
 
     QPlainTextEdit* m_addressDisplay{nullptr};
     QPushButton* m_copyAddrBtn{nullptr};
-    QString m_lastAddressJson;
+    QString m_lastUnifiedAddress;
 
     QTableWidget* m_balancesTable{nullptr};
     QLabel* m_noteCountLabel{nullptr};

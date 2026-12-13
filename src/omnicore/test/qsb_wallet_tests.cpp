@@ -2005,4 +2005,71 @@ BOOST_AUTO_TEST_CASE(wallet_stored_utxo_and_pending_script_isolation)
     qsb.Shutdown();
 }
 
+BOOST_AUTO_TEST_CASE(wallet_payment_code_roundtrip_and_negative_cases)
+{
+    QSBWallet qsb;
+    qsb.Initialize();
+
+    uint160 qsbId;
+    CScript script;
+    BOOST_REQUIRE(qsb.CreateQSBAddress(qsbId, script, 5000));
+
+    // Check mainnet (qsb1), signet/testnet (qsbt1), and regtest (qsbrt1)
+    auto mainParams = CreateChainParams(*m_node.args, CBaseChainParams::MAIN);
+    auto signetParams = CreateChainParams(*m_node.args, CBaseChainParams::SIGNET);
+    auto regtestParams = CreateChainParams(*m_node.args, CBaseChainParams::REGTEST);
+
+    const std::string codeMain = QSBWallet::EncodePaymentCode(script, *mainParams);
+    const std::string codeSignet = QSBWallet::EncodePaymentCode(script, *signetParams);
+    const std::string codeRegtest = QSBWallet::EncodePaymentCode(script, *regtestParams);
+
+    BOOST_REQUIRE(codeMain.rfind("qsb1", 0) == 0);
+    BOOST_REQUIRE(codeSignet.rfind("qsbt1", 0) == 0);
+    BOOST_REQUIRE(codeRegtest.rfind("qsbrt1", 0) == 0);
+    BOOST_CHECK(codeMain.find('{') == std::string::npos);
+    BOOST_CHECK(codeMain.find('"') == std::string::npos);
+    BOOST_CHECK(QSBWallet::IsPaymentCode(codeMain));
+    BOOST_CHECK(QSBWallet::IsPaymentCode(codeSignet));
+    BOOST_CHECK(QSBWallet::IsPaymentCode(codeRegtest));
+    BOOST_CHECK(!QSBWallet::IsPaymentCode("qs1abc"));
+
+    // Roundtrip lowercase + uppercase
+    CScript decodedScript;
+    uint160 decodedId;
+    std::string err;
+    BOOST_REQUIRE(QSBWallet::DecodePaymentCode(codeSignet, *signetParams, decodedScript, decodedId, err));
+    BOOST_CHECK(decodedScript == script);
+    BOOST_CHECK(decodedId == qsbId);
+
+    std::string upperSignet = codeSignet;
+    std::transform(upperSignet.begin(), upperSignet.end(), upperSignet.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    BOOST_REQUIRE(QSBWallet::DecodePaymentCode(upperSignet, *signetParams, decodedScript, decodedId, err));
+    BOOST_CHECK(decodedScript == script);
+    BOOST_CHECK(decodedId == qsbId);
+
+    // Wrong network HRP rejected
+    BOOST_CHECK(!QSBWallet::DecodePaymentCode(codeSignet, *regtestParams, decodedScript, decodedId, err));
+    BOOST_CHECK(!QSBWallet::DecodePaymentCode(codeMain, *signetParams, decodedScript, decodedId, err));
+
+    // Checksum bit-flip rejected
+    std::string corrupted = codeSignet;
+    corrupted[20] = (corrupted[20] == 'q') ? 'p' : 'q';
+    BOOST_CHECK(!QSBWallet::DecodePaymentCode(corrupted, *signetParams, decodedScript, decodedId, err));
+
+    // Mixed case rejected
+    std::string mixed = codeSignet;
+    mixed[0] = 'Q';
+    BOOST_CHECK(!QSBWallet::DecodePaymentCode(mixed, *signetParams, decodedScript, decodedId, err));
+
+    // Truncated rejected
+    BOOST_CHECK(!QSBWallet::DecodePaymentCode(codeSignet.substr(0, 64), *signetParams, decodedScript, decodedId, err));
+
+    // Non-QSB script cannot be encoded as a payment code
+    CScript nonQsb = CScript() << OP_TRUE;
+    BOOST_CHECK(QSBWallet::EncodePaymentCode(nonQsb, *regtestParams).empty());
+
+    qsb.Shutdown();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

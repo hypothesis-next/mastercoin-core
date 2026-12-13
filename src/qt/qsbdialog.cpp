@@ -176,6 +176,8 @@ bool QsbDialog::validatePublicGrindBundle(const UniValue& bundle, QString& errOu
         {"helper2_sequence", UniValue::VNUM},
         {"dest_address", UniValue::VSTR},
         {"dest_is_qsb", UniValue::VBOOL},
+        {"dest_is_own_qsb", UniValue::VBOOL},
+        {"dest_payment_code", UniValue::VSTR},
         {"dest_script_hex", UniValue::VSTR},
         {"omni_payload_hex", UniValue::VSTR},
         {"output_value_sat", UniValue::VNUM},
@@ -521,8 +523,8 @@ QsbDialog::QsbDialog(QWidget* parent)
     poolLayout->addWidget(m_poolStatusOutput);
     mainLayout->addWidget(poolGroup);
 
-    // 2. Create QSB Address & Public Script Export Group
-    auto* addrGroup = new QGroupBox(tr("2. Create Quantum-Safe Address & Export Bare scriptPubKey (createqsbaddress)"), content);
+    // 2. Create QSB Address & Public Payment Code Export Group
+    auto* addrGroup = new QGroupBox(tr("2. Create Quantum-Safe Address & Payment Code (createqsbaddress)"), content);
     auto* addrLayout = new QFormLayout(addrGroup);
 
     m_configCombo = new QComboBox(addrGroup);
@@ -535,9 +537,9 @@ QsbDialog::QsbDialog(QWidget* parent)
     m_copyAddrBtn->setEnabled(false);
     m_copyScriptBtn = new QPushButton(tr("Copy Bare scriptPubKey"), addrGroup);
     m_copyScriptBtn->setEnabled(false);
-    m_copyShareBundleBtn = new QPushButton(tr("Copy Public Share Bundle"), addrGroup);
+    m_copyShareBundleBtn = new QPushButton(tr("Copy QSB Payment Code (qsb1...)"), addrGroup);
     m_copyShareBundleBtn->setEnabled(false);
-    m_saveShareBundleBtn = new QPushButton(tr("Save Share Bundle..."), addrGroup);
+    m_saveShareBundleBtn = new QPushButton(tr("Save Payment Code..."), addrGroup);
     m_saveShareBundleBtn->setEnabled(false);
     createRow->addWidget(m_createAddrBtn);
     createRow->addWidget(m_copyAddrBtn);
@@ -563,8 +565,8 @@ QsbDialog::QsbDialog(QWidget* parent)
     auto* fundLayout = new QFormLayout(fundGroup);
 
     m_fundAddrEdit = new QLineEdit(fundGroup);
-    m_fundAddrEdit->setPlaceholderText(tr("qs1... / qst1... / qsrt1..."));
-    fundLayout->addRow(tr("QSB Address:"), m_fundAddrEdit);
+    m_fundAddrEdit->setPlaceholderText(tr("Own qs1/qst1... address OR recipient's qsb1/qsbt1... payment code (no JSON)"));
+    fundLayout->addRow(tr("QSB Address / Code:"), m_fundAddrEdit);
 
     m_fundAmountEdit = new QLineEdit(QStringLiteral("0.001"), fundGroup);
     m_fundAmountEdit->setPlaceholderText(tr("Amount in BTC (e.g. 0.001)"));
@@ -608,7 +610,7 @@ QsbDialog::QsbDialog(QWidget* parent)
     spendLayout->addRow(tr("QSB UTXO:"), outpointRow);
 
     m_spendDestEdit = new QLineEdit(spendGroup);
-    m_spendDestEdit->setPlaceholderText(tr("Destination address (classical, or pending QSB from Step 2 for QSB-to-QSB rotation)"));
+    m_spendDestEdit->setPlaceholderText(tr("Destination: classical address, own pending qst1..., OR recipient's qsb1/qsbt1... payment code"));
     spendLayout->addRow(tr("Destination:"), m_spendDestEdit);
 
     auto* anchorEncRow = new QHBoxLayout();
@@ -768,6 +770,7 @@ QsbDialog::QsbDialog(QWidget* parent)
 void QsbDialog::clearAllState()
 {
     m_lastCreatedAddress.clear();
+    m_lastCreatedPaymentCode.clear();
     m_lastCreatedScriptHex.clear();
     m_lastCreatedConfig.clear();
     m_lastCreatedScriptSize = 0;
@@ -817,6 +820,7 @@ void QsbDialog::invalidateSpendCache()
     m_lastSpendTxid.clear();
     m_lastSpendDestAddr.clear();
     m_lastSpendDestIsQsb = false;
+    m_lastSpendDestIsOwnQsb = false;
     m_lastSpendDestQsbVout = 0;
     m_copySpendHexBtn->setEnabled(false);
     m_testMempoolBtn->setEnabled(false);
@@ -916,14 +920,17 @@ void QsbDialog::onCreateAddressClicked()
         return;
     }
     const UniValue& addrVal = find_value(result, "address");
+    const UniValue& payCodeVal = find_value(result, "payment_code");
     const UniValue& spkVal = find_value(result, "scriptPubKey");
     const UniValue& sizeVal = find_value(result, "script_size");
 
     const QString addr = addrVal.isStr() ? QString::fromStdString(addrVal.get_str()) : QString();
+    const QString payCode = payCodeVal.isStr() ? QString::fromStdString(payCodeVal.get_str()) : QString();
     const QString spkHex = spkVal.isStr() ? QString::fromStdString(spkVal.get_str()) : QString();
     const int scriptSize = safeUniInt(sizeVal, spkHex.size() / 2);
 
     m_lastCreatedAddress = addr;
+    m_lastCreatedPaymentCode = payCode;
     m_lastCreatedScriptHex = spkHex;
     m_lastCreatedConfig = cfg;
     m_lastCreatedScriptSize = scriptSize;
@@ -931,28 +938,31 @@ void QsbDialog::onCreateAddressClicked()
     m_qsbAddrEdit->setText(addr);
     const bool hasAddr = !addr.isEmpty();
     const bool hasScript = !spkHex.isEmpty();
+    const bool hasPayCode = !payCode.isEmpty();
     m_copyAddrBtn->setEnabled(hasAddr);
     m_copyScriptBtn->setEnabled(hasScript);
-    m_copyShareBundleBtn->setEnabled(hasAddr && hasScript);
-    m_saveShareBundleBtn->setEnabled(hasAddr && hasScript);
+    m_copyShareBundleBtn->setEnabled(hasPayCode || (hasAddr && hasScript));
+    m_saveShareBundleBtn->setEnabled(hasPayCode || (hasAddr && hasScript));
     if (hasAddr) {
         m_fundAddrEdit->setText(addr);
     }
 
-    // Omit multi-KB scriptPubKey hex from summary display so the box stays readable;
-    // full hex is cached in m_lastCreatedScriptHex for Copy/Save export buttons.
+    // Omit multi-KB scriptPubKey and payment_code strings from summary display so the box stays readable;
+    // full values are cached in m_lastCreatedScriptHex / m_lastCreatedPaymentCode for Copy/Save buttons.
     UniValue summary(UniValue::VOBJ);
     const std::vector<std::string>& keys = result.getKeys();
     const std::vector<UniValue>& vals = result.getValues();
     for (size_t i = 0; i < keys.size() && i < vals.size(); ++i) {
         if (keys[i] == "scriptPubKey") {
-            summary.pushKV(keys[i], "<full bare script ready — use Copy Bare scriptPubKey or Share Bundle buttons>");
+            summary.pushKV(keys[i], "<full bare script ready — use Copy Bare scriptPubKey>");
+        } else if (keys[i] == "payment_code") {
+            summary.pushKV(keys[i], "<single-string checksummed QSB payment code ready — use Copy QSB Payment Code (qsb1...)>");
         } else {
             summary.pushKV(keys[i], vals[i]);
         }
     }
     m_createAddrOutput->setPlainText(QString::fromStdString(summary.write(2)));
-    setStatus(tr("Created QSB address %1 (%2-byte bare scriptPubKey ready to copy/export).")
+    setStatus(tr("Created QSB address %1 (%2-byte bare script; single-string QSB payment code ready to copy — no JSON needed).")
                   .arg(addr)
                   .arg(scriptSize));
 }
@@ -979,8 +989,14 @@ void QsbDialog::onCopyScriptClicked()
 
 void QsbDialog::onCopyShareBundleClicked()
 {
+    if (!m_lastCreatedPaymentCode.isEmpty()) {
+        GUIUtil::setClipboard(m_lastCreatedPaymentCode);
+        setStatus(tr("Checksummed QSB payment code (%1 chars, zero JSON, zero preimages) copied to clipboard — safe to send to any sender.")
+                      .arg(m_lastCreatedPaymentCode.size()));
+        return;
+    }
     if (m_lastCreatedAddress.isEmpty() || m_lastCreatedScriptHex.isEmpty()) {
-        setStatus(tr("No QSB share bundle available — create a QSB address first."), true);
+        setStatus(tr("No QSB payment code available — create a QSB address first."), true);
         return;
     }
     const QString bundleJson = buildPublicShareBundleJson(
@@ -991,8 +1007,24 @@ void QsbDialog::onCopyShareBundleClicked()
 
 void QsbDialog::onSaveShareBundleClicked()
 {
+    if (!m_lastCreatedPaymentCode.isEmpty()) {
+        const QString filename = QFileDialog::getSaveFileName(
+            this,
+            tr("Save Checksummed QSB Payment Code"),
+            QStringLiteral("qsb_payment_code.txt"),
+            tr("Text Files (*.txt);;All Files (*)"));
+        if (filename.isEmpty()) return;
+
+        QString saveErr;
+        if (!saveSecureJsonFile(filename, (m_lastCreatedPaymentCode + QStringLiteral("\n")).toUtf8(), saveErr)) {
+            setStatus(tr("Failed to save QSB payment code to %1: %2").arg(filename, saveErr), true);
+            return;
+        }
+        setStatus(tr("Saved checksummed QSB payment code to %1 (single line, no JSON, permissions 0600).").arg(filename));
+        return;
+    }
     if (m_lastCreatedAddress.isEmpty() || m_lastCreatedScriptHex.isEmpty()) {
-        setStatus(tr("No QSB share bundle available — create a QSB address first."), true);
+        setStatus(tr("No QSB payment code available — create a QSB address first."), true);
         return;
     }
     const QString filename = QFileDialog::getSaveFileName(
@@ -1023,18 +1055,22 @@ void QsbDialog::onFundAddressClicked()
     CAmount sats = 0;
     if (addr.isEmpty() || !BitcoinUnits::parse(BitcoinUnits::BTC, amtStr, &sats) ||
         sats <= 0 || !MoneyRange(sats)) {
-        setStatus(tr("Enter a valid QSB address and positive BTC amount (up to 8 decimal places)."), true);
+        setStatus(tr("Enter a valid QSB address/payment code and positive BTC amount (up to 8 decimal places)."), true);
         return;
     }
 
     const QString formattedAmt = BitcoinUnits::format(
         BitcoinUnits::BTC, sats, /*plussign=*/false, BitcoinUnits::SeparatorStyle::NEVER);
 
+    const QString displayTarget = (addr.size() > 80)
+        ? tr("%1...%2 (%3-char QSB payment code)").arg(addr.left(24), addr.right(12)).arg(addr.size())
+        : addr;
+
     const auto confirm = QMessageBox::question(
         this,
         tr("Confirm QSB Funding"),
-        tr("Fund QSB address:\n%1\n\nAmount: %2 BTC\n\nThis broadcasts a real funding transaction from your wallet. Continue?")
-            .arg(addr, formattedAmt),
+        tr("Fund QSB target:\n%1\n\nAmount: %2 BTC\n\nThis broadcasts a real funding transaction from your wallet. Continue?")
+            .arg(displayTarget, formattedAmt),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
     if (confirm != QMessageBox::Yes) return;
@@ -1058,13 +1094,23 @@ void QsbDialog::onFundAddressClicked()
     m_fundOutput->setPlainText(QString::fromStdString(result.write(2)));
     const UniValue& txidVal = find_value(result, "txid");
     const UniValue& voutVal = find_value(result, "vout");
-    if (txidVal.isStr()) {
-        m_spendTxidEdit->setText(QString::fromStdString(txidVal.get_str()));
+    const UniValue& extVal = find_value(result, "external");
+    const bool isExternal = extVal.isBool() && extVal.get_bool();
+    if (isExternal) {
+        const QString txidStr = txidVal.isStr() ? QString::fromStdString(txidVal.get_str()) : QString();
+        const int voutIdx = voutVal.isNum() ? safeUniInt(voutVal, 0) : 0;
+        setStatus(tr("Funded EXTERNAL recipient QSB payment code (%1:%2). Share that txid:vout with the recipient so they can register it.")
+                      .arg(txidStr)
+                      .arg(voutIdx));
+    } else {
+        if (txidVal.isStr()) {
+            m_spendTxidEdit->setText(QString::fromStdString(txidVal.get_str()));
+        }
+        if (voutVal.isNum()) {
+            m_spendVoutSpin->setValue(safeUniInt(voutVal, 0));
+        }
+        setStatus(tr("QSB address funded and outpoint registered."));
     }
-    if (voutVal.isNum()) {
-        m_spendVoutSpin->setValue(safeUniInt(voutVal, 0));
-    }
-    setStatus(tr("QSB address funded and outpoint registered."));
 }
 
 void QsbDialog::onInspectTxidClicked()
@@ -1234,11 +1280,8 @@ void QsbDialog::onExportGrindClicked()
         return;
     }
 
-    WalletModel::UnlockContext ctx(m_walletModel->requestUnlock());
-    if (!ctx.isValid()) {
-        setStatus(tr("Wallet unlock cancelled."), true);
-        return;
-    }
+    // exportqsbgrind reads strictly public metadata (zero secret HORS preimages)
+    // and works while an encrypted wallet remains locked.
 
     UniValue params(UniValue::VARR);
     params.push_back(txid.toStdString());
@@ -1316,7 +1359,7 @@ void QsbDialog::onExportGrindClicked()
     for (const char* key : {"funding_txid", "funding_vout", "helper_txid", "helper_vout",
                             "helper2_txid", "helper2_vout", "input_count", "vout_count",
                             "qsb_input_index", "omni_payload_hex",
-                            "dest_address", "dest_is_qsb", "output_value_sat", "fee_sat",
+                            "dest_address", "dest_is_qsb", "dest_is_own_qsb", "output_value_sat", "fee_sat",
                             "hash_mode", "pin_sig", "pin_scriptcode_sha256"}) {
         const UniValue& v = find_value(result, key);
         if (!v.isNull()) summary.pushKV(key, v);
@@ -1506,13 +1549,16 @@ void QsbDialog::onCreateSpendClicked()
 
     const UniValue& rawTxVal = find_value(result, "rawtx");
     const UniValue& txidVal = find_value(result, "txid");
+    const UniValue& destAddrVal = find_value(result, "dest_address");
     const UniValue& destIsQsbVal = find_value(result, "dest_is_qsb");
+    const UniValue& destIsOwnQsbVal = find_value(result, "dest_is_own_qsb");
     const UniValue& destQsbVoutVal = find_value(result, "dest_qsb_vout");
 
     m_lastSpendRawTx = rawTxVal.isStr() ? QString::fromStdString(rawTxVal.get_str()) : QString();
     m_lastSpendTxid = txidVal.isStr() ? QString::fromStdString(txidVal.get_str()) : QString();
-    m_lastSpendDestAddr = dest;
+    m_lastSpendDestAddr = destAddrVal.isStr() ? QString::fromStdString(destAddrVal.get_str()) : dest;
     m_lastSpendDestIsQsb = destIsQsbVal.isBool() && destIsQsbVal.get_bool();
+    m_lastSpendDestIsOwnQsb = destIsOwnQsbVal.isBool() && destIsOwnQsbVal.get_bool();
     m_lastSpendDestQsbVout = safeUniInt(destQsbVoutVal, 0);
 
     const bool hasRawTx = !m_lastSpendRawTx.isEmpty();
@@ -1600,9 +1646,18 @@ void QsbDialog::onBroadcastSpendClicked()
         return;
     }
 
-    const QString detail = m_lastSpendDestIsQsb
-        ? tr("Destination (QSB-to-QSB rotation): %1 (vout %2)").arg(m_lastSpendDestAddr).arg(m_lastSpendDestQsbVout)
-        : tr("Destination: %1").arg(m_lastSpendDestAddr);
+    QString detail;
+    if (m_lastSpendDestIsOwnQsb) {
+        detail = tr("Destination (own QSB-to-QSB rotation): %1 (vout %2)")
+                     .arg(m_lastSpendDestAddr)
+                     .arg(m_lastSpendDestQsbVout);
+    } else if (m_lastSpendDestIsQsb) {
+        detail = tr("Destination (external QSB recipient): %1 (vout %2)")
+                     .arg(m_lastSpendDestAddr)
+                     .arg(m_lastSpendDestQsbVout);
+    } else {
+        detail = tr("Destination: %1").arg(m_lastSpendDestAddr);
+    }
 
     const auto confirm = QMessageBox::question(
         this,
@@ -1624,7 +1679,8 @@ void QsbDialog::onBroadcastSpendClicked()
     }
 
     const QString broadcastTxid = result.isStr() ? QString::fromStdString(result.get_str()) : m_lastSpendTxid;
-    const bool rotatedQsb = m_lastSpendDestIsQsb;
+    const bool rotatedOwnQsb = m_lastSpendDestIsOwnQsb;
+    const bool paidExternalQsb = m_lastSpendDestIsQsb && !m_lastSpendDestIsOwnQsb;
     const QString rotatedAddr = m_lastSpendDestAddr;
     const int rotatedVout = m_lastSpendDestQsbVout;
 
@@ -1634,9 +1690,15 @@ void QsbDialog::onBroadcastSpendClicked()
     invalidateGrindCache();
 
     m_spendOutput->setPlainText(tr("Broadcast TXID: %1").arg(broadcastTxid));
+    if (paidExternalQsb) {
+        setStatus(tr("Quantum-safe spend broadcast to external QSB recipient (%1:%2). Share that txid:vout with the recipient so they can register it.")
+                      .arg(broadcastTxid)
+                      .arg(rotatedVout));
+        return;
+    }
     setStatus(tr("Quantum-safe spend broadcast successfully: %1").arg(broadcastTxid));
 
-    if (rotatedQsb && !rotatedAddr.isEmpty() && broadcastTxid.size() == 64 && m_walletModel) {
+    if (rotatedOwnQsb && !rotatedAddr.isEmpty() && broadcastTxid.size() == 64 && m_walletModel) {
         const auto regConfirm = QMessageBox::question(
             this,
             tr("Register Rotated QSB UTXO"),

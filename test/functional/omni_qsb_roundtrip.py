@@ -516,12 +516,81 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
         assert_equal(spend_q2q["status"], "success")
         assert_equal(spend_q2q["helper_signed"], True)
         assert_equal(spend_q2q["dest_is_qsb"], True)
+        assert_equal(spend_q2q["dest_is_own_qsb"], True)
         assert_equal(spend_q2q["dest_qsb_vout"], 0)
         decoded_q2q = node.decoderawtransaction(spend_q2q["rawtx"])
         assert_equal(len(decoded_q2q["vout"]), 1)
         assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["type"], "qsb_bare")
         assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["address"], qsb_addr3)
         assert_equal(decoded_q2q["vout"][0]["scriptPubKey"]["hex"], created3["scriptPubKey"])
+
+        # 5b. Two-wallet JSON-free QSB Payment Code (qsbrt1...) funding + QSB-to-external-QSB spend
+        assert created3["payment_code"].startswith("qsbrt1")
+        node.createwallet("w1")
+        w1 = node.get_wallet_rpc("w1")
+        self.wait_until(lambda: w1.qsbpoolstatus()["ready"] >= 2, timeout=30)
+        w1_created = w1.createqsbaddress("Config_A")
+        w1_addr = w1_created["address"]
+        w1_paycode = w1_created["payment_code"]
+        assert w1_paycode.startswith("qsbrt1")
+        assert "{" not in w1_paycode and '"' not in w1_paycode
+
+        # Sender w0 funds recipient w1 directly via w1's single-string payment code (no JSON!)
+        ext_fund = wallet.fundqsbaddress(w1_paycode, 0.002)
+        assert_equal(ext_fund["external"], True)
+        assert_equal(ext_fund["address"], w1_addr)
+        self.generatetoaddress(node, 1, miner_addr)
+
+        # Recipient w1 registers the received funding outpoint using its own pending QSB address
+        w1_reg = w1.registerqsbfunding(w1_addr, ext_fund["txid"], ext_fund["vout"])
+        assert_equal(w1_reg["status"], "registered")
+
+        # Sender w0 exports grind bundle & builds QSB->external-QSB spend to a second w1 payment code
+        w1_created2 = w1.createqsbaddress("Config_A")
+        w1_addr2 = w1_created2["address"]
+        w1_paycode2 = w1_created2["payment_code"]
+        grind_ext_q2q = wallet.exportqsbgrind(
+            ext_txid, ext_vout, w1_paycode2, "", tap_txid, tap_vout, 25000
+        )
+        assert_equal(grind_ext_q2q["contains_preimages"], False)
+        assert_equal(grind_ext_q2q["dest_is_qsb"], True)
+        assert_equal(grind_ext_q2q["dest_is_own_qsb"], False)
+        assert_equal(grind_ext_q2q["dest_address"], w1_addr2)
+        assert_equal(grind_ext_q2q["dest_payment_code"], w1_paycode2)
+        assert_equal(grind_ext_q2q["dest_script_hex"], w1_created2["scriptPubKey"])
+        ok_ext_audit, ext_audit_errs = qsb_cloud.audit_public_bundle(grind_ext_q2q)
+        assert ok_ext_audit, f"qsb_cloud_gpu rejected external QSB payment-code bundle: {ext_audit_errs}"
+
+        spend_ext_q2q = wallet.createqsbspend(
+            ext_txid,
+            ext_vout,
+            w1_paycode2,
+            500002,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+            "",
+            tap_txid,
+            tap_vout,
+            0xfffffffe,
+            True,   # allow_reuse (template test on ext_txid)
+            True,   # allow_unsolved_template
+            25000,
+        )
+        assert_equal(spend_ext_q2q["dest_is_qsb"], True)
+        assert_equal(spend_ext_q2q["dest_is_own_qsb"], False)
+        assert_equal(spend_ext_q2q["dest_address"], w1_addr2)
+        assert_equal(spend_ext_q2q["dest_qsb_vout"], 0)
+        decoded_ext_q2q = node.decoderawtransaction(spend_ext_q2q["rawtx"])
+        assert_equal(decoded_ext_q2q["vout"][0]["scriptPubKey"]["type"], "qsb_bare")
+        assert_equal(decoded_ext_q2q["vout"][0]["scriptPubKey"]["address"], w1_addr2)
+        assert_equal(decoded_ext_q2q["vout"][0]["scriptPubKey"]["hex"], w1_created2["scriptPubKey"])
+
+        # Negative cases: corrupted payment code checksum and wrong-network prefix (qsbt1 on regtest)
+        corrupted_pc = w1_paycode2[:20] + ("p" if w1_paycode2[20] == "q" else "q") + w1_paycode2[21:]
+        assert_raises_rpc_error(-5, "checksum", wallet.fundqsbaddress, corrupted_pc, 0.001)
+        wrong_net_pc = "qsbt1" + w1_paycode2[len("qsbrt1"):]
+        assert_raises_rpc_error(-5, "network", wallet.fundqsbaddress, wrong_net_pc, 0.001)
+        node.unloadwallet("w1")
 
         # 6. QSB PR-4 durable wallet.dat persistence across wallet reload, encryptwallet migration,
         #    full omnicored restart (locked vs unlocked), and backupwallet/restorewallet!
@@ -560,8 +629,8 @@ class OmniQSBRoundtripTest(BitcoinTestFramework):
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             [0, 1, 2, 3, 4, 5, 6, 7, 8],
             "",
-            explicit_helper["txid"],
-            explicit_helper["vout"],
+            tap_txid,
+            tap_vout,
             0xfffffffe,
             False,
             True,

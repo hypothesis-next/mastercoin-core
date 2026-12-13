@@ -471,6 +471,195 @@ bool QSBWallet::DecodeAddress(const std::string& addr, CScript& script, std::str
     return false;
 }
 
+namespace {
+
+constexpr char kBech32Alphabet[] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+constexpr size_t kMaxQSBPaymentCodeChars = 17000;
+constexpr uint8_t kQSBPaymentCodeVersion = 1;
+
+std::string QSBPaymentCodeHrp(const CChainParams& params)
+{
+    const std::string& net = params.NetworkIDString();
+    if (net == "test" || net == "signet") return "qsbt";
+    if (net == "regtest") return "qsbrt";
+    return "qsb";
+}
+
+std::array<unsigned char, 4> ComputeQSBPaymentCodeChecksum(const std::string& hrp,
+                                                           const std::vector<unsigned char>& payload)
+{
+    static constexpr char kDomain[] = "Mastercoin:QSBPaymentCode:v1:";
+    CHash256 hasher;
+    hasher.Write(MakeUCharSpan(std::string(kDomain)));
+    hasher.Write(MakeUCharSpan(hrp));
+    const unsigned char sep = ':';
+    hasher.Write(Span<const unsigned char>(&sep, 1));
+    hasher.Write(payload);
+    unsigned char digest[CHash256::OUTPUT_SIZE];
+    hasher.Finalize(digest);
+    return {digest[0], digest[1], digest[2], digest[3]};
+}
+
+std::string EncodeBech32AlphabetBytes(const std::vector<unsigned char>& raw)
+{
+    std::vector<unsigned char> five_bit;
+    five_bit.reserve((raw.size() * 8 + 4) / 5);
+    ConvertBits<8, 5, true>([&](unsigned char v) { five_bit.push_back(v); }, raw.begin(), raw.end());
+    std::string out;
+    out.reserve(five_bit.size());
+    for (unsigned char v : five_bit) {
+        out.push_back(kBech32Alphabet[v & 31]);
+    }
+    return out;
+}
+
+bool DecodeBech32AlphabetBytes(const std::string& dataPart, std::vector<unsigned char>& outRaw)
+{
+    outRaw.clear();
+    if (dataPart.empty()) return false;
+
+    static const std::array<int8_t, 128> rev = []() {
+        std::array<int8_t, 128> t;
+        t.fill(-1);
+        for (int i = 0; i < 32; ++i) {
+            t[static_cast<unsigned char>(kBech32Alphabet[i])] = static_cast<int8_t>(i);
+        }
+        return t;
+    }();
+
+    std::vector<unsigned char> five_bit;
+    five_bit.reserve(dataPart.size());
+    for (unsigned char ch : dataPart) {
+        if (ch >= 128 || rev[ch] < 0) return false;
+        five_bit.push_back(static_cast<unsigned char>(rev[ch]));
+    }
+
+    // Strict canonical 5->8 conversion: rejects trailing bits >= 5 or non-zero padding bits.
+    if (!ConvertBits<5, 8, false>([&](unsigned char b) { outRaw.push_back(b); }, five_bit.begin(), five_bit.end())) {
+        outRaw.clear();
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool QSBWallet::IsPaymentCode(const std::string& str)
+{
+    std::string lower;
+    lower.reserve(std::min<size_t>(str.size(), 8));
+    for (size_t i = 0; i < str.size() && i < 8; ++i) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(str[i]))));
+    }
+    return lower.rfind("qsb1", 0) == 0 ||
+           lower.rfind("qsbt1", 0) == 0 ||
+           lower.rfind("qsbrt1", 0) == 0;
+}
+
+std::string QSBWallet::EncodePaymentCode(const CScript& script, const CChainParams& params)
+{
+    if (script.empty() || script.size() > 10000) {
+        return "";
+    }
+    CTxDestination dest;
+    if (!ExtractDestination(script, dest) || !std::holds_alternative<QSBHash>(dest)) {
+        return "";
+    }
+
+    const std::string hrp = QSBPaymentCodeHrp(params);
+    std::vector<unsigned char> payload;
+    payload.reserve(3 + script.size());
+    payload.push_back(kQSBPaymentCodeVersion);
+    payload.push_back(static_cast<unsigned char>((script.size() >> 8) & 0xff));
+    payload.push_back(static_cast<unsigned char>(script.size() & 0xff));
+    payload.insert(payload.end(), script.begin(), script.end());
+
+    const auto cksum = ComputeQSBPaymentCodeChecksum(hrp, payload);
+    payload.insert(payload.end(), cksum.begin(), cksum.end());
+
+    return hrp + "1" + EncodeBech32AlphabetBytes(payload);
+}
+
+bool QSBWallet::DecodePaymentCode(const std::string& code,
+                                  const CChainParams& params,
+                                  CScript& outScript,
+                                  uint160& outQsbId,
+                                  std::string& outError)
+{
+    outScript.clear();
+    outQsbId.SetNull();
+
+    if (code.empty() || code.size() > kMaxQSBPaymentCodeChars) {
+        outError = "QSB payment code is empty or exceeds maximum allowed length";
+        return false;
+    }
+
+    bool hasLower = false;
+    bool hasUpper = false;
+    std::string lower;
+    lower.reserve(code.size());
+    for (unsigned char c : code) {
+        if (c >= 'a' && c <= 'z') hasLower = true;
+        if (c >= 'A' && c <= 'Z') hasUpper = true;
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (hasLower && hasUpper) {
+        outError = "QSB payment code must not mix uppercase and lowercase characters";
+        return false;
+    }
+
+    const size_t sepPos = lower.find('1');
+    if (sepPos == std::string::npos || sepPos == 0 || sepPos + 1 >= lower.size()) {
+        outError = "QSB payment code is missing valid HRP separator '1'";
+        return false;
+    }
+    const std::string hrp = lower.substr(0, sepPos);
+    const std::string expectedHrp = QSBPaymentCodeHrp(params);
+    if (hrp != expectedHrp) {
+        outError = "QSB payment code network mismatch: expected prefix '" + expectedHrp +
+                   "1...' for active network, got '" + hrp + "1...'";
+        return false;
+    }
+
+    std::vector<unsigned char> wire;
+    if (!DecodeBech32AlphabetBytes(lower.substr(sepPos + 1), wire)) {
+        outError = "QSB payment code contains invalid base32 characters or non-canonical padding";
+        return false;
+    }
+    if (wire.size() < 8) { // 1B version + 2B len + >=1B script + 4B checksum
+        outError = "QSB payment code payload is truncated";
+        return false;
+    }
+
+    std::vector<unsigned char> payload(wire.begin(), wire.end() - 4);
+    const auto expectedCksum = ComputeQSBPaymentCodeChecksum(hrp, payload);
+    if (!std::equal(expectedCksum.begin(), expectedCksum.end(), wire.end() - 4)) {
+        outError = "QSB payment code checksum verification failed (corrupted or mistyped)";
+        return false;
+    }
+
+    if (payload[0] != kQSBPaymentCodeVersion) {
+        outError = "Unsupported QSB payment code version: " + std::to_string(payload[0]);
+        return false;
+    }
+    const size_t scriptLen = (static_cast<size_t>(payload[1]) << 8) | static_cast<size_t>(payload[2]);
+    if (scriptLen == 0 || scriptLen > 10000 || payload.size() != 3 + scriptLen) {
+        outError = "QSB payment code script length mismatch";
+        return false;
+    }
+
+    CScript candidate(payload.begin() + 3, payload.end());
+    CTxDestination dest;
+    if (!ExtractDestination(candidate, dest) || !std::holds_alternative<QSBHash>(dest)) {
+        outError = "QSB payment code does not contain a valid consensus bare QSB scriptPubKey";
+        return false;
+    }
+
+    outScript = std::move(candidate);
+    outQsbId = uint160(std::get<QSBHash>(dest));
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Job Creation / Verification
 // ---------------------------------------------------------------------------

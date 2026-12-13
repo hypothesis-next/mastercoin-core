@@ -149,6 +149,8 @@ void URITests::uriTests()
     validGrind.pushKV("input_count", 2);
     validGrind.pushKV("vout_count", 1);
     validGrind.pushKV("qsb_input_index", 1);
+    validGrind.pushKV("dest_is_own_qsb", false);
+    validGrind.pushKV("dest_payment_code", "qsbt1qqqqqqqqqqqq");
     validGrind.pushKV("hash_mode", "sha256");
     validGrind.pushKV("n", 2);
     validGrind.pushKV("t1_signed", 1);
@@ -278,5 +280,50 @@ void URITests::uriTests()
     // Verify out-params were NOT clobbered by any failed parse above
     QVERIFY(solLock == 42U);
     QVERIFY(solSeq == 0xfffffffeU);
+
+    // Mastercoin Shielded Unified Address (mscs1...) — cross-language parity with Rust wallet_daemon.rs
+    const QString spendHex = QStringLiteral("02") + QString(64, '2');
+    const QString x25519Hex = QString(64, '3');
+    const QString mlkemHex = QString(2368, '4');
+    QString unifiedAddr, uErr;
+    QVERIFY(ShieldedDialog::encodeUnifiedAddress(spendHex, x25519Hex, mlkemHex, unifiedAddr, uErr));
+    QVERIFY(unifiedAddr.size() == 2012);
+    QVERIFY(unifiedAddr.startsWith(QStringLiteral("mscs1qypzyg3zyg3zyg3zyg3zyg3zyg3")));
+    QVERIFY(unifiedAddr.endsWith(QStringLiteral("yg3zyg3zyg3zyg3zyg3zyg3zyhnqzn9g")));
+    QVERIFY(!unifiedAddr.contains('{'));
+    QVERIFY(!unifiedAddr.contains('"'));
+
+    // Decode lowercase, uppercase, and backward-compatible legacy JSON
+    QString decSpend, decX, decKem;
+    QVERIFY(ShieldedDialog::decodeRecipientAddress(unifiedAddr, decSpend, decX, decKem, uErr));
+    QVERIFY(decSpend == spendHex);
+    QVERIFY(decX == x25519Hex);
+    QVERIFY(decKem == mlkemHex);
+
+    QVERIFY(ShieldedDialog::decodeRecipientAddress(unifiedAddr.toUpper(), decSpend, decX, decKem, uErr));
+    QVERIFY(decSpend == spendHex);
+    QVERIFY(decX == x25519Hex);
+    QVERIFY(decKem == mlkemHex);
+
+    const QString legacyJson = QStringLiteral("{\"spend_pk\":\"%1\",\"x25519_pk\":\"%2\",\"mlkem768_ek\":\"%3\"}")
+                                   .arg(spendHex, x25519Hex, mlkemHex);
+    QVERIFY(ShieldedDialog::decodeRecipientAddress(legacyJson, decSpend, decX, decKem, uErr));
+    QVERIFY(decSpend == spendHex);
+
+    // Negative cases: checksum corruption, mixed case, bad prefix, truncation, invalid spend_pk prefix, all-zero x25519
+    QString badChecksum = unifiedAddr;
+    badChecksum[10] = (badChecksum[10] == QLatin1Char('q')) ? QLatin1Char('p') : QLatin1Char('q');
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(badChecksum, decSpend, decX, decKem, uErr));
+
+    QString mixedCase = unifiedAddr;
+    mixedCase[0] = QLatin1Char('M');
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(mixedCase, decSpend, decX, decKem, uErr));
+
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(QStringLiteral("qsb1") + unifiedAddr.mid(5), decSpend, decX, decKem, uErr));
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(unifiedAddr.left(100), decSpend, decX, decKem, uErr));
+
+    const QString badSpendPrefix = QStringLiteral("04") + QString(64, '2');
+    QVERIFY(!ShieldedDialog::encodeUnifiedAddress(badSpendPrefix, x25519Hex, mlkemHex, unifiedAddr, uErr));
+    QVERIFY(!ShieldedDialog::encodeUnifiedAddress(spendHex, QString(64, '0'), mlkemHex, unifiedAddr, uErr));
 #endif
 }

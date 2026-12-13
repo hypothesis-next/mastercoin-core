@@ -157,6 +157,30 @@ public:
     static bool DecodeAddress(const std::string& addr, CScript& script, std::string& error);
 
     /**
+     * Encode a full bare QSB scriptPubKey into a self-verifying, network-bound,
+     * JSON-free payment code string (`qsb1...` mainnet, `qsbt1...` testnet/signet,
+     * `qsbrt1...` regtest) with a domain-separated 4-byte SHA-256d checksum.
+     *
+     * Returns an empty string if `script` is not a valid QSB_BARE script.
+     */
+    static std::string EncodePaymentCode(const CScript& script, const class CChainParams& params);
+
+    /**
+     * Decode and cryptographically verify a QSB payment code (`qsb1...` / `qsbt1...`
+     * / `qsbrt1...`). Enforces active chain network binding, canonical base32
+     * encoding (no mixed case, zero padding bits), 4-byte SHA-256d checksum, and
+     * consensus `ExtractDestination() == QSBHash` verification.
+     */
+    static bool DecodePaymentCode(const std::string& code,
+                                  const class CChainParams& params,
+                                  CScript& outScript,
+                                  uint160& outQsbId,
+                                  std::string& outError);
+
+    /** Returns true if `str` begins with a QSB payment code prefix (`qsb1`, `qsbt1`, `qsbrt1`). */
+    static bool IsPaymentCode(const std::string& str);
+
+    /**
      * Create a QSB job for submission to Morpheus compute.
      * This constructs the JSON payload for Lumerin submission.
      *

@@ -49,6 +49,148 @@ pub struct HybridShieldedAddress {
     pub mlkem768_ek: Vec<u8>,
 }
 
+const BECH32_ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const SHIELDED_ADDR_HRP: &str = "mscs";
+const SHIELDED_ADDR_VERSION: u8 = 1;
+const SHIELDED_ADDR_DOMAIN: &[u8] = b"Mastercoin:ShieldedAddr:v1:";
+const MLKEM768_EK_BYTES: usize = 1184;
+const SHIELDED_ADDR_PAYLOAD_BYTES: usize = 1 + 33 + 32 + MLKEM768_EK_BYTES; // 1250
+
+fn shielded_addr_checksum(payload: &[u8]) -> [u8; 4] {
+    let mut pre = Vec::with_capacity(SHIELDED_ADDR_DOMAIN.len() + payload.len());
+    pre.extend_from_slice(SHIELDED_ADDR_DOMAIN);
+    pre.extend_from_slice(payload);
+    let h1 = crate::sha256::sha256(&pre);
+    let h2 = crate::sha256::sha256(&h1);
+    [h2[0], h2[1], h2[2], h2[3]]
+}
+
+fn encode_bech32_alphabet_bytes(raw: &[u8]) -> String {
+    let mut out = String::with_capacity((raw.len() * 8 + 4) / 5);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in raw {
+        acc = (acc << 8) | (b as u32);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(BECH32_ALPHABET[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(BECH32_ALPHABET[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn decode_bech32_alphabet_bytes(data: &str) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Err("empty base32 payload".into());
+    }
+    let mut rev = [-1i8; 128];
+    for (i, &c) in BECH32_ALPHABET.iter().enumerate() {
+        rev[c as usize] = i as i8;
+    }
+    let mut out = Vec::with_capacity((data.len() * 5) / 8);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in data.bytes() {
+        if b >= 128 || rev[b as usize] < 0 {
+            return Err("invalid base32 character in shielded address".into());
+        }
+        acc = (acc << 5) | (rev[b as usize] as u32);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || (acc & ((1u32 << bits) - 1)) != 0 {
+        return Err("non-canonical trailing padding in shielded address".into());
+    }
+    Ok(out)
+}
+
+impl HybridShieldedAddress {
+    /// Encode this Hybrid PQ receiving address as a single checksummed `mscs1...` string (zero JSON).
+    pub fn encode_unified(&self) -> Result<String, String> {
+        if self.spend_pk[0] != 0x02 && self.spend_pk[0] != 0x03 {
+            return Err("spend_pk must be a 33-byte compressed secp256k1 point".into());
+        }
+        if self.x25519_pk.iter().all(|&b| b == 0) {
+            return Err("x25519_pk cannot be all zeros".into());
+        }
+        if self.mlkem768_ek.len() != MLKEM768_EK_BYTES
+            || self.mlkem768_ek.iter().all(|&b| b == 0)
+        {
+            return Err(format!(
+                "mlkem768_ek must be {} non-zero bytes",
+                MLKEM768_EK_BYTES
+            ));
+        }
+        let mut wire = Vec::with_capacity(SHIELDED_ADDR_PAYLOAD_BYTES + 4);
+        wire.push(SHIELDED_ADDR_VERSION);
+        wire.extend_from_slice(&self.spend_pk);
+        wire.extend_from_slice(&self.x25519_pk);
+        wire.extend_from_slice(&self.mlkem768_ek);
+        let cksum = shielded_addr_checksum(&wire);
+        wire.extend_from_slice(&cksum);
+        Ok(format!("{SHIELDED_ADDR_HRP}1{}", encode_bech32_alphabet_bytes(&wire)))
+    }
+
+    /// Decode and verify a checksummed `mscs1...` unified Hybrid PQ shielded address.
+    pub fn decode_unified(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.len() > 2200 {
+            return Err("shielded address exceeds maximum length".into());
+        }
+        let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+        if has_lower && has_upper {
+            return Err("shielded address must not mix uppercase and lowercase".into());
+        }
+        let lower = s.to_ascii_lowercase();
+        let Some(data_part) = lower.strip_prefix("mscs1") else {
+            return Err("shielded address must start with 'mscs1'".into());
+        };
+        let wire = decode_bech32_alphabet_bytes(data_part)?;
+        if wire.len() != SHIELDED_ADDR_PAYLOAD_BYTES + 4 {
+            return Err(format!(
+                "shielded address decoded length {} != expected {}",
+                wire.len(),
+                SHIELDED_ADDR_PAYLOAD_BYTES + 4
+            ));
+        }
+        let (payload, cksum) = wire.split_at(SHIELDED_ADDR_PAYLOAD_BYTES);
+        let expected = shielded_addr_checksum(payload);
+        if !ct_eq_bytes(cksum, &expected) {
+            return Err("shielded address checksum mismatch (corrupted or mistyped)".into());
+        }
+        if payload[0] != SHIELDED_ADDR_VERSION {
+            return Err(format!("unsupported shielded address version {}", payload[0]));
+        }
+        let mut spend_pk = [0u8; 33];
+        spend_pk.copy_from_slice(&payload[1..34]);
+        if spend_pk[0] != 0x02 && spend_pk[0] != 0x03 {
+            return Err("invalid compressed spend_pk prefix".into());
+        }
+        let mut x25519_pk = [0u8; 32];
+        x25519_pk.copy_from_slice(&payload[34..66]);
+        if x25519_pk.iter().all(|&b| b == 0) {
+            return Err("x25519_pk cannot be all zeros".into());
+        }
+        let mlkem768_ek = payload[66..SHIELDED_ADDR_PAYLOAD_BYTES].to_vec();
+        if mlkem768_ek.iter().all(|&b| b == 0) {
+            return Err("mlkem768_ek cannot be all zeros".into());
+        }
+        Ok(Self {
+            spend_pk,
+            x25519_pk,
+            mlkem768_ek,
+        })
+    }
+}
+
 /// Read-only Hybrid PQ auditor view key (can decrypt incoming notes & memos, CANNOT spend).
 pub struct AuditorViewKey {
     pub spend_pk: [u8; 33],
@@ -776,8 +918,10 @@ fn handle_wallet_http(
     if req_line.starts_with("GET /wallet/address ") {
         let w = wallet.lock().unwrap();
         let addr = w.address();
+        let unified = addr.encode_unified().unwrap_or_default();
         let resp = format!(
-            r#"{{"spend_pk":"{}","x25519_pk":"{}","mlkem768_ek":"{}"}}"#,
+            r#"{{"address":"{}","spend_pk":"{}","x25519_pk":"{}","mlkem768_ek":"{}"}}"#,
+            unified,
             hex::encode(&addr.spend_pk),
             hex::encode(&addr.x25519_pk),
             hex::encode(&addr.mlkem768_ek)
@@ -837,10 +981,7 @@ fn handle_wallet_http(
     }
 
     if req_line.starts_with("POST /wallet/send ") {
-        let (Some(sp_hex), Some(xp_hex), Some(ek_hex), Some(aid), Some(amt)) = (
-            extract_json_str(&body, "spend_pk"),
-            extract_json_str(&body, "x25519_pk"),
-            extract_json_str(&body, "mlkem768_ek"),
+        let (Some(aid), Some(amt)) = (
             extract_json_u64(&body, "asset_id"),
             extract_json_u64(&body, "amount"),
         ) else {
@@ -853,20 +994,39 @@ fn handle_wallet_http(
         };
         let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
         let batched = extract_json_bool(&body, "batched").unwrap_or(false);
-        let (Ok(sp_v), Ok(xp_v), Ok(ek_v)) =
-            (hex::decode(&sp_hex), hex::decode(&xp_hex), hex::decode(&ek_hex))
-        else {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient hex"}"#);
-            return;
-        };
-        if sp_v.len() != 33 || xp_v.len() != 32 {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient key lengths"}"#);
-            return;
-        }
-        let recipient = HybridShieldedAddress {
-            spend_pk: sp_v.try_into().unwrap(),
-            x25519_pk: xp_v.try_into().unwrap(),
-            mlkem768_ek: ek_v,
+
+        let recipient = if let Some(addr_str) = extract_json_str(&body, "address") {
+            match HybridShieldedAddress::decode_unified(&addr_str) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_wallet_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#));
+                    return;
+                }
+            }
+        } else {
+            let (Some(sp_hex), Some(xp_hex), Some(ek_hex)) = (
+                extract_json_str(&body, "spend_pk"),
+                extract_json_str(&body, "x25519_pk"),
+                extract_json_str(&body, "mlkem768_ek"),
+            ) else {
+                write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing recipient address or key fields"}"#);
+                return;
+            };
+            let (Ok(sp_v), Ok(xp_v), Ok(ek_v)) =
+                (hex::decode(&sp_hex), hex::decode(&xp_hex), hex::decode(&ek_hex))
+            else {
+                write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient hex"}"#);
+                return;
+            };
+            if sp_v.len() != 33 || xp_v.len() != 32 {
+                write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient key lengths"}"#);
+                return;
+            }
+            HybridShieldedAddress {
+                spend_pk: sp_v.try_into().unwrap(),
+                x25519_pk: xp_v.try_into().unwrap(),
+                mlkem768_ek: ek_v,
+            }
         };
         let mut w = wallet.lock().unwrap();
         let res = if batched {
@@ -1330,4 +1490,62 @@ pub fn select_decoy_ring_recency_weighted(
         .position(|&x| x == real_idx as u32)
         .ok_or_else(|| "real_idx missing from ring".to_string())?;
     Ok((ring, secret_pos))
+}
+
+#[cfg(test)]
+mod unified_addr_tests {
+    use super::*;
+
+    fn sample_addr() -> HybridShieldedAddress {
+        let mut spend_pk = [0x22u8; 33];
+        spend_pk[0] = 0x02;
+        let x25519_pk = [0x33u8; 32];
+        let mlkem768_ek = vec![0x44u8; MLKEM768_EK_BYTES];
+        HybridShieldedAddress {
+            spend_pk,
+            x25519_pk,
+            mlkem768_ek,
+        }
+    }
+
+    #[test]
+    fn unified_address_roundtrip_and_case_handling() {
+        let addr = sample_addr();
+        let encoded = addr.encode_unified().expect("encode");
+        assert!(encoded.starts_with("mscs1"));
+        assert_eq!(encoded.len(), 2012);
+        assert!(encoded.starts_with("mscs1qypzyg3zyg3zyg3zyg3zyg3zyg3"));
+        assert!(encoded.ends_with("yg3zyg3zyg3zyg3zyg3zyg3zyhnqzn9g"));
+        assert!(!encoded.contains('{'));
+        assert!(!encoded.contains('"'));
+        let decoded = HybridShieldedAddress::decode_unified(&encoded).expect("decode lower");
+        assert_eq!(decoded, addr);
+        let upper = encoded.to_ascii_uppercase();
+        let decoded_upper = HybridShieldedAddress::decode_unified(&upper).expect("decode upper");
+        assert_eq!(decoded_upper, addr);
+    }
+
+    #[test]
+    fn unified_address_rejects_corruption_and_mixed_case() {
+        let addr = sample_addr();
+        let encoded = addr.encode_unified().expect("encode");
+
+        // Flip a character in the data section -> checksum must reject
+        let mut bytes = encoded.clone().into_bytes();
+        bytes[10] = if bytes[10] == b'q' { b'p' } else { b'q' };
+        let corrupted = String::from_utf8(bytes).unwrap();
+        assert!(HybridShieldedAddress::decode_unified(&corrupted).is_err());
+
+        // Mixed case must be rejected
+        let mut mixed = encoded.clone().into_bytes();
+        mixed[0] = b'M';
+        assert!(HybridShieldedAddress::decode_unified(&String::from_utf8(mixed).unwrap()).is_err());
+
+        // Wrong prefix must be rejected
+        let wrong_hrp = encoded.replacen("mscs1", "qsb1", 1);
+        assert!(HybridShieldedAddress::decode_unified(&wrong_hrp).is_err());
+
+        // Truncated must be rejected
+        assert!(HybridShieldedAddress::decode_unified(&encoded[..100]).is_err());
+    }
 }

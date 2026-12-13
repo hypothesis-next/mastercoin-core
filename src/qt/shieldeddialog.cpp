@@ -4,6 +4,10 @@
 
 #include <qt/shieldeddialog.h>
 
+#include <hash.h>
+#include <qt/guiutil.h>
+#include <util/strencodings.h>
+
 #include <QApplication>
 #include <QClipboard>
 #include <QCoreApplication>
@@ -32,8 +36,47 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <limits>
+#include <vector>
+
 namespace {
 constexpr int kRequestTimeoutMs = 15000;
+constexpr char kShieldedBech32Alphabet[] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+constexpr uint8_t kShieldedAddrVersion = 1;
+constexpr size_t kSpendPkBytes = 33;
+constexpr size_t kX25519PkBytes = 32;
+constexpr size_t kMlkem768EkBytes = 1184;
+constexpr size_t kShieldedPayloadBytes = 1 + kSpendPkBytes + kX25519PkBytes + kMlkem768EkBytes; // 1250
+constexpr size_t kMaxShieldedAddrChars = 2200;
+
+std::array<unsigned char, 4> computeShieldedAddrChecksum(const std::vector<unsigned char>& payload)
+{
+    static constexpr char kDomain[] = "Mastercoin:ShieldedAddr:v1:";
+    CHash256 hasher;
+    hasher.Write(MakeUCharSpan(std::string(kDomain)));
+    hasher.Write(payload);
+    unsigned char digest[CHash256::OUTPUT_SIZE];
+    hasher.Finalize(digest);
+    return {digest[0], digest[1], digest[2], digest[3]};
+}
+
+bool parseExactHexBytes(const QString& hexStr, size_t expectedBytes, std::vector<unsigned char>& out)
+{
+    const std::string s = hexStr.trimmed().toStdString();
+    if (s.size() != expectedBytes * 2 || !IsHex(s)) {
+        return false;
+    }
+    out = ParseHex(s);
+    return out.size() == expectedBytes;
+}
+
+bool isAllZero(const std::vector<unsigned char>& v)
+{
+    return std::all_of(v.begin(), v.end(), [](unsigned char b) { return b == 0; });
+}
 
 void attachTimeout(QNetworkReply* reply, int timeoutMs)
 {
@@ -81,6 +124,159 @@ QString ShieldedDialog::generateLoopbackTokenHex()
         raw[i * 4 + 3] = static_cast<char>(w & 0xff);
     }
     return QString::fromLatin1(raw.toHex());
+}
+
+bool ShieldedDialog::encodeUnifiedAddress(const QString& spendPkHex,
+                                          const QString& x25519PkHex,
+                                          const QString& mlkem768EkHex,
+                                          QString& unifiedAddrOut,
+                                          QString& errOut)
+{
+    std::vector<unsigned char> sp, xp, ek;
+    if (!parseExactHexBytes(spendPkHex, kSpendPkBytes, sp) || (sp[0] != 0x02 && sp[0] != 0x03)) {
+        errOut = QObject::tr("spend_pk must be a 33-byte compressed secp256k1 pubkey hex.");
+        return false;
+    }
+    if (!parseExactHexBytes(x25519PkHex, kX25519PkBytes, xp) || isAllZero(xp)) {
+        errOut = QObject::tr("x25519_pk must be a 32-byte non-zero hex key.");
+        return false;
+    }
+    if (!parseExactHexBytes(mlkem768EkHex, kMlkem768EkBytes, ek) || isAllZero(ek)) {
+        errOut = QObject::tr("mlkem768_ek must be a 1184-byte non-zero ML-KEM-768 encapsulation key hex.");
+        return false;
+    }
+
+    std::vector<unsigned char> payload;
+    payload.reserve(kShieldedPayloadBytes + 4);
+    payload.push_back(kShieldedAddrVersion);
+    payload.insert(payload.end(), sp.begin(), sp.end());
+    payload.insert(payload.end(), xp.begin(), xp.end());
+    payload.insert(payload.end(), ek.begin(), ek.end());
+
+    const auto cksum = computeShieldedAddrChecksum(payload);
+    payload.insert(payload.end(), cksum.begin(), cksum.end());
+
+    std::vector<unsigned char> five_bit;
+    five_bit.reserve((payload.size() * 8 + 4) / 5);
+    ConvertBits<8, 5, true>([&](unsigned char v) { five_bit.push_back(v); }, payload.begin(), payload.end());
+    std::string encoded = "mscs1";
+    encoded.reserve(5 + five_bit.size());
+    for (unsigned char v : five_bit) {
+        encoded.push_back(kShieldedBech32Alphabet[v & 31]);
+    }
+    unifiedAddrOut = QString::fromStdString(encoded);
+    return true;
+}
+
+bool ShieldedDialog::decodeRecipientAddress(const QString& input,
+                                            QString& spendPkHexOut,
+                                            QString& x25519PkHexOut,
+                                            QString& mlkem768EkHexOut,
+                                            QString& errOut)
+{
+    const QString trimmed = input.trimmed();
+    if (trimmed.isEmpty()) {
+        errOut = QObject::tr("Enter a recipient shielded address (mscs1...).");
+        return false;
+    }
+
+    // Backward-compatible legacy JSON support if user pastes old daemon output.
+    if (trimmed.startsWith(QLatin1Char('{'))) {
+        const QJsonDocument doc = QJsonDocument::fromJson(trimmed.toUtf8());
+        if (!doc.isObject()) {
+            errOut = QObject::tr("Invalid legacy shielded address JSON.");
+            return false;
+        }
+        const QJsonObject obj = doc.object();
+        const QString spHex = obj.value(QStringLiteral("spend_pk")).toString().trimmed();
+        const QString xpHex = obj.value(QStringLiteral("x25519_pk")).toString().trimmed();
+        const QString ekHex = obj.value(QStringLiteral("mlkem768_ek")).toString().trimmed();
+        QString probe;
+        if (!encodeUnifiedAddress(spHex, xpHex, ekHex, probe, errOut)) {
+            return false;
+        }
+        spendPkHexOut = spHex.toLower();
+        x25519PkHexOut = xpHex.toLower();
+        mlkem768EkHexOut = ekHex.toLower();
+        return true;
+    }
+
+    const std::string raw = trimmed.toStdString();
+    if (raw.size() > kMaxShieldedAddrChars) {
+        errOut = QObject::tr("Shielded address exceeds maximum allowed length.");
+        return false;
+    }
+    bool hasLower = false;
+    bool hasUpper = false;
+    std::string lower;
+    lower.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c >= 'a' && c <= 'z') hasLower = true;
+        if (c >= 'A' && c <= 'Z') hasUpper = true;
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (hasLower && hasUpper) {
+        errOut = QObject::tr("Shielded address must not mix uppercase and lowercase characters.");
+        return false;
+    }
+    if (lower.rfind("mscs1", 0) != 0 || lower.size() <= 5) {
+        errOut = QObject::tr("Shielded address must start with 'mscs1...'.");
+        return false;
+    }
+
+    static const std::array<int8_t, 128> rev = []() {
+        std::array<int8_t, 128> t;
+        t.fill(-1);
+        for (int i = 0; i < 32; ++i) {
+            t[static_cast<unsigned char>(kShieldedBech32Alphabet[i])] = static_cast<int8_t>(i);
+        }
+        return t;
+    }();
+
+    std::vector<unsigned char> five_bit;
+    five_bit.reserve(lower.size() - 5);
+    for (size_t i = 5; i < lower.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(lower[i]);
+        if (ch >= 128 || rev[ch] < 0) {
+            errOut = QObject::tr("Shielded address contains invalid character.");
+            return false;
+        }
+        five_bit.push_back(static_cast<unsigned char>(rev[ch]));
+    }
+
+    std::vector<unsigned char> wire;
+    if (!ConvertBits<5, 8, false>([&](unsigned char b) { wire.push_back(b); }, five_bit.begin(), five_bit.end())) {
+        errOut = QObject::tr("Shielded address has invalid base32 padding.");
+        return false;
+    }
+    if (wire.size() != kShieldedPayloadBytes + 4) {
+        errOut = QObject::tr("Shielded address length is invalid.");
+        return false;
+    }
+
+    std::vector<unsigned char> payload(wire.begin(), wire.end() - 4);
+    const auto expectedCksum = computeShieldedAddrChecksum(payload);
+    if (!std::equal(expectedCksum.begin(), expectedCksum.end(), wire.end() - 4)) {
+        errOut = QObject::tr("Shielded address checksum mismatch (corrupted or mistyped).");
+        return false;
+    }
+    if (payload[0] != kShieldedAddrVersion) {
+        errOut = QObject::tr("Unsupported shielded address version.");
+        return false;
+    }
+
+    std::vector<unsigned char> sp(payload.begin() + 1, payload.begin() + 1 + kSpendPkBytes);
+    std::vector<unsigned char> xp(payload.begin() + 1 + kSpendPkBytes, payload.begin() + 1 + kSpendPkBytes + kX25519PkBytes);
+    std::vector<unsigned char> ek(payload.begin() + 1 + kSpendPkBytes + kX25519PkBytes, payload.end());
+    if ((sp[0] != 0x02 && sp[0] != 0x03) || isAllZero(xp) || isAllZero(ek)) {
+        errOut = QObject::tr("Shielded address contains invalid public key bytes.");
+        return false;
+    }
+
+    spendPkHexOut = QString::fromStdString(HexStr(sp));
+    x25519PkHexOut = QString::fromStdString(HexStr(xp));
+    mlkem768EkHexOut = QString::fromStdString(HexStr(ek));
+    return true;
 }
 
 ShieldedDialog::~ShieldedDialog()
@@ -145,16 +341,16 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     mainLayout->addWidget(connGroup);
 
     // 2. Hybrid PQ Shielded Address Group
-    auto* addrGroup = new QGroupBox(tr("Receiving Shielded Address (Hybrid Post-Quantum)"), content);
+    auto* addrGroup = new QGroupBox(tr("Receiving Shielded Address (Hybrid Post-Quantum mscs1...)"), content);
     auto* addrLayout = new QVBoxLayout(addrGroup);
     m_addressDisplay = new QPlainTextEdit(addrGroup);
     m_addressDisplay->setReadOnly(true);
     m_addressDisplay->setMaximumHeight(90);
-    m_addressDisplay->setPlaceholderText(tr("Click Refresh to load your spend_pk / x25519_pk / mlkem768_ek address JSON..."));
+    m_addressDisplay->setPlaceholderText(tr("Click Refresh to load your unified mscs1... Hybrid PQ shielded address..."));
     addrLayout->addWidget(m_addressDisplay);
 
     auto* addrBtnRow = new QHBoxLayout();
-    m_copyAddrBtn = new QPushButton(tr("Copy Address JSON"), addrGroup);
+    m_copyAddrBtn = new QPushButton(tr("Copy Shielded Address (mscs1...)"), addrGroup);
     m_copyAddrBtn->setEnabled(false);
     addrBtnRow->addWidget(m_copyAddrBtn);
     addrBtnRow->addStretch();
@@ -181,9 +377,9 @@ ShieldedDialog::ShieldedDialog(QWidget* parent)
     auto* sendLayout = new QFormLayout(sendGroup);
 
     m_recipientJsonEdit = new QPlainTextEdit(sendGroup);
-    m_recipientJsonEdit->setMaximumHeight(80);
-    m_recipientJsonEdit->setPlaceholderText(tr("Paste recipient address JSON: {\"spend_pk\":\"...\",\"x25519_pk\":\"...\",\"mlkem768_ek\":\"...\"}"));
-    sendLayout->addRow(tr("Recipient Address JSON:"), m_recipientJsonEdit);
+    m_recipientJsonEdit->setMaximumHeight(72);
+    m_recipientJsonEdit->setPlaceholderText(tr("Paste recipient's unified shielded address (mscs1...)"));
+    sendLayout->addRow(tr("Recipient Address:"), m_recipientJsonEdit);
 
     m_assetIdSpin = new QSpinBox(sendGroup);
     m_assetIdSpin->setRange(1, 2147483647);
@@ -372,9 +568,20 @@ void ShieldedDialog::fetchAddress(const QUrl& base, const QString& token)
             setStatus(tr("Address fetch failed: %1").arg(QString::fromUtf8(data.isEmpty() ? reply->errorString().toUtf8() : data)), true);
             return;
         }
-        m_lastAddressJson = QString::fromUtf8(data);
-        m_addressDisplay->setPlainText(m_lastAddressJson);
-        m_copyAddrBtn->setEnabled(!m_lastAddressJson.isEmpty());
+        const QJsonObject obj = QJsonDocument::fromJson(data).object();
+        QString unified = obj.value(QStringLiteral("address")).toString().trimmed();
+        if (unified.isEmpty()) {
+            QString encErr;
+            encodeUnifiedAddress(
+                obj.value(QStringLiteral("spend_pk")).toString(),
+                obj.value(QStringLiteral("x25519_pk")).toString(),
+                obj.value(QStringLiteral("mlkem768_ek")).toString(),
+                unified,
+                encErr);
+        }
+        m_lastUnifiedAddress = unified;
+        m_addressDisplay->setPlainText(m_lastUnifiedAddress);
+        m_copyAddrBtn->setEnabled(!m_lastUnifiedAddress.isEmpty());
     });
 }
 
@@ -419,9 +626,9 @@ void ShieldedDialog::populateBalancesTable(const QJsonObject& balancesObj, int n
 
 void ShieldedDialog::onCopyAddressClicked()
 {
-    if (!m_lastAddressJson.isEmpty()) {
-        QApplication::clipboard()->setText(m_lastAddressJson);
-        setStatus(tr("Shielded address JSON copied to clipboard."));
+    if (!m_lastUnifiedAddress.isEmpty()) {
+        GUIUtil::setClipboard(m_lastUnifiedAddress);
+        setStatus(tr("Unified shielded address (mscs1...) copied to clipboard."));
     }
 }
 
@@ -431,25 +638,24 @@ void ShieldedDialog::onSendClicked()
     QString token;
     if (!validateEndpoint(base, token)) return;
 
-    const QJsonDocument recipDoc = QJsonDocument::fromJson(m_recipientJsonEdit->toPlainText().trimmed().toUtf8());
-    if (!recipDoc.isObject()) {
-        setStatus(tr("Invalid recipient address JSON (expected spend_pk, x25519_pk, mlkem768_ek)."), true);
+    QString spendPkHex, x25519PkHex, mlkem768EkHex, addrErr;
+    if (!decodeRecipientAddress(m_recipientJsonEdit->toPlainText(), spendPkHex, x25519PkHex, mlkem768EkHex, addrErr)) {
+        setStatus(addrErr, true);
         return;
     }
-    const QJsonObject recip = recipDoc.object();
     bool okAmt = false;
     const qulonglong amount = m_amountEdit->text().trimmed().toULongLong(&okAmt);
-    if (!okAmt || amount == 0) {
+    if (!okAmt || amount == 0 || amount > static_cast<qulonglong>(std::numeric_limits<qint64>::max())) {
         setStatus(tr("Enter a positive integer amount in base units."), true);
         return;
     }
 
     QJsonObject payload;
-    payload.insert(QStringLiteral("spend_pk"), recip.value(QStringLiteral("spend_pk")).toString());
-    payload.insert(QStringLiteral("x25519_pk"), recip.value(QStringLiteral("x25519_pk")).toString());
-    payload.insert(QStringLiteral("mlkem768_ek"), recip.value(QStringLiteral("mlkem768_ek")).toString());
+    payload.insert(QStringLiteral("spend_pk"), spendPkHex);
+    payload.insert(QStringLiteral("x25519_pk"), x25519PkHex);
+    payload.insert(QStringLiteral("mlkem768_ek"), mlkem768EkHex);
     payload.insert(QStringLiteral("asset_id"), m_assetIdSpin->value());
-    payload.insert(QStringLiteral("amount"), static_cast<double>(amount));
+    payload.insert(QStringLiteral("amount"), static_cast<qint64>(amount));
     payload.insert(QStringLiteral("memo"), m_memoEdit->text());
 
     QUrl url = base;

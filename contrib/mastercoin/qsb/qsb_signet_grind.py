@@ -448,12 +448,13 @@ def cmd_assemble(args):
     cli = shlex.split(args.cli)
     if args.rpcwallet:
         cli.append(f"-rpcwallet={args.rpcwallet}")
+    dest_arg = bundle.get("dest_payment_code") or bundle["dest_address"]
     cmd = cli + [
         "-named",
         "createqsbspend",
         f"txid={bundle['funding_txid']}",
         f"vout={bundle['funding_vout']}",
-        f"destination={bundle['dest_address']}",
+        f"destination={dest_arg}",
         f"locktime={args.locktime}",
         f"round1_indices={json.dumps(r1)}",
         f"round2_indices={json.dumps(r2)}",
@@ -479,10 +480,15 @@ def cmd_assemble(args):
     if args.broadcast:
         txid = run_cli(cli, "sendrawtransaction", res["rawtx"])
         print("Broadcast txid:", txid)
-        if res.get("dest_is_qsb"):
+        if res.get("dest_is_own_qsb"):
             print(
                 f"Next step: omnicore-cli registerqsbfunding "
                 f"{bundle['dest_address']} {txid} {res.get('dest_qsb_vout', 0)}"
+            )
+        elif res.get("dest_is_qsb"):
+            print(
+                f"Share with QSB recipient ({bundle['dest_address']}): "
+                f"txid={txid} vout={res.get('dest_qsb_vout', 0)}"
             )
 
 
