@@ -25,8 +25,8 @@
 | 4 | User currencies | **EXISTS** (Mainnet) | L1 (+ L2 circulation) | **LIVE (L1) + BUILT (`mastercoin-issuer`)** | L1 Types `50`, `54–56`, `70–74`, `185–186`; CLI & compliance desk in `mastercoin-issuer` |
 | 5 | Pegged currencies | **MISSING** | L1 (+ L2 circulation) | **SPECIFIED** (Draft PR #79) | `FEATURE_PEGGED = 22`, Types `57–62` bonded redemption fund ([PEG-DESIGN.md](PEG-DESIGN.md), [PEG-REDTEAM.md](PEG-REDTEAM.md)) |
 | 6 | Smart property & crowdsales | **EXISTS** (Mainnet) | L1 | **LIVE** (Mainnet) | L1 Types `51`, `53` (`MSC_SP_BLOCK = 297110`) + Type `3` STO dividends (`342650`) |
-| 7 | Bets / CFDs & prediction markets | **MISSING** (stub) | **L2 Only** (L1 retired) | **SPECIFIED on L2** | L1 Type `40` permanently retired ([FEATURE-GATES.md](FEATURE-GATES.md)); L2 DLCs & shielded settlement ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)) |
-| 8 | Data feeds / oracles | **PARTIAL** (`AnyData` only) | Dual (L1 + L2) | **LIVE (`AnyData`) + SPECIFIED (Quorums)** | L1 Type `200` + Peg Types `61/62` ([PEG-DESIGN.md](PEG-DESIGN.md) §8) + L2 Schnorr DLC oracles ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) §3.1, §5) |
+| 7 | Bets / CFDs & prediction markets | **MISSING** (stub) | **L2 Only** (L1 retired) | **BUILT (Mode A1 L2 DLCs)** | L1 Type `40` permanently retired ([FEATURE-GATES.md](FEATURE-GATES.md)); Mode A1 `P2SH-P2WSH` ECDSA adaptor DLCs built in `mastercoin-tx::crypto` + `mastercoin-escrow::dlc` (#235); shielded settlement specified ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)) |
+| 8 | Data feeds / oracles | **PARTIAL** (`AnyData` only) | Dual (L1 + L2) | **LIVE (`AnyData`) + BUILT (L2 Quorums)** | L1 Type `200` + Peg Types `61/62` ([PEG-DESIGN.md](PEG-DESIGN.md) §8) + L2 `t`-of-`n` Schnorr oracle announcements, attestations & equivocation key extraction built in `mastercoin-escrow::dlc` (#235) |
 | 9 | Distributed e-commerce | **MISSING** | **L2 Only** | **BUILT & E2E-VERIFIED** | Non-custodial 2-of-3 escrow, `nLockTime` refunds, Private WoT & `MSC` bonds (`mastercoin-escrow`, [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md)) |
 | 10 | DAC / voting shares | **PARTIAL** (STO only) | Dual (L1 + L2) | **LIVE (STO) + BUILT (Tier 1 Voting)** | Tier 1 `AnyData` (`MCVT` v1) built in `mastercoin-wire` + `mastercoin-indexer` (`omni_listproposals`/`omni_getproposal`) + `mastercoin-proxy` (PR #231), plus `mastercoin-tx` offline builders & `mastercoin-mcp` read tools (PR #233); optional Tier 2 `FEATURE_VOTING = 25`, Types `80–82` ([DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
 
@@ -106,30 +106,36 @@ manual close (type 53, `interpret_CloseCrowdsale`, tx.cpp:675), gated by `MSC_SP
 (rules.cpp:252); RPC `omni_sendissuancecrowdsale` (rpctx.cpp:1060). This is the mechanism the
 original Exodus sale pioneered and MaidSafe's 2014 sale ran on.
 
-### 7. Bets / CFDs & prediction markets — Baseline MISSING -> L1 RETIRED, SPECIFIED on L2
+### 7. Bets / CFDs & prediction markets — Baseline MISSING -> L1 RETIRED, BUILT (Mode A1 L2 DLCs)
 `MSC_TYPE_OFFER_ACCEPT_A_BET = 40` (omnicore.h:71) has a consensus-table row (rules.cpp:80) with
 `MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK` across mainnet, testnet, and regtest (rules.cpp:257,307,357)
 and no interpreter, bet logic, or RPC.
 
 *(Current status on `main`: L1 `FEATURE_BETTING` / Type 40 is permanently retired in
 [FEATURE-GATES.md](FEATURE-GATES.md) to keep global oracle and margin-liquidation state out of
-Bitcoin L1 consensus. Non-custodial hedging, parametric insurance, and conditional contracts are
-specified on **L2 Only** via oracle-blind Adaptor-Signature Discreet Log Contracts (`P2SH-P2WSH`
-ECDSA on mainnet `v0.12.0.1` today; `P2TR` BIP-340 Schnorr post-Taproot) and `mastercoin-shielded`
-conditional settlement in [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md).)*
+Bitcoin L1 consensus. **Mode A1** oracle-blind Adaptor-Signature Discreet Log Contracts
+(`2-of-2` BIP-67 `P2SH-P2WSH` + multiplicative secp256k1 ECDSA adaptor signatures with
+Chaum-Pedersen DLEQ, abort-proof `nLockTime` refunds, and txid-invariant chained split-payout CETs)
+are **built & tested** in `mastercoin-tx::crypto` and `mastercoin-escrow::dlc` (#235 / PR #237;
+spec #215 in [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)). Post-Taproot `P2TR`
+Schnorr DLCs, numeric price-curve CETs, and `mastercoin-shielded` conditional settlement remain
+specified for follow-up phases.)*
 
-### 8. Data feeds / oracles — Baseline PARTIAL -> LIVE (`AnyData`) + SPECIFIED (L1 & L2 Quorums)
+### 8. Data feeds / oracles — Baseline PARTIAL -> LIVE (`AnyData`) + BUILT (L2 Quorums)
 The old v0.5 data-stream types (30 Register a Data Stream, 31 Publish Data) were never implemented;
 type 31 was repurposed as `MSC_TYPE_NOTIFICATION` (omnicore.h). Generic data publishing is live on
 mainnet from block 0 via `AnyData` (type 200, `interpret_AnyData`, `MSC_ANYDATA_BLOCK = 0`), plus
 `NonFungibleData` (type 201, regtest-only), without built-in feed or oracle quorum semantics.
 
-*(Current status on `main`: Oracle semantics are now specified across both layers without a single
-centralized feed registry: on **L1**, `FEATURE_PEGGED` Types `61` (price attestation heartbeat) and
-`62` (timelocked oracle-set rotation) specify `t`-of-`n` quorum pricing for Phase B pegs in
-[PEG-DESIGN.md](PEG-DESIGN.md) §8; on **L2**, [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)
-§3.1 & §5 specify `t`-of-`n` Schnorr oracle announcements with cryptographic private-key extraction
-on equivocation and opt-in verifiable `MSC` (`#1`) oracle bonds.)*
+*(Current status on `main`: Oracle semantics are architected across both layers without a single
+centralized feed registry: on **L2**, `t`-of-`n` Schnorr oracle announcements
+(`Mastercoin:DLC:Outcome:v1`), anticipated outcome points, quorum attestation aggregation, and
+automatic cryptographic private-key extraction on equivocation are **built & tested** in
+`mastercoin-tx::crypto` and `mastercoin-escrow::dlc` (#235 / PR #237;
+[L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) §3.1, §5), alongside opt-in verifiable
+`MSC` (`#1`) oracle bonds; on **L1**, `FEATURE_PEGGED` Types `61` (price attestation heartbeat) and
+`62` (timelocked oracle-set rotation) remain specified for Phase B pegs in
+[PEG-DESIGN.md](PEG-DESIGN.md) §8.)*
 
 ### 9. Distributed e-commerce — Baseline MISSING -> BUILT & E2E-VERIFIED on L2
 Legacy spec types 60–63 (List Something for Sale, Initiate a Purchase, Respond to a Buyer Offer,
@@ -194,8 +200,12 @@ never assigned enum entries: address lists (types 32/33), child currencies (type
    - **Tier 1 DAC snapshot voting (§10)** is built and tested in `mastercoin-wire` +
      `mastercoin-indexer` + `mastercoin-proxy` (PR #231) and `mastercoin-tx` + `mastercoin-mcp`
      (PR #233), using mainnet-live `AnyData` Type 200 (`MCVT` v1).
+   - **Mode A1 L2 conditional contracts / DLCs (§7) & `t`-of-`n` Schnorr oracle quorums (§8)** are
+     built and tested in `mastercoin-tx::crypto` + `mastercoin-escrow::dlc` (#235), using
+     `2-of-2` BIP-67 `P2SH-P2WSH` + ECDSA adaptor signatures (Chaum-Pedersen DLEQ) and automatic
+     oracle equivocation key extraction.
 3. **Specified and ready for staged implementation:**
    - **Pegged currencies (§5, Draft PR #79)**, **Savings / reversible sends (§2)**, **Rate-limited
-     addresses (§3)**, **L2 conditional contracts / DLCs (§7)**, **L1/L2 oracle quorums (§8)**, and
-     **Tier 2 binding DAC voting (§10)** all have complete specifications in `doc/mastercoin/` and
-     are indexed in [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md).
+     addresses (§3)**, **Shielded DLC settlement & numeric price-curve CETs (§7)**, **L1 peg
+     oracle quorums (§8)**, and **Tier 2 binding DAC voting (§10)** all have complete
+     specifications in `doc/mastercoin/` and are indexed in [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md).

@@ -11,6 +11,7 @@
 //! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`) and counterparty-signed
 //!   `TradeReceipt` (§1.7 / issue #70)
 
+pub mod dlc;
 pub mod flow;
 pub mod multisig;
 pub mod privacy;
@@ -19,6 +20,14 @@ pub mod wot;
 pub mod wot_mirror;
 pub mod wot_store;
 
+pub use dlc::{
+    build_single_party_refund_tx, build_split_payout_cets, build_winner_take_all_cet,
+    extract_equivocated_oracle_key, finalize_dlc_input_regular,
+    finalize_dlc_input_with_oracle_scalar, sign_dlc_input_adaptor, sign_dlc_input_regular,
+    verify_dlc_input_adaptor, DlcFundingOutpoint, DlcFundingScript, OracleAnnouncement,
+    OracleAttestation, OracleQuorum, DLC_OUTCOME_TAG, MAX_DLC_LABEL_BYTES, MAX_DLC_OUTCOMES,
+    MIN_DLC_OUTCOMES,
+};
 pub use flow::{
     build_funding_tx, build_refund_tx, build_release_agent_fee_tx, build_release_tx,
     build_settlement_leg, finalize_escrow_spend, next_continuation_outpoint, plan_split_legs,
