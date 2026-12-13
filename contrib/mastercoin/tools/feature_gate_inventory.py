@@ -240,6 +240,11 @@ MAINNET_NEVER_DISPOSITIONS = {
         "target": "QSB milestone (#41/#65)",
         "rationale": "Quantum-Safe Bitcoin bare script spend authorization.",
     },
+    "QSB_ID_V2_BLOCK": {
+        "status": "PLANNED",
+        "target": "QSB audit remediation (#118 H-2 / #179)",
+        "rationale": "Height-gated switch of QSB Omni destination identity (QSBHash) from commitment-only Hash160 (v1) to full-script Hash160 (v2).",
+    },
     "WITNESS_V0_BLOCK": {
         "status": "PLANNED",
         "target": "Phase 2/3 L1 friction",

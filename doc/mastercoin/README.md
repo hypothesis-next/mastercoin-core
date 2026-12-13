@@ -1,5 +1,42 @@
-# Mastercoin
+# Mastercoin Protocol & Architecture Documentation
 
-Mastercoin is a private-by-default, cheap transfer layer for tokens that already exist on the Omni ledger. Omni stays the base protocol: there is no chain split and no consensus change. A bridge takes an ordinary Omni send, credits the same amount on an existing off-chain Bitcoin protocol, and sends it back to Omni when the holder exits. Transfers on the layer are meant to be shared across one Bitcoin transaction and visible to the sender and the receiver, while a regulated issuer keeps a way to freeze and an auditor can be given a view key. This draft recommends RGB as the first protocol to bridge to. It is a proposal for the Omni team, not a shipped feature.
+Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-to-end **Mastercoin v2 Protocol Specification** (L1/L2/Dual layer placement matrix, `MSC` `#1` economic model, canonical feature-gate & transaction-type registries, 10/10 completion of J.R. Willett's 2012/2013 whitepaper, and the modern post-whitepaper stack).
 
-The design is in [DESIGN.md](DESIGN.md). [LAYER-NOTE.md](LAYER-NOTE.md) is the follow-up on provable privacy: it compares RGB, Ark, Taproot Assets, and a shielded note pool, and it recommends the note statement run by a small federation rather than a per-transfer Bitcoin publication. Fees computed from the vbyte model are in [FEES.md](FEES.md). Regenerate the fee page's figures with `python3 contrib/mastercoin/size.py`. Backing up and restoring the Omni state databases is covered in [state-backup.md](state-backup.md).
+---
+
+## 1. Overview, Roadmap & Registries
+
+- **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — Canonical Mastercoin v2 Protocol Specification.
+- **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 execution plan, `MSC` value-proposition thesis, and standing merge/activation gates.
+- **[WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md)** — Source audit of all 10 capabilities promised in *The Second Bitcoin Whitepaper* against `src/omnicore/`, with links to every shipped or specified completion.
+- **[FEATURE-GATES.md](FEATURE-GATES.md)** — Machine-verified inventory of all 33 `src/omnicore/rules.{h,cpp}` activation gates (`python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`).
+- **[authority-rotation.md](authority-rotation.md)** — Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for feature activations, deactivations, and alerts.
+
+## 2. L1 Protocol Extensions & Whitepaper Completions
+
+All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet until Stage 0 replay verification and an explicit activation height decision:
+
+- **[PEG-DESIGN.md](PEG-DESIGN.md)** — Protocol-level pegged currencies (`FEATURE_PEGGED = 22`, Types `57–62`): bonded redemption fund with pro-rata failure rule (Phase A in-kind, Phase B oracle-priced). Companion reviews: [PEG-REDTEAM.md](PEG-REDTEAM.md), [PEG-PRIOR-ART.md](PEG-PRIOR-ART.md).
+- **[design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)** — Consensus Savings Addresses & Guardian-Reversible Sends (`FEATURE_SAVINGS = 23`, Types `10`, `11`, and `0 v1`).
+- **[design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)** — Rolling-window Rate-Limited Addresses (`FEATURE_RATELIMIT = 24`, Types `12` and `14`; supersedes initial sketch [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md)).
+- **[DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)** — DAC / token-holder voting: Tier 1 zero-consensus `AnyData` (`MCVT` v1) + gasless signed ballots + L2 ZK-nullifier path, and optional Tier 2 binding execution (`FEATURE_VOTING = 25`, Types `80–82`).
+
+## 3. L2 Privacy, Post-Quantum & Desktop UX
+
+- **[PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md)** — Hybrid Post-Quantum Shielded Layer (`mastercoin-shielded`: `ML-KEM-768 + X25519`, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed disclosure rules, and 48-byte `"MSC1"` L1 anchors).
+- **[PRIVACY-HARDENING-AUDIT.md](PRIVACY-HARDENING-AUDIT.md)** — Adversarial cryptography and operator-quorum audit checklist for `mastercoin-shielded`.
+- **[QSB-ADOPTION.md](QSB-ADOPTION.md)** — Quantum-Safe Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) bare-script spend authorization, `qs1`/`qsb1` addressing, and multi-GPU grinding. Runbooks: [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md).
+- **[DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md)** — User & operator guide for **Mastercoin-Qt** (Quantum, Shielded, Commerce, and 0-Download Light Mode) and `mastercoin-desktop`.
+- **Early L2 exploration notes:** [DESIGN.md](DESIGN.md), [LAYER-NOTE.md](LAYER-NOTE.md), [FEES.md](FEES.md) (`contrib/mastercoin/size.py`), and [POC-MEASUREMENTS.md](POC-MEASUREMENTS.md).
+
+## 4. Non-Custodial Commerce, Conditional Contracts, Swaps & Bridges
+
+- **[COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md)** — Non-custodial 2-of-3 / 3-of-5 BIP-67 multisig escrow (`mastercoin-escrow`), partial-split rulings, `nLockTime` refunds, Private Web-of-Trust (`wot.rs`), gasless sponsorship (`mastercoin-sponsor`), and `MSC` (`#1`) operator bonds.
+- **[L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)** — Oracle-blind L2 Adaptor-Signature Discreet Log Contracts (DLCs) & shielded conditional settlement superseding retired L1 Type 40 (`FEATURE_BETTING`). Historical L1 evaluation: [BETS-CFDS.md](BETS-CFDS.md).
+- **[M8-SECURITY-AUDIT.md](M8-SECURITY-AUDIT.md)** — Cryptographic security audit of `mastercoin-swap` (`SwapLeg` pair-agnostic atomic swaps, BIP-340 Schnorr adaptors, and 128-round `secp256k1 ↔ ed25519` cross-curve DLEQ proofs for `BTC/MSC ↔ XMR` and additional chains).
+- **[BITVM-BRIDGE.md](BITVM-BRIDGE.md)** & **[BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md)** — `1-of-N` trust-minimized BitVM bridge verification and bonded challenger watcher economics.
+
+## 5. Ecosystem Evaluations, Operations & Build Verification
+
+- **Prior-art evaluations:** [OMNILAB-EVAL.md](OMNILAB-EVAL.md) (OmniLab / OmniBOLT evaluation), [TRADELAYER-EVAL.md](TRADELAYER-EVAL.md), [DUCTOR-ADOPTION.md](DUCTOR-ADOPTION.md).
+- **Operations, fuzzing & releases:** [reproducible-build.md](reproducible-build.md) (Guix deterministic builds), [fuzzing-omni.md](fuzzing-omni.md) (C++ libFuzzer & differential fuzzing), [state-backup.md](state-backup.md) (Omni state DB backup/restore), and [assets/README.md](assets/README.md) (official brand assets).
