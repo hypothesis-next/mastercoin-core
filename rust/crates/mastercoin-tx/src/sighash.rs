@@ -18,7 +18,11 @@ pub struct PrevOut {
 }
 
 /// Compute BIP 143 `SIGHASH_ALL` digest for a P2WSH / P2SH-P2WSH input (`input_index`)
-/// using its exact `witness_script` as `scriptCode`.
+/// using `witness_script` verbatim as `scriptCode`.
+///
+/// Note: callers executing scripts containing `OP_CODESEPARATOR` must pass the post-separator
+/// subscript as `witness_script` per BIP-143. Standard BIP-67 `OP_CHECKMULTISIG` scripts contain
+/// no `OP_CODESEPARATOR` and pass the full `witness_script` verbatim.
 pub fn bip143_p2wsh_sighash(
     tx: &Transaction,
     input_index: usize,

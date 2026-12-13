@@ -25,13 +25,85 @@ use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_
 use mastercoin_wire::hash::{hash160, sha256};
 use mastercoin_wire::payload::OmniPayload;
 use mastercoin_wire::script::omni_class_c_script;
-use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, MAX_MONEY_SATS};
 
 use crate::flow::LOCKTIME_ENABLED_SEQUENCE;
 
 const OP_0: u8 = 0x00;
 const OP_2: u8 = 0x52;
 const OP_CHECKMULTISIG: u8 = 0xae;
+
+/// Mainnet Exodus HASH160 (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P`).
+const EXODUS_MAINNET_PKH: [u8; 20] = [
+    0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b, 0xcb, 0x67, 0xeb, 0x2b,
+    0x23, 0x39, 0xd2, 0x42,
+];
+/// Testnet/regtest Exodus HASH160 (`mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`).
+const EXODUS_TESTNET_PKH: [u8; 20] = [
+    0x64, 0x3c, 0xe1, 0x2b, 0x15, 0x90, 0x63, 0x30, 0x77, 0xb8, 0x62, 0x03, 0x16, 0xf4, 0x3a, 0x93,
+    0x62, 0xef, 0x18, 0xe5,
+];
+/// Omni consensus signed 64-bit token amount ceiling (`MAX_INT_8_BYTES`).
+const OMNI_MAX_AMOUNT: u64 = i64::MAX as u64;
+
+fn validate_dlc_recipient(
+    addr: &Address,
+    funding: &DlcFundingScript,
+    label: &str,
+) -> Result<(), String> {
+    if addr.network != funding.address.network {
+        return Err(format!(
+            "{} network {:?} does not match DLC funding network {:?}",
+            label, addr.network, funding.address.network
+        ));
+    }
+    if addr == &funding.address {
+        return Err(format!(
+            "{} must not equal the DLC 2-of-2 funding address (would self-send/trap tokens)",
+            label
+        ));
+    }
+    if let AddressKind::P2pkh(h) = addr.kind {
+        if h == EXODUS_MAINNET_PKH || h == EXODUS_TESTNET_PKH {
+            return Err(format!(
+                "{} must not be the Omni Exodus address (skipped by Class C reference selection)",
+                label
+            ));
+        }
+    }
+    if funding.address.network == Network::Mainnet
+        && matches!(
+            addr.kind,
+            AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
+        )
+    {
+        return Err(format!(
+            "{} uses native SegWit/Taproot on mainnet, which Omni v0.12.0.1 ignores during Class C reference selection (use P2PKH or P2SH-P2WPKH)",
+            label
+        ));
+    }
+    Ok(())
+}
+
+fn validate_omni_amount(amount: u64, label: &str) -> Result<(), String> {
+    if amount == 0 || amount > OMNI_MAX_AMOUNT {
+        return Err(format!(
+            "{} {} out of Omni consensus range 1..={}",
+            label, amount, OMNI_MAX_AMOUNT
+        ));
+    }
+    Ok(())
+}
+
+fn validate_btc_sats(sats: u64, label: &str) -> Result<(), String> {
+    if sats > MAX_MONEY_SATS {
+        return Err(format!(
+            "{} {} exceeds Bitcoin MAX_MONEY_SATS ({})",
+            label, sats, MAX_MONEY_SATS
+        ));
+    }
+    Ok(())
+}
 
 /// Domain tag for deterministic DLC anticipated outcome points (`L2-CONDITIONAL-CONTRACTS.md` §3.1).
 pub const DLC_OUTCOME_TAG: &str = "Mastercoin:DLC:Outcome:v1";
@@ -301,7 +373,10 @@ impl OracleQuorum {
         &self,
         attestations: &[OracleAttestation],
     ) -> Result<(Vec<usize>, String, [u8; 32]), String> {
-        if attestations.len() != self.threshold {
+        if self.threshold == 0 || self.threshold > self.announcements.len() {
+            return Err("invalid oracle quorum threshold".to_string());
+        }
+        if attestations.is_empty() || attestations.len() != self.threshold {
             return Err(format!(
                 "expected {} attestations for quorum, got {}",
                 self.threshold,
@@ -483,19 +558,24 @@ pub struct DlcFundingOutpoint {
 /// Build an abort-proof single-party `nLockTime` timeout refund transaction (`§3.2` step 2).
 ///
 /// Spends ONE party's funding outpoint back to their `refund_address` via Type 0 `SimpleSend`,
-/// setting `nLockTime = refund_locktime` and `nSequence = 0xFFFF_FFFE` so Bitcoin consensus
-/// enforces the timeout and prevents counterparty funding-abort lockup.
+/// setting `nLockTime = refund_locktime`, `nSequence = 0xFFFF_FFFE`, and pre-populating the
+/// deterministic `P2SH-P2WSH` `script_sig` so `txid_bytes()` is invariant to witness attachment.
 pub fn build_single_party_refund_tx(
     property_id: u32,
     collateral_willets: u64,
+    funding: &DlcFundingScript,
     funding_utxo: &DlcFundingOutpoint,
     refund_address: &Address,
     refund_locktime: u32,
     fee_sats: u64,
 ) -> Result<Transaction, String> {
-    if property_id == 0 || collateral_willets == 0 {
-        return Err("property_id and collateral_willets must be non-zero".to_string());
+    if property_id == 0 {
+        return Err("property_id must be non-zero".to_string());
     }
+    validate_omni_amount(collateral_willets, "collateral_willets")?;
+    validate_dlc_recipient(refund_address, funding, "refund_address")?;
+    validate_btc_sats(funding_utxo.value_sats, "funding_utxo.value_sats")?;
+    validate_btc_sats(fee_sats, "fee_sats")?;
     if refund_locktime == 0 {
         return Err("refund_locktime must be non-zero".to_string());
     }
@@ -525,7 +605,7 @@ pub fn build_single_party_refund_tx(
         version: 2,
         inputs: vec![TxIn {
             previous_output: funding_utxo.outpoint.clone(),
-            script_sig: Vec::new(),
+            script_sig: funding.script_sig(),
             sequence: LOCKTIME_ENABLED_SEQUENCE,
             witness: Vec::new(),
         }],
@@ -545,19 +625,25 @@ pub fn build_single_party_refund_tx(
 
 /// Build a winner-take-all Class C Type 0 `SimpleSend` CET spending both funded UTXOs at `F`.
 ///
-/// Enforces the mandatory Omni Class C rule (`L2-CONDITIONAL-CONTRACTS.md` §3.2):
-/// the winner's reference output sits at the highest non-Exodus `vout`.
+/// Enforces the mandatory Omni Class C rule (`L2-CONDITIONAL-CONTRACTS.md` §3.2) and pre-populates
+/// the deterministic `P2SH-P2WSH` `script_sig` so `txid_bytes()` is invariant to witness attachment.
 pub fn build_winner_take_all_cet(
     property_id: u32,
     total_willets: u64,
+    funding: &DlcFundingScript,
     fund_a: &DlcFundingOutpoint,
     fund_b: &DlcFundingOutpoint,
     winner_address: &Address,
     fee_sats: u64,
 ) -> Result<Transaction, String> {
-    if property_id == 0 || total_willets == 0 {
-        return Err("property_id and total_willets must be non-zero".to_string());
+    if property_id == 0 {
+        return Err("property_id must be non-zero".to_string());
     }
+    validate_omni_amount(total_willets, "total_willets")?;
+    validate_dlc_recipient(winner_address, funding, "winner_address")?;
+    validate_btc_sats(fund_a.value_sats, "fund_a.value_sats")?;
+    validate_btc_sats(fund_b.value_sats, "fund_b.value_sats")?;
+    validate_btc_sats(fee_sats, "fee_sats")?;
     if fund_a.outpoint == fund_b.outpoint {
         return Err("fund_a and fund_b must be distinct outpoints".to_string());
     }
@@ -565,6 +651,7 @@ pub fn build_winner_take_all_cet(
         .value_sats
         .checked_add(fund_b.value_sats)
         .ok_or("funding input sats overflow")?;
+    validate_btc_sats(total_in, "combined funding sats")?;
     let payout_sats = total_in
         .checked_sub(fee_sats)
         .ok_or("fee_sats exceeds combined funding sats")?;
@@ -584,19 +671,20 @@ pub fn build_winner_take_all_cet(
         amount: total_willets,
     };
     let op_return = omni_class_c_script(&payload.encode(), true).map_err(|e| e.to_string())?;
+    let p2sh_p2wsh_ss = funding.script_sig();
 
     Ok(Transaction {
         version: 2,
         inputs: vec![
             TxIn {
                 previous_output: fund_a.outpoint.clone(),
-                script_sig: Vec::new(),
+                script_sig: p2sh_p2wsh_ss.clone(),
                 sequence: LOCKTIME_ENABLED_SEQUENCE,
                 witness: Vec::new(),
             },
             TxIn {
                 previous_output: fund_b.outpoint.clone(),
-                script_sig: Vec::new(),
+                script_sig: p2sh_p2wsh_ss,
                 sequence: LOCKTIME_ENABLED_SEQUENCE,
                 witness: Vec::new(),
             },
@@ -637,9 +725,21 @@ pub fn build_split_payout_cets(
     leg1_fee_sats: u64,
     leg2_fee_sats: u64,
 ) -> Result<(Transaction, Transaction, u64), String> {
-    if property_id == 0 || payout_a == 0 || payout_b == 0 {
-        return Err("split payout requires non-zero property_id, payout_a, and payout_b".to_string());
+    if property_id == 0 {
+        return Err("split payout requires non-zero property_id".to_string());
     }
+    validate_omni_amount(payout_a, "payout_a")?;
+    validate_omni_amount(payout_b, "payout_b")?;
+    let combined_payout = payout_a
+        .checked_add(payout_b)
+        .ok_or("payout_a + payout_b overflow")?;
+    validate_omni_amount(combined_payout, "payout_a + payout_b")?;
+    validate_dlc_recipient(addr_a, funding, "addr_a")?;
+    validate_dlc_recipient(addr_b, funding, "addr_b")?;
+    validate_btc_sats(fund_a.value_sats, "fund_a.value_sats")?;
+    validate_btc_sats(fund_b.value_sats, "fund_b.value_sats")?;
+    validate_btc_sats(leg1_fee_sats, "leg1_fee_sats")?;
+    validate_btc_sats(leg2_fee_sats, "leg2_fee_sats")?;
     if fund_a.outpoint == fund_b.outpoint {
         return Err("fund_a and fund_b must be distinct outpoints".to_string());
     }
@@ -647,6 +747,7 @@ pub fn build_split_payout_cets(
         .value_sats
         .checked_add(fund_b.value_sats)
         .ok_or("funding input sats overflow")?;
+    validate_btc_sats(total_in, "combined funding sats")?;
     let ref_a_sats = omni_dust_threshold(
         &addr_a.script_pubkey(),
         DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
@@ -789,11 +890,31 @@ pub fn finalize_dlc_input_regular(
     pk_b: &[u8; 33],
     der_b: &[u8],
 ) -> Result<(), String> {
+    if input_index >= tx.inputs.len() {
+        return Err(format!(
+            "input_index {} out of bounds (tx has {} inputs)",
+            input_index,
+            tx.inputs.len()
+        ));
+    }
     let slot_a = funding.pubkey_slot(pk_a)?;
     let slot_b = funding.pubkey_slot(pk_b)?;
     if slot_a == slot_b {
-        return Err("finalize_dlc_input_regular requires signatures from both distinct participants".to_string());
+        return Err(
+            "finalize_dlc_input_regular requires signatures from both distinct participants"
+                .to_string(),
+        );
     }
+
+    // Verify both signatures BEFORE mutating `tx` so a failing call never leaves `tx` corrupted.
+    let sighash = bip143_p2wsh_sighash(tx, input_index, &funding.witness_script, amount_sats)?;
+    if !verify_ecdsa_der(pk_a, &sighash, der_a)? {
+        return Err("ECDSA verification failed for pk_a before finalizing input".to_string());
+    }
+    if !verify_ecdsa_der(pk_b, &sighash, der_b)? {
+        return Err("ECDSA verification failed for pk_b before finalizing input".to_string());
+    }
+
     let mut sigs: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
     let mut sa = der_a.to_vec();
     sa.push(SIGHASH_ALL as u8);
@@ -998,12 +1119,14 @@ mod tests {
         let mut refund_a = build_single_party_refund_tx(
             31,
             500_0000_0000,
+            &funding,
             &fund_a,
             &alice_addr,
             900_144,
             1_000,
         )
         .unwrap();
+        let refund_txid_before = refund_a.txid_bytes();
         assert_eq!(refund_a.lock_time, 900_144);
         assert_eq!(refund_a.inputs[0].sequence, LOCKTIME_ENABLED_SEQUENCE);
         let ra_alice = sign_dlc_input_regular(&refund_a, 0, fund_a.value_sats, &funding, &alice_sk).unwrap();
@@ -1019,6 +1142,8 @@ mod tests {
             &ra_bob,
         )
         .unwrap();
+        // P2SH-P2WSH script_sig pre-populated -> refund txid invariant before/after signing!
+        assert_eq!(refund_a.txid_bytes(), refund_txid_before);
 
         // 2. Oracle setup (2-of-3 quorum -> subset {0, 1} attests "SPLIT")
         let o1_sk = sk(201);
@@ -1047,6 +1172,7 @@ mod tests {
         let cet_win = build_winner_take_all_cet(
             31,
             1_000_0000_0000,
+            &funding,
             &fund_a,
             &fund_b,
             &alice_addr,
@@ -1194,5 +1320,67 @@ mod tests {
             &bob_adp_in1
         )
         .unwrap());
+    }
+
+    #[test]
+    fn test_dlc_qa_safety_guards_exodus_segwit_bounds_and_atomic_finalize() {
+        let alice_sk = sk(31);
+        let bob_sk = sk(32);
+        let alice_pk = alice_sk.compressed_pubkey();
+        let bob_pk = bob_sk.compressed_pubkey();
+
+        let funding_main = DlcFundingScript::new(alice_pk, bob_pk, Network::Mainnet).unwrap();
+        let funding_reg = DlcFundingScript::new(alice_pk, bob_pk, Network::Regtest).unwrap();
+
+        let exodus_main = Address::parse("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P").unwrap();
+        let exodus_reg = Address::parse("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv").unwrap();
+        let native_sw_main = Address::p2wpkh_from_pubkey(&alice_pk, Network::Mainnet);
+        let p2pkh_main = Address::p2pkh_from_pubkey(&alice_pk, Network::Mainnet);
+        let p2pkh_reg = Address::p2pkh_from_pubkey(&alice_pk, Network::Regtest);
+
+        let fund_a = DlcFundingOutpoint {
+            outpoint: OutPoint { txid: [0x11; 32], vout: 0 },
+            value_sats: 10_000,
+        };
+        let fund_b = DlcFundingOutpoint {
+            outpoint: OutPoint { txid: [0x22; 32], vout: 0 },
+            value_sats: 10_000,
+        };
+
+        // Reject Exodus addresses (mainnet & regtest)
+        assert!(build_single_party_refund_tx(31, 100, &funding_main, &fund_a, &exodus_main, 900_000, 1000).is_err());
+        assert!(build_single_party_refund_tx(31, 100, &funding_reg, &fund_a, &exodus_reg, 900_000, 1000).is_err());
+
+        // Reject Mainnet native-SegWit recipient (Omni v0.12.0.1 ignores witness outputs on mainnet!)
+        assert!(build_winner_take_all_cet(31, 100, &funding_main, &fund_a, &fund_b, &native_sw_main, 1000).is_err());
+
+        // Reject cross-network recipient and self-send to funding.address
+        assert!(build_winner_take_all_cet(31, 100, &funding_main, &fund_a, &fund_b, &p2pkh_reg, 1000).is_err());
+        assert!(build_winner_take_all_cet(31, 100, &funding_main, &fund_a, &fund_b, &funding_main.address, 1000).is_err());
+
+        // Reject > i64::MAX Omni token amounts and > MAX_MONEY_SATS BTC inputs
+        let over_omni = (i64::MAX as u64) + 1;
+        assert!(build_single_party_refund_tx(31, over_omni, &funding_main, &fund_a, &p2pkh_main, 900_000, 1000).is_err());
+        assert!(build_split_payout_cets(31, i64::MAX as u64, 1, &funding_main, &fund_a, &fund_b, &p2pkh_main, &p2pkh_main, 1000, 1000).is_err());
+
+        let over_btc = DlcFundingOutpoint {
+            outpoint: OutPoint { txid: [0x33; 32], vout: 0 },
+            value_sats: MAX_MONEY_SATS + 1,
+        };
+        assert!(build_single_party_refund_tx(31, 100, &funding_main, &over_btc, &p2pkh_main, 900_000, 1000).is_err());
+
+        // Out-of-bounds input_index returns Err (no panic), and invalid sig leaves tx untouched
+        let mut tx = build_single_party_refund_tx(31, 100, &funding_reg, &fund_a, &p2pkh_reg, 900_000, 1000).unwrap();
+        let tx_before = tx.clone();
+        assert!(finalize_dlc_input_regular(&mut tx, 9, 10_000, &funding_reg, &alice_pk, &[0u8; 70], &bob_pk, &[0u8; 70]).is_err());
+        assert!(finalize_dlc_input_regular(&mut tx, 0, 10_000, &funding_reg, &alice_pk, &[0u8; 70], &bob_pk, &[0u8; 70]).is_err());
+        assert_eq!(tx, tx_before);
+
+        // Manually constructed threshold == 0 OracleQuorum returns Err (no panic on empty slice)
+        let bad_quorum = OracleQuorum {
+            threshold: 0,
+            announcements: Vec::new(),
+        };
+        assert!(bad_quorum.combine_attestations(&[]).is_err());
     }
 }

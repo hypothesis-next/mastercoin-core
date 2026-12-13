@@ -1067,6 +1067,14 @@ fn dleq_challenge(
     U256::reduce_mod(U256::from_be_bytes(&h), N)
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Produce a deterministic secp256k1 ECDSA adaptor signature encrypted under `adaptor_point_t` (`T = t * G`).
 pub fn ecdsa_adaptor_sign(
     sk: &SecretKey,
@@ -1083,9 +1091,10 @@ pub fn ecdsa_adaptor_sign(
         nonce_in.extend_from_slice(msg_hash);
         nonce_in.extend_from_slice(adaptor_point_t);
         nonce_in.extend_from_slice(&counter.to_be_bytes());
-        let k_bytes = hmac_sha256(&sk.bytes, &nonce_in);
+        let mut k_bytes = hmac_sha256(&sk.bytes, &nonce_in);
         let k = U256::from_be_bytes(&k_bytes);
         if k.is_zero() || k.cmp_u256(&N) != std::cmp::Ordering::Less {
+            zeroize_bytes(&mut k_bytes);
             continue;
         }
 
@@ -1096,16 +1105,19 @@ pub fn ecdsa_adaptor_sign(
             r_adapted_pt.to_compressed(),
             r_adapted_pt.to_affine(),
         ) else {
+            zeroize_bytes(&mut k_bytes);
             continue;
         };
         let r = U256::reduce_mod(rx_prime, N);
         if r.is_zero() {
+            zeroize_bytes(&mut k_bytes);
             continue;
         }
 
         let k_inv = U256::inv_mod(k, N);
         let s_hat = U256::mul_mod(k_inv, U256::add_mod(z_msg, U256::mul_mod(r, d, N), N), N);
         if s_hat.is_zero() {
+            zeroize_bytes(&mut k_bytes);
             continue;
         }
 
@@ -1118,8 +1130,10 @@ pub fn ecdsa_adaptor_sign(
             w_in.extend_from_slice(&r_bytes);
             w_in.extend_from_slice(&r_adapted_bytes);
             w_in.extend_from_slice(&w_ctr.to_be_bytes());
-            let w_bytes = hmac_sha256(&sk.bytes, &w_in);
+            let mut w_bytes = hmac_sha256(&sk.bytes, &w_in);
+            zeroize_bytes(&mut w_in);
             let w = U256::from_be_bytes(&w_bytes);
+            zeroize_bytes(&mut w_bytes);
             if w.is_zero() || w.cmp_u256(&N) != std::cmp::Ordering::Less {
                 continue;
             }
@@ -1136,6 +1150,7 @@ pub fn ecdsa_adaptor_sign(
             if dleq_z.is_zero() {
                 continue;
             }
+            zeroize_bytes(&mut k_bytes);
             return Ok(EcdsaAdaptorSig {
                 r_point: r_bytes,
                 r_adapted: r_adapted_bytes,
@@ -1144,6 +1159,7 @@ pub fn ecdsa_adaptor_sign(
                 dleq_z: dleq_z.to_be_bytes(),
             });
         }
+        zeroize_bytes(&mut k_bytes);
     }
     Err("failed to derive non-degenerate ECDSA adaptor signature".to_string())
 }
@@ -1263,6 +1279,9 @@ pub fn ecdsa_adaptor_extract(
         .to_affine()
         .ok_or("adapted nonce point is infinity")?;
     let expected_r = U256::reduce_mod(rx_prime, N);
+    if expected_r.is_zero() {
+        return Err("adapted nonce x-coordinate reduced to zero mod n".to_string());
+    }
     let s_hat = parse_nonzero_scalar_lt_n(&sig.s_hat, "s_hat")?;
     let (r_fin, s_fin) = decode_der_sig(final_der_sig)?;
     if r_fin != expected_r || s_fin.is_zero() || s_fin.cmp_u256(&N) != std::cmp::Ordering::Less {
@@ -1579,8 +1598,29 @@ mod tests {
         let der = ecdsa_adaptor_decrypt(&pk, &msg_hash, &t_pt, &sig, &t_bytes).unwrap();
         assert!(verify_ecdsa_der(&pk, &msg_hash, &der).unwrap());
 
-        // Extract t back from (sig, der, T)
+        // Extract t back from (sig, der, T) — exercise BOTH low-S unflipped and low-S flipped branches!
         let extracted = ecdsa_adaptor_extract(&sig, &der, &t_pt).unwrap();
         assert_eq!(extracted, t_bytes);
+
+        let mut saw_unflipped = false;
+        let mut saw_flipped = false;
+        for idx in 0u8..32 {
+            let mh = sha256(&[b'm', idx]);
+            let s_i = ecdsa_adaptor_sign(&sk, &mh, &t_pt).unwrap();
+            let der_i = ecdsa_adaptor_decrypt(&pk, &mh, &t_pt, &s_i, &t_bytes).unwrap();
+            let s_hat_u = U256::from_be_bytes(&s_i.s_hat);
+            let t_u = U256::from_be_bytes(&t_bytes);
+            let raw_s = U256::mul_mod(s_hat_u, U256::inv_mod(t_u, N), N);
+            if raw_s.cmp_u256(&HALF_N) == std::cmp::Ordering::Greater {
+                saw_flipped = true;
+            } else {
+                saw_unflipped = true;
+            }
+            assert_eq!(ecdsa_adaptor_extract(&s_i, &der_i, &t_pt).unwrap(), t_bytes);
+            if saw_unflipped && saw_flipped {
+                break;
+            }
+        }
+        assert!(saw_unflipped && saw_flipped, "expected both low-S branches covered");
     }
 }

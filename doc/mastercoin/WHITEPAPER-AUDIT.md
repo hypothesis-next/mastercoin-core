@@ -106,30 +106,36 @@ manual close (type 53, `interpret_CloseCrowdsale`, tx.cpp:675), gated by `MSC_SP
 (rules.cpp:252); RPC `omni_sendissuancecrowdsale` (rpctx.cpp:1060). This is the mechanism the
 original Exodus sale pioneered and MaidSafe's 2014 sale ran on.
 
-### 7. Bets / CFDs & prediction markets — Baseline MISSING -> L1 RETIRED, SPECIFIED on L2
+### 7. Bets / CFDs & prediction markets — Baseline MISSING -> L1 RETIRED, BUILT (Mode A1 L2 DLCs)
 `MSC_TYPE_OFFER_ACCEPT_A_BET = 40` (omnicore.h:71) has a consensus-table row (rules.cpp:80) with
 `MSC_BET_BLOCK = NEVER_ACTIVATED_BLOCK` across mainnet, testnet, and regtest (rules.cpp:257,307,357)
 and no interpreter, bet logic, or RPC.
 
 *(Current status on `main`: L1 `FEATURE_BETTING` / Type 40 is permanently retired in
 [FEATURE-GATES.md](FEATURE-GATES.md) to keep global oracle and margin-liquidation state out of
-Bitcoin L1 consensus. Non-custodial hedging, parametric insurance, and conditional contracts are
-specified on **L2 Only** via oracle-blind Adaptor-Signature Discreet Log Contracts (`P2SH-P2WSH`
-ECDSA on mainnet `v0.12.0.1` today; `P2TR` BIP-340 Schnorr post-Taproot) and `mastercoin-shielded`
-conditional settlement in [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md).)*
+Bitcoin L1 consensus. **Mode A1** oracle-blind Adaptor-Signature Discreet Log Contracts
+(`2-of-2` BIP-67 `P2SH-P2WSH` + multiplicative secp256k1 ECDSA adaptor signatures with
+Chaum-Pedersen DLEQ, abort-proof `nLockTime` refunds, and txid-invariant chained split-payout CETs)
+are **built & tested** in `mastercoin-tx::crypto` and `mastercoin-escrow::dlc` (#235 / PR #237;
+spec #215 in [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)). Post-Taproot `P2TR`
+Schnorr DLCs, numeric price-curve CETs, and `mastercoin-shielded` conditional settlement remain
+specified for follow-up phases.)*
 
-### 8. Data feeds / oracles — Baseline PARTIAL -> LIVE (`AnyData`) + SPECIFIED (L1 & L2 Quorums)
+### 8. Data feeds / oracles — Baseline PARTIAL -> LIVE (`AnyData`) + BUILT (L2 Quorums)
 The old v0.5 data-stream types (30 Register a Data Stream, 31 Publish Data) were never implemented;
 type 31 was repurposed as `MSC_TYPE_NOTIFICATION` (omnicore.h). Generic data publishing is live on
 mainnet from block 0 via `AnyData` (type 200, `interpret_AnyData`, `MSC_ANYDATA_BLOCK = 0`), plus
 `NonFungibleData` (type 201, regtest-only), without built-in feed or oracle quorum semantics.
 
-*(Current status on `main`: Oracle semantics are now specified across both layers without a single
-centralized feed registry: on **L1**, `FEATURE_PEGGED` Types `61` (price attestation heartbeat) and
-`62` (timelocked oracle-set rotation) specify `t`-of-`n` quorum pricing for Phase B pegs in
-[PEG-DESIGN.md](PEG-DESIGN.md) §8; on **L2**, [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)
-§3.1 & §5 specify `t`-of-`n` Schnorr oracle announcements with cryptographic private-key extraction
-on equivocation and opt-in verifiable `MSC` (`#1`) oracle bonds.)*
+*(Current status on `main`: Oracle semantics are architected across both layers without a single
+centralized feed registry: on **L2**, `t`-of-`n` Schnorr oracle announcements
+(`Mastercoin:DLC:Outcome:v1`), anticipated outcome points, quorum attestation aggregation, and
+automatic cryptographic private-key extraction on equivocation are **built & tested** in
+`mastercoin-tx::crypto` and `mastercoin-escrow::dlc` (#235 / PR #237;
+[L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) §3.1, §5), alongside opt-in verifiable
+`MSC` (`#1`) oracle bonds; on **L1**, `FEATURE_PEGGED` Types `61` (price attestation heartbeat) and
+`62` (timelocked oracle-set rotation) remain specified for Phase B pegs in
+[PEG-DESIGN.md](PEG-DESIGN.md) §8.)*
 
 ### 9. Distributed e-commerce — Baseline MISSING -> BUILT & E2E-VERIFIED on L2
 Legacy spec types 60–63 (List Something for Sale, Initiate a Purchase, Respond to a Buyer Offer,
