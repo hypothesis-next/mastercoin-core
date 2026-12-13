@@ -60,15 +60,21 @@ public:
 
 private Q_SLOTS:
     void onToggleDaemonClicked();
+    void onBrowseWalletFileClicked();
     void onSyncClicked();
     void onRefreshClicked();
     void onCopyAddressClicked();
     void onSendClicked();
+    void onBackupWalletClicked();
+    void onShowRecoveryCodeClicked();
+    void onRestoreFromFileClicked();
+    void onRestoreFromCodeClicked();
     void onExportAuditKeyClicked();
 
 private:
     bool validateEndpoint(QUrl& baseOut, QString& tokenOut);
     void setStatus(const QString& text, bool isError = false);
+    void fetchStatus(const QUrl& base, const QString& token);
     void fetchAddress(const QUrl& base, const QString& token);
     void fetchBalances(const QUrl& base, const QString& token);
     void populateBalancesTable(const QJsonObject& balancesObj, int noteCount);
@@ -78,10 +84,13 @@ private:
 
     QLineEdit* m_urlEdit{nullptr};
     QLineEdit* m_tokenEdit{nullptr};
+    QLineEdit* m_walletFileEdit{nullptr};
+    QPushButton* m_browseWalletFileBtn{nullptr};
     QPushButton* m_startDaemonBtn{nullptr};
     QPushButton* m_syncBtn{nullptr};
     QPushButton* m_refreshBtn{nullptr};
     QLabel* m_statusLabel{nullptr};
+    QLabel* m_backupStatusLabel{nullptr};
 
     QPlainTextEdit* m_addressDisplay{nullptr};
     QPushButton* m_copyAddrBtn{nullptr};
@@ -96,6 +105,11 @@ private:
     QLineEdit* m_memoEdit{nullptr};
     QPushButton* m_sendBtn{nullptr};
     QLabel* m_sendResultLabel{nullptr};
+
+    QPushButton* m_backupMcwBtn{nullptr};
+    QPushButton* m_showRecoveryBtn{nullptr};
+    QPushButton* m_restoreFileBtn{nullptr};
+    QPushButton* m_restoreCodeBtn{nullptr};
 
     QPushButton* m_exportAuditBtn{nullptr};
     QPlainTextEdit* m_auditKeyDisplay{nullptr};
