@@ -1,0 +1,277 @@
+# Manual second-builder Guix reproducible-build verification (Issues #62, #211).
+#
+# Runs ONLY on explicit `workflow_dispatch` — never automatically on pushes or
+# PRs — on a fresh GitHub-hosted `ubuntu-24.04` x86_64 VM independent of local
+# maintainer hardware.
+#
+# Produces `SHA256SUMS.part` for the requested commit and target triple,
+# compares against a published reference hash file when provided, writes a
+# summary to the workflow run page, and uploads the hashes + build log as
+# artifacts.
+name: Guix Reproducible Build Verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Git commit SHA (7-40 hex chars) on this repo to build reproducibly'
+        required: true
+        default: '3403aa2906318cca4c302e7bb0f7b07efc7e7e6c'
+        type: string
+      host:
+        description: 'Guix target platform triple (HOSTS)'
+        required: true
+        default: 'x86_64-linux-gnu'
+        type: choice
+        options:
+          - x86_64-linux-gnu
+          - aarch64-linux-gnu
+          - x86_64-w64-mingw32
+          - arm-linux-gnueabihf
+          - riscv64-linux-gnu
+      expected_sha256_file:
+        description: 'Optional path in workflow ref to reference SHA256SUMS.part for MATCH/MISMATCH diff (leave empty to skip diff)'
+        required: false
+        default: 'doc/mastercoin/guix-3403aa290631-SHA256SUMS.part'
+        type: string
+      substitute_urls:
+        description: 'Space-separated Guix substitute URLs (defaults to Bordeaux)'
+        required: false
+        default: 'https://bordeaux.guix.gnu.org'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  guix-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_HOST: ${{ inputs.host }}
+          INPUT_EXPECTED: ${{ inputs.expected_sha256_file }}
+          INPUT_SUBS: ${{ inputs.substitute_urls }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_COMMIT}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "::error::Invalid commit SHA '${INPUT_COMMIT}' (expected 7-40 hex chars)"
+            exit 1
+          fi
+          case "${INPUT_HOST}" in
+            x86_64-linux-gnu|aarch64-linux-gnu|x86_64-w64-mingw32|arm-linux-gnueabihf|riscv64-linux-gnu) ;;
+            *)
+              echo "::error::Unsupported host triple '${INPUT_HOST}'"
+              exit 1
+              ;;
+          esac
+          if [ -n "${INPUT_EXPECTED}" ]; then
+            if [[ ! "${INPUT_EXPECTED}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${INPUT_EXPECTED}" == /* ]] || [[ "${INPUT_EXPECTED}" == *..* ]]; then
+              echo "::error::Invalid expected_sha256_file path '${INPUT_EXPECTED}'"
+              exit 1
+            fi
+          fi
+          if [[ ! "${INPUT_SUBS}" =~ ^https://[A-Za-z0-9._:/\ -]+$ ]]; then
+            echo "::error::Invalid substitute_urls '${INPUT_SUBS}'"
+            exit 1
+          fi
+          echo "commit=${INPUT_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "host=${INPUT_HOST}" >> "$GITHUB_OUTPUT"
+          echo "expected=${INPUT_EXPECTED}" >> "$GITHUB_OUTPUT"
+          echo "subs=${INPUT_SUBS}" >> "$GITHUB_OUTPUT"
+
+      - name: Free runner disk space for Guix store and build tree
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          echo "Disk after cleanup:"
+          df -h /
+
+      - name: Checkout workflow ref (for reference hash file)
+        uses: actions/checkout@v4
+        with:
+          path: ref-repo
+          fetch-depth: 1
+
+      - name: Capture expected SHA256SUMS (if present)
+        id: refhash
+        env:
+          EXPECTED_FILE: ${{ steps.validate.outputs.expected }}
+        run: |
+          set -euo pipefail
+          if [ -n "${EXPECTED_FILE}" ] && [ -f "ref-repo/${EXPECTED_FILE}" ]; then
+            cp "ref-repo/${EXPECTED_FILE}" "${RUNNER_TEMP}/expected-SHA256SUMS.part"
+            echo "has_expected=true" >> "$GITHUB_OUTPUT"
+            echo "Loaded reference hashes from ${EXPECTED_FILE}:"
+            cat "${RUNNER_TEMP}/expected-SHA256SUMS.part"
+          else
+            echo "has_expected=false" >> "$GITHUB_OUTPUT"
+            echo "No reference hash file loaded (will still produce and publish SHA256SUMS.part)."
+          fi
+
+      - name: Restore Guix checkout/auth cache and depends-sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/guix
+            ~/guix-depends-sources
+          key: guix-verify-cache-v1-${{ steps.validate.outputs.host }}
+          restore-keys: |
+            guix-verify-cache-v1-
+
+      - name: Install Guix and enable unprivileged user namespaces
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq guix
+          echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-guix-userns.conf >/dev/null
+          sudo sysctl -q --system
+          unshare -Ur true
+          sudo systemctl enable --now guix-daemon
+          systemctl is-active guix-daemon
+          guix gc --list-failures
+          guix --version
+
+      - name: Pull Guix channel from Codeberg mirror
+        env:
+          SUBS: ${{ steps.validate.outputs.subs }}
+        run: |
+          set -euo pipefail
+          JOBS="$(nproc)"
+          guix pull \
+            --url=https://codeberg.org/guix/guix.git \
+            --substitute-urls="${SUBS}" \
+            --cores="${JOBS}"
+          echo "$HOME/.config/guix/current/bin" >> "$GITHUB_PATH"
+          "$HOME/.config/guix/current/bin/guix" --version
+          "$HOME/.config/guix/current/bin/guix" describe | tee "${RUNNER_TEMP}/guix-describe.txt"
+
+      - name: Clone target commit cleanly
+        id: target
+        env:
+          TARGET_COMMIT: ${{ steps.validate.outputs.commit }}
+          REPO_URL: https://github.com/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/guix-src"
+          git clone "${REPO_URL}" "${RUNNER_TEMP}/guix-src"
+          cd "${RUNNER_TEMP}/guix-src"
+          git checkout "${TARGET_COMMIT}"
+          FULL_SHA="$(git rev-parse HEAD)"
+          SHORT12="$(git rev-parse --short=12 HEAD)"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short12=${SHORT12}" >> "$GITHUB_OUTPUT"
+          echo "Checked out ${FULL_SHA} (short12=${SHORT12})"
+
+      - name: Run Guix build (with 1 retry on transient substitute socket drop)
+        env:
+          TARGET_HOST: ${{ steps.validate.outputs.host }}
+          SHORT12: ${{ steps.target.outputs.short12 }}
+          SUBS: ${{ steps.validate.outputs.subs }}
+        run: |
+          set -eo pipefail
+          mkdir -p "$HOME/guix-depends-sources"
+          cd "${RUNNER_TEMP}/guix-src"
+          JOBS="$(nproc)"
+          attempt=1
+          while [ "$attempt" -le 2 ]; do
+            echo "=== Guix build attempt ${attempt} for HOST=${TARGET_HOST} at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+            rm -rf "guix-build-${SHORT12}/distsrc-${SHORT12}-${TARGET_HOST}"
+            if env HOSTS="${TARGET_HOST}" \
+                   JOBS="${JOBS}" \
+                   SOURCES_PATH="$HOME/guix-depends-sources" \
+                   SUBSTITUTE_URLS="${SUBS}" \
+                   ADDITIONAL_GUIX_TIMEMACHINE_FLAGS="--url=https://codeberg.org/guix/guix.git" \
+                   ./contrib/guix/guix-build 2>&1 | tee "${RUNNER_TEMP}/guix-build-attempt-${attempt}.log"; then
+              echo "=== Guix build succeeded on attempt ${attempt} ==="
+              exit 0
+            fi
+            echo "=== Attempt ${attempt} failed; retrying once (cached /gnu/store derivations will be reused) ==="
+            attempt=$((attempt + 1))
+            sleep 5
+          done
+          echo "::error::Guix build failed after 2 attempts"
+          exit 1
+
+      - name: Compare SHA256SUMS and write step summary
+        id: compare
+        env:
+          TARGET_HOST: ${{ steps.validate.outputs.host }}
+          FULL_SHA: ${{ steps.target.outputs.full_sha }}
+          SHORT12: ${{ steps.target.outputs.short12 }}
+          HAS_EXPECTED: ${{ steps.refhash.outputs.has_expected }}
+          EXPECTED_FILE: ${{ steps.validate.outputs.expected }}
+        run: |
+          set -euo pipefail
+          OUT_PART="${RUNNER_TEMP}/guix-src/guix-build-${SHORT12}/output/${TARGET_HOST}/SHA256SUMS.part"
+          if [ ! -f "${OUT_PART}" ]; then
+            echo "::error::Missing output checksum file ${OUT_PART}"
+            exit 1
+          fi
+          cp "${OUT_PART}" "${RUNNER_TEMP}/produced-SHA256SUMS.part"
+
+          VERDICT="UNCOMPARED"
+          DIFF_OUT=""
+          if [ "${HAS_EXPECTED}" = "true" ]; then
+            if DIFF_OUT="$(diff -u <(sort -k2 "${RUNNER_TEMP}/expected-SHA256SUMS.part") <(sort -k2 "${RUNNER_TEMP}/produced-SHA256SUMS.part"))"; then
+              VERDICT="MATCH"
+            else
+              VERDICT="MISMATCH"
+            fi
+          fi
+
+          {
+            echo "## Guix Second-Builder Verification: **${VERDICT}**"
+            echo ""
+            echo "- **Commit:** \`${FULL_SHA}\`"
+            echo "- **Target (\`HOSTS\`):** \`${TARGET_HOST}\`"
+            echo "- **Runner:** \`ubuntu-24.04\` (GitHub-hosted x86_64 VM)"
+            if [ "${HAS_EXPECTED}" = "true" ]; then
+              echo "- **Reference file:** \`${EXPECTED_FILE}\`"
+            fi
+            echo ""
+            echo "### Guix channel"
+            echo '```text'
+            cat "${RUNNER_TEMP}/guix-describe.txt"
+            echo '```'
+            echo ""
+            echo "### Produced \`SHA256SUMS.part\`"
+            echo '```text'
+            cat "${RUNNER_TEMP}/produced-SHA256SUMS.part"
+            echo '```'
+            if [ "${VERDICT}" = "MISMATCH" ]; then
+              echo ""
+              echo "### Diff vs reference"
+              echo '```diff'
+              echo "${DIFF_OUT}"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cat "$GITHUB_STEP_SUMMARY"
+          if [ "${VERDICT}" = "MISMATCH" ]; then
+            echo "::error::Guix SHA-256 MISMATCH against ${EXPECTED_FILE}"
+            exit 1
+          fi
+
+      - name: Upload SHA256SUMS.part and build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guix-verify-${{ steps.target.outputs.short12 }}-${{ steps.validate.outputs.host }}
+          path: |
+            ${{ runner.temp }}/produced-SHA256SUMS.part
+            ${{ runner.temp }}/guix-describe.txt
+            ${{ runner.temp }}/guix-build-attempt-*.log
+          if-no-files-found: warn
+          retention-days: 90
