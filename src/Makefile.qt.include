@@ -105,7 +105,9 @@ QT_MOC_CPP = \
   qt/moc_balancesdialog.cpp \
   qt/moc_metadexdialog.cpp \
   qt/moc_metadexcanceldialog.cpp \
-  qt/moc_tradehistorydialog.cpp
+  qt/moc_tradehistorydialog.cpp \
+  qt/moc_shieldeddialog.cpp \
+  qt/moc_commercedialog.cpp
 
 BITCOIN_MM = \
   qt/macdockiconhandler.mm \
@@ -195,7 +197,9 @@ BITCOIN_QT_H = \
   qt/metadexcanceldialog.h \
   qt/tradehistorydialog.h \
   qt/sendmpdialog.h \
-  qt/omnicore_qtutils.h
+  qt/omnicore_qtutils.h \
+  qt/shieldeddialog.h \
+  qt/commercedialog.h
 
 QT_RES_FONTS = \
   qt/res/fonts/RobotoMono-Bold.ttf
@@ -332,7 +336,9 @@ BITCOIN_QT_WALLET_CPP = \
   qt/balancesdialog.cpp \
   qt/metadexdialog.cpp \
   qt/metadexcanceldialog.cpp \
-  qt/tradehistorydialog.cpp
+  qt/tradehistorydialog.cpp \
+  qt/shieldeddialog.cpp \
+  qt/commercedialog.cpp
 BITCOIN_QT_CPP = $(BITCOIN_QT_BASE_CPP)
 if TARGET_WINDOWS
 BITCOIN_QT_CPP += $(BITCOIN_QT_WINDOWS_CPP)

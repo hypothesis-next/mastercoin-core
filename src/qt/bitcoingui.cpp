@@ -275,14 +275,14 @@ void BitcoinGUI::createActions()
     tabGroup->addAction(overviewAction);
 
     balancesAction = new QAction(platformStyle->SingleColorIcon(":/icons/balances"), tr("&Balances"), this);
-    balancesAction->setStatusTip(tr("Show Omni Layer balances"));
+    balancesAction->setStatusTip(tr("Show Mastercoin balances"));
     balancesAction->setToolTip(balancesAction->statusTip());
     balancesAction->setCheckable(true);
     balancesAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_2));
     tabGroup->addAction(balancesAction);
 
     sendCoinsAction = new QAction(platformStyle->SingleColorIcon(":/icons/send"), tr("&Send"), this);
-    sendCoinsAction->setStatusTip(tr("Send Omni Layer and Bitcoin transactions"));
+    sendCoinsAction->setStatusTip(tr("Send Mastercoin and Bitcoin transactions"));
     sendCoinsAction->setToolTip(sendCoinsAction->statusTip());
     sendCoinsAction->setCheckable(true);
     sendCoinsAction->setShortcut(QKeySequence(QStringLiteral("Alt+2")));
@@ -315,11 +315,25 @@ void BitcoinGUI::createActions()
     }
 
     toolboxAction = new QAction(platformStyle->SingleColorIcon(":/icons/tools"), tr("&Toolbox"), this);
-    toolboxAction->setStatusTip(tr("Tools to obtain varions Omni Layer information and transaction information"));
+    toolboxAction->setStatusTip(tr("Tools to obtain various Mastercoin protocol and transaction information"));
     toolboxAction->setToolTip(toolboxAction->statusTip());
     toolboxAction->setCheckable(true);
     toolboxAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_7));
     tabGroup->addAction(toolboxAction);
+
+    shieldedAction = new QAction(platformStyle->SingleColorIcon(":/icons/lock_closed"), tr("S&hielded"), this);
+    shieldedAction->setStatusTip(tr("Private Mastercoin Shielded Layer wallet (local mastercoin-shielded-wallet daemon)"));
+    shieldedAction->setToolTip(shieldedAction->statusTip());
+    shieldedAction->setCheckable(true);
+    shieldedAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_8));
+    tabGroup->addAction(shieldedAction);
+
+    commerceAction = new QAction(platformStyle->SingleColorIcon(":/icons/tx_inout"), tr("&Commerce"), this);
+    commerceAction->setStatusTip(tr("Gasless MetaDEx quotes, 2-of-3 escrow drafts, and sponsor relay (local mastercoin-sponsor daemon)"));
+    commerceAction->setToolTip(commerceAction->statusTip());
+    commerceAction->setCheckable(true);
+    commerceAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_9));
+    tabGroup->addAction(commerceAction);
 
 #ifdef ENABLE_WALLET
     // These showNormalIfMinimized are needed because Send Coins and Receive Coins
@@ -338,6 +352,10 @@ void BitcoinGUI::createActions()
     connect(exchangeAction, &QAction::triggered, [this]{ gotoExchangePage(); });
     connect(toolboxAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
     connect(toolboxAction, &QAction::triggered, [this]{ gotoToolboxPage(); });
+    connect(shieldedAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
+    connect(shieldedAction, &QAction::triggered, this, &BitcoinGUI::gotoShieldedPage);
+    connect(commerceAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
+    connect(commerceAction, &QAction::triggered, this, &BitcoinGUI::gotoCommercePage);
 #endif // ENABLE_WALLET
 
     quitAction = new QAction(tr("E&xit"), this);
@@ -626,6 +644,8 @@ void BitcoinGUI::createToolBars()
         toolbar->addAction(exchangeAction);
         toolbar->addAction(historyAction);
         toolbar->addAction(toolboxAction);
+        toolbar->addAction(shieldedAction);
+        toolbar->addAction(commerceAction);
         overviewAction->setChecked(true);
 
 #ifdef ENABLE_WALLET
@@ -825,6 +845,8 @@ void BitcoinGUI::setWalletActionsEnabled(bool enabled)
     receiveCoinsAction->setEnabled(enabled);
     historyAction->setEnabled(enabled);
     toolboxAction->setEnabled(enabled);
+    shieldedAction->setEnabled(enabled);
+    commerceAction->setEnabled(enabled);
     encryptWalletAction->setEnabled(enabled);
     backupWalletAction->setEnabled(enabled);
     changePassphraseAction->setEnabled(enabled);
@@ -1005,6 +1027,18 @@ void BitcoinGUI::gotoToolboxPage()
 {
     toolboxAction->setChecked(true);
     if (walletFrame) walletFrame->gotoToolboxPage();
+}
+
+void BitcoinGUI::gotoShieldedPage()
+{
+    shieldedAction->setChecked(true);
+    if (walletFrame) walletFrame->gotoShieldedPage();
+}
+
+void BitcoinGUI::gotoCommercePage()
+{
+    commerceAction->setChecked(true);
+    if (walletFrame) walletFrame->gotoCommercePage();
 }
 
 void BitcoinGUI::gotoReceiveCoinsPage()
