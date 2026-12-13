@@ -116,6 +116,10 @@ mainnet-activated at `MSC_STO_BLOCK = 342650` (rules.cpp:254), pays a property's
 not exist; the STO v1 variant is additionally never-activated on mainnet (`MSC_STOV1_BLOCK`,
 rules.cpp:258), though enabled on regtest.
 
+*(Follow-up design spec: [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md) specifies both zero-consensus
+Tier 1 snapshot voting via `AnyData` Type 200 + gasless off-chain ballots and optional Tier 2
+binding L1 execution behind `FEATURE_VOTING = 25` at `NEVER_ACTIVATED_BLOCK`.)*
+
 ## Bonus: implemented but never mainnet-activated (the revival's low-hanging fruit)
 
 These are fully coded in the maintained tree and blocked only by a `NEVER_ACTIVATED_BLOCK`
