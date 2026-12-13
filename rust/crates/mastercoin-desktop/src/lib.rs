@@ -13,14 +13,17 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use mastercoin_escrow::{
-    random_trade_nonce, AnonymousReview, AttestationKind, BlindReviewToken, BlindedTradeProof,
-    IdentityCard, PrivateEscrowSession, ReceiptOutcome, WotAttestation, WotGraph, WotRole,
+    export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,
+    random_trade_nonce, save_wot_graph, AnonymousReview, AttestationKind, BlindReviewToken,
+    BlindedTradeProof, IdentityCard, PrivateEscrowSession, ReceiptOutcome, WotAttestation,
+    WotGraph, WotRole,
 };
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hex;
@@ -49,6 +52,7 @@ pub struct DesktopConfig {
     pub shielded_token_hex: Option<String>,
     pub sponsor_addr: SocketAddr,
     pub socks5_proxy: Option<SocketAddr>,
+    pub wot_store_path: Option<PathBuf>,
 }
 
 impl Default for DesktopConfig {
@@ -61,6 +65,7 @@ impl Default for DesktopConfig {
             shielded_token_hex: None,
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
             socks5_proxy: None,
+            wot_store_path: None,
         }
     }
 }
@@ -143,11 +148,16 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking failed: {}", e))?;
 
+    let initial_wot = match cfg.wot_store_path.as_deref() {
+        Some(path) => load_or_new_wot_graph(path)
+            .map_err(|e| format!("failed to load WOT store {}: {}", path.display(), e))?,
+        None => WotGraph::new(),
+    };
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
     let shared_cfg = Arc::new(cfg);
     let shared_contacts = Arc::new(ContactBook::new());
-    let shared_wot = Arc::new(Mutex::new(WotGraph::new()));
+    let shared_wot = Arc::new(Mutex::new(initial_wot));
 
     let handle = thread::spawn(move || {
         while !shutdown_bg.load(Ordering::SeqCst) {
@@ -405,9 +415,12 @@ fn handle_connection(
             };
             write_http(&mut stream, 200, "application/json", j.as_bytes())
         }
-        ("POST", "/api/v1/commerce/wot/seed") => handle_wot_seed(&mut stream, wot, body),
+        ("POST", "/api/v1/commerce/wot/seed") => handle_wot_seed(&mut stream, cfg, wot, body),
         ("POST", "/api/v1/commerce/wot/evaluate") => handle_wot_evaluate(&mut stream, wot, body),
-        ("POST", "/api/v1/commerce/wot/ingest") => handle_wot_ingest(&mut stream, wot, body),
+        ("POST", "/api/v1/commerce/wot/export-passport") => {
+            handle_wot_export_passport(&mut stream, wot, body)
+        }
+        ("POST", "/api/v1/commerce/wot/ingest") => handle_wot_ingest(&mut stream, cfg, wot, body),
 
         // Transparent L1 Sponsor & MetaDEx bridge (opt-in fallback)
         ("GET", "/api/v1/commerce/status") => {
@@ -750,8 +763,16 @@ fn parse_receipt_outcome(s: &str) -> Result<ReceiptOutcome, String> {
     }
 }
 
+fn persist_wot_if_configured(cfg: &DesktopConfig, graph: &WotGraph) -> Result<(), String> {
+    if let Some(ref path) = cfg.wot_store_path {
+        save_wot_graph(path, graph)?;
+    }
+    Ok(())
+}
+
 fn handle_wot_seed(
     stream: &mut TcpStream,
+    cfg: &DesktopConfig,
     wot: &Mutex<WotGraph>,
     body: &str,
 ) -> Result<(), String> {
@@ -787,23 +808,28 @@ fn handle_wot_seed(
         Some(w as u8)
     };
 
-    let result = {
+    let result: Result<String, (u16, String)> = {
         let mut guard = match lock_wot(wot) {
             Ok(g) => g,
             Err(e) => return write_json_error(stream, 500, &e),
         };
-        if remove {
+        let mut_res = if remove {
             guard.remove_trusted_seed(&pubkey);
-            Ok(guard.counts_json())
+            Ok(())
         } else {
-            guard
-                .add_trusted_seed(pubkey, weight_opt.unwrap_or(100))
-                .map(|()| guard.counts_json())
+            guard.add_trusted_seed(pubkey, weight_opt.unwrap_or(100))
+        };
+        match mut_res {
+            Ok(()) => match persist_wot_if_configured(cfg, &guard) {
+                Ok(()) => Ok(guard.counts_json()),
+                Err(e) => Err((500, format!("failed to persist WOT store: {}", e))),
+            },
+            Err(e) => Err((400, e)),
         }
     };
     match result {
         Ok(j) => write_http(stream, 200, "application/json", j.as_bytes()),
-        Err(e) => write_json_error(stream, 400, &e),
+        Err((code, e)) => write_json_error(stream, code, &e),
     }
 }
 
@@ -848,6 +874,44 @@ fn handle_wot_evaluate(
     }
 }
 
+fn handle_wot_export_passport(
+    stream: &mut TcpStream,
+    wot: &Mutex<WotGraph>,
+    body: &str,
+) -> Result<(), String> {
+    let fields = match parse_top_level_json_object(body) {
+        Ok(f) => f,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pk_hex = match take_unique_str(&fields, "pubkey") {
+        Ok(Some(v)) => v,
+        Ok(None) => return write_json_error(stream, 400, "missing pubkey"),
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let pubkey = match parse_pubkey_hex(pk_hex, "pubkey") {
+        Ok(k) => k,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let role_str = match take_unique_str(&fields, "role") {
+        Ok(Some(r)) => r,
+        Ok(None) => "seller",
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+    let role = match WotRole::parse(role_str) {
+        Ok(r) => r,
+        Err(e) => return write_json_error(stream, 400, &e),
+    };
+
+    let bundle_json = {
+        let guard = match lock_wot(wot) {
+            Ok(g) => g,
+            Err(e) => return write_json_error(stream, 500, &e),
+        };
+        export_passport_bundle_json(&guard, &pubkey, role)
+    };
+    write_http(stream, 200, "application/json", bundle_json.as_bytes())
+}
+
 enum VerifiedWotArtifact {
     Card(IdentityCard),
     Attestation(WotAttestation),
@@ -857,6 +921,7 @@ enum VerifiedWotArtifact {
 
 fn handle_wot_ingest(
     stream: &mut TcpStream,
+    cfg: &DesktopConfig,
     wot: &Mutex<WotGraph>,
     body: &str,
 ) -> Result<(), String> {
@@ -864,13 +929,41 @@ fn handle_wot_ingest(
         Ok(f) => f,
         Err(e) => return write_json_error(stream, 400, &e),
     };
+    // Support portable Passport Bundles (`schema: "mastercoin-wot-bundle-v1"`) directly.
+    if let Ok(Some("mastercoin-wot-bundle-v1")) = take_unique_str(&fields, "schema") {
+        let bundle_res: Result<String, (u16, String)> = {
+            let mut guard = match lock_wot(wot) {
+                Ok(g) => g,
+                Err(e) => return write_json_error(stream, 500, &e),
+            };
+            match ingest_bundle_or_artifact_json(&mut guard, body) {
+                Ok(report) => {
+                    if report.accepted > 0 {
+                        if let Err(e) = persist_wot_if_configured(cfg, &guard) {
+                            return write_json_error(
+                                stream,
+                                500,
+                                &format!("failed to persist WOT store: {}", e),
+                            );
+                        }
+                    }
+                    Ok(report.to_json())
+                }
+                Err(e) => Err((400, e)),
+            }
+        };
+        return match bundle_res {
+            Ok(j) => write_http(stream, 200, "application/json", j.as_bytes()),
+            Err((code, e)) => write_json_error(stream, code, &e),
+        };
+    }
     let kind = match take_unique_str(&fields, "kind") {
         Ok(Some(k)) => k,
         Ok(None) => {
             return write_json_error(
                 stream,
                 400,
-                "missing kind (card, attestation, blinded_trade, or anonymous_review)",
+                "missing kind (card, attestation, blinded_trade, anonymous_review) or schema mastercoin-wot-bundle-v1",
             )
         }
         Err(e) => return write_json_error(stream, 400, &e),
@@ -1122,7 +1215,7 @@ fn handle_wot_ingest(
         Err(e) => return write_json_error(stream, 400, &e),
     };
 
-    let insert_res = {
+    let insert_res: Result<String, (u16, String)> = {
         let mut guard = match lock_wot(wot) {
             Ok(g) => g,
             Err(e) => return write_json_error(stream, 500, &e),
@@ -1133,11 +1226,17 @@ fn handle_wot_ingest(
             VerifiedWotArtifact::BlindedTrade(p) => guard.insert_verified_blinded_trade(p),
             VerifiedWotArtifact::AnonymousReview(r) => guard.insert_verified_anonymous_review(r),
         };
-        r.map(|()| guard.counts_json())
+        match r {
+            Ok(()) => match persist_wot_if_configured(cfg, &guard) {
+                Ok(()) => Ok(guard.counts_json()),
+                Err(e) => Err((500, format!("failed to persist WOT store: {}", e))),
+            },
+            Err(e) => Err((400, e)),
+        }
     };
     match insert_res {
         Ok(j) => write_http(stream, 200, "application/json", j.as_bytes()),
-        Err(e) => write_json_error(stream, 400, &e),
+        Err((code, e)) => write_json_error(stream, code, &e),
     }
 }
 
@@ -1938,6 +2037,7 @@ mod tests {
             shielded_token_hex: Some("cafebabe".to_string()),
             sponsor_addr: mock_sponsor,
             socks5_proxy: Some("127.0.0.1:9050".parse().unwrap()),
+            wot_store_path: None,
         };
         let mut srv = spawn_desktop_server(cfg).unwrap();
 
@@ -2109,6 +2209,7 @@ mod tests {
             shielded_token_hex: Some("deadbeef".to_string()),
             sponsor_addr: mock_sponsor,
             socks5_proxy: None,
+            wot_store_path: None,
         };
         let mut srv = spawn_desktop_server(cfg).unwrap();
 
@@ -2311,6 +2412,7 @@ mod tests {
             shielded_token_hex: None,
             sponsor_addr: mock,
             socks5_proxy: None,
+            wot_store_path: None,
         };
         let mut srv = spawn_desktop_server(cfg).unwrap();
 
@@ -2581,5 +2683,208 @@ mod tests {
         assert!(rev_eval.contains("\"score\":0"), "got: {rev_eval}");
 
         srv.stop();
+    }
+
+    #[test]
+    fn desktop_shell_persists_wot_store_and_roundtrips_passport_bundle() {
+        use mastercoin_tx::crypto::SecretKey;
+        use mastercoin_wire::hash::sha256;
+
+        let make_sk = |seed: u8| {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Regtest).unwrap()
+        };
+        let seed_sk = make_sk(31);
+        let seller_sk = make_sk(32);
+        let seed_pk = seed_sk.compressed_pubkey();
+        let seller_pk = seller_sk.compressed_pubkey();
+        let seed_hex = hex::encode(&seed_pk);
+        let seller_hex = hex::encode(&seller_pk);
+
+        let store_path = std::env::temp_dir().join(format!(
+            "mastercoin-desktop-wot-persist-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&store_path);
+
+        let mock = spawn_mock_http(None, r#"{"ok":true}"#);
+        let cfg1 = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock,
+            proxy_api_key: None,
+            shielded_addr: mock,
+            shielded_token_hex: None,
+            sponsor_addr: mock,
+            socks5_proxy: None,
+            wot_store_path: Some(store_path.clone()),
+        };
+        let mut srv1 = spawn_desktop_server(cfg1).unwrap();
+
+        // 1. Add trusted seed, ingest seller card + vouch on server 1
+        let (st, _) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/seed",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seed_hex}","weight":100}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let card = IdentityCard::create_signed(
+            &seller_sk,
+            WotRole::Seller,
+            "Persist Seller".to_string(),
+            None,
+            None,
+            0,
+            None,
+            1_750_000_000,
+        )
+        .unwrap();
+        let card_body = format!(
+            r#"{{"kind":"card","version":1,"identity_pubkey":"{}","role":"seller","display_name":"Persist Seller","onion_endpoint":null,"shielded_address_hash":null,"fee_bps":0,"bond_address":null,"created_at":1750000000,"signature":"{}"}}"#,
+            seller_hex,
+            hex::encode(&card.signature)
+        );
+        let (st, _) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&card_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let vouch = WotAttestation::create_signed(
+            &seed_sk,
+            seller_pk,
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 90 },
+            1_750_000_010,
+            sha256(b"trusted-seller"),
+        )
+        .unwrap();
+        let vouch_body = format!(
+            r#"{{"kind":"attestation","issuer_pubkey":"{}","subject_pubkey":"{}","role":"seller","action":"vouch","weight":90,"note_hash":"{}","issued_at":1750000010,"signature":"{}"}}"#,
+            seed_hex,
+            seller_hex,
+            hex::encode(&sha256(b"trusted-seller")),
+            hex::encode(&vouch.signature)
+        );
+        let (st, _) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&vouch_body),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        // 2. Export portable Passport Bundle from server 1
+        let (st, passport_bundle) = http_forward(
+            srv1.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/export-passport",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seller_hex}","role":"seller"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(
+            passport_bundle.contains("\"schema\":\"mastercoin-wot-bundle-v1\""),
+            "got: {passport_bundle}"
+        );
+        assert!(passport_bundle.contains("Persist Seller"), "got: {passport_bundle}");
+
+        // Stop server 1 and verify persistence across restart on server 2
+        srv1.stop();
+        assert!(store_path.is_file(), "WOT store file must be persisted on disk");
+
+        let cfg2 = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock,
+            proxy_api_key: None,
+            shielded_addr: mock,
+            shielded_token_hex: None,
+            sponsor_addr: mock,
+            socks5_proxy: None,
+            wot_store_path: Some(store_path.clone()),
+        };
+        let mut srv2 = spawn_desktop_server(cfg2).unwrap();
+        let (st, eval_restarted) = http_forward(
+            srv2.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/evaluate",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seller_hex}","role":"seller"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(
+            eval_restarted.contains("\"verdict\":\"TRUSTED\""),
+            "restarted desktop server must preserve WOT score, got: {eval_restarted}"
+        );
+        srv2.stop();
+
+        // 3. Import exported Passport Bundle into a brand-new server 3 (with seed added)
+        let cfg3 = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            proxy_addr: mock,
+            proxy_api_key: None,
+            shielded_addr: mock,
+            shielded_token_hex: None,
+            sponsor_addr: mock,
+            socks5_proxy: None,
+            wot_store_path: None,
+        };
+        let mut srv3 = spawn_desktop_server(cfg3).unwrap();
+        let (st, _) = http_forward(
+            srv3.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/seed",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seed_hex}","weight":100}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let (st, ingest_bundle_resp) = http_forward(
+            srv3.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/ingest",
+            &[],
+            Some(&passport_bundle),
+        )
+        .unwrap();
+        assert_eq!(st, 200, "got: {ingest_bundle_resp}");
+        assert!(
+            ingest_bundle_resp.contains("\"accepted\":2"),
+            "expected card + vouch accepted from Passport Bundle, got: {ingest_bundle_resp}"
+        );
+
+        let (st, eval_imported) = http_forward(
+            srv3.listen_addr,
+            "POST",
+            "/api/v1/commerce/wot/evaluate",
+            &[],
+            Some(&format!(r#"{{"pubkey":"{seller_hex}","role":"seller"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(
+            eval_imported.contains("\"verdict\":\"TRUSTED\""),
+            "imported Passport Bundle must yield TRUSTED, got: {eval_imported}"
+        );
+
+        srv3.stop();
+        let _ = std::fs::remove_file(&store_path);
     }
 }

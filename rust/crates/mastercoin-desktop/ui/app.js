@@ -638,6 +638,18 @@
     $("out-wot-eval").textContent = pretty(res.data);
   });
 
+  $("btn-wot-export").addEventListener("click", async () => {
+    const pubkey = $("wot-eval-pubkey").value.trim();
+    const role = $("wot-eval-role").value || "seller";
+    if (!pubkey) {
+      $("out-wot-eval").textContent = "Enter a 66-hex compressed Identity Pubkey first.";
+      return;
+    }
+    $("out-wot-eval").textContent = "Exporting portable Passport Bundle…";
+    const res = await api("POST", "/api/v1/commerce/wot/export-passport", { pubkey, role });
+    $("out-wot-eval").textContent = pretty(res.data);
+  });
+
   $("btn-wot-summary").addEventListener("click", async () => {
     $("out-wot-eval").textContent = "Loading local WOT summary…";
     const res = await api("GET", "/api/v1/commerce/wot/summary");

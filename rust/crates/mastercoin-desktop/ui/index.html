@@ -540,6 +540,7 @@
             </div>
             <div class="row">
               <button class="btn" id="btn-wot-eval" type="button">Evaluate Local WOT Score</button>
+              <button class="btn secondary" id="btn-wot-export" type="button">Export Passport Bundle</button>
               <button class="btn secondary" id="btn-wot-summary" type="button">View WOT Summary</button>
             </div>
             <pre class="out" id="out-wot-eval">Enter a seller or arbiter Identity Pubkey to inspect local trust verdict…</pre>
@@ -562,11 +563,11 @@
 
           <article class="card">
             <div class="card-kicker">Portable Reputation · Cryptographically Verified</div>
-            <h3>Import Signed WOT Card / Vouch / Blinded Receipt</h3>
-            <p class="muted">Paste a signed JSON artifact (<code>kind</code>: <code>card</code>, <code>attestation</code>, <code>blinded_trade</code>, or <code>anonymous_review</code>). Forged signatures, self-vouches, and duplicate tokens are rejected automatically.</p>
+            <h3>Import Signed WOT Artifact or Passport Bundle</h3>
+            <p class="muted">Paste a signed WOT JSON artifact (<code>kind</code>: <code>card</code>, <code>attestation</code>, <code>blinded_trade</code>, or <code>anonymous_review</code>) or a portable <strong>Passport Bundle</strong> (<code>schema: "mastercoin-wot-bundle-v1"</code>). Forged signatures, self-vouches, and duplicate tokens are rejected automatically.</p>
             <label class="field">
-              <span>Signed WOT Artifact JSON</span>
-              <textarea id="wot-ingest-json" rows="8" placeholder='{"kind":"card","identity_pubkey":"...","role":"seller","display_name":"...","created_at":1750000000,"signature":"..."}'></textarea>
+              <span>Signed WOT Artifact or Passport Bundle JSON</span>
+              <textarea id="wot-ingest-json" rows="8" placeholder='{"schema":"mastercoin-wot-bundle-v1",...} or {"kind":"card","identity_pubkey":"...","role":"seller","display_name":"...","created_at":1750000000,"signature":"..."}'></textarea>
             </label>
             <button class="btn" id="btn-wot-ingest" type="button">Verify &amp; Import to Local WOT</button>
             <pre class="out" id="out-wot-ingest">Verification result appears here…</pre>

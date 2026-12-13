@@ -22,6 +22,7 @@ fn usage() {
            --pool-addr <addr:port>           Shielded pool address (loopback or .onion:port with --socks5; default: 127.0.0.1:18700)\n\
            --socks5 <127.0.0.1:port>         Optional local Tor SOCKS5 proxy for .onion pool routing\n\
            --sponsor-addr <127.0.0.1:port>   Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
+           --wot-store <path>                Optional persistent Private Web-of-Trust JSON store file\n\
            --managed                         Auto-start local sibling daemons with an auto-generated loopback token\n\
            --open                            Open the desktop UI in the default browser\n\
            -h, --help                        Show this help message"
@@ -119,6 +120,13 @@ fn main() {
                     eprintln!("invalid --sponsor-addr '{}': {}", v, e);
                     std::process::exit(2);
                 });
+            }
+            "--wot-store" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --wot-store");
+                    std::process::exit(2);
+                });
+                cfg.wot_store_path = Some(std::path::PathBuf::from(v));
             }
             other => {
                 eprintln!("unknown option: {}", other);
