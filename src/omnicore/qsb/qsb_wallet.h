@@ -276,6 +276,48 @@ public:
                            bool requireSolvedPuzzles = true);
 
     /**
+     * Public-only grind bundle for external GPU search (zero HORS preimages).
+     * Matches Avihu Levy's Config A GPU solver input layout byte-for-byte.
+     */
+    struct QSBGrindBundle {
+        COutPoint funding_outpoint;
+        CAmount funding_amount{0};
+        COutPoint helper_outpoint;
+        CAmount helper_amount{0};
+        uint32_t helper_sequence{0xfffffffe};
+        CScript dest_script;
+        CAmount output_value{0};
+        CAmount fee_sat{0};
+        int32_t tx_version{1};
+        unsigned int qsb_input_index{1};
+        QSBConfig config;
+        CScript full_script;
+        std::vector<unsigned char> pin_sig;
+        std::vector<unsigned char> sig_r1;
+        std::vector<unsigned char> sig_r2;
+        std::vector<unsigned char> pin_scriptcode_sha256;
+        std::vector<std::vector<unsigned char>> round1_dummy_sigs;
+        std::vector<std::vector<unsigned char>> round2_dummy_sigs;
+        std::vector<unsigned char> txin0_preimage;
+        std::vector<unsigned char> txin1_prefix;
+        std::vector<unsigned char> serialized_output;
+        std::vector<unsigned char> pin_prefix;
+    };
+
+    /**
+     * Export a strictly public-only grind bundle for a funded QSB outpoint.
+     * Never exposes secret HORS preimages.
+     */
+    bool ExportGrindBundle(interfaces::Wallet* iWallet,
+                           const COutPoint& qsbOutpoint,
+                           const CScript& destScript,
+                           const std::vector<unsigned char>& omniPayload,
+                           QSBGrindBundle& outBundle,
+                           std::string& outError,
+                           const std::optional<COutPoint>& helperOutpoint = std::nullopt,
+                           CAmount feeSat = 0);
+
+    /**
      * Stored material for a funded QSB outpoint.
      */
     struct StoredMaterial {
