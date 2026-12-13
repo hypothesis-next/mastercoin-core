@@ -1,6 +1,6 @@
-# Linux build and test for Omni Core.
+# Linux build and test for Mastercoin Core.
 #
-# Runs on pushes to the maintained branch and to ci/** branches.
+# Runs on pushes to the main branch and to ci/** branches.
 # workflow_dispatch can build any other ref (for example a PR branch) without
 # changing that branch: pass it as the "ref" input.
 name: Linux CI
@@ -14,6 +14,7 @@ on:
       - 'ci/**'
   pull_request:
     branches:
+      - main
       - maintained
     paths:
       - 'src/**'
