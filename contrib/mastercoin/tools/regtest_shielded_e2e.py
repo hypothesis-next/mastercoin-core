@@ -252,8 +252,10 @@ def main() -> int:
         else:
             print("[1/7] Skipping omnicored (--pool-only mode)")
 
-        # 2. Launch 3 Rust federation operator signers (health-checked; 2-of-3 quorum signing covered in pool_and_wallet_e2e.rs)
+        # 2. Launch 3 Rust federation operator signers and collect their pinned 33-byte pubkeys
         print("[2/7] Launching 3 x mastercoin-shielded-operator ...")
+        op_procs: list[subprocess.Popen] = []
+        op_specs: list[str] = []
         for i in range(1, 4):
             op_port = pick_free_port()
             op_tok = secrets.token_hex(32)
@@ -272,32 +274,39 @@ def main() -> int:
                 stderr=op_log,
             )
             procs.append(op_proc)
+            op_procs.append(op_proc)
             op_info = wait_for_http_ready(
                 f"http://127.0.0.1:{op_port}/health",
                 proc=op_proc,
             )
             assert op_info["operator_id"] == f"op{i}"
+            op_specs.append(f"op{i},127.0.0.1:{op_port},{op_info['pubkey']},{op_tok}")
 
-        # 3. Launch Rust Shielded Pool daemon with WAL
+        # 3. Launch Rust Shielded Pool daemon wired to all 3 operators with --quorum 2 & WAL
         pool_port = pick_free_port()
         pool_admin_tok = secrets.token_hex(32)
         wal_path = tmpdir / "pool.wal"
-        print(f"[3/7] Launching mastercoin-shielded-pool on 127.0.0.1:{pool_port} ...")
+        print(f"[3/7] Launching mastercoin-shielded-pool on 127.0.0.1:{pool_port} (2-of-3 quorum) ...")
         pool_log = open_log("pool.log")
+        pool_cmd = [
+            str(pool_bin),
+            "--bind",
+            f"127.0.0.1:{pool_port}",
+            "--admin-token-hex",
+            pool_admin_tok,
+            "--assets",
+            "1,3,31",
+            "--ring-size",
+            "8",
+            "--wal",
+            str(wal_path),
+            "--quorum",
+            "2",
+        ]
+        for spec in op_specs:
+            pool_cmd.extend(["--operator", spec])
         pool_proc = subprocess.Popen(
-            [
-                str(pool_bin),
-                "--bind",
-                f"127.0.0.1:{pool_port}",
-                "--admin-token-hex",
-                pool_admin_tok,
-                "--assets",
-                "1,3,31",
-                "--ring-size",
-                "8",
-                "--wal",
-                str(wal_path),
-            ],
+            pool_cmd,
             stdout=pool_log,
             stderr=pool_log,
         )
@@ -415,7 +424,11 @@ def main() -> int:
         send_json = json.loads(txt)
         assert send_json["ok"] is True and send_json["batched"] is True
 
-        # Flush shuffled epoch & verify balances
+        # Stop op3 before epoch flush -> verify live 2-of-3 quorum failover!
+        op_procs[2].terminate()
+        op_procs[2].wait(timeout=5)
+
+        # Flush shuffled epoch & verify 2-of-3 quorum attestations + balances
         st, txt, _ = http_request(
             f"http://127.0.0.1:{pool_port}/v2/epoch/flush",
             method="POST",
@@ -425,6 +438,7 @@ def main() -> int:
         assert st == 200, f"epoch flush failed ({st}): {txt}"
         flush_json = json.loads(txt)
         assert flush_json["epoch"] == 1 and flush_json["ok"] is True
+        assert flush_json["attestation_count"] == 2, f"expected 2-of-3 quorum, got: {flush_json}"
 
         st, txt, _ = http_request(f"http://127.0.0.1:{bob_port}/wallet/sync", method="POST", body=b"{}", headers=bob_hdrs)
         assert st == 200
