@@ -474,22 +474,10 @@ impl ShieldedWallet {
         let in_blinding = self.owned_notes[note_pos].total_blinding.expose();
         let in_sk = self.owned_notes[note_pos].note_sk.expose();
 
-        // Build strictly ascending decoy ring of size `decoy_ring_size` containing `real_idx`
-        let mut ring_indices = Vec::with_capacity(decoy_ring_size);
-        ring_indices.push(real_idx as u32);
-        for i in 0..pool_notes.len() {
-            if ring_indices.len() == decoy_ring_size {
-                break;
-            }
-            if i != real_idx {
-                ring_indices.push(i as u32);
-            }
-        }
-        ring_indices.sort_unstable();
-        let secret_pos_in_ring = ring_indices
-            .iter()
-            .position(|&x| x == real_idx as u32)
-            .unwrap();
+        // Build strictly ascending recency-weighted decoy ring containing `real_idx`
+        // (avoids the naive oldest-note [0,1,2,...] age-correlation leak).
+        let (ring_indices, secret_pos_in_ring) =
+            select_decoy_ring_recency_weighted(pool_notes.len(), real_idx, decoy_ring_size)?;
 
         let mut ring_pts = Vec::with_capacity(pool_notes.len());
         for n in &pool_notes {
@@ -1050,4 +1038,70 @@ pub fn build_hybrid_pegin_note(
     let (note_pk, env) = encrypt_hybrid_note_envelope(recipient, asset_id, amount, bl, memo)?;
     let _ = asset_generator(asset_id);
     Ok((commitment, note_pk, env))
+}
+
+/// Select a strictly ascending, unique decoy ring of size `ring_size` containing `real_idx`
+/// using recency-weighted randomized sampling from `/dev/urandom` (75% quadratic recency
+/// concentration toward recent pool notes + 25% uniform history coverage).
+///
+/// Prevents the classic oldest-note-decoy heuristic where picking `[0, 1, 2, ...]` lets an
+/// observer identify the real input as the newest note in the ring.
+pub fn select_decoy_ring_recency_weighted(
+    pool_size: usize,
+    real_idx: usize,
+    ring_size: usize,
+) -> Result<(Vec<u32>, usize), String> {
+    if ring_size < 2 || pool_size < ring_size || real_idx >= pool_size {
+        return Err(format!(
+            "invalid decoy ring parameters: pool_size={pool_size}, real_idx={real_idx}, ring_size={ring_size}"
+        ));
+    }
+    if pool_size == ring_size {
+        let ring: Vec<u32> = (0..pool_size as u32).collect();
+        return Ok((ring, real_idx));
+    }
+
+    use std::fs::File;
+    let mut urandom = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    let mut selected = BTreeSet::new();
+    selected.insert(real_idx as u32);
+
+    let mut rbuf = [0u8; 16];
+    let mut attempts = 0usize;
+    let max_attempts = ring_size * 64;
+
+    while selected.len() < ring_size && attempts < max_attempts {
+        attempts += 1;
+        urandom
+            .read_exact(&mut rbuf)
+            .map_err(|e| format!("read /dev/urandom: {e}"))?;
+        let r_mode = rbuf[0] & 0x03; // 0,1,2 -> recency-weighted (75%); 3 -> uniform (25%)
+        let r_val = u64::from_le_bytes(rbuf[8..16].try_into().unwrap());
+        let candidate = if r_mode < 3 {
+            // Quadratic recency bias: u in [0, 1), age = floor(u^2 * pool_size), idx = pool_size - 1 - age
+            let u = (r_val as f64) / ((u64::MAX as f64) + 1.0);
+            let age = ((u * u) * (pool_size as f64)) as usize;
+            (pool_size - 1).saturating_sub(age.min(pool_size - 1))
+        } else {
+            (r_val as usize) % pool_size
+        };
+        selected.insert(candidate as u32);
+    }
+
+    // Fallback scan from newest downward if rejection sampling hit collision cap
+    if selected.len() < ring_size {
+        for i in (0..pool_size).rev() {
+            selected.insert(i as u32);
+            if selected.len() == ring_size {
+                break;
+            }
+        }
+    }
+
+    let ring: Vec<u32> = selected.into_iter().collect();
+    let secret_pos = ring
+        .iter()
+        .position(|&x| x == real_idx as u32)
+        .ok_or_else(|| "real_idx missing from ring".to_string())?;
+    Ok((ring, secret_pos))
 }
