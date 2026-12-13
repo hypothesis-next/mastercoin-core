@@ -7,6 +7,7 @@ TESTS += qt/test/test_omnicore-qt
 
 TEST_QT_MOC_CPP = \
   qt/test/moc_apptests.cpp \
+  qt/test/moc_lightmodetests.cpp \
   qt/test/moc_optiontests.cpp \
   qt/test/moc_rpcnestedtests.cpp \
   qt/test/moc_themetests.cpp \
@@ -21,6 +22,7 @@ endif # ENABLE_WALLET
 TEST_QT_H = \
   qt/test/addressbooktests.h \
   qt/test/apptests.h \
+  qt/test/lightmodetests.h \
   qt/test/optiontests.h \
   qt/test/rpcnestedtests.h \
   qt/test/themetests.h \
@@ -34,6 +36,7 @@ qt_test_test_omnicore_qt_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(BITCOIN
 qt_test_test_omnicore_qt_SOURCES = \
   init/bitcoin-qt.cpp \
   qt/test/apptests.cpp \
+  qt/test/lightmodetests.cpp \
   qt/test/optiontests.cpp \
   qt/test/rpcnestedtests.cpp \
   qt/test/test_main.cpp \

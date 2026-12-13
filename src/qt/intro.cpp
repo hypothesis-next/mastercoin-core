@@ -216,6 +216,18 @@ bool Intro::showIfNeeded(bool& did_show_intro, int64_t& prune_MiB)
     /* 2) Allow QSettings to override default dir */
     dataDir = settings.value("strDataDir", dataDir).toString();
 
+    if (gArgs.GetBoolArg("-light", false) && !gArgs.GetBoolArg("-choosedatadir", DEFAULT_CHOOSE_DATADIR) && !fs::exists(GUIUtil::QStringToPath(dataDir))) {
+        try {
+            if (TryCreateDirectories(GUIUtil::QStringToPath(dataDir))) {
+                TryCreateDirectories(GUIUtil::QStringToPath(dataDir) / "wallets");
+            }
+            settings.setValue("strDataDir", dataDir);
+            settings.setValue("fReset", false);
+        } catch (const fs::filesystem_error&) {
+            // Fall through to Intro picker if default directory cannot be created.
+        }
+    }
+
     if(!fs::exists(GUIUtil::QStringToPath(dataDir)) || gArgs.GetBoolArg("-choosedatadir", DEFAULT_CHOOSE_DATADIR) || settings.value("fReset", false).toBool() || gArgs.GetBoolArg("-resetguisettings", false))
     {
         /* Use selectParams here to guarantee Params() can be used by node interface */
@@ -226,7 +238,8 @@ bool Intro::showIfNeeded(bool& did_show_intro, int64_t& prune_MiB)
         }
 
         /* If current default data directory does not exist, let the user choose one */
-        Intro intro(nullptr, Params().AssumedBlockchainSize(), Params().AssumedChainStateSize());
+        const bool is_light = gArgs.GetBoolArg("-light", false);
+        Intro intro(nullptr, is_light ? 0 : Params().AssumedBlockchainSize(), is_light ? 0 : Params().AssumedChainStateSize());
         intro.setDataDirectory(dataDir);
         intro.setWindowIcon(QIcon(":icons/bitcoin"));
         did_show_intro = true;

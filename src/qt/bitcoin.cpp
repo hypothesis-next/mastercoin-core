@@ -21,6 +21,7 @@
 #include <qt/guiutil.h>
 #include <qt/initexecutor.h>
 #include <qt/intro.h>
+#include <qt/lightmodedialog.h>
 #include <qt/mastercointheme.h>
 #include <qt/networkstyle.h>
 #include <qt/optionsmodel.h>
@@ -505,6 +506,8 @@ static void SetupUIArgs(ArgsManager& argsman)
 {
     argsman.AddArg("-choosedatadir", strprintf("Choose data directory on startup (default: %u)", DEFAULT_CHOOSE_DATADIR), ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
     argsman.AddArg("-lang=<lang>", "Set language, for example \"de_DE\" (default: system locale)", ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
+    argsman.AddArg("-light", "Run Mastercoin-Qt in 0-download Light Mode (skip full blockchain P2P sync and query mastercoin-proxy) (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
+    argsman.AddArg("-lightproxy=<url>", strprintf("mastercoin-proxy HTTP(S) URL for Light Mode (default: %s)", LightModeDialog::DEFAULT_PROXY_URL), ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
     argsman.AddArg("-min", "Start minimized", ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
     argsman.AddArg("-resetguisettings", "Reset all settings changed in the GUI", ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
     argsman.AddArg("-splash", strprintf("Show splash screen on startup (default: %u)", DEFAULT_SPLASHSCREEN), ArgsManager::ALLOW_ANY, OptionsCategory::GUI);
@@ -578,15 +581,21 @@ int GuiMain(int argc, char* argv[])
     QApplication::setApplicationName(QAPP_APP_NAME_DEFAULT);
 
     // Apply modern Mastercoin Blue theme (CLI `-theme` > saved QSettings > Mastercoin Dark default)
+    // and 0-download Light Mode if requested via `-light` or saved in QSettings (`fLightMode`).
     {
         QSettings settings;
-        const QString savedTheme = gArgs.GetBoolArg("-resetguisettings", false)
+        const bool resetSettings = gArgs.GetBoolArg("-resetguisettings", false);
+        const QString savedTheme = resetSettings
             ? QStringLiteral("dark")
             : settings.value(MastercoinTheme::SETTINGS_KEY_THEME, QStringLiteral("dark")).toString();
         const QString effectiveTheme = gArgs.IsArgSet("-theme")
             ? QString::fromStdString(gArgs.GetArg("-theme", "dark"))
             : savedTheme;
         MastercoinTheme::apply(app, MastercoinTheme::parseMode(effectiveTheme));
+
+        const bool savedLight = !resetSettings &&
+                                settings.value(LightModeDialog::SETTINGS_KEY_ENABLED, false).toBool();
+        LightModeDialog::applyLightModeArgs(gArgs, savedLight);
     }
 
     /// 4. Initialization of translations, so that intro dialog is in user's language

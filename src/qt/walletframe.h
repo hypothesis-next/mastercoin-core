@@ -87,6 +87,8 @@ public Q_SLOTS:
     void gotoCommercePage();
     /** Switch to Quantum (QSB) page */
     void gotoQsbPage();
+    /** Switch to 0-download Light Mode page */
+    void gotoLightPage();
     /** Switch to receive coins page */
     void gotoReceiveCoinsPage();
     /** Switch to send coins page */

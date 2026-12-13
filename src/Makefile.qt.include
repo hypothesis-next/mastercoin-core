@@ -62,6 +62,7 @@ QT_MOC_CPP = \
   qt/moc_guiutil.cpp \
   qt/moc_initexecutor.cpp \
   qt/moc_intro.cpp \
+  qt/moc_lightmodedialog.cpp \
   qt/moc_macdockiconhandler.cpp \
   qt/moc_macnotificationhandler.cpp \
   qt/moc_modaloverlay.cpp \
@@ -202,6 +203,7 @@ BITCOIN_QT_H = \
   qt/shieldeddialog.h \
   qt/commercedialog.h \
   qt/qsbdialog.h \
+  qt/lightmodedialog.h \
   qt/mastercointheme.h
 
 QT_RES_FONTS = \
@@ -281,6 +283,7 @@ BITCOIN_QT_BASE_CPP = \
   qt/guiutil.cpp \
   qt/initexecutor.cpp \
   qt/intro.cpp \
+  qt/lightmodedialog.cpp \
   qt/mastercointheme.cpp \
   qt/modaloverlay.cpp \
   qt/networkstyle.cpp \

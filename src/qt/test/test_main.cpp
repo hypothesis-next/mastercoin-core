@@ -10,6 +10,7 @@
 #include <interfaces/node.h>
 #include <qt/bitcoin.h>
 #include <qt/test/apptests.h>
+#include <qt/test/lightmodetests.h>
 #include <qt/test/optiontests.h>
 #include <qt/test/rpcnestedtests.h>
 #include <qt/test/themetests.h>
@@ -93,6 +94,9 @@ int main(int argc, char* argv[])
 
     ThemeTests theme_tests;
     num_test_failures += QTest::qExec(&theme_tests);
+
+    LightModeTests light_mode_tests;
+    num_test_failures += QTest::qExec(&light_mode_tests);
 
     OptionTests options_tests(app.node());
     num_test_failures += QTest::qExec(&options_tests);

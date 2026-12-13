@@ -13,6 +13,7 @@
 class BalancesDialog;
 class ClientModel;
 class CommerceDialog;
+class LightModeDialog;
 class OverviewPage;
 class PlatformStyle;
 class QsbDialog;
@@ -80,6 +81,7 @@ private:
     ShieldedDialog *shieldedPage;
     CommerceDialog *commercePage;
     QsbDialog *qsbPage;
+    LightModeDialog *lightPage;
     ReceiveCoinsDialog *receiveCoinsPage;
     AddressBookPage *usedSendingAddressesPage;
     AddressBookPage *usedReceivingAddressesPage;
@@ -127,6 +129,8 @@ public Q_SLOTS:
     void gotoCommercePage();
     /** Switch to Quantum (QSB) page */
     void gotoQsbPage();
+    /** Switch to 0-download Light Mode page */
+    void gotoLightPage();
 
     /** Show Sign/Verify Message dialog and switch to sign message tab */
     void gotoSignMessageTab(QString addr = "");

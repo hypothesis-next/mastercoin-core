@@ -9,6 +9,7 @@
 #include <qt/createwalletdialog.h>
 #include <qt/guiconstants.h>
 #include <qt/guiutil.h>
+#include <qt/lightmodedialog.h>
 #include <qt/mastercointheme.h>
 #include <qt/modaloverlay.h>
 #include <qt/networkstyle.h>
@@ -168,8 +169,18 @@ BitcoinGUI::BitcoinGUI(interfaces::Node& node, const PlatformStyle *_platformSty
     labelProxyIcon = new GUIUtil::ClickableLabel(platformStyle);
     connectionsControl = new GUIUtil::ClickableLabel(platformStyle);
     labelBlocksIcon = new GUIUtil::ClickableLabel(platformStyle);
+    labelLightModeBadge = new GUIUtil::ClickableLabel(platformStyle);
+    labelLightModeBadge->setText(tr(" LIGHT MODE (0 GB) "));
+    labelLightModeBadge->setStyleSheet(QStringLiteral(
+        "QLabel { background: #143624; color: #b8ffd2; border: 1px solid #2e8b57; "
+        "border-radius: 4px; font-weight: bold; padding: 1px 6px; }"));
+    labelLightModeBadge->setToolTip(tr("0-Download Light Mode active — full blockchain sync skipped. Click to open Light Proxy tab."));
+    labelLightModeBadge->setCursor(Qt::PointingHandCursor);
+    labelLightModeBadge->setVisible(LightModeDialog::isLightModeActive());
     if(enableWallet)
     {
+        frameBlocksLayout->addStretch();
+        frameBlocksLayout->addWidget(labelLightModeBadge);
         frameBlocksLayout->addStretch();
         frameBlocksLayout->addWidget(unitDisplayControl);
         frameBlocksLayout->addStretch();
@@ -177,6 +188,9 @@ BitcoinGUI::BitcoinGUI(interfaces::Node& node, const PlatformStyle *_platformSty
         labelWalletEncryptionIcon->hide();
         frameBlocksLayout->addWidget(labelWalletHDStatusIcon);
         labelWalletHDStatusIcon->hide();
+    } else {
+        frameBlocksLayout->addWidget(labelLightModeBadge);
+        frameBlocksLayout->addStretch();
     }
     frameBlocksLayout->addWidget(labelProxyIcon);
     frameBlocksLayout->addStretch();
@@ -343,6 +357,13 @@ void BitcoinGUI::createActions()
     qsbAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_0));
     tabGroup->addAction(qsbAction);
 
+    lightAction = new QAction(platformStyle->SingleColorIcon(":/icons/synced"), tr("&Light"), this);
+    lightAction->setStatusTip(tr("0-Download Light Mode — skip full blockchain sync and query mastercoin-proxy"));
+    lightAction->setToolTip(lightAction->statusTip());
+    lightAction->setCheckable(true);
+    lightAction->setShortcut(QKeySequence(Qt::ALT + Qt::Key_L));
+    tabGroup->addAction(lightAction);
+
 #ifdef ENABLE_WALLET
     // These showNormalIfMinimized are needed because Send Coins and Receive Coins
     // can be triggered from the tray menu, and need to show the GUI to be useful.
@@ -366,6 +387,11 @@ void BitcoinGUI::createActions()
     connect(commerceAction, &QAction::triggered, this, &BitcoinGUI::gotoCommercePage);
     connect(qsbAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
     connect(qsbAction, &QAction::triggered, this, &BitcoinGUI::gotoQsbPage);
+    connect(lightAction, &QAction::triggered, [this]{ showNormalIfMinimized(); });
+    connect(lightAction, &QAction::triggered, this, &BitcoinGUI::gotoLightPage);
+    if (labelLightModeBadge) {
+        connect(labelLightModeBadge, &GUIUtil::ClickableLabel::clicked, this, &BitcoinGUI::gotoLightPage);
+    }
 #endif // ENABLE_WALLET
 
     quitAction = new QAction(tr("E&xit"), this);
@@ -715,6 +741,7 @@ void BitcoinGUI::createToolBars()
         toolbar->addAction(shieldedAction);
         toolbar->addAction(commerceAction);
         toolbar->addAction(qsbAction);
+        toolbar->addAction(lightAction);
         overviewAction->setChecked(true);
 
 #ifdef ENABLE_WALLET
@@ -918,6 +945,7 @@ void BitcoinGUI::setWalletActionsEnabled(bool enabled)
     shieldedAction->setEnabled(enabled);
     commerceAction->setEnabled(enabled);
     qsbAction->setEnabled(enabled);
+    lightAction->setEnabled(enabled);
     encryptWalletAction->setEnabled(enabled);
     backupWalletAction->setEnabled(enabled);
     changePassphraseAction->setEnabled(enabled);
@@ -1118,6 +1146,12 @@ void BitcoinGUI::gotoQsbPage()
     if (walletFrame) walletFrame->gotoQsbPage();
 }
 
+void BitcoinGUI::gotoLightPage()
+{
+    lightAction->setChecked(true);
+    if (walletFrame) walletFrame->gotoLightPage();
+}
+
 void BitcoinGUI::gotoReceiveCoinsPage()
 {
     receiveCoinsAction->setChecked(true);
@@ -1240,6 +1274,22 @@ void BitcoinGUI::openOptionsDialogWithTab(OptionsDialog::Tab tab)
 
 void BitcoinGUI::setNumBlocks(int count, const QDateTime& blockDate, double nVerificationProgress, SyncType synctype, SynchronizationState sync_state)
 {
+    if (LightModeDialog::isLightModeActive()) {
+        if (modalOverlay) {
+            modalOverlay->showHide(true, true);
+        }
+#ifdef ENABLE_WALLET
+        if (walletFrame) {
+            walletFrame->showOutOfSyncWarning(false);
+        }
+#endif // ENABLE_WALLET
+        progressBarLabel->setVisible(false);
+        progressBar->setVisible(false);
+        labelBlocksIcon->setThemedPixmap(QStringLiteral(":/icons/synced"), STATUSBAR_ICONSIZE, STATUSBAR_ICONSIZE);
+        labelBlocksIcon->setToolTip(tr("0-Download Light Mode — full P2P sync disabled; querying mastercoin-proxy."));
+        return;
+    }
+
 // Disabling macOS App Nap on initial sync, disk and reindex operations.
 #ifdef Q_OS_MACOS
     if (sync_state == SynchronizationState::POST_INIT) {

@@ -128,6 +128,7 @@ private:
     GUIUtil::ClickableLabel* labelProxyIcon = nullptr;
     GUIUtil::ClickableLabel* connectionsControl = nullptr;
     GUIUtil::ClickableLabel* labelBlocksIcon = nullptr;
+    GUIUtil::ClickableLabel* labelLightModeBadge = nullptr;
     QLabel *labelOmniPendingIcon = nullptr;
     QLabel *labelOmniPendingText = nullptr;
     QLabel* progressBarLabel = nullptr;
@@ -144,6 +145,7 @@ private:
     QAction* shieldedAction = nullptr;
     QAction* commerceAction = nullptr;
     QAction* qsbAction = nullptr;
+    QAction* lightAction = nullptr;
     QAction* exchangeAction = nullptr;
     QAction* sendCoinsAction = nullptr;
     QAction* usedSendingAddressesAction = nullptr;
@@ -302,6 +304,8 @@ public Q_SLOTS:
     void gotoCommercePage();
     /** Switch to Quantum (QSB) page */
     void gotoQsbPage();
+    /** Switch to 0-download Light Mode page */
+    void gotoLightPage();
     /** Switch to exchange page */
     void gotoExchangePage();
     /** Switch to receive coins page */
