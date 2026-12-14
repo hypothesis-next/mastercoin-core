@@ -1234,11 +1234,207 @@ fn dispatch_omni_method(
             let obj = format_proposal_json(state, prop, &tally);
             (200, rpc_ok(id_json, &obj))
         }
+        "omni_getpqrecovery" => {
+            if params.is_empty() || params.len() > 2 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getpqrecovery requires [address] or [address, cutoff_height]",
+                    ),
+                );
+            }
+            let Some(raw_addr) = params[0].as_str() else {
+                return (500, rpc_err(id_json, -32602, "address must be a string"));
+            };
+            let addr = raw_addr.trim();
+            if addr.is_empty()
+                || addr.len() > 128
+                || !addr.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -8,
+                        "address must be 1..=128 printable ASCII characters",
+                    ),
+                );
+            }
+            let min_h = state
+                .pq_recovery
+                .min_indexed_height
+                .max(state.voting.min_indexed_height);
+            let query_height = if params.len() == 2 {
+                let Some(h) = params[1].as_u32() else {
+                    return (
+                        500,
+                        rpc_err(id_json, -32602, "cutoff_height must be a u32"),
+                    );
+                };
+                if h < min_h || h > state.tip_height {
+                    return (
+                        500,
+                        rpc_err(
+                            id_json,
+                            -8,
+                            &format!(
+                                "cutoff_height {} out of indexed range {}..={}",
+                                h, min_h, state.tip_height
+                            ),
+                        ),
+                    );
+                }
+                h
+            } else {
+                state.tip_height
+            };
+            let active = state.pq_recovery.active_binding_at(addr, query_height);
+            let history = state.pq_recovery.history_for_address(addr);
+            let active_json = match active {
+                Some(b) => format_mcqr_binding_json(b),
+                None => "null".to_string(),
+            };
+            let hist_items: Vec<String> = history.iter().map(format_mcqr_binding_json).collect();
+            let obj = format!(
+                "{{\"address\":\"{}\",\"tipheight\":{},\"minindexedheight\":{},\"queryheight\":{},\"hasbinding\":{},\"activebinding\":{},\"history\":[{}]}}",
+                json_escape(addr),
+                state.tip_height,
+                min_h,
+                query_height,
+                active.is_some(),
+                active_json,
+                hist_items.join(","),
+            );
+            (200, rpc_ok(id_json, &obj))
+        }
+        "omni_verifypqclaim" => {
+            if params.len() < 4 || params.len() > 5 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_verifypqclaim requires [sender_address, cutoff_height, new_pq_destination, sig_hex] (and optional [network])",
+                    ),
+                );
+            }
+            let Some(sender) = params[0].as_str() else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "sender_address must be a string"),
+                );
+            };
+            let Some(cutoff_height) = params[1].as_u32() else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "cutoff_height must be a u32"),
+                );
+            };
+            let Some(new_dest) = params[2].as_str() else {
+                return (
+                    500,
+                    rpc_err(id_json, -32602, "new_pq_destination must be a string"),
+                );
+            };
+            let Some(sig_hex) = params[3].as_str() else {
+                return (500, rpc_err(id_json, -32602, "sig_hex must be a string"));
+            };
+            let net_override = if params.len() == 5 {
+                let Some(n) = params[4].as_str() else {
+                    return (500, rpc_err(id_json, -32602, "network must be a string"));
+                };
+                Some(n)
+            } else {
+                None
+            };
+            match state.pq_recovery.verify_emergency_claim(
+                state.network,
+                state.tip_height,
+                &state.properties,
+                &state.voting,
+                sender,
+                cutoff_height,
+                new_dest,
+                sig_hex,
+                net_override,
+            ) {
+                Ok(report) => {
+                    let obj = format_pq_claim_report_json(state, &report);
+                    (200, rpc_ok(id_json, &obj))
+                }
+                Err(msg) => (500, rpc_err(id_json, -8, &msg)),
+            }
+        }
         other => (
             404,
             rpc_err(id_json, -32601, &format!("Method not found: {}", other)),
         ),
     }
+}
+
+fn format_mcqr_binding_json(b: &crate::pq_recovery::IndexedMcqrBinding) -> String {
+    format!(
+        "{{\"scheme\":{},\"schemename\":\"{}\",\"pqroot\":\"{}\",\"blockheight\":{},\"positioninblock\":{},\"txid\":\"{}\"}}",
+        b.scheme as u8,
+        crate::pq_recovery::mcqr_scheme_name(b.scheme),
+        mastercoin_wire::hex::encode(&b.pq_root),
+        b.block_height,
+        b.position_in_block,
+        json_escape(&b.txid),
+    )
+}
+
+fn format_pq_claim_report_json(
+    state: &OmniState,
+    rep: &crate::pq_recovery::VerifiedPqClaimReport,
+) -> String {
+    let reason_json = match &rep.reason {
+        Some(r) => format!("\"{}\"", json_escape(r)),
+        None => "null".to_string(),
+    };
+    let binding_json = match &rep.binding {
+        Some(b) => format_mcqr_binding_json(b),
+        None => "null".to_string(),
+    };
+    let height_json = match rep.tree_height {
+        Some(h) => h.to_string(),
+        None => "null".to_string(),
+    };
+    let leaf_json = match rep.leaf_index {
+        Some(l) => l.to_string(),
+        None => "null".to_string(),
+    };
+    let bal_items: Vec<String> = rep
+        .snapshot_balances
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"propertyid\":{},\"name\":\"{}\",\"divisible\":{},\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":{}}}",
+                b.property_id,
+                json_escape(&b.name),
+                b.divisible,
+                state.format_balance(b.property_id, b.balance_willets),
+                state.format_balance(b.property_id, b.reserved_willets),
+                b.frozen,
+            )
+        })
+        .collect();
+    format!(
+        "{{\"valid\":{},\"reason\":{},\"network\":\"{}\",\"address\":\"{}\",\"cutoffheight\":{},\"destination\":\"{}\",\"claimdigest\":\"{}\",\"binding\":{},\"treeheight\":{},\"leafindex\":{},\"snapshotbalances\":[{}]}}",
+        rep.valid,
+        reason_json,
+        json_escape(&rep.network),
+        json_escape(&rep.sender),
+        rep.cutoff_height,
+        json_escape(&rep.new_pq_destination),
+        mastercoin_wire::hex::encode(&rep.claim_digest),
+        binding_json,
+        height_json,
+        leaf_json,
+        bal_items.join(","),
+    )
 }
 
 fn format_u128_balance(state: &OmniState, pid: u32, willets: u128) -> String {
@@ -1847,5 +2043,323 @@ mod history_rpc_tests {
         let (st, body) = dispatch_omni_method("omni_getproposal", &[], "16", &idx.state);
         assert_eq!(st, 500);
         assert!(body.contains("-32602"), "got: {body}");
+    }
+
+    #[test]
+    fn test_mcqr_pq_recovery_indexing_rotation_reorg_and_verifypqclaim_rpc() {
+        use crate::parse::ParsedOmniTx;
+        use mastercoin_wire::pq_hash::{
+            mcqr_claim_digest, mcqr_claim_digest_with_network_tag, HashMerkleKeypair, McqrBinding,
+            McqrScheme,
+        };
+        use mastercoin_wire::{Address, Network, OmniPayload};
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest).encode();
+        let alice = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
+        let thief = Address::p2wpkh_from_pubkey(&[0x04; 33], Network::Regtest).encode();
+        let exodus = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
+        let qsb_dest = "qs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3p7x3v";
+
+        let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            ParsedOmniTx {
+                txid: txid.to_string(),
+                sender: sender.to_string(),
+                reference: reference.map(|s| s.to_string()),
+                payload,
+                stm_outputs: std::collections::BTreeMap::new(),
+            }
+        };
+
+        // Block 100: Issue fixed property #3 (1,000.00000000 tokens to issuer), transfer 400 to Alice
+        idx.connect_block(
+            100,
+            "b100".into(),
+            &[
+                ptx(
+                    &"01".repeat(32),
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceFixed {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Vault".into(),
+                        subcategory: "PQ".into(),
+                        name: "VaultUSD".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        amount: 1000_0000_0000,
+                    },
+                ),
+                ptx(
+                    &"02".repeat(32),
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::SimpleSend {
+                        property_id: 3,
+                        amount: 400_0000_0000,
+                    },
+                ),
+            ],
+        );
+        let hash_before_mcqr = idx.state.state_hash();
+
+        // Block 101: Alice binds pure-hash HashMerkle keypair #1 (`kp1`) via Type 200 MCQR v1;
+        // Exodus burn address attempt + malformed MCQR are ignored without breaking consensus hash!
+        let kp1 = HashMerkleKeypair::from_seed([0x71; 32], 3).unwrap();
+        let bind1 = McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp1.root()).unwrap();
+        let mut malformed_mcqr = b"MCQR\x99\x01".to_vec();
+        malformed_mcqr.extend_from_slice(&[0xaa; 32]);
+
+        idx.connect_block(
+            101,
+            "b101".into(),
+            &[
+                ptx(
+                    &"03".repeat(32),
+                    &alice,
+                    None,
+                    bind1.to_omni_payload().unwrap(),
+                ),
+                ptx(
+                    &"04".repeat(32),
+                    exodus,
+                    None,
+                    bind1.to_omni_payload().unwrap(),
+                ),
+                ptx(
+                    &"05".repeat(32),
+                    &alice,
+                    None,
+                    OmniPayload::AnyData {
+                        data: malformed_mcqr,
+                    },
+                ),
+            ],
+        );
+        // Consensus state_hash differs ONLY in tip_height/tip_hash/tx_count (not MCQR index itself):
+        let mut bare_state = idx.state.clone();
+        bare_state.pq_recovery = crate::pq_recovery::PqRecoveryState::new();
+        assert_eq!(idx.state.state_hash(), bare_state.state_hash());
+        assert_eq!(idx.state, bare_state);
+        assert_ne!(hash_before_mcqr, idx.state.state_hash());
+        assert!(idx.state.pq_recovery.active_binding_at(exodus, 101).is_none());
+
+        // Block 102: Alice rotates cleanly to `kp2` BEFORE emergency cutoff height 102!
+        let kp2 = HashMerkleKeypair::from_seed([0x72; 32], 3).unwrap();
+        let bind2 = McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp2.root()).unwrap();
+        idx.connect_block(
+            102,
+            "b102".into(),
+            &[ptx(
+                &"06".repeat(32),
+                &alice,
+                None,
+                bind2.to_omni_payload().unwrap(),
+            )],
+        );
+
+        // Block 103 (SIMULATED POST-BREAK HIJACK AFTER H_cutoff = 102!):
+        // An ECDSA attacker drains Alice's 400 VaultUSD to `thief` AND broadcasts a hijacked MCQR `kp_attacker`!
+        let kp_attacker = HashMerkleKeypair::from_seed([0x99; 32], 2).unwrap();
+        let bind_attacker =
+            McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp_attacker.root()).unwrap();
+        idx.connect_block(
+            103,
+            "b103_fork_a".into(),
+            &[
+                ptx(
+                    &"07".repeat(32),
+                    &alice,
+                    Some(&thief),
+                    OmniPayload::SimpleSend {
+                        property_id: 3,
+                        amount: 400_0000_0000,
+                    },
+                ),
+                ptx(
+                    &"08".repeat(32),
+                    &alice,
+                    None,
+                    bind_attacker.to_omni_payload().unwrap(),
+                ),
+            ],
+        );
+
+        // 1. `omni_getpqrecovery` at cutoff_height = 102 MUST return `kp2` (ignoring post-cutoff `kp_attacker`)!
+        let (st, rec_102) = dispatch_omni_method(
+            "omni_getpqrecovery",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("102".to_string()),
+            ],
+            "1",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {rec_102}");
+        assert!(
+            rec_102.contains(&mastercoin_wire::hex::encode(&kp2.root())),
+            "expected kp2 active at 102, got: {rec_102}"
+        );
+        // At height 100 (before any MCQR bind), `hasbinding` is false
+        let (st, rec_100) = dispatch_omni_method(
+            "omni_getpqrecovery",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("100".to_string()),
+            ],
+            "2",
+            &idx.state,
+        );
+        assert_eq!(st, 200);
+        assert!(rec_100.contains("\"hasbinding\":false"), "got: {rec_100}");
+
+        // 2. `omni_verifypqclaim` at H_cutoff = 102 signed by `kp2` SUCCEEDS using 100% pure SHA-256
+        //    and reconstructs Alice's FULL pre-hack 400.00000000 VaultUSD snapshot balance!
+        let digest_102 = mcqr_claim_digest(Network::Regtest, &alice, 102, qsb_dest).unwrap();
+        let sig_kp2 = kp2.sign_at_leaf(0, &digest_102).unwrap();
+        let sig_kp2_hex = mastercoin_wire::hex::encode(&sig_kp2.to_bytes());
+
+        let (st, claim_ok) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str(sig_kp2_hex.clone()),
+            ],
+            "3",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {claim_ok}");
+        assert!(claim_ok.contains("\"valid\":true"), "got: {claim_ok}");
+        assert!(
+            claim_ok.contains("\"balance\":\"400.00000000\""),
+            "expected pre-hack 400.00000000 balance at cutoff 102, got: {claim_ok}"
+        );
+
+        // 3. Adversarial negative checks:
+        //    a) Attacker's post-cutoff `kp_attacker` signature at H_cutoff = 102 MUST FAIL!
+        let sig_att = kp_attacker.sign_at_leaf(0, &digest_102).unwrap();
+        let (st, claim_att) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str(mastercoin_wire::hex::encode(&sig_att.to_bytes())),
+            ],
+            "4",
+            &idx.state,
+        );
+        assert_eq!(st, 200);
+        assert!(claim_att.contains("\"valid\":false"), "got: {claim_att}");
+
+        //    b) Superseded pre-rotation `kp1` signature at H_cutoff = 102 MUST FAIL (while succeeding at 101)!
+        let sig_kp1_at_102 = kp1.sign_at_leaf(0, &digest_102).unwrap();
+        let (_, claim_old) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str(mastercoin_wire::hex::encode(&sig_kp1_at_102.to_bytes())),
+            ],
+            "5",
+            &idx.state,
+        );
+        assert!(claim_old.contains("\"valid\":false"), "got: {claim_old}");
+
+        //    c) Signet vs Regtest domain separation: `kp2` Regtest sig fails under `"signet"`,
+        //       and explicit `"signet"` signature verifies when 5th param `"signet"` is supplied!
+        let (_, wrong_net) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str(sig_kp2_hex),
+                JsonParam::Str("signet".to_string()),
+            ],
+            "6",
+            &idx.state,
+        );
+        assert!(wrong_net.contains("\"valid\":false"), "got: {wrong_net}");
+
+        let signet_digest =
+            mcqr_claim_digest_with_network_tag("signet", &alice, 102, qsb_dest).unwrap();
+        let sig_signet = kp2.sign_at_leaf(1, &signet_digest).unwrap();
+        let (st, right_net) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str(mastercoin_wire::hex::encode(&sig_signet.to_bytes())),
+                JsonParam::Str("signet".to_string()),
+            ],
+            "7",
+            &idx.state,
+        );
+        assert_eq!(st, 200);
+        assert!(right_net.contains("\"valid\":true"), "got: {right_net}");
+
+        //    d) Out-of-range cutoff_height (> tip), Exodus sender, oversized sig, wrong arity -> error
+        let (st, err_h) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("999".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str("aa".repeat(32)),
+            ],
+            "8",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(err_h.contains("-8"), "got: {err_h}");
+
+        let (st, err_exodus) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(exodus.to_string()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str("aa".repeat(32)),
+            ],
+            "9",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(err_exodus.contains("-8"), "got: {err_exodus}");
+
+        let (st, err_oversize) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str("a".repeat(9_000)),
+            ],
+            "10",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(err_oversize.contains("-8"), "got: {err_oversize}");
+
+        // 4. Reorg safety: rollback block 103 and connect clean block 103_fork_b -> `kp_attacker`
+        //    is completely purged from `history`!
+        idx.rollback_to_before(103).unwrap();
+        idx.connect_block(103, "b103_fork_b".into(), &[]);
+        assert_eq!(idx.state.pq_recovery.history_for_address(&alice).len(), 2);
+        assert_eq!(
+            idx.state
+                .pq_recovery
+                .active_binding_at(&alice, 103)
+                .unwrap()
+                .pq_root,
+            kp2.root()
+        );
     }
 }

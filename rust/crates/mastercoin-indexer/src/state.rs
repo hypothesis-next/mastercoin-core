@@ -10,6 +10,7 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::{hex, BondWithdrawAction, Network, OmniPayload, PegConfig, PegMode};
 
 use crate::parse::{decode_omni_address_bytes, ParsedOmniTx};
+use crate::pq_recovery::PqRecoveryState;
 use crate::voting::VotingState;
 
 const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
@@ -154,6 +155,8 @@ pub struct OmniState {
     pub block_txs: BTreeMap<u32, Vec<String>>,
     /// Tier 1 zero-consensus DAC voting query index (excluded from consensus `state_hash`).
     pub voting: VotingState,
+    /// L1 `MCQR` v1 quantum-emergency recovery query index (excluded from consensus `state_hash`).
+    pub pq_recovery: PqRecoveryState,
 }
 
 impl PartialEq for OmniState {
@@ -239,6 +242,7 @@ impl OmniState {
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
             voting: VotingState::new(),
+            pq_recovery: PqRecoveryState::new(),
         }
     }
 
@@ -486,6 +490,7 @@ impl OmniState {
         let mut tx_history = std::mem::take(&mut self.tx_history);
         let mut block_txs = std::mem::take(&mut self.block_txs);
         let mut voting = std::mem::take(&mut self.voting);
+        let mut pq_recovery = std::mem::take(&mut self.pq_recovery);
         let prev_main_id = self.next_main_property_id;
         let prev_test_id = self.next_test_property_id;
 
@@ -538,6 +543,13 @@ impl OmniState {
                     block_height,
                     position_in_block,
                 );
+                pq_recovery.process_anydata(
+                    &tx.txid,
+                    &tx.sender,
+                    &tx.payload,
+                    block_height,
+                    position_in_block,
+                );
             }
         }
         tx_history.insert(
@@ -561,6 +573,7 @@ impl OmniState {
         self.tx_history = tx_history;
         self.block_txs = block_txs;
         self.voting = voting;
+        self.pq_recovery = pq_recovery;
 
         IndexedTxResult {
             txid: tx.txid.clone(),
@@ -2456,6 +2469,7 @@ impl OmniState {
 
         let voting =
             VotingState::seed_from_snapshot(tip_height, &properties, &balances, &reserved, &frozen);
+        let pq_recovery = PqRecoveryState::seed_from_snapshot(tip_height);
 
         Ok(OmniState {
             network,
@@ -2477,6 +2491,7 @@ impl OmniState {
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
             voting,
+            pq_recovery,
         })
     }
 }

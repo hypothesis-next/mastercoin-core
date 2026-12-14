@@ -6,12 +6,17 @@
 //! differential parity verification against `omnicored`.
 
 pub mod parse;
+pub mod pq_recovery;
 pub mod rpc;
 pub mod server;
 pub mod state;
 pub mod voting;
 
 pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
+pub use pq_recovery::{
+    mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
+    VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
+};
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
