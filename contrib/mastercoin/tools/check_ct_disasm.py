@@ -9,16 +9,20 @@ invariants that guard against future Rust/LLVM optimizer regressions defeating
 
 1. Zero hardware division instructions (`div`/`idiv` on x86_64, `udiv`/`sdiv`
    on aarch64) across all `pq_kem`, `secp256k1`, `bulletproofs`, `triptych`,
-   and `prove_range` symbols.
+   `surjection`, `prove_range`, and `prove_ring_spend` symbols.
 2. Zero conditional branches (`0` conditional jumps) inside straight-line
    branchless primitives (`Fe::mul`, `Scalar::add/sub/mul`, `JacPoint::add_ct`,
    `JacPoint::double_ct`, `JacPoint::to_affine_ct`, `point_add_ct`,
-   `pedersen_commit_asset`).
+   `pedersen_commit_asset`), matching both legacy Rust demangling
+   (`crate::mod::Type::method`) and v0 demangling (`<crate::mod::Type>::method`).
 3. Fixed-loop-only branch structure in `scalar_mul_ct` (0 forward conditional
    jumps, <= 2 backward loop jumps) and `mul_g_ct` (<= 1 forward OnceLock init
    jump, <= 2 backward loop jumps).
-4. Fail-closed check: requires core audited symbols to actually be present in
-   the disassembly so stripped or wrong binaries cannot silently pass.
+4. Fail-closed check: requires core entrypoints (`scalar_mul_ct`, `mul_g_ct`,
+   `pq_kem::ntt`) to exist, and requires each core CT helper (`Fe::mul`,
+   `Scalar::mul`, `JacPoint::add_ct`, `JacPoint::double_ct`) to either be
+   audited standalone OR provably inlined (not called as an external unaudited
+   symbol) inside the checked entrypoints.
 
 Zero external dependencies (Python 3 stdlib only).
 """
@@ -40,11 +44,15 @@ CRYPTO_SYMBOL_SUBSTRINGS = (
     "::secp256k1::",
     "::bulletproofs::",
     "::triptych::",
+    "::surjection::",
     "::prove_range",
+    "::prove_ring_spend",
 )
 
 # Straight-line branchless symbols that must contain ZERO conditional jumps
 # (and zero hardware division instructions) whenever emitted as standalone symbols.
+# Matched against normalized symbol names (accepting both legacy `::Type::method`
+# and Rust v0 `<...::Type>::method` demangled forms).
 STRICT_ZERO_BRANCH_SUFFIXES = (
     "::secp256k1::Fe::mul",
     "::secp256k1::Scalar::add",
@@ -63,20 +71,32 @@ FIXED_LOOP_BRANCH_BOUNDS: Tuple[Tuple[str, int, int], ...] = (
     ("::secp256k1::mul_g_ct", 1, 2),  # <=1 forward OnceLock init + <=2 loop back-edges
 )
 
-# Non-inlined entrypoints that must appear in an unstripped release binary so
-# the check fails closed instead of silently passing on stripped binaries.
-# Note: smaller helpers marked #[inline] (Fe::mul, Scalar::mul, add_ct, double_ct)
-# are audited directly whenever emitted as standalone symbols, and indirectly via
-# FIXED_LOOP_BRANCH_BOUNDS when newer LLVM LTO inlines them into scalar_mul_ct / mul_g_ct.
-REQUIRED_CORE_SUFFIXES = (
+# Non-inlined entrypoints that MUST always appear in an unstripped release binary.
+REQUIRED_ENTRYPOINT_SUFFIXES = (
     "::secp256k1::scalar_mul_ct",
     "::secp256k1::mul_g_ct",
     "::pq_kem::ntt",
 )
 
+# Core helpers that must be either audited standalone OR provably inlined into
+# the checked entrypoints (no external call to an unverified copy).
+# Maps helper suffix -> checked entrypoint suffixes that call/inline it.
+REQUIRED_HELPER_COVERAGE: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("::secp256k1::Fe::mul", ("::secp256k1::scalar_mul_ct", "::secp256k1::mul_g_ct")),
+    ("::secp256k1::JacPoint::add_ct", ("::secp256k1::scalar_mul_ct", "::secp256k1::mul_g_ct")),
+    ("::secp256k1::JacPoint::double_ct", ("::secp256k1::scalar_mul_ct",)),
+    ("::secp256k1::Scalar::mul", ("::bulletproofs::prove_bulletproof_64_with_base", "::triptych::prove_triptych")),
+)
+
 _FUNC_HEADER_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:$")
 _INSN_LINE_RE = re.compile(r"^\s+([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{2}\s+)+(.+)$")
 _INSN_LINE_ARM_RE = re.compile(r"^\s+([0-9a-fA-F]+):\s+[0-9a-fA-F]{8}\s+(.+)$")
+
+# Normalize Rust v0 `<crate::mod::Type>::method` -> `crate::mod::Type::method`
+# and strip trailing `::h[0-9a-f]{16}` hashes or `.cold` / `.constprop.*` suffixes.
+_V0_INHERENT_RE = re.compile(r"^<([^<>]+)>::")
+_RUST_HASH_SUFFIX_RE = re.compile(r"::h[0-9a-f]{16}$")
+_CLONE_SUFFIX_RE = re.compile(r"\.(?:cold|constprop|isra|part)(?:\.[0-9]+)*$")
 
 # x86_64 division mnemonics & aarch64 udiv/sdiv
 _DIV_MNEMONIC_RE = re.compile(r"^(?:i?div[bwlq]?|[us]div)$")
@@ -84,34 +104,53 @@ _DIV_MNEMONIC_RE = re.compile(r"^(?:i?div[bwlq]?|[us]div)$")
 # Conditional branch mnemonics (x86_64 j* excluding unconditional jmp*, plus aarch64)
 _X86_COND_JMP_RE = re.compile(r"^j(?!mp)[a-z]+$")
 _ARM_COND_JMP_RE = re.compile(r"^(?:b\.[a-z]+|cbn?z|tbn?z)$")
+_CALL_MNEMONIC_RE = re.compile(r"^(?:callq?|bl)$")
 _TARGET_ADDR_RE = re.compile(r"\b([0-9a-fA-F]+)\s+<")
+_CALL_TARGET_NAME_RE = re.compile(r"<(.+?)(?:\+0x[0-9a-fA-F]+)?>$")
 
 
 @dataclass
 class SymbolAudit:
     name: str
+    normalized_name: str
     insn_count: int
     div_insns: List[str]
     forward_cond_jmps: List[str]
     backward_cond_jmps: List[str]
+    callees: List[str]
 
 
-def _extract_mnemonic_and_target(insn_text: str) -> Tuple[str, Optional[int]]:
+def normalize_symbol_name(name: str) -> str:
+    """Normalize both legacy and Rust v0 demangled method names to `path::Type::method`."""
+    s = _CLONE_SUFFIX_RE.sub("", name.strip())
+    s = _RUST_HASH_SUFFIX_RE.sub("", s)
+    # Only unwrap inherent `<path::Type>::method`, not trait `<Type as Trait>::method`
+    m = _V0_INHERENT_RE.match(s)
+    if m and " as " not in m.group(1):
+        s = m.group(1) + "::" + s[m.end():]
+    return s
+
+
+def _extract_mnemonic_and_target(insn_text: str) -> Tuple[str, Optional[int], Optional[str]]:
     parts = insn_text.strip().split(None, 1)
     if not parts:
-        return "", None
+        return "", None, None
     mnemonic = parts[0].lower()
     target: Optional[int] = None
+    callee: Optional[str] = None
     if len(parts) > 1:
         m = _TARGET_ADDR_RE.search(parts[1])
         if m:
             target = int(m.group(1), 16)
         else:
-            # Bare hex target without <sym+off>
             tok = parts[1].strip().split(",")[-1].strip().lstrip("#")
             if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", tok):
                 target = int(tok, 16)
-    return mnemonic, target
+        if _CALL_MNEMONIC_RE.match(mnemonic):
+            cm = _CALL_TARGET_NAME_RE.search(parts[1])
+            if cm:
+                callee = normalize_symbol_name(cm.group(1))
+    return mnemonic, target, callee
 
 
 def parse_objdump(disasm_text: str) -> Dict[str, SymbolAudit]:
@@ -122,22 +161,26 @@ def parse_objdump(disasm_text: str) -> Dict[str, SymbolAudit]:
     cur_divs: List[str] = []
     cur_fwd: List[str] = []
     cur_bwd: List[str] = []
+    cur_callees: List[str] = []
 
     def flush() -> None:
-        nonlocal cur_name, cur_insns, cur_divs, cur_fwd, cur_bwd
+        nonlocal cur_name, cur_insns, cur_divs, cur_fwd, cur_bwd, cur_callees
         if cur_name is not None:
             audits[cur_name] = SymbolAudit(
                 name=cur_name,
+                normalized_name=normalize_symbol_name(cur_name),
                 insn_count=cur_insns,
                 div_insns=cur_divs,
                 forward_cond_jmps=cur_fwd,
                 backward_cond_jmps=cur_bwd,
+                callees=cur_callees,
             )
         cur_name = None
         cur_insns = 0
         cur_divs = []
         cur_fwd = []
         cur_bwd = []
+        cur_callees = []
 
     for line in disasm_text.splitlines():
         hm = _FUNC_HEADER_RE.match(line)
@@ -153,7 +196,9 @@ def parse_objdump(disasm_text: str) -> Dict[str, SymbolAudit]:
         addr = int(im.group(1), 16)
         insn_text = im.group(2).strip()
         cur_insns += 1
-        mnemonic, target = _extract_mnemonic_and_target(insn_text)
+        mnemonic, target, callee = _extract_mnemonic_and_target(insn_text)
+        if callee is not None:
+            cur_callees.append(callee)
         if _DIV_MNEMONIC_RE.match(mnemonic):
             cur_divs.append(f"{addr:x}: {insn_text}")
         elif _X86_COND_JMP_RE.match(mnemonic) or _ARM_COND_JMP_RE.match(mnemonic):
@@ -167,13 +212,12 @@ def parse_objdump(disasm_text: str) -> Dict[str, SymbolAudit]:
     return audits
 
 
-def _is_crypto_symbol(name: str) -> bool:
-    return any(sub in name for sub in CRYPTO_SYMBOL_SUBSTRINGS)
+def _is_crypto_symbol(normalized_name: str) -> bool:
+    return any(sub in normalized_name for sub in CRYPTO_SYMBOL_SUBSTRINGS)
 
 
-def _matches_suffix(symbol_name: str, suffix: str) -> bool:
-    # Rust symbols may carry a hash suffix or exact demangled path
-    return symbol_name.endswith(suffix) or f"{suffix}::" in symbol_name
+def _matches_exact_suffix(normalized_name: str, suffix: str) -> bool:
+    return normalized_name.endswith(suffix)
 
 
 def audit_disassembly(
@@ -183,7 +227,7 @@ def audit_disassembly(
     """Run constant-time disassembly checks; return `(violations, crypto_audits)`."""
     all_audits = parse_objdump(disasm_text)
     crypto_audits = [
-        audit for name, audit in sorted(all_audits.items()) if _is_crypto_symbol(name)
+        audit for _, audit in sorted(all_audits.items()) if _is_crypto_symbol(audit.normalized_name)
     ]
     violations: List[str] = []
 
@@ -194,13 +238,46 @@ def audit_disassembly(
         return violations, crypto_audits
 
     if require_core_symbols:
-        for req in REQUIRED_CORE_SUFFIXES:
-            if not any(_matches_suffix(a.name, req) for a in crypto_audits):
+        for req in REQUIRED_ENTRYPOINT_SUFFIXES:
+            if not any(_matches_exact_suffix(a.normalized_name, req) for a in crypto_audits):
                 violations.append(
-                    f"required core CT symbol missing from disassembly: *{req}"
+                    f"required core CT entrypoint missing from disassembly: *{req}"
+                )
+
+        # Every core helper must either be emitted & audited standalone, OR provably
+        # inlined into at least one checked caller (with no external call to it).
+        for helper_suffix, caller_suffixes in REQUIRED_HELPER_COVERAGE:
+            standalone = [
+                a for a in crypto_audits if _matches_exact_suffix(a.normalized_name, helper_suffix)
+            ]
+            if standalone:
+                continue
+            callers = [
+                a
+                for a in crypto_audits
+                if any(_matches_exact_suffix(a.normalized_name, cs) for cs in caller_suffixes)
+            ]
+            if not callers:
+                violations.append(
+                    f"required CT helper *{helper_suffix} is neither standalone nor covered by "
+                    f"any checked caller ({', '.join(caller_suffixes)})"
+                )
+                continue
+            external_calls = [
+                c
+                for caller in callers
+                for c in caller.callees
+                if _matches_exact_suffix(c, helper_suffix)
+            ]
+            if external_calls:
+                violations.append(
+                    f"required CT helper *{helper_suffix} is called externally ({external_calls[0]}) "
+                    "but missing from audited standalone symbols"
                 )
 
     for audit in crypto_audits:
+        norm = audit.normalized_name
+
         # Rule 1: Zero hardware division instructions across all crypto symbols
         if audit.div_insns:
             violations.append(
@@ -210,7 +287,7 @@ def audit_disassembly(
 
         # Rule 2: Zero conditional jumps in straight-line branchless primitives
         for suffix in STRICT_ZERO_BRANCH_SUFFIXES:
-            if audit.name.endswith(suffix):
+            if _matches_exact_suffix(norm, suffix):
                 total_jmps = len(audit.forward_cond_jmps) + len(audit.backward_cond_jmps)
                 if total_jmps > 0:
                     sample = (audit.forward_cond_jmps + audit.backward_cond_jmps)[:5]
@@ -221,7 +298,7 @@ def audit_disassembly(
 
         # Rule 3: Fixed-loop-only branch bounds on CT scalar multiplication ladders
         for suffix, max_fwd, max_bwd in FIXED_LOOP_BRANCH_BOUNDS:
-            if audit.name.endswith(suffix):
+            if _matches_exact_suffix(norm, suffix):
                 if len(audit.forward_cond_jmps) > max_fwd:
                     violations.append(
                         f"{audit.name} has {len(audit.forward_cond_jmps)} forward conditional "
@@ -302,9 +379,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"({len(crypto_audits)} crypto symbols inspected, {len(violations)} violations)"
         )
         for a in crypto_audits:
-            if any(a.name.endswith(s) for s in STRICT_ZERO_BRANCH_SUFFIXES) or any(
-                a.name.endswith(s) for s, _, _ in FIXED_LOOP_BRANCH_BOUNDS
-            ) or "::pq_kem::" in a.name:
+            norm = a.normalized_name
+            if (
+                any(_matches_exact_suffix(norm, s) for s in STRICT_ZERO_BRANCH_SUFFIXES)
+                or any(_matches_exact_suffix(norm, s) for s, _, _ in FIXED_LOOP_BRANCH_BOUNDS)
+                or "::pq_kem::" in norm
+                or "::surjection::" in norm
+            ):
                 print(
                     f"  {a.name}: {a.insn_count} insns, "
                     f"{len(a.div_insns)} div, "

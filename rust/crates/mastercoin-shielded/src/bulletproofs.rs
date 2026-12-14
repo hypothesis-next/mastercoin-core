@@ -9,8 +9,8 @@
 
 use crate::secp256k1::{
     ct_select_scalar, generator_h, hash_scalar, hash_to_curve, mul_g, mul_g_ct, point_add,
-    point_add_ct, random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, JacPoint,
-    Scalar,
+    point_add_ct, random_scalar_from_urandom, scalar_mul, scalar_mul_ct, zeroize_u64s,
+    AffinePoint, JacPoint, Scalar,
 };
 use std::sync::OnceLock;
 
@@ -156,7 +156,7 @@ pub fn prove_bulletproof_64(value: u64, gamma: Scalar, context: &[u8]) -> Bullet
 
 pub fn prove_bulletproof_64_with_base(
     value: u64,
-    gamma: Scalar,
+    mut gamma: Scalar,
     h_val: AffinePoint,
     context: &[u8],
 ) -> BulletproofRangeProof {
@@ -175,8 +175,8 @@ pub fn prove_bulletproof_64_with_base(
         a_r[i] = ct_select_scalar(bit, Scalar::ZERO, neg_one);
     }
 
-    let alpha = random_scalar_from_urandom();
-    let rho = random_scalar_from_urandom();
+    let mut alpha = random_scalar_from_urandom();
+    let mut rho = random_scalar_from_urandom();
     let mut s_l = [Scalar::ZERO; BP_BITS];
     let mut s_r = [Scalar::ZERO; BP_BITS];
     for i in 0..BP_BITS {
@@ -233,11 +233,11 @@ pub fn prove_bulletproof_64_with_base(
         r1[i] = y_pows[i].mul(s_r[i]);
     }
 
-    let t1 = inner_product(&l0, &r1).add(inner_product(&s_l, &r0));
-    let t2 = inner_product(&s_l, &r1);
+    let mut t1 = inner_product(&l0, &r1).add(inner_product(&s_l, &r0));
+    let mut t2 = inner_product(&s_l, &r1);
 
-    let tau1 = random_scalar_from_urandom();
-    let tau2 = random_scalar_from_urandom();
+    let mut tau1 = random_scalar_from_urandom();
+    let mut tau2 = random_scalar_from_urandom();
     let t1_pt = point_add_ct(scalar_mul_ct(t1, h_val), mul_g_ct(tau1));
     let t2_pt = point_add_ct(scalar_mul_ct(t2, h_val), mul_g_ct(tau2));
     let t1_bytes = t1_pt.to_bytes();
@@ -338,11 +338,56 @@ pub fn prove_bulletproof_64_with_base(
             next_g.push(point_add(scalar_mul(x_r_inv, g_lo[i]), scalar_mul(x_r, g_hi[i])));
             next_h.push(point_add(scalar_mul(x_r, h_lo[i]), scalar_mul(x_r_inv, h_hi[i])));
         }
+        for s in &mut a_ipa {
+            zeroize_u64s(&mut s.0);
+        }
+        for s in &mut b_ipa {
+            zeroize_u64s(&mut s.0);
+        }
         a_ipa = next_a;
         b_ipa = next_b;
         g_ipa = next_g;
         h_ipa = next_h;
     }
+
+    let ipa_a = a_ipa[0];
+    let ipa_b = b_ipa[0];
+
+    // Scrub secret prover witness vectors, blindings, and polynomial intermediates.
+    for s in &mut a_l {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut a_r {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut s_l {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut s_r {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut l0 {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut r0 {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut r1 {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut a_ipa {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut b_ipa {
+        zeroize_u64s(&mut s.0);
+    }
+    zeroize_u64s(&mut alpha.0);
+    zeroize_u64s(&mut rho.0);
+    zeroize_u64s(&mut tau1.0);
+    zeroize_u64s(&mut tau2.0);
+    zeroize_u64s(&mut t1.0);
+    zeroize_u64s(&mut t2.0);
+    zeroize_u64s(&mut gamma.0);
 
     BulletproofRangeProof {
         a_pt: a_bytes,
@@ -354,8 +399,8 @@ pub fn prove_bulletproof_64_with_base(
         t_hat,
         l_vec: l_pts,
         r_vec: r_pts,
-        ipa_a: a_ipa[0],
-        ipa_b: b_ipa[0],
+        ipa_a,
+        ipa_b,
     }
 }
 

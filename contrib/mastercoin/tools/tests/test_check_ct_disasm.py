@@ -1,5 +1,6 @@
 """Unit tests and live-binary CI gate for `check_ct_disasm.py` (Issue #262)."""
 
+import os
 import shutil
 import sys
 import unittest
@@ -7,6 +8,7 @@ from pathlib import Path
 
 from contrib.mastercoin.tools.check_ct_disasm import (
     audit_disassembly,
+    normalize_symbol_name,
     run_objdump,
 )
 
@@ -55,12 +57,67 @@ CLEAN_SYNTHETIC_X86_DISASM = """\
     1607: c3                    ret
 """
 
+# Same symbols in newer rustc v0 demangled format (`<crate::mod::Type>::method`)
+CLEAN_SYNTHETIC_V0_DISASM = (
+    CLEAN_SYNTHETIC_X86_DISASM
+    .replace("<mastercoin_shielded::secp256k1::Fe::mul>", "<<mastercoin_shielded::secp256k1::Fe>::mul>")
+    .replace("<mastercoin_shielded::secp256k1::Scalar::mul>", "<<mastercoin_shielded::secp256k1::Scalar>::mul>")
+    .replace("<mastercoin_shielded::secp256k1::JacPoint::add_ct>", "<<mastercoin_shielded::secp256k1::JacPoint>::add_ct>")
+    .replace("<mastercoin_shielded::secp256k1::JacPoint::double_ct>", "<<mastercoin_shielded::secp256k1::JacPoint>::double_ct>")
+)
+
 
 class TestCheckCtDisasm(unittest.TestCase):
-    def test_clean_x86_disasm_passes(self) -> None:
-        violations, audits = audit_disassembly(CLEAN_SYNTHETIC_X86_DISASM)
-        self.assertEqual(violations, [])
-        self.assertEqual(len(audits), 7)
+    def test_normalize_symbol_name_handles_legacy_and_v0(self) -> None:
+        self.assertEqual(
+            normalize_symbol_name("mastercoin_shielded::secp256k1::Fe::mul"),
+            "mastercoin_shielded::secp256k1::Fe::mul",
+        )
+        self.assertEqual(
+            normalize_symbol_name("<mastercoin_shielded::secp256k1::Fe>::mul"),
+            "mastercoin_shielded::secp256k1::Fe::mul",
+        )
+        self.assertEqual(
+            normalize_symbol_name("<mastercoin_shielded::secp256k1::JacPoint>::add_ct::h0123456789abcdef"),
+            "mastercoin_shielded::secp256k1::JacPoint::add_ct",
+        )
+        # Trait impls keep `<T as Trait>::fn` intact
+        self.assertEqual(
+            normalize_symbol_name("<mastercoin_shielded::secp256k1::AffinePoint as core::cmp::PartialEq>::eq"),
+            "<mastercoin_shielded::secp256k1::AffinePoint as core::cmp::PartialEq>::eq",
+        )
+
+    def test_clean_legacy_and_v0_disasm_pass(self) -> None:
+        violations_legacy, audits_legacy = audit_disassembly(CLEAN_SYNTHETIC_X86_DISASM)
+        self.assertEqual(violations_legacy, [])
+        self.assertEqual(len(audits_legacy), 7)
+
+        violations_v0, audits_v0 = audit_disassembly(CLEAN_SYNTHETIC_V0_DISASM)
+        self.assertEqual(violations_v0, [])
+        self.assertEqual(len(audits_v0), 7)
+
+    def test_rejects_jne_in_both_legacy_and_v0_demangled_helpers(self) -> None:
+        helpers = [
+            ("mastercoin_shielded::secp256k1::Fe::mul", "<mastercoin_shielded::secp256k1::Fe>::mul"),
+            ("mastercoin_shielded::secp256k1::Scalar::mul", "<mastercoin_shielded::secp256k1::Scalar>::mul"),
+            ("mastercoin_shielded::secp256k1::JacPoint::add_ct", "<mastercoin_shielded::secp256k1::JacPoint>::add_ct"),
+            ("mastercoin_shielded::secp256k1::JacPoint::double_ct", "<mastercoin_shielded::secp256k1::JacPoint>::double_ct"),
+            ("mastercoin_shielded::secp256k1::JacPoint::to_affine_ct", "<mastercoin_shielded::secp256k1::JacPoint>::to_affine_ct"),
+        ]
+        for legacy_name, v0_name in helpers:
+            for sym_name in (legacy_name, v0_name):
+                disasm = CLEAN_SYNTHETIC_X86_DISASM + f"""
+0000000000002000 <{sym_name}>:
+    2000: 85 ff                 test   %edi,%edi
+    2002: 75 02                 jne    2006 <{sym_name}+0x6>
+    2004: 31 c0                 xor    %eax,%eax
+    2006: c3                    ret
+"""
+                violations, _ = audit_disassembly(disasm)
+                self.assertTrue(
+                    any("unexpected conditional branch" in v and sym_name in v for v in violations),
+                    f"expected jne violation for {sym_name}, got {violations}",
+                )
 
     def test_rejects_kyberslash_idiv_in_pq_kem(self) -> None:
         bad = CLEAN_SYNTHETIC_X86_DISASM + """
@@ -75,6 +132,22 @@ class TestCheckCtDisasm(unittest.TestCase):
             f"expected idiv violation, got {violations}",
         )
 
+    def test_rejects_div_in_surjection_and_prove_ring_spend(self) -> None:
+        for sym in (
+            "mastercoin_shielded::surjection::prove_asset_surjection",
+            "mastercoin_shielded::shielded::prove_ring_spend",
+        ):
+            bad = CLEAN_SYNTHETIC_X86_DISASM + f"""
+0000000000001900 <{sym}>:
+    1900: 48 f7 f1              div    %rcx
+    1903: c3                    ret
+"""
+            violations, _ = audit_disassembly(bad)
+            self.assertTrue(
+                any("hardware division" in v and sym in v for v in violations),
+                f"expected div violation in {sym}, got {violations}",
+            )
+
     def test_rejects_aarch64_udiv_in_pq_kem(self) -> None:
         bad = CLEAN_SYNTHETIC_X86_DISASM + """
 0000000000001800 <mastercoin_shielded::pq_kem::inv_ntt>:
@@ -85,19 +158,6 @@ class TestCheckCtDisasm(unittest.TestCase):
         self.assertTrue(
             any("hardware division" in v and "inv_ntt" in v for v in violations),
             f"expected aarch64 udiv violation, got {violations}",
-        )
-
-    def test_rejects_llvm_branchification_in_fe_mul(self) -> None:
-        bad = CLEAN_SYNTHETIC_X86_DISASM.replace(
-            "1006: c3                    ret",
-            "1006: 74 02                 je     100a <mastercoin_shielded::secp256k1::Fe::mul+0xa>\n"
-            "    1008: 31 c0                 xor    %eax,%eax\n"
-            "    100a: c3                    ret",
-        )
-        violations, _ = audit_disassembly(bad)
-        self.assertTrue(
-            any("Fe::mul" in v and "unexpected conditional branch" in v for v in violations),
-            f"expected branch violation in Fe::mul, got {violations}",
         )
 
     def test_rejects_forward_branch_in_scalar_mul_ct(self) -> None:
@@ -116,10 +176,8 @@ class TestCheckCtDisasm(unittest.TestCase):
         violations, _ = audit_disassembly("0000000000001000 <main>:\n    1000: c3 ret\n")
         self.assertTrue(violations)
 
-    def test_inlined_helpers_pass_when_ladders_and_ntt_are_clean(self) -> None:
-        # Newer LLVM LTO may inline #[inline] Fe::mul / add_ct / double_ct into scalar_mul_ct / mul_g_ct;
-        # the gate must still pass when the inlined ladders satisfy FIXED_LOOP_BRANCH_BOUNDS.
-        inlined_only = """\
+    def test_inlined_helpers_pass_only_when_provably_inlined_and_fail_if_called_externally(self) -> None:
+        inlined_clean = """\
 0000000000001400 <mastercoin_shielded::secp256k1::scalar_mul_ct>:
     1400: 31 c9                 xor    %ecx,%ecx
     1402: 48 ff c1              inc    %rcx
@@ -139,18 +197,46 @@ class TestCheckCtDisasm(unittest.TestCase):
 0000000000001600 <mastercoin_shielded::pq_kem::ntt>:
     1600: 48 69 c0 01 0d 00 00  imul   $0xd01,%rax,%rax
     1607: c3                    ret
-"""
-        violations, audits = audit_disassembly(inlined_only)
-        self.assertEqual(violations, [])
-        self.assertEqual(len(audits), 3)
 
-    @unittest.skipUnless(
-        sys.platform.startswith("linux")
-        and shutil.which("objdump") is not None
-        and POC_RS_RELEASE_BIN.is_file(),
-        "live ELF objdump CI gate runs on Linux after `cargo build --release` of poc-rs",
-    )
+0000000000001700 <mastercoin_shielded::triptych::prove_triptych>:
+    1700: 48 31 c0              xor    %rax,%rax
+    1703: c3                    ret
+"""
+        violations, _ = audit_disassembly(inlined_clean)
+        self.assertEqual(violations, [])
+
+        # If scalar_mul_ct calls Fe::mul externally while Fe::mul is absent from audited symbols, MUST fail!
+        missing_external = inlined_clean.replace(
+            "1402: 48 ff c1              inc    %rcx",
+            "1402: e8 00 00 00 00        call   9000 <<mastercoin_shielded::secp256k1::Fe>::mul>",
+        )
+        violations2, _ = audit_disassembly(missing_external)
+        self.assertTrue(
+            any("Fe::mul" in v and "called externally" in v for v in violations2),
+            f"expected external-call failure for missing Fe::mul, got {violations2}",
+        )
+
     def test_live_poc_rs_release_binary_disassembly(self) -> None:
+        in_linux_ci = sys.platform.startswith("linux") and (
+            os.environ.get("CI") == "true"
+            or os.environ.get("GITHUB_ACTIONS") == "true"
+            or os.environ.get("MASTERCOIN_REQUIRE_CT_DISASM") == "1"
+        )
+        has_objdump = shutil.which("objdump") is not None
+        has_bin = POC_RS_RELEASE_BIN.is_file()
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("live ELF objdump CI gate runs on Linux")
+
+        if not has_objdump or not has_bin:
+            msg = (
+                f"CT disassembly gate prerequisites missing on Linux "
+                f"(objdump={has_objdump}, binary={POC_RS_RELEASE_BIN} exists={has_bin})"
+            )
+            if in_linux_ci:
+                self.fail(msg)
+            self.skipTest(msg)
+
         disasm = run_objdump(POC_RS_RELEASE_BIN)
         violations, audits = audit_disassembly(disasm, require_core_symbols=True)
         self.assertGreaterEqual(len(audits), 20)

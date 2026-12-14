@@ -13,6 +13,11 @@
 //!     --test timing_harness -- --ignored --nocapture
 //! ```
 //!
+//! Optional strict threshold: set `MASTERCOIN_TIMING_MAX_T=4.5` (on a quiet,
+//! dedicated host) to fail the test if any hardened primitive exceeds `|t|_p95 > 4.5`.
+//! Both Class A (fixed secret) and Class B (random secret) index into equal-sized
+//! heap pools so L1/L2 cache working sets match across classes.
+//!
 //! NOTE: This is empirical statistical timing evidence, **not** a formal proof of
 //! machine-code constant-time execution (which still requires per-target disassembly
 //! / `ctgrind` inspection and an independent audit before mainnet).
@@ -212,19 +217,25 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
     let mut rng = XorShift64(0xD0DE_C720_2612_1401);
     let pool = 256usize;
 
-    // Pre-generate random secret pools before timing so PRNG never enters timed windows.
-    let fe_fixed = Fe([P[0] - 2, P[1], P[2], P[3]]);
+    // Pre-generate equal-sized pools for BOTH Class A (fixed secret copies) and
+    // Class B (random secrets) so both classes share identical heap stride and
+    // L1/L2 cache working-set footprints (avoiding cache-miss confounds).
+    let fe_fixed_val = Fe([P[0] - 2, P[1], P[2], P[3]]);
+    let fe_fix_a: Vec<Fe> = vec![fe_fixed_val; pool];
+    let fe_fix_b: Vec<Fe> = vec![fe_fixed_val; pool];
     let fe_rand_a: Vec<Fe> = (0..pool).map(|_| rng.next_fe()).collect();
     let fe_rand_b: Vec<Fe> = (0..pool).map(|_| rng.next_fe()).collect();
 
-    let sc_fixed = Scalar::from_u64(1);
+    let sc_fixed_val = Scalar::from_u64(1);
+    let sc_fix_a: Vec<Scalar> = vec![sc_fixed_val; pool];
+    let sc_fix_b: Vec<Scalar> = vec![sc_fixed_val; pool];
     let sc_rand_a: Vec<Scalar> = (0..pool).map(|_| rng.next_scalar()).collect();
     let sc_rand_b: Vec<Scalar> = (0..pool).map(|_| rng.next_scalar()).collect();
 
     let h = generator_h();
 
-    // X25519 fixed vs random scalars
-    let x_sk_fixed = [0u8; 32];
+    // X25519 fixed vs random scalars (equal-sized pools)
+    let x_sk_fix: Vec<[u8; 32]> = vec![[0u8; 32]; pool];
     let x_sk_rands: Vec<[u8; 32]> = (0..pool)
         .map(|_| {
             let mut b = [0u8; 32];
@@ -234,8 +245,8 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         .collect();
     let x_base_pk = x25519_base(&[0x5au8; 32]);
 
-    // ML-KEM-768 Barrett / compress direct polynomial pool (fixed boundary vs random mod Q)
-    let poly_fixed = [3328i32; 256];
+    // ML-KEM-768 Barrett / compress direct polynomial pools (equal-sized 256-entry pools)
+    let poly_fix: Vec<[i32; 256]> = vec![[3328i32; 256]; pool];
     let poly_rands: Vec<[i32; 256]> = (0..pool)
         .map(|_| {
             let mut p = [0i32; 256];
@@ -246,11 +257,12 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         })
         .collect();
 
-    // ML-KEM-768 decaps pools:
-    // (1) fixed key + valid CT vs tampered CTs (implicit rejection path)
-    // (2) fixed key/CT vs pool of 32 distinct random keys + valid CTs
+    // ML-KEM-768 decaps pools (equal 32-entry heap pools so Class A & B match cache footprint):
+    // (1) fixed key + 32 valid CT copies vs 32 tampered CTs (implicit rejection path)
+    // (2) 32 fixed (dk, CT) copies vs 32 distinct random (dk, CT) pairs
     let (ek_fix, dk_fix) = mlkem768_keygen(&[0x11u8; 32], &[0x22u8; 32]);
     let (ss_valid, ct_valid) = mlkem768_encaps(&ek_fix, &[0x33u8; 32]).unwrap();
+    let ct_valid_pool: Vec<Vec<u8>> = (0..32).map(|_| ct_valid.clone()).collect();
     let ct_tampered_pool: Vec<Vec<u8>> = (0..32)
         .map(|i| {
             let mut c = ct_valid.clone();
@@ -259,6 +271,9 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
             assert_ne!(mlkem768_decaps(&dk_fix, &c).unwrap(), ss_valid);
             c
         })
+        .collect();
+    let mlkem_fix_pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..32)
+        .map(|_| (dk_fix.clone(), ct_valid.clone()))
         .collect();
     let mlkem_rand_pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..32)
         .map(|_| {
@@ -274,8 +289,8 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         })
         .collect();
 
-    // Keccak absorb (multi-block 256-byte secret inputs: > 136-byte rate for SHA3-256 & SHAKE256)
-    let keccak_fixed = [0u8; 256];
+    // Keccak absorb (multi-block 256-byte secret inputs, equal-sized pools)
+    let keccak_fix: Vec<[u8; 256]> = vec![[0u8; 256]; pool];
     let keccak_rands: Vec<[u8; 256]> = (0..pool)
         .map(|_| {
             let mut b = [0u8; 256];
@@ -296,8 +311,9 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         64,
         1000,
         256,
-        |_| {
-            black_box(black_box(fe_fixed).mul(black_box(fe_fixed)));
+        |k| {
+            let i = k & (pool - 1);
+            black_box(black_box(fe_fix_a[i]).mul(black_box(fe_fix_b[i])));
         },
         |k| {
             let i = k & (pool - 1);
@@ -310,8 +326,8 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         32,
         300,
         1,
-        |_| {
-            black_box(black_box(fe_fixed).inv());
+        |k| {
+            black_box(black_box(fe_fix_a[k & (pool - 1)]).inv());
         },
         |k| {
             black_box(black_box(fe_rand_a[k & (pool - 1)]).inv());
@@ -323,8 +339,9 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         64,
         1000,
         256,
-        |_| {
-            black_box(black_box(sc_fixed).mul(black_box(sc_fixed)));
+        |k| {
+            let i = k & (pool - 1);
+            black_box(black_box(sc_fix_a[i]).mul(black_box(sc_fix_b[i])));
         },
         |k| {
             let i = k & (pool - 1);
@@ -337,8 +354,8 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         32,
         300,
         1,
-        |_| {
-            black_box(black_box(sc_fixed).inv());
+        |k| {
+            black_box(black_box(sc_fix_a[k & (pool - 1)]).inv());
         },
         |k| {
             black_box(black_box(sc_rand_a[k & (pool - 1)]).inv());
@@ -350,8 +367,8 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         20,
         200,
         1,
-        |_| {
-            black_box(mul_g_ct(black_box(sc_fixed)));
+        |k| {
+            black_box(mul_g_ct(black_box(sc_fix_a[k & (pool - 1)])));
         },
         |k| {
             black_box(mul_g_ct(black_box(sc_rand_a[k & (pool - 1)])));
@@ -363,8 +380,11 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         20,
         200,
         1,
-        |_| {
-            black_box(scalar_mul_ct(black_box(sc_fixed), black_box(h)));
+        |k| {
+            black_box(scalar_mul_ct(
+                black_box(sc_fix_a[k & (pool - 1)]),
+                black_box(h),
+            ));
         },
         |k| {
             black_box(scalar_mul_ct(
@@ -379,8 +399,11 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         20,
         200,
         1,
-        |_| {
-            black_box(x25519(black_box(&x_sk_fixed), black_box(&x_base_pk)));
+        |k| {
+            black_box(x25519(
+                black_box(&x_sk_fix[k & (pool - 1)]),
+                black_box(&x_base_pk),
+            ));
         },
         |k| {
             black_box(x25519(
@@ -395,8 +418,10 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         64,
         1000,
         64,
-        |_| {
-            black_box(_bench_barrett_compress_poly(black_box(&poly_fixed)));
+        |k| {
+            black_box(_bench_barrett_compress_poly(black_box(
+                &poly_fix[k & (pool - 1)],
+            )));
         },
         |k| {
             black_box(_bench_barrett_compress_poly(black_box(
@@ -410,8 +435,9 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         20,
         300,
         1,
-        |_| {
-            black_box(mlkem768_decaps(black_box(&dk_fix), black_box(&ct_valid)).unwrap());
+        |k| {
+            let ct = &ct_valid_pool[k & 31];
+            black_box(mlkem768_decaps(black_box(&dk_fix), black_box(ct)).unwrap());
         },
         |k| {
             let ct = &ct_tampered_pool[k & 31];
@@ -424,8 +450,9 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         20,
         300,
         1,
-        |_| {
-            black_box(mlkem768_decaps(black_box(&dk_fix), black_box(&ct_valid)).unwrap());
+        |k| {
+            let (dk, ct) = &mlkem_fix_pairs[k & 31];
+            black_box(mlkem768_decaps(black_box(dk), black_box(ct)).unwrap());
         },
         |k| {
             let (dk, ct) = &mlkem_rand_pairs[k & 31];
@@ -438,9 +465,10 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         64,
         1000,
         64,
-        |_| {
-            let h1 = sha3_256(black_box(&keccak_fixed));
-            let h2 = shake256(black_box(&keccak_fixed), 32);
+        |k| {
+            let inp = &keccak_fix[k & (pool - 1)];
+            let h1 = sha3_256(black_box(inp));
+            let h2 = shake256(black_box(inp), 32);
             black_box((h1, h2));
         },
         |k| {
@@ -454,7 +482,7 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
     let r_range_v1 = measure_welch(
         "prove_range v1 (val=0 vs random 40b)",
         2,
-        16,
+        32,
         1,
         |_| {
             black_box(prove_range(black_box(0u64), black_box(blind_fixed), b"timing-ctx").unwrap());
@@ -474,7 +502,7 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
     let r_bp64 = measure_welch(
         "prove_bulletproof_64 (val=0 vs rand)",
         1,
-        8,
+        16,
         1,
         |_| {
             black_box(prove_bulletproof_64(
@@ -498,8 +526,8 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         20,
         200,
         1,
-        |_| {
-            black_box(mul_g(black_box(sc_fixed)));
+        |k| {
+            black_box(mul_g(black_box(sc_fix_a[k & (pool - 1)])));
         },
         |k| {
             black_box(mul_g(black_box(sc_rand_a[k & (pool - 1)])));
@@ -551,6 +579,14 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
         ctrl.welch_t_cropped
     );
 
+    // Optional strict |t|_p95 threshold when running on a quiet host (e.g. MASTERCOIN_TIMING_MAX_T=4.5).
+    let max_t_opt: Option<f64> = std::env::var("MASTERCOIN_TIMING_MAX_T")
+        .ok()
+        .map(|s| {
+            s.parse::<f64>()
+                .expect("MASTERCOIN_TIMING_MAX_T must be a positive float")
+        });
+
     // Guard against gross algorithmic leaks on every hardened path (tolerant of noisy CI VMs).
     for r in &reports[..reports.len() - 1] {
         assert!(
@@ -562,5 +598,15 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
             r.ratio,
             r.welch_t_cropped
         );
+        if let Some(max_t) = max_t_opt {
+            assert!(
+                r.welch_t_cropped <= max_t,
+                "{} exceeded MASTERCOIN_TIMING_MAX_T={:.2}: |t|_p95={:.2} (ratio={:.3}x)",
+                r.name,
+                max_t,
+                r.welch_t_cropped,
+                r.ratio
+            );
+        }
     }
 }

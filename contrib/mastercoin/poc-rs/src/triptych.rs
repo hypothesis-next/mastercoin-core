@@ -15,7 +15,8 @@
 
 use crate::secp256k1::{
     hash_scalar, hash_to_curve, mul_g, mul_g_ct, point_add, point_add_ct, point_sub,
-    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, JacPoint, Scalar,
+    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, zeroize_u64s, AffinePoint, JacPoint,
+    Scalar,
 };
 use std::sync::OnceLock;
 
@@ -280,8 +281,8 @@ pub fn prove_triptych(
     ring: &[(AffinePoint, AffinePoint)], // len must be 2^depth
     depth: usize,
     secret_index: usize,
-    delta: Scalar,
-    note_sk: Scalar,
+    mut delta: Scalar,
+    mut note_sk: Scalar,
     c_in_blinded: AffinePoint,
     nullifier_j: AffinePoint,
     message: &[u8],
@@ -319,10 +320,10 @@ pub fn prove_triptych(
         d_coeffs[j] = Scalar::ZERO.sub(aj.mul(aj));
     }
 
-    let r_a = random_scalar_from_urandom();
-    let r_b = random_scalar_from_urandom();
-    let r_c = random_scalar_from_urandom();
-    let r_d = random_scalar_from_urandom();
+    let mut r_a = random_scalar_from_urandom();
+    let mut r_b = random_scalar_from_urandom();
+    let mut r_c = random_scalar_from_urandom();
+    let mut r_d = random_scalar_from_urandom();
 
     // A/B/C/D commit to the secret index bits and their masks: CT throughout.
     let a_pt = point_add_ct(mul_g_ct(r_a), msm_ct(&a_masks, gens)).to_bytes();
@@ -408,6 +409,34 @@ pub fn prove_triptych(
     // Now x_pow == x^depth
     let z_sk = note_sk.mul(x_pow).sub(rho_eval);
     let z_delta = delta.mul(x_pow).sub(tau_eval);
+
+    // Scrub secret prover witnesses, bit-commitment masks, and polynomial masks.
+    for s in &mut l_bits {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut a_masks {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut c_coeffs {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut d_coeffs {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut rho {
+        zeroize_u64s(&mut s.0);
+    }
+    for s in &mut tau {
+        zeroize_u64s(&mut s.0);
+    }
+    zeroize_u64s(&mut r_a.0);
+    zeroize_u64s(&mut r_b.0);
+    zeroize_u64s(&mut r_c.0);
+    zeroize_u64s(&mut r_d.0);
+    zeroize_u64s(&mut rho_eval.0);
+    zeroize_u64s(&mut tau_eval.0);
+    zeroize_u64s(&mut delta.0);
+    zeroize_u64s(&mut note_sk.0);
 
     Ok(TriptychProof {
         depth: depth as u8,

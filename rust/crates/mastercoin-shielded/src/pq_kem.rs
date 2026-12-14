@@ -1101,8 +1101,11 @@ mod tests {
             assert_eq!(prod_b, schoolbook_mul_rq(a, &biased_rand));
         }
 
-        // 3. Direct worst-case NTT-domain multiply_ntts([q-1; 256], [q-1; 256]):
-        //    drives a0*b0 + a1b1*gamma near the maximum 2 * (Q-1)^2 = 22_151_168.
+        // 3. Direct worst-case NTT-domain multiply_ntts boundary checks:
+        //    (a) [q-1; 256] * [q-1; 256]: odd term a0*b1 + a1*b0 hits exact max
+        //        2 * (Q - 1)^2 = 22_151_168 (even term has a1*b1 % Q = 1 -> ~11.08M).
+        //    (b) Even-term worst case: a0 = b0 = a1 = Q - 1, b1 = 1 -> a1*b1 % Q = Q - 1,
+        //        driving a0*b0 + (a1*b1 % Q)*gamma up to 22_097_920 (at max gamma = 3312).
         let max_hat = [Q - 1; N];
         let direct = multiply_ntts(&max_hat, &max_hat);
         let gam = gammas();
@@ -1113,6 +1116,19 @@ mod tests {
             let exp1 = (2 * a0 * a0).rem_euclid(Q as i64) as i32;
             assert_eq!(direct[2 * i], exp0, "direct max multiply_ntts even idx {i}");
             assert_eq!(direct[2 * i + 1], exp1, "direct max multiply_ntts odd idx {i}");
+        }
+        let mut even_max_b = [Q - 1; N];
+        for i in 0..128 {
+            even_max_b[2 * i + 1] = 1;
+        }
+        let direct_even = multiply_ntts(&max_hat, &even_max_b);
+        for i in 0..128 {
+            let a0 = (Q - 1) as i64;
+            let g = gam[i] as i64;
+            let exp0 = (a0 * a0 + a0 * g).rem_euclid(Q as i64) as i32;
+            let exp1 = (a0 + a0 * a0).rem_euclid(Q as i64) as i32;
+            assert_eq!(direct_even[2 * i], exp0, "direct even-max multiply_ntts even idx {i}");
+            assert_eq!(direct_even[2 * i + 1], exp1, "direct even-max multiply_ntts odd idx {i}");
         }
 
         // 4. Extremal poly_add / poly_sub boundaries

@@ -330,42 +330,52 @@ impl ShieldedTransfer {
 // ---------------------------------------------------------------------------
 // Proving & Verification
 // ---------------------------------------------------------------------------
+/// Division-free, branchless `(idx + 1) % len` for `0 <= idx < len`.
+#[inline(always)]
+fn wrap_inc_ct(idx: usize, len: usize) -> usize {
+    let next = idx + 1;
+    let diff = next ^ len;
+    let nz = (diff | diff.wrapping_neg()) >> (usize::BITS - 1);
+    let mask = core::hint::black_box(0usize.wrapping_sub(nz));
+    next & mask
+}
+
 /// Branchless per-bit OR-proof step for `prove_range`: evaluates both `b_i == 0`
 /// and `b_i == 1` candidates unconditionally with CT ladders / `point_add_ct` and
 /// selects `(c0, s0, s1)` via `ct_select_scalar(b_i, ...)`.
 #[allow(clippy::too_many_arguments)]
 fn prove_range_bit_ct(
     b_i: u64,
-    r_i: Scalar,
+    mut r_i: Scalar,
     c_i: AffinePoint,
     c_i_bytes: &[u8; 33],
     c_i_minus_h: AffinePoint,
     idx_bytes: &[u8; 2],
     context: &[u8],
     mut k0: Scalar,
-    s1_0: Scalar,
+    mut s1_0: Scalar,
     mut k1: Scalar,
-    s0_1: Scalar,
+    mut s0_1: Scalar,
 ) -> (Scalar, Scalar, Scalar) {
     let a0_0 = mul_g_ct(k0);
-    let c1_0 = hash_scalar(
+    let mut c1_0 = hash_scalar(
         b"Mastercoin:RangeBit0:v1",
         &[context, idx_bytes, c_i_bytes, &a0_0.to_bytes()],
     );
     let a1_0 = point_add_ct(mul_g_ct(s1_0), scalar_mul_ct(c1_0, c_i_minus_h));
-    let c0_0 = hash_scalar(
+    let mut c0_0 = hash_scalar(
         b"Mastercoin:RangeBit1:v1",
         &[context, idx_bytes, c_i_bytes, &a1_0.to_bytes()],
     );
     let mut s0_0 = k0.sub(c0_0.mul(r_i));
 
     let a1_1 = mul_g_ct(k1);
-    let c0_1 = hash_scalar(
+    let mut c0_1 = hash_scalar(
         b"Mastercoin:RangeBit1:v1",
         &[context, idx_bytes, c_i_bytes, &a1_1.to_bytes()],
     );
     let a0_1 = point_add_ct(mul_g_ct(s0_1), scalar_mul_ct(c0_1, c_i));
-    let c1_1 = hash_scalar(
+    let mut c1_1 = hash_scalar(
         b"Mastercoin:RangeBit0:v1",
         &[context, idx_bytes, c_i_bytes, &a0_1.to_bytes()],
     );
@@ -375,15 +385,23 @@ fn prove_range_bit_ct(
     let s0 = ct_select_scalar(b_i, s0_1, s0_0);
     let s1 = ct_select_scalar(b_i, s1_1, s1_0);
 
+    zeroize_u64s(&mut r_i.0);
     zeroize_u64s(&mut k0.0);
+    zeroize_u64s(&mut s1_0.0);
     zeroize_u64s(&mut k1.0);
+    zeroize_u64s(&mut s0_1.0);
+    zeroize_u64s(&mut c1_0.0);
+    zeroize_u64s(&mut c0_0.0);
     zeroize_u64s(&mut s0_0.0);
+    zeroize_u64s(&mut c0_1.0);
+    zeroize_u64s(&mut c1_1.0);
     zeroize_u64s(&mut s1_1.0);
     (c0, s0, s1)
 }
 
-pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<RangeProof, String> {
+pub fn prove_range(value: u64, mut blinding: Scalar, context: &[u8]) -> Result<RangeProof, String> {
     if value >= (1u64 << RANGE_BITS) {
+        zeroize_u64s(&mut blinding.0);
         return Err(format!("value {} out of range [0, 2^{})", value, RANGE_BITS));
     }
     let h_pt = generator_h();
@@ -397,7 +415,7 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
         r_bits.push(r_i);
     }
     let inv_top = Scalar::from_u64(1u64 << (RANGE_BITS - 1)).inv();
-    let r_last = blinding.sub(weighted_sum).mul(inv_top);
+    let mut r_last = blinding.sub(weighted_sum).mul(inv_top);
     r_bits.push(r_last);
 
     let mut bits = Vec::with_capacity(RANGE_BITS);
@@ -408,10 +426,10 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
         let c_i_minus_h = point_add_ct(c_i, neg_h_pt);
         let idx_bytes = (i as u16).to_be_bytes();
 
-        let k0 = random_scalar_from_urandom();
-        let s1_0 = random_scalar_from_urandom();
-        let k1 = random_scalar_from_urandom();
-        let s0_1 = random_scalar_from_urandom();
+        let mut k0 = random_scalar_from_urandom();
+        let mut s1_0 = random_scalar_from_urandom();
+        let mut k1 = random_scalar_from_urandom();
+        let mut s0_1 = random_scalar_from_urandom();
         let (c0, s0, s1) = prove_range_bit_ct(
             b_i,
             r_i,
@@ -425,6 +443,10 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
             k1,
             s0_1,
         );
+        zeroize_u64s(&mut k0.0);
+        zeroize_u64s(&mut s1_0.0);
+        zeroize_u64s(&mut k1.0);
+        zeroize_u64s(&mut s0_1.0);
 
         bits.push(BitProof {
             c_bit: c_i_bytes,
@@ -436,6 +458,9 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
     for r in &mut r_bits {
         zeroize_u64s(&mut r.0);
     }
+    zeroize_u64s(&mut weighted_sum.0);
+    zeroize_u64s(&mut r_last.0);
+    zeroize_u64s(&mut blinding.0);
     Ok(RangeProof { bits })
 }
 
@@ -483,8 +508,8 @@ pub fn verify_range(commitment: AffinePoint, proof: &RangeProof, context: &[u8])
 pub fn prove_ring_spend(
     ring: &[(AffinePoint, AffinePoint)],
     secret_index: usize,
-    delta: Scalar,
-    note_sk: Scalar,
+    mut delta: Scalar,
+    mut note_sk: Scalar,
     c_in_blinded: AffinePoint,
     nullifier: AffinePoint,
     message: &[u8],
@@ -494,18 +519,18 @@ pub fn prove_ring_spend(
     let mut responses = vec![(Scalar::ZERO, Scalar::ZERO); n_ring];
 
     let (_, p_k) = ring[secret_index];
-    let a_delta = random_scalar_from_urandom();
-    let a_sk = random_scalar_from_urandom();
+    let mut a_delta = random_scalar_from_urandom();
+    let mut a_sk = random_scalar_from_urandom();
     let hp_k = hash_point_for_nullifier(p_k);
     // Secret-bearing multiplications (blinding-delta nonce, spend-key nonce):
-    // constant-time ladder. The per-index loop below only combines public
-    // Fiat-Shamir challenges with random responses that are published in the
-    // proof, so it stays on the variable-time path.
+    // constant-time ladder; ring wraparound uses division-free `wrap_inc_ct`.
+    // The per-index loop below only combines public Fiat-Shamir challenges with
+    // random responses published in the proof (legacy v1 ring, retired in v2/M2).
     let l_k = mul_g_ct(a_delta);
     let m_k = mul_g_ct(a_sk);
     let r_k = scalar_mul_ct(a_sk, hp_k);
 
-    let next_idx = (secret_index + 1) % n_ring;
+    let next_idx = wrap_inc_ct(secret_index, n_ring);
     challenges[next_idx] = hash_scalar(
         b"Mastercoin:RingSpend:v1",
         &[message, &l_k.to_bytes(), &m_k.to_bytes(), &r_k.to_bytes()],
@@ -526,7 +551,7 @@ pub fn prove_ring_spend(
         let m_i = point_add(mul_g(s_k), scalar_mul(ci, p_i));
         let r_i = point_add(scalar_mul(s_k, hp_i), scalar_mul(ci, nullifier));
 
-        let next_i = (idx + 1) % n_ring;
+        let next_i = wrap_inc_ct(idx, n_ring);
         challenges[next_i] = hash_scalar(
             b"Mastercoin:RingSpend:v1",
             &[message, &l_i.to_bytes(), &m_i.to_bytes(), &r_i.to_bytes()],
@@ -536,6 +561,10 @@ pub fn prove_ring_spend(
 
     let ck = challenges[secret_index];
     responses[secret_index] = (a_delta.sub(ck.mul(delta)), a_sk.sub(ck.mul(note_sk)));
+    zeroize_u64s(&mut a_delta.0);
+    zeroize_u64s(&mut a_sk.0);
+    zeroize_u64s(&mut delta.0);
+    zeroize_u64s(&mut note_sk.0);
     RingProof {
         c0: challenges[0],
         responses,
@@ -773,7 +802,7 @@ pub fn replay_pool_transcript(data: &[u8]) -> Result<ReplayResult, String> {
 pub fn build_bench_transfer(ring_size: usize) -> (Vec<(AffinePoint, AffinePoint)>, ShieldedTransfer, f64) {
     let mut ring = Vec::with_capacity(ring_size);
     let note_sk = random_scalar_from_urandom();
-    let p_k = mul_g(note_sk);
+    let p_k = mul_g_ct(note_sk);
     let input_val: u64 = 10_000_000_000;
     let input_blind = random_scalar_from_urandom();
     let c_k = pedersen_commit(input_val, input_blind);
@@ -781,12 +810,12 @@ pub fn build_bench_transfer(ring_size: usize) -> (Vec<(AffinePoint, AffinePoint)
     for i in 1..ring_size {
         let sk_i = random_scalar_from_urandom();
         let bl_i = random_scalar_from_urandom();
-        ring.push((pedersen_commit(1_000_000 + i as u64, bl_i), mul_g(sk_i)));
+        ring.push((pedersen_commit(1_000_000 + i as u64, bl_i), mul_g_ct(sk_i)));
     }
 
     let t0 = std::time::Instant::now();
     let delta = random_scalar_from_urandom();
-    let c_in_blinded = point_add(c_k, mul_g_ct(delta));
+    let c_in_blinded = point_add_ct(c_k, mul_g_ct(delta));
     let nullifier = compute_nullifier(note_sk, p_k);
     let nf_bytes = nullifier.to_bytes();
 
@@ -796,7 +825,7 @@ pub fn build_bench_transfer(ring_size: usize) -> (Vec<(AffinePoint, AffinePoint)
     for (idx, &val) in out_vals.iter().enumerate() {
         let r_out = random_scalar_from_urandom();
         let c_out = pedersen_commit(val, r_out);
-        let p_out = mul_g(random_scalar_from_urandom());
+        let p_out = mul_g_ct(random_scalar_from_urandom());
         let p_out_bytes = p_out.to_bytes();
         let mut rp_ctx = Vec::with_capacity(68);
         rp_ctx.extend_from_slice(&nf_bytes);
