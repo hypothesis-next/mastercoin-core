@@ -47,17 +47,12 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// Constant-time `u64` limb-slice equality (no early exit on mismatch).
+/// Straight-line branchless constant-time 4-limb (`[u64; 4]`) equality (0 conditional jumps).
 #[inline(never)]
-pub fn ct_eq_u64s(a: &[u64], b: &[u64]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    core::hint::black_box(diff) == 0
+pub fn ct_eq_u64s(a: &[u64; 4], b: &[u64; 4]) -> bool {
+    let diff = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]);
+    let nz = (diff | diff.wrapping_neg()) >> 63;
+    core::hint::black_box(nz) == 0
 }
 
 /// Fixed-size secret byte buffer stored at a single heap-boxed address so moves do not
@@ -69,7 +64,8 @@ pub struct SecretBytes<const N: usize> {
 
 impl<const N: usize> SecretBytes<N> {
     pub fn new(mut bytes: [u8; N]) -> Self {
-        let inner = Box::new(bytes);
+        let mut inner = Box::new([0u8; N]);
+        inner.copy_from_slice(&bytes);
         zeroize_bytes(&mut bytes);
         Self { inner }
     }
@@ -85,9 +81,9 @@ impl<const N: usize> SecretBytes<N> {
 
 impl<const N: usize> Clone for SecretBytes<N> {
     fn clone(&self) -> Self {
-        Self {
-            inner: Box::new(*self.inner),
-        }
+        let mut inner = Box::new([0u8; N]);
+        inner.copy_from_slice(&*self.inner);
+        Self { inner }
     }
 }
 
@@ -120,7 +116,8 @@ pub struct SecretScalar {
 
 impl SecretScalar {
     pub fn new(mut scalar: Scalar) -> Self {
-        let inner = Box::new(scalar);
+        let mut inner = Box::new(Scalar([0u64; 4]));
+        inner.0.copy_from_slice(&scalar.0);
         zeroize_u64s(&mut scalar.0);
         Self { inner }
     }
@@ -130,15 +127,8 @@ impl SecretScalar {
     }
 
     /// Borrow the underlying scalar without creating an un-zeroized stack copy.
-    /// Prefer this over [`Self::expose`] whenever a reference suffices.
     pub fn expose_ref(&self) -> &Scalar {
         &self.inner
-    }
-
-    /// Copy the underlying scalar by value. Callers should zeroize any derived stack
-    /// temporaries once done; prefer [`Self::expose_ref`] when a borrow suffices.
-    pub fn expose(&self) -> Scalar {
-        *self.inner
     }
 
     pub fn zeroize(&mut self) {
@@ -148,9 +138,9 @@ impl SecretScalar {
 
 impl Clone for SecretScalar {
     fn clone(&self) -> Self {
-        Self {
-            inner: Box::new(*self.inner),
-        }
+        let mut inner = Box::new(Scalar([0u64; 4]));
+        inner.0.copy_from_slice(&self.inner.0);
+        Self { inner }
     }
 }
 
@@ -212,7 +202,12 @@ mod tests {
         assert_ne!(ss_moved, SecretScalar::new(Scalar::from_u64(0x1234_5679)));
         assert!(ct_eq_u64s(&[1, 2, 3, 4], &[1, 2, 3, 4]));
         assert!(!ct_eq_u64s(&[1, 2, 3, 4], &[1, 2, 3, 5]));
-        assert!(!ct_eq_u64s(&[1, 2], &[1, 2, 3]));
+        let ss_cloned = ss_moved.clone();
+        assert_ne!(
+            ss_cloned.expose_ref() as *const Scalar,
+            ss_moved.expose_ref() as *const Scalar
+        );
+        assert_eq!(ss_cloned, ss_moved);
         ss_moved.zeroize();
         assert_eq!(ss_moved.expose_ref().0, [0u64; 4]);
         assert_eq!(format!("{:?}", ss_moved), "SecretScalar([redacted])");

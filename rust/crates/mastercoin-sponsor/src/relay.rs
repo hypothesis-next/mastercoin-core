@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::ProxyRpcClient;
+use mastercoin_tx::quantum_hygiene::{audit_tx_quantum_exposure, QuantumHygienePolicy};
 use mastercoin_tx::sighash::{
     bip143_p2wpkh_sighash, bip341_keypath_sighash, legacy_p2pkh_sighash, sign_p2pkh_input,
     sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, PrevOut, SIGHASH_ALL,
@@ -41,6 +42,10 @@ use crate::policy::{
     EpochBudgetTracker, SenderQuotaTracker, SponsorPolicy,
 };
 use crate::pool::{SponsorPool, SponsorUtxo};
+use crate::ratchet::{
+    all_spks_for_secret_key, derive_sponsor_ratchet_address, derive_sponsor_ratchet_key,
+    derive_sponsor_receipt_key, validate_prepare_quantum_hygiene,
+};
 use crate::receipt::{
     canonicalize_sender_str, compute_prepare_intent_id, SponsorCancelReason,
     SponsorCancellationReceipt,
@@ -375,6 +380,10 @@ struct RelayInner {
     observed_utxo_kinds: Vec<SpendingKind>,
     fee_quote_override: Option<Result<Option<FeeQuote>, String>>,
     live_fee_quote_conf_target: Option<u32>,
+    quantum_hygiene: QuantumHygienePolicy,
+    next_ratchet_step: u64,
+    utxo_ratchet_steps: HashMap<([u8; 32], u32), u64>,
+    lease_change_steps: HashMap<String, u64>,
 }
 
 impl RelayInner {
@@ -413,6 +422,7 @@ impl RelayInner {
 
         for (lease_id, intent_id) in expired_leases {
             self.active_lease_tracks.remove(&lease_id);
+            self.lease_change_steps.remove(&lease_id);
             if matches!(
                 self.intent_cache.get(&intent_id),
                 Some(CachedPrepareOutcome::ActiveLease(r)) if r.lease_id == lease_id
@@ -554,8 +564,70 @@ impl GaslessRelay {
                 observed_utxo_kinds,
                 fee_quote_override: None,
                 live_fee_quote_conf_target: None,
+                quantum_hygiene: QuantumHygienePolicy::Permissive,
+                next_ratchet_step: 0,
+                utxo_ratchet_steps: HashMap::new(),
+                lease_change_steps: HashMap::new(),
             }),
         })
+    }
+
+    /// Enable strict Tier-1 at-rest quantum hygiene (`--quantum-safe-hygiene`) and hardened
+    /// `HMAC-SHA256` one-time sponsor change-key ratcheting starting after `start_step`.
+    ///
+    /// Rejects `SpendingKind::P2tr` and rejects any unratcheted (`step 0`) sponsor UTXO already
+    /// in the pool so the `step 0` root bond key is never revealed on-chain.
+    pub fn enable_quantum_hygiene(&self, start_step: u64) -> Result<(), String> {
+        if self.sponsor_kind == SpendingKind::P2tr {
+            return Err(
+                "quantum-safe-hygiene: sponsor_kind cannot be P2TR (Taproot exposes raw secp256k1 key on-chain at rest; use p2pkh, p2sh-p2wpkh, or p2wpkh)"
+                    .to_string(),
+            );
+        }
+        let mut guard = self.lock_inner()?;
+        if guard.pool.has_spending_kind(SpendingKind::P2tr)
+            || guard.observed_utxo_kinds.contains(&SpendingKind::P2tr)
+        {
+            return Err(
+                "quantum-safe-hygiene: sponsor UTXO pool contains a P2TR input (Taproot exposes raw secp256k1 key on-chain at rest)"
+                    .to_string(),
+            );
+        }
+        for out_key in guard.pool.all_outpoint_keys() {
+            if !guard.utxo_ratchet_steps.contains_key(&out_key) {
+                return Err(
+                    "quantum-safe-hygiene: StrictAtRest forbids unratcheted step-0 sponsor UTXOs (insert UTXOs via add_ratcheted_sponsor_utxo with step >= 1 so root_bond_address is never exposed on-chain)"
+                        .to_string(),
+                );
+            }
+        }
+        guard.quantum_hygiene = QuantumHygienePolicy::StrictAtRest;
+        if start_step > guard.next_ratchet_step {
+            guard.next_ratchet_step = start_step;
+        }
+        Ok(())
+    }
+
+    pub fn quantum_hygiene_policy(&self) -> QuantumHygienePolicy {
+        self.inner
+            .lock()
+            .map(|g| g.quantum_hygiene)
+            .unwrap_or(QuantumHygienePolicy::Permissive)
+    }
+
+    pub fn current_ratchet_step(&self) -> u64 {
+        self.inner.lock().map(|g| g.next_ratchet_step).unwrap_or(0)
+    }
+
+    /// Return the 33-byte compressed `secp256k1` public key currently used to sign off-chain
+    /// [`SponsorCancellationReceipt`] responses (`derive_sponsor_receipt_key` under `StrictAtRest`,
+    /// or `sponsor_key` under `Permissive`).
+    pub fn cancellation_signer_pubkey(&self) -> Result<[u8; 33], String> {
+        if self.quantum_hygiene_policy() == QuantumHygienePolicy::StrictAtRest {
+            Ok(derive_sponsor_receipt_key(&self.sponsor_key, self.network)?.compressed_pubkey())
+        } else {
+            Ok(self.sponsor_key.compressed_pubkey())
+        }
     }
 
     pub fn now_unix() -> u64 {
@@ -633,6 +705,7 @@ impl GaslessRelay {
     fn release_failed_finalize(&self, lease_id: &str, utxo: SponsorUtxo, now_unix: u64, pin_spend: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.pool.return_utxo(utxo);
+            guard.lease_change_steps.remove(lease_id);
             if let Some(track) = guard.active_lease_tracks.remove(lease_id) {
                 if matches!(
                     guard.intent_cache.get(&track.intent_id),
@@ -680,10 +753,46 @@ impl GaslessRelay {
     }
 
     pub fn add_sponsor_utxo(&self, utxo: SponsorUtxo) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.observe_kind(utxo.kind);
-            guard.pool.add_utxo(utxo);
+        let _ = self.add_ratcheted_sponsor_utxo(utxo, None);
+    }
+
+    /// Insert a sponsor UTXO optionally controlled by hardened ratchet `step >= 1` (`None` = root key,
+    /// permitted only in `Permissive` mode).
+    ///
+    /// Automatically advances `next_ratchet_step` to at least `step` so subsequent change outputs
+    /// never collide with an imported ratcheted UTXO.
+    pub fn add_ratcheted_sponsor_utxo(
+        &self,
+        utxo: SponsorUtxo,
+        ratchet_step: Option<u64>,
+    ) -> Result<(), String> {
+        let mut guard = self.lock_inner()?;
+        if guard.quantum_hygiene == QuantumHygienePolicy::StrictAtRest {
+            if utxo.kind == SpendingKind::P2tr {
+                return Err(
+                    "quantum-safe-hygiene: cannot add P2TR sponsor UTXO under StrictAtRest"
+                        .to_string(),
+                );
+            }
+            if ratchet_step.is_none() {
+                return Err(
+                    "quantum-safe-hygiene: StrictAtRest requires ratchet_step >= 1 on sponsor UTXOs so the step-0 root key is never exposed on-chain; derive step >= 1 via `mastercoin-sponsor derive-ratchet`"
+                        .to_string(),
+                );
+            }
         }
+        if let Some(step) = ratchet_step {
+            let _ = derive_sponsor_ratchet_key(&self.sponsor_key, self.network, step)?;
+            guard
+                .utxo_ratchet_steps
+                .insert((utxo.outpoint.txid, utxo.outpoint.vout), step);
+            if step > guard.next_ratchet_step {
+                guard.next_ratchet_step = step;
+            }
+        }
+        guard.observe_kind(utxo.kind);
+        guard.pool.add_utxo(utxo);
+        Ok(())
     }
 
     fn current_fee_quote_input(&self) -> Result<Result<Option<FeeQuote>, String>, String> {
@@ -728,8 +837,22 @@ impl GaslessRelay {
         now_unix: u64,
         message: String,
     ) -> PrepareError {
+        let derived_receipt_sk = if guard.quantum_hygiene == QuantumHygienePolicy::StrictAtRest {
+            match derive_sponsor_receipt_key(&self.sponsor_key, self.network) {
+                Ok(sk) => Some(sk),
+                Err(e) => {
+                    return PrepareError::Rejected(format!(
+                        "{} (failed deriving hardened cancellation receipt key: {})",
+                        message, e
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+        let signer_sk = derived_receipt_sk.as_ref().unwrap_or(&self.sponsor_key);
         match SponsorCancellationReceipt::sign(
-            &self.sponsor_key,
+            signer_sk,
             intent_id.to_string(),
             sender.to_string(),
             property_id,
@@ -768,7 +891,7 @@ impl GaslessRelay {
         build_fn: F,
     ) -> Result<PrepareResponse, PrepareError>
     where
-        F: Fn(&SponsorUtxo, u64) -> Result<BuiltTransaction, String>,
+        F: Fn(&SponsorUtxo, u64, &Address) -> Result<BuiltTransaction, String>,
     {
         let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
 
@@ -791,7 +914,7 @@ impl GaslessRelay {
 
         // 1. Pre-lock dry-run ceiling cost estimation using worst-case configured sponsor input kind.
         //    Validates transaction builder rules and computes spender-adverse ceiling satoshi cost
-        //    BEFORE touching SenderQuotaTracker, EpochBudgetTracker, or SponsorPool!
+        //    BEFORE touching SenderQuotaTracker, EpochBudgetTracker, SponsorPool, or ratchet counter!
         let worst_kind = guard.worst_case_sponsor_kind(self.sponsor_kind);
         let dry_utxo = SponsorUtxo {
             outpoint: OutPoint {
@@ -801,8 +924,12 @@ impl GaslessRelay {
             value_sats: DRY_RUN_SPONSOR_INPUT_SATS,
             kind: worst_kind,
         };
-        let dry_built = build_fn(&dry_utxo, effective_fee_rate_sat_vb)
-            .map_err(PrepareError::Rejected)?;
+        let dry_built = build_fn(
+            &dry_utxo,
+            effective_fee_rate_sat_vb,
+            &self.sponsor_change_address,
+        )
+        .map_err(PrepareError::Rejected)?;
         let _ = checked_fee_sats_ceil(
             dry_built.modeled_vsize as u64,
             effective_fee_rate_sat_vb,
@@ -878,7 +1005,45 @@ impl GaslessRelay {
             }
         };
 
-        let built = match build_fn(&sponsor_utxo, effective_fee_rate_sat_vb) {
+        let (lease_change_addr, candidate_change_step) =
+            if guard.quantum_hygiene == QuantumHygienePolicy::StrictAtRest {
+                if sponsor_utxo.kind == SpendingKind::P2tr {
+                    guard.pool.return_utxo(sponsor_utxo);
+                    guard.quotas.rollback_last(&canonical_sender, now_unix);
+                    return Err(PrepareError::Rejected(
+                        "quantum-safe-hygiene: acquired P2TR sponsor UTXO is forbidden under StrictAtRest"
+                            .to_string(),
+                    ));
+                }
+                let next_step = match guard.next_ratchet_step.checked_add(1) {
+                    Some(s) => s,
+                    None => {
+                        guard.pool.return_utxo(sponsor_utxo);
+                        guard.quotas.rollback_last(&canonical_sender, now_unix);
+                        return Err(PrepareError::Rejected(
+                            "quantum-safe-hygiene: sponsor change ratchet step counter exhausted"
+                                .to_string(),
+                        ));
+                    }
+                };
+                match derive_sponsor_ratchet_address(
+                    &self.sponsor_key,
+                    self.network,
+                    self.sponsor_kind,
+                    next_step,
+                ) {
+                    Ok(addr) => (addr, Some(next_step)),
+                    Err(e) => {
+                        guard.pool.return_utxo(sponsor_utxo);
+                        guard.quotas.rollback_last(&canonical_sender, now_unix);
+                        return Err(PrepareError::Rejected(e));
+                    }
+                }
+            } else {
+                (self.sponsor_change_address.clone(), None)
+            };
+
+        let built = match build_fn(&sponsor_utxo, effective_fee_rate_sat_vb, &lease_change_addr) {
             Ok(b) => b,
             Err(e) => {
                 guard.pool.return_utxo(sponsor_utxo);
@@ -886,6 +1051,65 @@ impl GaslessRelay {
                 return Err(PrepareError::Rejected(e));
             }
         };
+
+        // Under StrictAtRest, verify that NO output reuses the spent sponsor input key across any
+        // single-key encoding, and no recipient output collides with the newly ratcheted change key.
+        if let Some(change_step) = candidate_change_step {
+            let input_step = guard
+                .utxo_ratchet_steps
+                .get(&(sponsor_utxo.outpoint.txid, sponsor_utxo.outpoint.vout))
+                .copied();
+            let input_spks = match input_step {
+                Some(s) => match derive_sponsor_ratchet_key(&self.sponsor_key, self.network, s) {
+                    Ok(sk) => all_spks_for_secret_key(&sk),
+                    Err(e) => {
+                        guard.pool.return_utxo(sponsor_utxo);
+                        guard.quotas.rollback_last(&canonical_sender, now_unix);
+                        return Err(PrepareError::Rejected(e));
+                    }
+                },
+                None => {
+                    guard.pool.return_utxo(sponsor_utxo);
+                    guard.quotas.rollback_last(&canonical_sender, now_unix);
+                    return Err(PrepareError::Rejected(
+                        "quantum-safe-hygiene: StrictAtRest forbids spending unratcheted step-0 sponsor UTXOs"
+                            .to_string(),
+                    ));
+                }
+            };
+            let change_spks =
+                match derive_sponsor_ratchet_key(&self.sponsor_key, self.network, change_step) {
+                    Ok(sk) => all_spks_for_secret_key(&sk),
+                    Err(e) => {
+                        guard.pool.return_utxo(sponsor_utxo);
+                        guard.quotas.rollback_last(&canonical_sender, now_unix);
+                        return Err(PrepareError::Rejected(e));
+                    }
+                };
+            let expected_change_matches: usize = if built.change_sats > 0 { 1 } else { 0 };
+            let mut actual_change_matches = 0usize;
+            for out in &built.tx.outputs {
+                if input_spks.contains(&out.script_pubkey) {
+                    guard.pool.return_utxo(sponsor_utxo);
+                    guard.quotas.rollback_last(&canonical_sender, now_unix);
+                    return Err(PrepareError::Rejected(
+                        "quantum-safe-hygiene: transaction output reuses spent sponsor input key"
+                            .to_string(),
+                    ));
+                }
+                if change_spks.contains(&out.script_pubkey) {
+                    actual_change_matches += 1;
+                }
+            }
+            if actual_change_matches > expected_change_matches {
+                guard.pool.return_utxo(sponsor_utxo);
+                guard.quotas.rollback_last(&canonical_sender, now_unix);
+                return Err(PrepareError::Rejected(
+                    "quantum-safe-hygiene: recipient address collides with ratcheted sponsor change key"
+                        .to_string(),
+                ));
+            }
+        }
 
         // Re-verify actual cost (e.g. if sub-dust change was absorbed into miner fee on a small UTXO).
         let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
@@ -965,6 +1189,11 @@ impl GaslessRelay {
             }
             guard.quotas.rollback_last(&canonical_sender, now_unix);
             return Err(PrepareError::Rejected(wal_err));
+        }
+
+        if let Some(step) = candidate_change_step {
+            guard.next_ratchet_step = step;
+            guard.lease_change_steps.insert(lease.lease_id.clone(), step);
         }
 
         let resp = PrepareResponse {
@@ -1094,6 +1323,10 @@ impl GaslessRelay {
                 "sender and recipient addresses must match relay network".to_string(),
             ));
         }
+        if self.quantum_hygiene_policy() == QuantumHygienePolicy::StrictAtRest {
+            validate_prepare_quantum_hygiene(&sender_addr, req.sender_kind, &[&recipient_addr])
+                .map_err(PrepareError::Rejected)?;
+        }
 
         // Enforce strict Omni dust anchor bounds on vin[0]:
         // 1. Blocks sub-Omni-dust inputs (e.g. 546 sat) from siphoning BTC top-ups out of sponsor pool.
@@ -1151,7 +1384,7 @@ impl GaslessRelay {
             amount,
             effective_fee_rate_sat_vb,
             now_unix,
-            |utxo, fee_rate_vb| {
+            |utxo, fee_rate_vb, change_addr| {
                 build_class_c_tx(&BuildClassCRequest {
                     payload: OmniPayload::SimpleSend {
                         property_id,
@@ -1170,7 +1403,7 @@ impl GaslessRelay {
                         kind: utxo.kind,
                         secret_key: None,
                     }],
-                    change_address: self.sponsor_change_address.clone(),
+                    change_address: change_addr.clone(),
                     fee_rate_sat_vb: fee_rate_vb,
                     min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
                     reference_amount_sats: None,
@@ -1322,6 +1555,12 @@ impl GaslessRelay {
             });
         }
 
+        if self.quantum_hygiene_policy() == QuantumHygienePolicy::StrictAtRest {
+            let rcpt_refs: Vec<&Address> = parsed_recipients.iter().map(|r| &r.address).collect();
+            validate_prepare_quantum_hygiene(&sender_addr, req.sender_kind, &rcpt_refs)
+                .map_err(PrepareError::Rejected)?;
+        }
+
         let sender_min_dust = omni_dust_threshold(
             &sender_addr.script_pubkey(),
             DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
@@ -1369,7 +1608,7 @@ impl GaslessRelay {
             total_amount,
             effective_fee_rate_sat_vb,
             now_unix,
-            |utxo, fee_rate_vb| {
+            |utxo, fee_rate_vb, change_addr| {
                 build_send_to_many(&BuildSendToManyRequest {
                     property_id,
                     recipients: parsed_recipients.clone(),
@@ -1385,7 +1624,7 @@ impl GaslessRelay {
                         kind: utxo.kind,
                         secret_key: None,
                     }],
-                    change_address: self.sponsor_change_address.clone(),
+                    change_address: change_addr.clone(),
                     fee_rate_sat_vb: fee_rate_vb,
                     min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
                     allow_large_op_return: false,
@@ -1427,6 +1666,12 @@ impl GaslessRelay {
         fee_quote: Result<Option<FeeQuote>, String>,
         now_unix: u64,
     ) -> Result<PrepareResponse, PrepareError> {
+        if self.quantum_hygiene_policy() == QuantumHygienePolicy::StrictAtRest {
+            return Err(PrepareError::Rejected(
+                "quantum-safe-hygiene: gasless MetaDEx Type 25/27 swaps reuse the exposed vin[0] sender address for L1 fills and dust return; use one-shot SimpleSend or SendToMany to a fresh hashed-at-rest address"
+                    .to_string(),
+            ));
+        }
         let intent_id = req.intent_id();
         {
             let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
@@ -1595,7 +1840,7 @@ impl GaslessRelay {
             req.amount_for_sale,
             effective_fee_rate_sat_vb,
             now_unix,
-            |utxo, fee_rate_vb| {
+            |utxo, fee_rate_vb, change_addr| {
                 // Return exact sender_value_sats dust anchor back to sender_addr at vout[2]
                 build_class_c_tx(&BuildClassCRequest {
                     payload: payload.clone(),
@@ -1612,7 +1857,7 @@ impl GaslessRelay {
                         kind: utxo.kind,
                         secret_key: None,
                     }],
-                    change_address: self.sponsor_change_address.clone(),
+                    change_address: change_addr.clone(),
                     fee_rate_sat_vb: fee_rate_vb,
                     min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
                     reference_amount_sats: Some(sender_value_sats),
@@ -1645,10 +1890,17 @@ impl GaslessRelay {
         let mut tx = Transaction::deserialize(&raw_bytes)
             .map_err(|e| format!("failed to deserialize user_signed_tx: {}", e))?;
 
-        let lease = {
+        let (lease, hygiene_policy, input_ratchet_step, lease_change_step) = {
             let mut guard = self.lock_inner()?;
             guard.reconcile_expired_unsigned_leases(now_unix, self.policy.epoch_secs);
-            guard.pool.take_lease(&req.lease_id, now_unix)?
+            let lease = guard.pool.take_lease(&req.lease_id, now_unix)?;
+            let hygiene = guard.quantum_hygiene;
+            let in_step = guard
+                .utxo_ratchet_steps
+                .get(&(lease.sponsor_utxo.outpoint.txid, lease.sponsor_utxo.outpoint.vout))
+                .copied();
+            let chg_step = guard.lease_change_steps.remove(&lease.lease_id);
+            (lease, hygiene, in_step, chg_step)
         };
 
         // Prevent unauthenticated SponsorPool poisoning DoS: when an upstream proxy is configured,
@@ -1666,11 +1918,35 @@ impl GaslessRelay {
             return Err(e);
         }
 
+        if hygiene_policy == QuantumHygienePolicy::StrictAtRest && input_ratchet_step.is_none() {
+            self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
+            return Err(
+                "quantum-safe-hygiene: StrictAtRest forbids signing vin[1] with unratcheted step-0 root sponsor key"
+                    .to_string(),
+            );
+        }
+        let derived_input_sk = match input_ratchet_step {
+            Some(step) => match derive_sponsor_ratchet_key(&self.sponsor_key, self.network, step) {
+                Ok(sk) => Some(sk),
+                Err(e) => {
+                    self.release_failed_finalize(
+                        &lease.lease_id,
+                        lease.sponsor_utxo,
+                        now_unix,
+                        false,
+                    );
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        let active_sponsor_sk = derived_input_sk.as_ref().unwrap_or(&self.sponsor_key);
+
         // 2. Cryptographic verification of user's signature on vin[0]
-        // Derive vin[1]'s scriptPubKey from `lease.sponsor_utxo.kind` (not `self.sponsor_kind`),
-        // since mixed-kind sponsor UTXOs are supported via `--utxo txid:vout:sats:kind`.
+        // Derive vin[1]'s scriptPubKey from `active_sponsor_sk` and `lease.sponsor_utxo.kind`
+        // (not `self.sponsor_kind`), since mixed-kind and ratcheted sponsor UTXOs are supported.
         let sponsor_input_spk =
-            sponsor_address_for_kind(&self.sponsor_key, lease.sponsor_utxo.kind, self.network)
+            sponsor_address_for_kind(active_sponsor_sk, lease.sponsor_utxo.kind, self.network)
                 .script_pubkey();
         let prevouts = [
             PrevOut {
@@ -1693,23 +1969,66 @@ impl GaslessRelay {
             return Err(e);
         }
 
-        // 3. Co-sign vin[1] with sponsor key
+        // 3. Co-sign vin[1] with active sponsor key (root or hardened ratchet step)
         let sign_res = match lease.sponsor_utxo.kind {
-            SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, 1, &self.sponsor_key),
-            SpendingKind::P2shP2wpkh => {
-                sign_p2sh_p2wpkh_input(&mut tx, 1, lease.sponsor_utxo.value_sats, &self.sponsor_key)
-            }
-            SpendingKind::P2wpkh => {
-                sign_p2wpkh_input(&mut tx, 1, lease.sponsor_utxo.value_sats, &self.sponsor_key)
-            }
-            SpendingKind::P2tr => {
-                sign_p2tr_keypath_input(&mut tx, 1, &prevouts, &self.sponsor_key)
-            }
+            SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, 1, active_sponsor_sk),
+            SpendingKind::P2shP2wpkh => sign_p2sh_p2wpkh_input(
+                &mut tx,
+                1,
+                lease.sponsor_utxo.value_sats,
+                active_sponsor_sk,
+            ),
+            SpendingKind::P2wpkh => sign_p2wpkh_input(
+                &mut tx,
+                1,
+                lease.sponsor_utxo.value_sats,
+                active_sponsor_sk,
+            ),
+            SpendingKind::P2tr => sign_p2tr_keypath_input(&mut tx, 1, &prevouts, active_sponsor_sk),
         };
         if let Err(e) = sign_res {
             self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
             return Err(e);
         }
+
+        // 3b. Under StrictAtRest, run full post-signature quantum-exposure audit across all
+        //     revealed SEC1 input keys (catching P2SH-P2WPKH -> P2PKH / uncompressed -> compressed
+        //     cross-format sender-to-recipient key reuse BEFORE broadcasting!).
+        if hygiene_policy == QuantumHygienePolicy::StrictAtRest {
+            let report = audit_tx_quantum_exposure(&tx);
+            if !report.tier1_at_rest_clean {
+                self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
+                return Err(format!(
+                    "quantum-safe-hygiene: finalized transaction failed Tier-1 at-rest audit (exposed_vouts={:?}, reused_input_key_vouts={:?}, taproot_vins={:?})",
+                    report.exposed_key_at_rest_vouts,
+                    report.reused_input_key_vouts,
+                    report.taproot_keypath_vins
+                ));
+            }
+        }
+
+        let change_spk = match lease_change_step {
+            Some(step) => {
+                match derive_sponsor_ratchet_address(
+                    &self.sponsor_key,
+                    self.network,
+                    self.sponsor_kind,
+                    step,
+                ) {
+                    Ok(addr) => addr.script_pubkey(),
+                    Err(e) => {
+                        self.release_failed_finalize(
+                            &lease.lease_id,
+                            lease.sponsor_utxo,
+                            now_unix,
+                            false,
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+            None => self.sponsor_change_address.script_pubkey(),
+        };
 
         let raw_tx_hex = hex::encode(&tx.serialize());
         let txid = tx.txid_hex();
@@ -1763,7 +2082,7 @@ impl GaslessRelay {
 
         // 5. Commit lease, record actual satoshi spend in EpochBudgetTracker, & chain sponsor change UTXO
         //    ONLY after successful broadcast (or in explicit offline unit-test mode when self.proxy_client.is_none()).
-        let change_spk = self.sponsor_change_address.script_pubkey();
+        let spent_key = (lease.sponsor_utxo.outpoint.txid, lease.sponsor_utxo.outpoint.vout);
         let chained = {
             let mut guard = self.lock_inner()?;
             if let Some(track) = guard.active_lease_tracks.remove(&lease.lease_id) {
@@ -1784,8 +2103,17 @@ impl GaslessRelay {
                 guard
                     .pool
                     .commit_finalized(&lease, &tx, &change_spk, self.sponsor_kind);
-            if out.is_some() {
+            if input_ratchet_step.is_some() {
+                guard.utxo_ratchet_steps.remove(&spent_key);
+            }
+            if let Some(ref chained_utxo) = out {
                 guard.observe_kind(self.sponsor_kind);
+                if let Some(change_step) = lease_change_step {
+                    guard.utxo_ratchet_steps.insert(
+                        (chained_utxo.outpoint.txid, chained_utxo.outpoint.vout),
+                        change_step,
+                    );
+                }
             }
             out
         };

@@ -35,9 +35,11 @@ fn test_p4_f8_zeroize_and_ct_eq() {
     assert_eq!(sb.as_bytes(), &[0u8; 32]);
 
     let mut ss = SecretScalar::new(Scalar::from_u64(0xdead_beef));
+    assert_eq!(ss, SecretScalar::new(Scalar::from_u64(0xdead_beef)));
+    assert_ne!(ss, SecretScalar::new(Scalar::from_u64(0xdead_beee)));
     assert_eq!(format!("{:?}", ss), "SecretScalar([redacted])");
     ss.zeroize();
-    assert!(ss.expose().is_zero());
+    assert!(ss.expose_ref().is_zero());
 
     assert!(ct_eq_bytes(b"token-abc", b"token-abc"));
     assert!(!ct_eq_bytes(b"token-abc", b"token-abd"));

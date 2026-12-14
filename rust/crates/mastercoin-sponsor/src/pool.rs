@@ -67,6 +67,24 @@ impl SponsorPool {
             .fold(0u64, |acc, u| acc.saturating_add(u.value_sats))
     }
 
+    /// Return `true` if any available or currently leased sponsor UTXO uses `kind`.
+    pub fn has_spending_kind(&self, kind: SpendingKind) -> bool {
+        self.available.iter().any(|u| u.kind == kind)
+            || self.leases.values().any(|l| l.sponsor_utxo.kind == kind)
+    }
+
+    /// Return `(txid, vout)` keys for all available and currently leased sponsor UTXOs.
+    pub fn all_outpoint_keys(&self) -> Vec<([u8; 32], u32)> {
+        let mut out = Vec::with_capacity(self.available.len() + self.leases.len());
+        for u in &self.available {
+            out.push((u.outpoint.txid, u.outpoint.vout));
+        }
+        for l in self.leases.values() {
+            out.push((l.sponsor_utxo.outpoint.txid, l.sponsor_utxo.outpoint.vout));
+        }
+        out
+    }
+
     /// Return expired leases back to the available UTXO queue.
     pub fn evict_expired(&mut self, now_unix: u64) {
         let expired_ids: Vec<String> = self

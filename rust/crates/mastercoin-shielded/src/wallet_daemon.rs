@@ -40,7 +40,10 @@ use crate::subaddress::{
     SubaddressWallet, ENV_VERSION_SUBADDR_V3,
 };
 use crate::timing::{
-    ConcurrencyCap, ResponsePacer, WalletTimingPolicy, DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+    drain_and_shed_overload, read_http_request_with_deadline, write_http_json_graceful,
+    ConcurrencyCap, HttpReadOutcome, ResponsePacer, WalletTimingPolicy, WorkerTracker,
+    DEFAULT_HTTP_BODY_READ_TIMEOUT, DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_HTTP_CONNS, DEFAULT_MAX_CONNS_PER_PEER, DEFAULT_MAX_HTTP_INTAKE_CONNS,
 };
 use crate::triptych::compute_triptych_nullifier;
 use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, SecretScalar};
@@ -727,11 +730,11 @@ impl ShieldedWallet {
                 &rec.note_pk,
                 &rec.envelope_bytes,
             ) {
-                if let Some(bl) = Scalar::from_be_bytes_exact(&dec.total_blinding) {
+                if let Some(mut bl) = Scalar::from_be_bytes_exact(&dec.total_blinding) {
                     // Verify commitment matches decrypted (asset_id, amount, total_blinding)
                     let expected_c = pedersen_commit_asset(dec.amount, bl, dec.asset_id).to_bytes();
                     if expected_c == rec.commitment && dec.amount > 0 {
-                        let note_sk = self.spend_sk.expose().add(tweak);
+                        let mut note_sk = self.spend_sk.expose_ref().add(tweak);
                         let nf = compute_triptych_nullifier(note_sk).to_bytes();
                         self.owned_notes.push(OwnedNote {
                             pool_index: idx,
@@ -744,9 +747,11 @@ impl ShieldedWallet {
                             spent: spent_nullifiers.contains(&nf),
                             memo: dec.memo,
                         });
+                        zeroize_u64s(&mut note_sk.0);
                         known_indices.insert(idx);
                         newly_found += 1;
                     }
+                    zeroize_u64s(&mut bl.0);
                 }
             }
         }
@@ -974,8 +979,8 @@ impl ShieldedWallet {
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
-        let in_blinding = self.owned_notes[note_pos].total_blinding.expose();
-        let in_sk = self.owned_notes[note_pos].note_sk.expose();
+        let mut in_blinding = *self.owned_notes[note_pos].total_blinding.expose_ref();
+        let mut in_sk = *self.owned_notes[note_pos].note_sk.expose_ref();
 
         // Build strictly ascending recency-weighted decoy ring containing `real_idx`
         // (avoids the naive oldest-note [0,1,2,...] age-correlation leak).
@@ -1027,17 +1032,22 @@ impl ShieldedWallet {
         };
         out_specs.push(build_out(&change_target, change, b"change")?);
 
-        let witness = DecoyInputWitnessM2 {
+        let mut witnesses = [DecoyInputWitnessM2 {
             ring_indices,
             secret_pos_in_ring,
             amount: in_amount,
             asset_id,
             blinding: in_blinding,
             note_sk: in_sk,
-        };
+        }];
+        zeroize_u64s(&mut in_blinding.0);
+        zeroize_u64s(&mut in_sk.0);
 
-        let (tx, _out_blindings) =
-            prove_transfer_m2(&ring_pts, pool_id, &allowed_assets, &[witness], &out_specs, &[])?;
+        let prove_res =
+            prove_transfer_m2(&ring_pts, pool_id, &allowed_assets, &witnesses, &out_specs, &[]);
+        zeroize_u64s(&mut witnesses[0].blinding.0);
+        zeroize_u64s(&mut witnesses[0].note_sk.0);
+        let (tx, _out_blindings) = prove_res?;
         let tx_hex = hex::encode(&tx.serialize());
 
         let submit_body = format!(r#"{{"tx_hex":"{tx_hex}"}}"#);
@@ -1121,8 +1131,8 @@ impl ShieldedWallet {
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
-        let mut in_blinding = self.owned_notes[note_pos].total_blinding.expose();
-        let mut in_sk = self.owned_notes[note_pos].note_sk.expose();
+        let mut in_blinding = *self.owned_notes[note_pos].total_blinding.expose_ref();
+        let mut in_sk = *self.owned_notes[note_pos].note_sk.expose_ref();
         let note_subaddr = self.owned_notes[note_pos].subaddress;
         let ring_pts = self.cached_ring_points.clone();
 
@@ -1511,8 +1521,8 @@ impl ShieldedWallet {
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
-        let in_blinding = self.owned_notes[note_pos].total_blinding.expose();
-        let in_sk = self.owned_notes[note_pos].note_sk.expose();
+        let in_blinding = *self.owned_notes[note_pos].total_blinding.expose_ref();
+        let in_sk = *self.owned_notes[note_pos].note_sk.expose_ref();
         let nf = self.owned_notes[note_pos].nullifier;
         let (ring_indices, secret_pos_in_ring) =
             select_decoy_ring_recency_weighted(snapshot_len, real_idx, decoy_ring_size)?;
@@ -1583,7 +1593,7 @@ pub struct ShieldedWalletServer {
     pub bind_addr: String,
     pub wallet: Arc<Mutex<ShieldedWallet>>,
     stop: Arc<AtomicBool>,
-    conn_cap: ConcurrencyCap,
+    workers: Arc<WorkerTracker>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -1622,28 +1632,45 @@ impl ShieldedWalletServer {
         let token = Arc::new(SecretBytes::new(auth_token));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
-        let conn_cap = ConcurrencyCap::new(DEFAULT_MAX_CONCURRENT_HTTP_CONNS);
-        let conn_cap_bg = conn_cap.clone();
+        let conn_cap = ConcurrencyCap::with_per_peer(
+            DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+            DEFAULT_MAX_CONNS_PER_PEER,
+        );
+        let intake_cap = ConcurrencyCap::new(DEFAULT_MAX_HTTP_INTAKE_CONNS);
+        let workers = Arc::new(WorkerTracker::new());
+        let workers_bg = workers.clone();
 
         let handle = thread::spawn(move || {
             let server_origin = Instant::now();
-            while !stop_bg.load(Ordering::Relaxed) {
+            while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer_addr)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                        if let Some(permit) = conn_cap_bg.try_acquire() {
+                        if let Some(intake_permit) = intake_cap.try_acquire() {
                             let w_c = bg_wallet.clone();
                             let tok_c = token.clone();
-                            let _ = thread::Builder::new().spawn(move || {
-                                let _permit = permit;
-                                handle_wallet_http(&mut stream, &w_c, &tok_c, timing, server_origin);
+                            let cap_c = conn_cap.clone();
+                            let stop_w = stop_bg.clone();
+                            let peer_ip = Some(peer_addr.ip());
+                            let _ = workers_bg.spawn(move || {
+                                let _intake = intake_permit;
+                                handle_wallet_http(
+                                    &mut stream,
+                                    peer_ip,
+                                    &w_c,
+                                    &tok_c,
+                                    timing,
+                                    server_origin,
+                                    &cap_c,
+                                    &stop_w,
+                                );
                             });
                         } else {
-                            write_wallet_json(
+                            drain_and_shed_overload(
                                 &mut stream,
-                                "503 Service Unavailable",
-                                r#"{"error":"server busy"}"#,
+                                WALLET_CORS_HEADERS,
+                                timing.fast_pad_ms,
+                                &stop_bg,
                             );
                         }
                     }
@@ -1659,17 +1686,17 @@ impl ShieldedWalletServer {
             bind_addr: actual_addr,
             wallet: shared_wallet,
             stop,
-            conn_cap,
+            workers,
             handle: Some(handle),
         })
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        self.conn_cap.wait_until_idle(Duration::from_secs(2));
+        self.workers.join_all();
     }
 }
 
@@ -1697,60 +1724,45 @@ fn wallet_error_json(msg: &str) -> String {
     format!(r#"{{"error":"{}"}}"#, json_escape_str(msg))
 }
 
+const WALLET_CORS_HEADERS: &str = concat!(
+    "Access-Control-Allow-Origin: *\r\n",
+    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n",
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+);
+
+const WALLET_POISONED_JSON: &str = r#"{"error":"internal state lock poisoned"}"#;
+
 fn handle_wallet_http(
     stream: &mut TcpStream,
+    peer_ip: Option<std::net::IpAddr>,
     wallet: &Arc<Mutex<ShieldedWallet>>,
     auth_token: &SecretBytes<32>,
     timing: WalletTimingPolicy,
     server_origin: Instant,
+    conn_cap: &ConcurrencyCap,
+    stop: &AtomicBool,
 ) {
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end;
-    loop {
-        let Ok(n) = stream.read(&mut chunk) else {
-            return;
-        };
-        if n == 0 {
-            return;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos;
-            break;
-        }
-        if raw.len() > 65_536 {
-            return;
-        }
-    }
-    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let content_len = headers
-        .lines()
-        .find_map(|l| {
-            if l.to_ascii_lowercase().starts_with("content-length:") {
-                l.split_once(':')?.1.trim().parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
     const MAX_WALLET_BODY_BYTES: usize = 256 * 1024;
-    if content_len > MAX_WALLET_BODY_BYTES {
-        write_wallet_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
-        return;
-    }
-    let body_start = header_end + 4;
-    while raw.len() - body_start < content_len {
-        let Ok(n) = stream.read(&mut chunk) else {
-            break;
-        };
-        if n == 0 {
-            break;
+    let (headers, body) = match read_http_request_with_deadline(
+        stream,
+        DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+        DEFAULT_HTTP_BODY_READ_TIMEOUT,
+        MAX_WALLET_BODY_BYTES,
+    ) {
+        HttpReadOutcome::Ok { headers, body } => (headers, body),
+        HttpReadOutcome::Timeout => {
+            write_wallet_json(stream, "408 Request Timeout", r#"{"error":"request read timeout"}"#);
+            return;
         }
-        raw.extend_from_slice(&chunk[..n]);
-    }
-    let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
-        .to_string();
+        HttpReadOutcome::PayloadTooLarge => {
+            write_wallet_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+            return;
+        }
+        HttpReadOutcome::MalformedOrEof => {
+            write_wallet_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
+            return;
+        }
+    };
 
     let req_line = headers.lines().next().unwrap_or("");
 
@@ -1766,19 +1778,30 @@ fn handle_wallet_http(
             "Connection: close\r\n\r\n"
         );
         let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
 
     let started_at = Instant::now();
     let base_pad_ms = wallet_endpoint_base_pad_ms(req_line, timing);
+    let pacer = ResponsePacer::new(server_origin, base_pad_ms, timing.tick_ms);
+    let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+        pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+        let extra_hdrs = format!("Retry-After: 1\r\n{WALLET_CORS_HEADERS}");
+        write_http_json_graceful(
+            stream,
+            "503 Service Unavailable",
+            &extra_hdrs,
+            r#"{"error":"server busy"}"#,
+        );
+        return;
+    };
     let (status, resp, zeroize_resp, public_fetched_notes) =
         dispatch_wallet_http_inner(req_line, &headers, &body, wallet, auth_token);
 
-    let extra = Duration::from_millis(
-        (public_fetched_notes as u64).saturating_mul(timing.sync_per_note_ms),
-    );
-    let pacer = ResponsePacer::new(server_origin, base_pad_ms, timing.tick_ms);
-    pacer.wait_from_with_extra(started_at, extra);
+    let extra = timing.sync_extra_duration(public_fetched_notes);
+    pacer.wait_from_until_stopped(started_at, extra, stop);
     write_wallet_json(stream, status, &resp);
     if zeroize_resp {
         let mut resp_bytes = resp.into_bytes();
@@ -1813,7 +1836,9 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("GET /wallet/address ") {
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let addr = w.address();
         let unified = addr.encode_unified().unwrap_or_default();
         let resp = format!(
@@ -1861,7 +1886,9 @@ fn dispatch_wallet_http_inner(
             },
         };
 
-        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let derived = match explicit_index {
             Some(minor) => {
                 let idx = SubaddressIndex::new(account, minor);
@@ -1889,7 +1916,9 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("GET /wallet/subaddresses ") {
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let issued_json: Vec<String> = w
             .issued_subaddresses()
             .iter()
@@ -1927,7 +1956,9 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("GET /wallet/audit-key ") {
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let ak = w.export_auditor_view_key();
         let sub_fields = match w.export_subaddress_view_key() {
             Ok(sub_vk) => {
@@ -1963,7 +1994,9 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("GET /wallet/balance ") {
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let bals = w.balances();
         let entries: Vec<String> = bals
             .iter()
@@ -1984,7 +2017,9 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("POST /wallet/sync ") {
-        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         return match w.sync_from_pool_with_count() {
             Ok((new_cnt, fetched_cnt)) => {
                 let bals = w.balances();
@@ -2061,7 +2096,9 @@ fn dispatch_wallet_http_inner(
                 mlkem768_ek: ek_v,
             })
         };
-        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let res = w.send_private_recipient(&recipient, aid_u32, amt, memo_str.as_bytes(), batched);
         return match res {
             Ok(digest) => (
@@ -2086,7 +2123,9 @@ fn dispatch_wallet_http_inner(
                 0,
             );
         };
-        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         return match w.send_cover_traffic(aid_u32) {
             Ok(digest) => (
                 "200 OK",
@@ -2195,7 +2234,10 @@ fn dispatch_wallet_http_inner(
                     }
                 },
             };
-            let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut w) = wallet.lock() else {
+                zeroize_u64s(&mut bl.0);
+                return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+            };
             match w.subaddress(SubaddressIndex::new(account, index)) {
                 Ok(sub) => {
                     encrypt_subaddress_note_envelope(&sub, aid_u32, amt, bl, memo_str.as_bytes())
@@ -2203,7 +2245,10 @@ fn dispatch_wallet_http_inner(
                 Err(e) => Err(e),
             }
         } else {
-            let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(w) = wallet.lock() else {
+                zeroize_u64s(&mut bl.0);
+                return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+            };
             let addr = w.address();
             encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
         };
@@ -2228,7 +2273,9 @@ fn dispatch_wallet_http_inner(
     }
 
     if req_line.starts_with("GET /wallet/status ") {
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let addr = w.address();
         let unified = addr.encode_unified().unwrap_or_default();
         let wf = w
@@ -2265,7 +2312,9 @@ fn dispatch_wallet_http_inner(
                 0,
             );
         };
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         return match w.export_encrypted_backup_bytes(&passphrase) {
             Ok(raw_mcw) => {
                 let b64 = crate::wallet_store::encode_base64(&raw_mcw);
@@ -2291,7 +2340,9 @@ fn dispatch_wallet_http_inner(
                 0,
             );
         }
-        let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let code = w.recovery_code();
         let seed_hex = w.export_seed_hex();
         let fp = w.seed_fingerprint();
@@ -2373,7 +2424,9 @@ fn dispatch_wallet_http_inner(
             (SecretBytes::new(arr), None)
         };
 
-        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut w) = wallet.lock() else {
+            return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
+        };
         let preserve_pool = extract_json_bool(body, "keep_current_pool").unwrap_or(true);
         let next_pool = if preserve_pool { None } else { restored_pool };
         w.restore_from_seed(restored_seed.as_bytes(), next_pool);
@@ -2700,11 +2753,7 @@ fn json_escape_str(s: &str) -> String {
 }
 
 fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(resp.as_bytes());
+    write_http_json_graceful(stream, status, WALLET_CORS_HEADERS, body);
 }
 
 /// Connect directly or through an RFC 1928 SOCKS5 proxy (e.g. Tor `127.0.0.1:9050` for `.onion`).

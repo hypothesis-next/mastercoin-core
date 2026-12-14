@@ -8,8 +8,10 @@ invariants that guard against future Rust/LLVM optimizer regressions defeating
 `core::hint::black_box` or re-introducing variable-time division (KyberSlash):
 
 1. Zero hardware division instructions (`div`/`idiv` on x86_64, `udiv`/`sdiv`
-   on aarch64) across all `pq_kem`, `secp256k1`, `bulletproofs`, `triptych`,
-   `surjection`, `prove_range`, and `prove_ring_spend` symbols.
+   on aarch64) across all `pq_kem`, `secp256k1`, `keccak`, `bulletproofs`,
+   `triptych`, `surjection`, `shielded`, `shielded_v2`, `shielded_m2`,
+   `zeroize`, `prove_range`, and `prove_ring_spend` symbols (catching both
+   standalone functions and inlined callees inside protocol provers/verifiers).
 2. Zero conditional branches (`0` conditional jumps) inside straight-line
    branchless primitives (`Fe::mul`, `Scalar::add/sub/mul`, `JacPoint::add_ct`,
    `JacPoint::double_ct`, `JacPoint::to_affine_ct`, `point_add_ct`,
@@ -19,10 +21,10 @@ invariants that guard against future Rust/LLVM optimizer regressions defeating
    jumps, <= 2 backward loop jumps) and `mul_g_ct` (<= 1 forward OnceLock init
    jump, <= 2 backward loop jumps).
 4. Fail-closed check: requires core entrypoints (`scalar_mul_ct`, `mul_g_ct`,
-   `pq_kem::ntt`) to exist, and requires each core CT helper (`Fe::mul`,
-   `Scalar::mul`, `JacPoint::add_ct`, `JacPoint::double_ct`) to either be
-   audited standalone OR provably inlined (not called as an external unaudited
-   symbol) inside the checked entrypoints.
+   `Scalar::mul`, `pq_kem::ntt`) to exist standalone, and requires each core CT
+   helper (`Fe::mul`, `JacPoint::add_ct`, `JacPoint::double_ct`) to either be
+   audited standalone OR not called externally by its branch-bounded callers
+   (`scalar_mul_ct`, `mul_g_ct`).
 
 Zero external dependencies (Python 3 stdlib only).
 """
@@ -42,9 +44,14 @@ from typing import Dict, List, Optional, Tuple
 CRYPTO_SYMBOL_SUBSTRINGS = (
     "::pq_kem::",
     "::secp256k1::",
+    "::keccak::",
     "::bulletproofs::",
     "::triptych::",
     "::surjection::",
+    "::shielded::",
+    "::shielded_v2::",
+    "::shielded_m2::",
+    "::zeroize::",
     "::prove_range",
     "::prove_ring_spend",
 )
@@ -63,6 +70,7 @@ STRICT_ZERO_BRANCH_SUFFIXES = (
     "::secp256k1::JacPoint::to_affine_ct",
     "::secp256k1::point_add_ct",
     "::secp256k1::pedersen_commit_asset",
+    "::zeroize::ct_eq_u64s",
 )
 
 # Fixed-loop CT ladders: (symbol suffix, max_forward_cond_jmps, max_backward_cond_jmps).
@@ -71,21 +79,35 @@ FIXED_LOOP_BRANCH_BOUNDS: Tuple[Tuple[str, int, int], ...] = (
     ("::secp256k1::mul_g_ct", 1, 2),  # <=1 forward OnceLock init + <=2 loop back-edges
 )
 
+# Volatile zeroization routines that must NEVER be dead-store-eliminated by LLVM
+# into a trivial 1-3 instruction no-op stub (`ret`).
+NON_ELIDED_ZEROIZE_SUFFIXES = (
+    "::zeroize::zeroize_bytes",
+    "::zeroize::zeroize_u64s",
+    "::pq_kem::zeroize_bytes_local",
+    "::pq_kem::zeroize_i32s_local",
+)
+
 # Non-inlined entrypoints that MUST always appear in an unstripped release binary.
+# Note: `Scalar::mul` is marked `#[inline(never)]` so it is always audited
+# standalone under `STRICT_ZERO_BRANCH_SUFFIXES` (0 conditional branches, 0 div)
+# rather than relying on callers (`prove_bulletproof_64_with_base`, `prove_triptych`)
+# that lack whole-function branch bounds.
 REQUIRED_ENTRYPOINT_SUFFIXES = (
     "::secp256k1::scalar_mul_ct",
     "::secp256k1::mul_g_ct",
+    "::secp256k1::Scalar::mul",
     "::pq_kem::ntt",
 )
 
-# Core helpers that must be either audited standalone OR provably inlined into
-# the checked entrypoints (no external call to an unverified copy).
-# Maps helper suffix -> checked entrypoint suffixes that call/inline it.
+# Core `#[inline]` helpers whose callers themselves carry explicit branch bounds
+# in `STRICT_ZERO_BRANCH_SUFFIXES` or `FIXED_LOOP_BRANCH_BOUNDS`. Each helper
+# must either appear & pass standalone, OR callers must not call the helper
+# externally (meaning it was folded into those branch-bounded callers).
 REQUIRED_HELPER_COVERAGE: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("::secp256k1::Fe::mul", ("::secp256k1::scalar_mul_ct", "::secp256k1::mul_g_ct")),
     ("::secp256k1::JacPoint::add_ct", ("::secp256k1::scalar_mul_ct", "::secp256k1::mul_g_ct")),
     ("::secp256k1::JacPoint::double_ct", ("::secp256k1::scalar_mul_ct",)),
-    ("::secp256k1::Scalar::mul", ("::bulletproofs::prove_bulletproof_64_with_base", "::triptych::prove_triptych")),
 )
 
 _FUNC_HEADER_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:$")
@@ -244,9 +266,18 @@ def audit_disassembly(
                     f"required core CT entrypoint missing from disassembly: *{req}"
                 )
 
-        # Every core helper must either be emitted & audited standalone, OR provably
-        # inlined into at least one checked caller (with no external call to it).
+        branch_bounded_suffixes = set(STRICT_ZERO_BRANCH_SUFFIXES) | {
+            s for s, _, _ in FIXED_LOOP_BRANCH_BOUNDS
+        }
+        # Every core helper must either be emitted & audited standalone, OR its
+        # branch-bounded callers must not call the helper externally.
         for helper_suffix, caller_suffixes in REQUIRED_HELPER_COVERAGE:
+            for cs in caller_suffixes:
+                if cs not in branch_bounded_suffixes:
+                    violations.append(
+                        f"internal gate config error: caller *{cs} for *{helper_suffix} "
+                        "lacks an explicit branch bound"
+                    )
             standalone = [
                 a for a in crypto_audits if _matches_exact_suffix(a.normalized_name, helper_suffix)
             ]
@@ -309,6 +340,14 @@ def audit_disassembly(
                         f"{audit.name} has {len(audit.backward_cond_jmps)} backward conditional "
                         f"jump(s) (max {max_bwd}): " + "; ".join(audit.backward_cond_jmps[:5])
                     )
+
+        # Rule 4: Volatile zeroization routines must not be elided into empty `ret` stubs
+        for z_suffix in NON_ELIDED_ZEROIZE_SUFFIXES:
+            if _matches_exact_suffix(norm, z_suffix) and audit.insn_count < 5:
+                violations.append(
+                    f"zeroization routine {audit.name} appears elided "
+                    f"(only {audit.insn_count} instruction(s); expected >= 5)"
+                )
 
     return violations, crypto_audits
 

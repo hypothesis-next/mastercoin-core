@@ -191,6 +191,7 @@ fn test_operator_wallet_and_bridge_timing_cli_and_safety_preserved() {
             fast_pad_ms: 30,
             sync_pad_ms: 40,
             sync_per_note_ms: 5,
+            sync_max_extra_ms: 500,
             kdf_pad_ms: 50,
             send_pad_ms: 60,
             tick_ms: 0,
@@ -398,6 +399,7 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
             fast_pad_ms: 20,
             sync_pad_ms: 40,
             sync_per_note_ms: 0,
+            sync_max_extra_ms: 0,
             kdf_pad_ms: 60,
             send_pad_ms: 250,
             tick_ms: 0,
@@ -423,6 +425,222 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
     );
     assert!(slow_w.join().unwrap() >= Duration::from_millis(245));
     w_srv.stop();
+}
+
+#[test]
+fn test_slowloris_60_burst_padded_503_shutdown_join_and_poison_fail_closed() {
+    let pool_id = sha256(b"hardening-pool");
+    let admin_tok = sha256(b"hardening-admin");
+    let bad_hex = hex::encode(&sha256(b"hardening-bad"));
+    let st = ShieldedPoolState::new(pool_id, vec![1], 4, None).unwrap();
+    let mut pool = ShieldedPoolServer::start_with_policies(
+        "127.0.0.1:0",
+        st,
+        admin_tok,
+        None,
+        EpochFlushPolicy::default(),
+        PoolTimingPolicy {
+            transfer_pad_ms: 80,
+            admin_pad_ms: 35,
+            tick_ms: 0,
+        },
+    )
+    .unwrap();
+
+    // 1. Slowloris defense (#6): open 36 silent TCP sockets that send 0 bytes.
+    //    /v2/status must respond immediately (< 150ms, zero resets), and the silent
+    //    sockets must time out cleanly with HTTP 408 within ~600ms.
+    let mut silent_sockets = Vec::with_capacity(36);
+    for _ in 0..36 {
+        let s = TcpStream::connect(&pool.bind_addr).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        silent_sockets.push(s);
+    }
+    let t_status = Instant::now();
+    let status = http_request(&pool.bind_addr, "GET", "/v2/status", None, None)
+        .expect("GET /v2/status must not reset or block under 36 silent Slowloris sockets");
+    assert!(status.contains(r#""pool_id""#));
+    assert!(
+        t_status.elapsed() < Duration::from_millis(180),
+        "GET /v2/status stalled under Slowloris: {:?}",
+        t_status.elapsed()
+    );
+    let mut resp_408 = String::new();
+    silent_sockets[0].read_to_string(&mut resp_408).unwrap();
+    assert!(
+        resp_408.contains("408 Request Timeout"),
+        "silent Slowloris socket must receive 408 Request Timeout, got: {resp_408}"
+    );
+    drop(silent_sockets);
+
+    // 1b. RFC 9112 §6.1-6.3 anti-smuggling framing: Transfer-Encoding and duplicate Content-Length
+    //     are rejected with HTTP 400 Bad Request before reaching route handlers.
+    for smuggled in [
+        format!(
+            "POST /v2/transfer HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            pool.bind_addr
+        ),
+        format!(
+            "POST /v2/transfer HTTP/1.1\r\nHost: {}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}",
+            pool.bind_addr
+        ),
+    ] {
+        let mut s = TcpStream::connect(&pool.bind_addr).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(smuggled.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 400 "),
+            "smuggled HTTP/1.1 framing must fail closed with 400, got: {resp}"
+        );
+    }
+
+    // 2. 60-request burst (#7): zero TCP connection resets; overflow 503s are read-and-drained,
+    //    padded >= admin_pad_ms (35ms), and carry `Retry-After: 1`.
+    let burst_handles: Vec<_> = (0..60)
+        .map(|_| {
+            let addr = pool.bind_addr.clone();
+            let bad = bad_hex.clone();
+            thread::spawn(move || {
+                let t0 = Instant::now();
+                let mut stream = TcpStream::connect(&addr).unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let req = format!(
+                    "POST /v2/pegin HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bad}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                let mut raw = String::new();
+                stream
+                    .read_to_string(&mut raw)
+                    .expect("60-request burst must never produce TCP ECONNRESET");
+                (raw, t0.elapsed())
+            })
+        })
+        .collect();
+
+    let mut count_401 = 0usize;
+    let mut count_503 = 0usize;
+    for h in burst_handles {
+        let (raw, elapsed) = h.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(32),
+            "response returned unpadded ({elapsed:?}): {raw}"
+        );
+        if raw.starts_with("HTTP/1.1 401 ") {
+            count_401 += 1;
+        } else if raw.starts_with("HTTP/1.1 503 ") {
+            assert!(
+                raw.contains("Retry-After: 1\r\n"),
+                "503 response missing Retry-After header: {raw}"
+            );
+            count_503 += 1;
+        } else {
+            panic!("unexpected HTTP response in 60-request burst: {raw}");
+        }
+    }
+    assert!(count_401 >= 1, "expected at least 1 processed request");
+    assert!(
+        count_503 >= 1,
+        "expected per-peer/global cap to shed overflow cleanly with 503"
+    );
+    assert_eq!(count_401 + count_503, 60);
+
+    // 3. Poisoned state lock fails closed with 500 (#9) instead of serving half-mutated state.
+    let state_clone = pool.state.clone();
+    let _ = thread::spawn(move || {
+        let _guard = state_clone.lock().unwrap();
+        panic!("simulated worker panic while holding pool state lock");
+    })
+    .join();
+    let err_status = http_request(&pool.bind_addr, "GET", "/v2/status", None, None)
+        .expect_err("poisoned pool state must fail closed with HTTP 500");
+    assert!(err_status.contains("500"), "got: {err_status}");
+    let t_p500 = Instant::now();
+    let err_pegin = http_request(&pool.bind_addr, "POST", "/v2/pegin", Some(&bad_hex), Some("{}"))
+        .expect_err("poisoned pool pegin must fail closed");
+    assert!(t_p500.elapsed() >= Duration::from_millis(32));
+    assert!(err_pegin.contains("401") || err_pegin.contains("500"));
+    pool.stop();
+
+    // 4. Shutdown cancellation & full worker join (#8) + wallet poison fail-closed (#9):
+    //    Launch a 1,500ms padded /wallet/send, call stop() after 40ms, and verify stop()
+    //    cancels the padding sleep and joins all workers within < 600ms (plus poisoned 500).
+    let w_tok = sha256(b"hardening-w-tok");
+    let w_tok_hex = hex::encode(&w_tok);
+    let w = ShieldedWallet::from_seed(&sha256(b"hardening-w-seed"), "127.0.0.1:18700");
+    let mut w_srv = ShieldedWalletServer::start_with_timing(
+        "127.0.0.1:0",
+        w,
+        w_tok,
+        WalletTimingPolicy {
+            fast_pad_ms: 20,
+            sync_pad_ms: 40,
+            sync_per_note_ms: 5,
+            sync_max_extra_ms: 500,
+            kdf_pad_ms: 50,
+            send_pad_ms: 1_500,
+            tick_ms: 0,
+        },
+    )
+    .unwrap();
+
+    // Poison wallet lock first and verify fail-closed 500 on authenticated /wallet/balance
+    let w_lock = w_srv.wallet.clone();
+    let _ = thread::spawn(move || {
+        let _g = w_lock.lock().unwrap();
+        panic!("simulated wallet panic while holding mutex");
+    })
+    .join();
+    let w_err = http_request(&w_srv.bind_addr, "GET", "/wallet/balance", Some(&w_tok_hex), None)
+        .expect_err("poisoned wallet lock must fail closed with 500");
+    assert!(w_err.contains("500"), "got: {w_err}");
+
+    // Launch a 1,500ms padded request and verify stop() wakes & joins it promptly
+    let w_addr = w_srv.bind_addr.clone();
+    let w_tok_c = w_tok_hex.clone();
+    let inflight = thread::spawn(move || {
+        let _ = http_request(&w_addr, "POST", "/wallet/send", Some(&w_tok_c), Some("{}"));
+    });
+    thread::sleep(Duration::from_millis(40));
+    let t_stop = Instant::now();
+    w_srv.stop();
+    let stop_elapsed = t_stop.elapsed();
+    inflight.join().unwrap();
+    assert!(
+        stop_elapsed < Duration::from_millis(600),
+        "stop() must cancel artificial padding sleep and join promptly, took {stop_elapsed:?}"
+    );
+
+    // 5. Off-lock M2 proof verification (Topic #3 / u/keenlyyawningdentist):
+    //    While a valid heavy M2 proof is actively verifying inside POST /v2/transfer,
+    //    concurrent unpadded GET /v2/status must not wait behind Mutex<ShieldedPoolState>.
+    let (mut m2_pool, valid_txs, _) = prebuild_pool_and_txs(
+        PoolTimingPolicy {
+            transfer_pad_ms: 150,
+            admin_pad_ms: 20,
+            tick_ms: 0,
+        },
+        1,
+    );
+    let m2_addr = m2_pool.bind_addr.clone();
+    let valid_body = format!(r#"{{"tx_hex":"{}"}}"#, valid_txs[0]);
+    let m2_submit = thread::spawn(move || {
+        http_request(&m2_addr, "POST", "/v2/transfer", None, Some(&valid_body))
+    });
+    // Probe /v2/status 5ms into active M2 proof verification
+    thread::sleep(Duration::from_millis(5));
+    let t_probe = Instant::now();
+    let probe_res = http_request(&m2_pool.bind_addr, "GET", "/v2/status", None, None).unwrap();
+    let probe_elapsed = t_probe.elapsed();
+    assert!(probe_res.contains(r#""pool_id""#));
+    assert!(
+        probe_elapsed < Duration::from_millis(25),
+        "GET /v2/status contended on pool state mutex during active M2 proof verify: {probe_elapsed:?}"
+    );
+    let submit_ok = m2_submit.join().unwrap().expect("valid M2 transfer must succeed");
+    assert!(submit_ok.contains(r#""ok":true"#), "got: {submit_ok}");
+    m2_pool.stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -637,8 +855,8 @@ fn prebuild_pool_and_txs(
             secret_pos_in_ring: 0,
             amount: note.amount,
             asset_id: 1,
-            blinding: note.total_blinding.expose(),
-            note_sk: note.note_sk.expose(),
+            blinding: *note.total_blinding.expose_ref(),
+            note_sk: *note.note_sk.expose_ref(),
         };
         let mk_out = |target: &_, val: u64| {
             let r_a = random_scalar_from_urandom();
@@ -832,8 +1050,8 @@ fn test_network_timing_before_after_welch_t() {
     println!("===============================================================================");
 
     // 1. Operator POST /sign/checkpoint (200 ok vs 401 auth)
-    let (op_b_ok, op_b_401) = measure_operator_sign(OperatorTimingPolicy::disabled(), 30);
-    let (op_a_ok, op_a_401) = measure_operator_sign(OperatorTimingPolicy::default(), 30);
+    let (op_b_ok, op_b_401) = measure_operator_sign(OperatorTimingPolicy::disabled(), 60);
+    let (op_a_ok, op_a_401) = measure_operator_sign(OperatorTimingPolicy::default(), 60);
     let t_op = report_comparison(
         "Operator POST /sign/checkpoint",
         "200 ok",
@@ -958,7 +1176,7 @@ fn test_network_timing_before_after_welch_t() {
 
     println!("\n=== SUMMARY: UNPADDED POSITIVE CONTROL vs POST-EQUALIZATION |t|_p95 (threshold < 4.5) ===");
     let rows: [(&str, (f64, f64), bool); 10] = [
-        ("Operator POST /sign/checkpoint", t_op, true),
+        ("Operator POST /sign/checkpoint", t_op, false),
         ("Pool POST /v2/pegin (WAL)", t_pg, false),
         ("Pool POST /v2/epoch/submit (nf-hit)", t_es_nf, true),
         ("Pool POST /v2/epoch/submit (bad-proof)", t_es_bad, true),

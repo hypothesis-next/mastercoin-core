@@ -205,6 +205,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             let end = body[start..].find('"').unwrap() + start;
             let raw_hex = body[start..end].to_string();
             let txid = hex::encode(&sha256(raw_hex.as_bytes()));
+            st.utxo_present = false;
             st.broadcast_txs.push((txid.clone(), raw_hex));
             return format!(r#"{{"result":"{txid}","error":null,"id":"mastercoin-swap"}}"#);
         }
@@ -343,6 +344,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         btc_funding_txid: Some(funding_txid.clone()),
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
+        btc_funding_height: None,
         btc_fee_sats: 500,
         btc_claim_dest_spk: Some(claim_dest_spk),
         btc_refund_dest_spk: Some(refund_dest_spk),
@@ -416,7 +418,11 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
     refund_rec.phase = SwapPhase::BtcFunded;
     journal.save(&refund_rec).unwrap();
 
-    btc_state.lock().unwrap().utxo_confs = 6;
+    {
+        let mut st = btc_state.lock().unwrap();
+        st.utxo_present = true;
+        st.utxo_confs = 6;
+    }
     let refunded = resume_swap_from_journal(
         &journal,
         &refund_swap_id,
@@ -913,6 +919,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         btc_funding_txid: Some(btc_fund.txid.clone()),
         btc_funding_vout: Some(btc_fund.vout),
         btc_funding_sats: Some(btc_fund.amount_sats),
+        btc_funding_height: None,
         btc_fee_sats: 500,
         btc_claim_dest_spk: Some(claim_dest_spk),
         btc_refund_dest_spk: Some(refund_dest_spk.clone()),
@@ -1040,6 +1047,340 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         "[LIVE-E2E] BTC Regtest BIP-68 CSV Tapscript refund CONFIRMED: funding={}:{} refund_txid={} confs={}",
         refund_fund.txid, refund_fund.vout, refund_txid, refund_confs
     );
+
+    let _ = std::fs::remove_dir_all(&journal_dir);
+}
+
+#[test]
+fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex_fast_unspent() {
+    use mastercoin_swap::swap_leg::SwapLeg;
+    use std::sync::atomic::AtomicUsize;
+
+    let journal_dir =
+        std::env::temp_dir().join(format!("mc-stage-e-remediation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&journal_dir);
+    let journal = SwapJournal::open(&journal_dir).unwrap();
+
+    // 1. Mock `monero-wallet-rpc` that:
+    //    - Succeeds on the 1st `generate_from_keys`, then FAILS on the 1st `sweep_all`
+    //    - FAILS on the 2nd `generate_from_keys` ("Wallet already exists"), requiring `open_wallet`
+    //      fallback, then succeeds on `open_wallet` + `refresh` + 2nd `sweep_all`!
+    let gen_calls = Arc::new(AtomicUsize::new(0));
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let sweep_calls = Arc::new(AtomicUsize::new(0));
+    let gen_bg = gen_calls.clone();
+    let open_bg = open_calls.clone();
+    let sweep_bg = sweep_calls.clone();
+
+    let xmr_mock = MockHttpServer::start(move |body| {
+        if body.contains("\"generate_from_keys\"") {
+            let n = gen_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                r#"{"id":"0","jsonrpc":"2.0","result":{"address":"5lock","info":"ok"}}"#.to_string()
+            } else {
+                r#"{"id":"0","jsonrpc":"2.0","error":{"code":-21,"message":"Wallet already exists."}}"#
+                    .to_string()
+            }
+        } else if body.contains("\"open_wallet\"") {
+            open_bg.fetch_add(1, Ordering::SeqCst);
+            r#"{"id":"0","jsonrpc":"2.0","result":{}}"#.to_string()
+        } else if body.contains("\"get_balance\"") {
+            r#"{"id":"0","jsonrpc":"2.0","result":{"balance":50000000000,"unlocked_balance":50000000000}}"#
+                .to_string()
+        } else if body.contains("\"sweep_all\"") {
+            let n = sweep_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                r#"{"id":"0","jsonrpc":"2.0","error":{"code":-4,"message":"daemon temporarily busy"}}"#
+                    .to_string()
+            } else {
+                r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["2222222222222222222222222222222222222222222222222222222222222222"]}}"#
+                    .to_string()
+            }
+        } else {
+            r#"{"id":"0","jsonrpc":"2.0","result":{}}"#.to_string()
+        }
+    });
+
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"rem-internal"));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"rem-refund"));
+    let view_sk_scalar = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"rem-view")));
+    let cfg = MakerConfig {
+        internal_sk,
+        refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+        xmr_view_pk: ed_point_to_bytes(ed_mul_g_ct(view_sk_scalar)),
+        btc_network: TaprootNetwork::Regtest,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        xmr_amount_piconero: 50_000_000_000,
+        csv_refund_blocks: 6,
+        context: "mastercoin-swap:stage-e:rem".to_string(),
+    };
+    let live = MakerLiveBackend {
+        journal: Some(journal.clone()),
+        btc_rpc: None,
+        xmr_rpc: Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
+        refund_sk: Some(refund_sk),
+        xmr_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
+        xmr_claim_dest_address: Some("5dest".to_string()),
+        btc_min_confs: 1,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+
+    let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live).unwrap();
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+
+    let quote = client.fetch_quote().unwrap();
+    let mut t_bytes = sha256(b"stage-e-rem-adaptor-t");
+    t_bytes[..8].fill(0);
+    let adaptor_secret = mastercoin_swap::dleq::AdaptorSecret::from_be_bytes(&t_bytes).unwrap();
+    let t_scalar = Scalar::from_be_bytes_mod_n(&t_bytes);
+    let (t_secp, t_ed, proof) = mastercoin_swap::dleq::prove_cross_curve_dleq(
+        &adaptor_secret,
+        quote.context.as_bytes(),
+        mastercoin_swap::dleq::DEFAULT_DLEQ_ROUNDS,
+    )
+    .unwrap();
+    let claim_sighash = sha256(b"stage-e-rem-claim-sighash");
+    let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
+    let proposal = client
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)
+        .unwrap();
+    let swap_id_hex = hex::encode(&swap_id);
+
+    // Empty /swap/fund (no btc_funding_txid or xmr_lock_txid) MUST return 400 Bad Request
+    let empty_fund = post_raw_http(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{swap_id_hex}"}}"#),
+    );
+    assert!(empty_fund.starts_with("HTTP/1.1 400"), "got: {empty_fund}");
+
+    // Complete adaptor signature
+    let final_sig = mastercoin_swap::secp340::bip340_adaptor_complete(
+        &proposal.presig,
+        t_scalar,
+        mul_g_ct(t_scalar),
+    )
+    .unwrap();
+    let sig_hex = hex::encode(&final_sig);
+
+    // 1st POST /swap/settle: Monero sweep fails with 502, BUT `adaptor_secret_be` MUST already be
+    // durably saved under `SwapPhase::BtcClaimed` in `SwapJournal`!
+    let first_settle = post_raw_http(
+        &server.bind_addr,
+        "/swap/settle",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","bip340_sig":"{sig_hex}"}}"#),
+    );
+    assert!(
+        first_settle.starts_with("HTTP/1.1 502"),
+        "expected 502 on first sweep failure, got: {first_settle}"
+    );
+    let mid_journal = journal.load(&swap_id).expect("journal saved pre-sweep");
+    assert_eq!(mid_journal.phase, SwapPhase::BtcClaimed);
+    assert_eq!(mid_journal.secrets.adaptor_secret_be, Some(t_bytes));
+
+    // 2nd POST /swap/settle retry: `generate_from_keys` returns "Wallet already exists",
+    // fallback `open_wallet` succeeds, `sweep_all` succeeds (200 OK), and secrets are scrubbed!
+    let retry_settle = post_raw_http(
+        &server.bind_addr,
+        "/swap/settle",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","bip340_sig":"{sig_hex}"}}"#),
+    );
+    assert!(
+        retry_settle.starts_with("HTTP/1.1 200"),
+        "expected 200 on settle retry, got: {retry_settle}"
+    );
+    assert!(open_calls.load(Ordering::SeqCst) >= 1, "expected open_wallet fallback");
+    let final_journal = journal.load(&swap_id).expect("journal saved post-sweep");
+    assert_eq!(final_journal.phase, SwapPhase::XmrSwept);
+    assert!(
+        final_journal.secrets.is_empty(),
+        "secrets must be scrubbed after XmrSwept"
+    );
+
+    // 2. Test `-txindex=0` `bitcoind` compatibility + 1-RPC fast-fail when UTXO is unspent!
+    let desc = TaprootLockDescriptor::derive(
+        TaprootNetwork::Regtest,
+        mul_g_ct(internal_sk).x_only_bytes(),
+        mul_g_ct(refund_sk).x_only_bytes(),
+        6,
+    )
+    .unwrap();
+    let funding_txid = "cc".repeat(32);
+    let funding_outpoint = OutPoint::from_display_hex(&funding_txid, 0).unwrap();
+    let claim_dest_spk = vec![0x00, 0x14, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77];
+    let mut leg_for_claim = BitcoinTaprootLeg {
+        descriptor: desc.clone(),
+        funding_outpoint,
+        funding_amount_sats: 100_000,
+        funding_confirmations: 1,
+        min_confs: 1,
+        claim_dest_script_pubkey: claim_dest_spk.clone(),
+        refund_dest_script_pubkey: claim_dest_spk.clone(),
+        fee_sats: 500,
+        adaptor_point: mul_g_ct(t_scalar),
+        adaptor_presig: mastercoin_swap::secp340::Bip340AdaptorPreSig {
+            r_compressed: [0x02; 33],
+            s_hat: [0u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: Some(refund_sk),
+    };
+    let real_sighash = leg_for_claim.claim_sighash().unwrap();
+    let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
+    let real_presig = bip340_adaptor_presign(
+        tweaked_sk,
+        mul_g_ct(t_scalar),
+        &real_sighash,
+        &sha256(b"rem-nonce"),
+    )
+    .unwrap();
+    leg_for_claim.adaptor_presig = real_presig.clone();
+    let claim_artifact = leg_for_claim.claim_with_secret(&t_bytes).unwrap();
+    let claim_raw_hex = claim_artifact.txid_or_hex;
+    let claim_tx =
+        mastercoin_wire::tx::Transaction::deserialize(&hex::decode(&claim_raw_hex).unwrap())
+            .unwrap();
+    let claim_txid = claim_tx.txid_hex();
+    let confirm_block_hash = "dd".repeat(32);
+
+    let utxo_unspent = Arc::new(AtomicBool::new(true));
+    let utxo_unspent_bg = utxo_unspent.clone();
+    let getblockhash_calls = Arc::new(AtomicUsize::new(0));
+    let getblockhash_bg = getblockhash_calls.clone();
+    let claim_txid_bg = claim_txid.clone();
+    let claim_hex_bg = claim_raw_hex.clone();
+    let bhash_bg = confirm_block_hash.clone();
+
+    // Strict `-txindex=0` mock bitcoind: rejects ANY `getrawtransaction` call that omits `blockhash`!
+    let btc_no_txindex = MockHttpServer::start(move |body| {
+        if body.contains("\"gettxout\"") {
+            if utxo_unspent_bg.load(Ordering::SeqCst) {
+                r#"{"result":{"confirmations":3,"value":0.00100000,"scriptPubKey":{"hex":"512000"}},"error":null,"id":1}"#
+                    .to_string()
+            } else {
+                r#"{"result":null,"error":null,"id":1}"#.to_string()
+            }
+        } else if body.contains("\"getblockcount\"") {
+            r#"{"result":500,"error":null,"id":1}"#.to_string()
+        } else if body.contains("\"getrawmempool\"") {
+            r#"{"result":[],"error":null,"id":1}"#.to_string()
+        } else if body.contains("\"getblockhash\"") {
+            getblockhash_bg.fetch_add(1, Ordering::SeqCst);
+            format!(r#"{{"result":"{bhash_bg}","error":null,"id":1}}"#)
+        } else if body.contains("\"getblock\"") {
+            format!(r#"{{"result":{{"tx":["{claim_txid_bg}"]}},"error":null,"id":1}}"#)
+        } else if body.contains("\"getrawtransaction\"") {
+            // Standard `-txindex=0` check: MUST include `confirm_block_hash` in params!
+            if !body.contains(&bhash_bg) {
+                r#"{"result":null,"error":{"code":-5,"message":"No such mempool transaction. Use -txindex or provide a block hash."},"id":1}"#
+                    .to_string()
+            } else if body.contains(",true,") {
+                format!(
+                    r#"{{"result":{{"txid":"{claim_txid_bg}","confirmations":2}},"error":null,"id":1}}"#
+                )
+            } else {
+                format!(r#"{{"result":"{claim_hex_bg}","error":null,"id":1}}"#)
+            }
+        } else {
+            r#"{"result":null,"error":null,"id":1}"#.to_string()
+        }
+    });
+
+    let no_txindex_swap_id = sha256(b"stage-e-no-txindex-swap");
+    let view_sk_le = view_sk_scalar.to_le_bytes();
+    let lock_view_pk = monero_public_from_secret_le(&view_sk_le);
+    let rec_no_txindex = SwapJournalRecord {
+        version: JOURNAL_SCHEMA_VERSION,
+        role: SwapRole::Maker,
+        swap_id: no_txindex_swap_id,
+        phase: SwapPhase::XmrFunded,
+        btc_network: TaprootNetwork::Regtest,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        xmr_amount_piconero: 50_000_000_000,
+        csv_refund_blocks: 6,
+        btc_min_confs: 1,
+        xmr_min_confs: 10,
+        btc_internal_xonly: mul_g_ct(internal_sk).x_only_bytes(),
+        btc_refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+        btc_p2tr_address: desc.address.clone(),
+        btc_output_xonly: desc.output_xonly,
+        xmr_lock_spend_pk: t_ed,
+        xmr_lock_view_pk: lock_view_pk,
+        xmr_lock_address: encode_monero_standard_address(
+            MoneroNetwork::Stagenet,
+            &t_ed,
+            &lock_view_pk,
+        ),
+        t_secp,
+        t_ed,
+        claim_sighash: real_sighash,
+        presig: Some(real_presig),
+        btc_funding_txid: Some(funding_txid),
+        btc_funding_vout: Some(0),
+        btc_funding_sats: Some(100_000),
+        btc_funding_height: Some(498),
+        btc_fee_sats: 500,
+        btc_claim_dest_spk: Some(claim_dest_spk.clone()),
+        btc_refund_dest_spk: Some(claim_dest_spk),
+        btc_claim_txid: None,
+        btc_refund_txid: None,
+        xmr_lock_txid: Some("ee".repeat(32)),
+        xmr_restore_height: Some(100),
+        xmr_claim_dest_address: Some("5dest".to_string()),
+        xmr_sweep_txid: None,
+        omni_property: None,
+        shielded_swap: None,
+        secrets: SwapJournalSecrets {
+            adaptor_secret_be: None,
+            btc_internal_sk_be: Some(internal_sk.to_be_bytes()),
+            btc_refund_sk_be: Some(refund_sk.to_be_bytes()),
+            xmr_view_sk_le: Some(view_sk_le),
+            xmr_spend_share_le: None,
+        },
+    };
+    journal.save(&rec_no_txindex).unwrap();
+
+    let btc_rpc_no_txindex = BitcoinRpcClient::new(btc_no_txindex.addr.clone());
+    let xmr_rpc_client = MoneroWalletRpcClient::new(xmr_mock.addr.clone());
+
+    // While UTXO is unspent, `resume_swap_from_journal` MUST fail fast in 1 `gettxout` RPC call
+    // with ZERO `getblockhash` scans!
+    let unspent_err = resume_swap_from_journal(
+        &journal,
+        &no_txindex_swap_id,
+        &btc_rpc_no_txindex,
+        Some(&xmr_rpc_client),
+        false,
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert!(unspent_err.to_string().contains("still unspent"));
+    assert_eq!(
+        getblockhash_calls.load(Ordering::SeqCst),
+        0,
+        "unspent UTXO must not trigger backward block scan"
+    );
+
+    // Once UTXO is spent, `resume_swap_from_journal` locates the claim tx in block 500 and passes
+    // `confirm_block_hash` to `getrawtransaction` so `-txindex=0` succeeds end-to-end!
+    utxo_unspent.store(false, Ordering::SeqCst);
+    let resumed = resume_swap_from_journal(
+        &journal,
+        &no_txindex_swap_id,
+        &btc_rpc_no_txindex,
+        Some(&xmr_rpc_client),
+        false,
+        Duration::from_millis(5),
+        Duration::from_secs(2),
+    )
+    .expect("resume against -txindex=0 bitcoind");
+    assert_eq!(resumed.phase, SwapPhase::XmrSwept);
+    assert_eq!(resumed.btc_claim_txid.as_deref(), Some(claim_txid.as_str()));
+    assert!(resumed.secrets.is_empty());
 
     let _ = std::fs::remove_dir_all(&journal_dir);
 }

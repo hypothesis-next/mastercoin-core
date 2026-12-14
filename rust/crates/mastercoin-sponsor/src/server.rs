@@ -458,10 +458,22 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
 
             let budget_snap = relay.epoch_budget_snapshot(GaslessRelay::now_unix());
             let budget_rem = budget_snap.remaining_sats(relay.policy.max_epoch_budget_sats);
+            let qh_str = match relay.quantum_hygiene_policy() {
+                mastercoin_tx::quantum_hygiene::QuantumHygienePolicy::StrictAtRest => {
+                    "strict_at_rest"
+                }
+                mastercoin_tx::quantum_hygiene::QuantumHygienePolicy::Permissive => "permissive",
+            };
+            let receipt_pk_hex = relay
+                .cancellation_signer_pubkey()
+                .map(|pk| hex::encode(&pk))
+                .unwrap_or_default();
 
             let j = format!(
-                "{{\"ok\":true,\"sponsor_address\":\"{}\",\"available_utxos\":{},\"active_leases\":{},\"available_sats\":{},\"total_sponsored_txs\":{},\"total_sponsored_sats\":{},\"allowed_properties\":[{}],\"fee_rate_sat_vb\":{},\"max_sponsor_cost_sats\":{},\"max_txs_per_sender\":{},\"window_secs\":{},\"max_epoch_budget_sats\":{},\"epoch_secs\":{},\"epoch_committed_sats\":{},\"epoch_reserved_sats\":{},\"epoch_pinned_expired_sats\":{},\"epoch_remaining_sats\":{}{}}}",
+                "{{\"ok\":true,\"sponsor_address\":\"{}\",\"quantum_hygiene\":\"{}\",\"receipt_signer_pubkey\":\"{}\",\"available_utxos\":{},\"active_leases\":{},\"available_sats\":{},\"total_sponsored_txs\":{},\"total_sponsored_sats\":{},\"allowed_properties\":[{}],\"fee_rate_sat_vb\":{},\"max_sponsor_cost_sats\":{},\"max_txs_per_sender\":{},\"window_secs\":{},\"max_epoch_budget_sats\":{},\"epoch_secs\":{},\"epoch_committed_sats\":{},\"epoch_reserved_sats\":{},\"epoch_pinned_expired_sats\":{},\"epoch_remaining_sats\":{}{}}}",
                 relay.sponsor_change_address.to_base58(),
+                qh_str,
+                receipt_pk_hex,
                 avail,
                 leases,
                 sats,

@@ -1267,6 +1267,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         btc_funding_txid: None,
         btc_funding_vout: None,
         btc_funding_sats: None,
+        btc_funding_height: None,
         btc_fee_sats: 500,
         btc_claim_dest_spk: None,
         btc_refund_dest_spk: None,

@@ -202,6 +202,7 @@ pub struct SwapJournalRecord {
     pub btc_funding_txid: Option<String>,
     pub btc_funding_vout: Option<u32>,
     pub btc_funding_sats: Option<u64>,
+    pub btc_funding_height: Option<u64>,
     pub btc_fee_sats: u64,
     pub btc_claim_dest_spk: Option<Vec<u8>>,
     pub btc_refund_dest_spk: Option<Vec<u8>>,
@@ -256,6 +257,9 @@ impl SwapJournalRecord {
         }
         if let Some(v) = self.btc_funding_sats {
             push_kv_u64(&mut s, "btc_funding_sats", v, true);
+        }
+        if let Some(v) = self.btc_funding_height {
+            push_kv_u64(&mut s, "btc_funding_height", v, true);
         }
         push_kv_u64(&mut s, "btc_fee_sats", self.btc_fee_sats, true);
         if let Some(v) = &self.btc_claim_dest_spk {
@@ -485,6 +489,7 @@ impl SwapJournalRecord {
                 None => None,
             },
             btc_funding_sats: extract_u64(json, "btc_funding_sats"),
+            btc_funding_height: extract_u64(json, "btc_funding_height"),
             btc_fee_sats: extract_u64(json, "btc_fee_sats").unwrap_or(500),
             btc_claim_dest_spk,
             btc_refund_dest_spk,
@@ -839,6 +844,7 @@ mod tests {
             btc_funding_txid: Some("aa".repeat(32)),
             btc_funding_vout: Some(1),
             btc_funding_sats: Some(100_000),
+            btc_funding_height: Some(150),
             btc_fee_sats: 500,
             btc_claim_dest_spk: Some(vec![0x51, 0x20, 0xaa]),
             btc_refund_dest_spk: Some(vec![0x51, 0x20, 0xbb]),
