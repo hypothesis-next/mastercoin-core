@@ -119,7 +119,7 @@ For fast, high-frequency, or fully private conditional contracts (0 vB on Bitcoi
      sk_O = (s_1 - s_2) * (e_1 - e_2)^(-1) mod n
      ```
    - Anyone observing both attestations instantly recovers `sk_O`, proving fraud cryptographically and permanently burning the oracle's Private Web-of-Trust reputation (`WotRole::Arbiter` / oracle revocation) and any linked reputation/bond standing.
-3. **Opt-In MSC (`#1`) Oracle Bond:** Oracles may optionally link a verifiable L1 MSC (`#1`) address on their `IdentityCard` so counterparties can check their live bond via `/api/v1/operator/bond` (zero friction for unbonded oracles; non-slashing disclosure preserved).
+3. **Opt-In MSC (`#1`) Oracle Bond:** Oracles may optionally link a verifiable L1 MSC (`#1`) `bond_address` on their `IdentityCard` (self-bonded or co-bonded/underwritten by an existing MSC holder via a `WotAttestation` vouch + cryptographic bond-key ownership/delegation signature committing to `identity_pubkey` with dedicated 1-to-1 or `∑ share_i ≤ 100%` capacity; see [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §2 & [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.5) so counterparties can verify both the delegation signature and the live balance via `/api/v1/operator/bond` (preventing whale-address spoofing and 1-to-`N` double-counting while preserving zero friction for unbonded oracles and non-slashing disclosure).
 
 ---
 

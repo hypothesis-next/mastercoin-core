@@ -1,6 +1,6 @@
 # Layer note: a base for provable privacy
 
-Draft, October 2026. Builds on [DESIGN.md](DESIGN.md) and [FEES.md](FEES.md). Omni stays the ledger. The bar is privacy that is private by default and provable, transfers that stay cheap, and a receiver path with little ceremony. Fees at 2 and 20 sat/vB are from `python3 contrib/mastercoin/size.py` unless a cell says the figure is cited. Estimates are marked. No OMNI price.
+Draft, October 2026. Builds on [DESIGN.md](DESIGN.md) and [FEES.md](FEES.md). Omni stays the ledger. The bar is privacy that is private by default and provable, transfers that stay cheap, and a receiver path with little ceremony. Fees at 2 and 20 sat/vB are from `python3 contrib/mastercoin/size.py` unless a cell says the figure is cited. Estimates are marked. No MSC price.
 
 ## Which base to reuse
 
@@ -38,13 +38,13 @@ Four interface and assurance patterns sit on top of the federation boundary abov
 - **Operator attestation receipts:** Federation and watcher operators publish signed build hashes and Guix reproducible-build attestations ([reproducible-build.md](reproducible-build.md), issue #62) as first-class records in the pool accounting trail, anchored alongside epoch checkpoints — software-state accountability without enclave hardware.
 - **Force-exit invariant (limits disclosed):** Pre-signed `nLockTime` Omni refunds guarantee unilateral L1 exit for *un-admitted* peg-ins only. That guarantee **degrades after the first in-pool transfer** once backing UTXOs are swept/co-mingled; honest operators sweep credited deposits before `nLockTime` maturity to prevent double-exits, and post-transfer balances rely on the 2-of-3 quorum + ZK solvency proofs + L1 anti-equivocation anchors until BitVM optimistic exits land.
 
-## In, out, and OMNI
+## In, out, and MSC
 
 Peg-in and peg-out are ordinary Omni sends. Class C debits the first input's address. The pooled M-of-N, the missing unilateral exit, and the later pre-signed refund are in [DESIGN.md](DESIGN.md). The carrier that funds a peg can still be tied to the Omni address that sent it. In-pool privacy starts after the peg and ends at the next one. If operators stop, a pooled reserve does not move. The proof of concept has to show that, not hide it.
 
 Shielded Bitcoin does not define the boundary. It says a federation and a BitVM-style bridge differ in custody and liveness, and it does not claim entry or exit is trustless or private. `BitVM/BitVM` `v0.1.2-dev` (16 December 2025, MIT) is not the first exit.
 
-**OMNI, with no price and no amount.** A voluntary OMNI send to the operators needs no consensus change. OMNI left at a published address is a bond users can see. Consensus will not slash it. A mandatory fee would be a consensus change and is not in this note.
+**MSC, with no price and no amount.** A voluntary MSC send to the operators needs no consensus change. MSC left at a published address is a bond users can see (or co-bonded/underwritten by an existing MSC holder; see [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §2). Consensus will not slash it. A mandatory fee would be a consensus change and is not in this note.
 
 ## Smallest proof of concept
 

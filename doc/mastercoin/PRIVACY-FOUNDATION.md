@@ -249,7 +249,7 @@ directly on top of the v2 Note + Nullifier + Multi-Asset + Multi-Input foundatio
     per-user and read-only.
 
 ### 3.3 Distributed Exchange (Atomic Shielded DEX)
-- **Whitepaper goal**: Trustless exchange between OMNI/BTC and Smart Properties.
+- **Whitepaper goal**: Trustless exchange between MSC/BTC and Smart Properties.
 - **Shielded design**: **Atomic Multi-Asset Shielded Swaps** directly using `ShieldedTransferV2`:
   - Maker holds Asset A (`v_A * H_A + r_1 * G`) and wants Asset B (`v_B * H_B`).
   - Taker holds Asset B (`v_B * H_B + r_3 * G`) and wants Asset A (`v_A * H_A`).
@@ -438,7 +438,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     caller-supplied `(r_a, r_v)` blindings for exact Hybrid PQ envelope parity, and
     cross-implementation depth-32 Merkle root verification (Rust == Python byte-for-byte).
   - **Shielded DEX Intent/RFQ Matching Relay** (`poc/dex_relay.py`): matches
-    complementary Maker/Taker swap intents (OMNI ↔ USDT ↔ Smart Properties) and settles
+    complementary Maker/Taker swap intents (MSC ↔ USDT ↔ Smart Properties) and settles
     them atomically in a single **Blinded M2 transfer** with $O(1)$ decoy rings,
     1-of-K Asset Surjection Proofs (hiding both amounts and asset IDs), 64-bit
     Bulletproofs, and Hybrid PQ envelopes (1,229 B for one-block memos) that chain cleanly into subsequent spends.
@@ -453,7 +453,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
   - **Phase A Cryptographic Core (`poc/xmr_swap.py`, `test_m8_xmr_swap.py`)**: pure-Python
     RFC 8032 Ed25519 arithmetic, zero modular-wrap `secp256k1 ↔ Ed25519` Cross-Curve DLEQ
     proofs, secp256k1 Schnorr adaptor signatures, and `XMRMastercoinSwapEngine` settling
-    any L2 Confidential Asset (BTC/USDT/OMNI/Smart Properties) into a Blinded + Hybrid PQ
+    any L2 Confidential Asset (BTC/USDT/MSC/Smart Properties) into a Blinded + Hybrid PQ
     stealth note with zero Monero multisig custody and zero forced MSC fees.
   - **Next: Live Bitcoin Signet ↔ Monero Stagenet Execution (Owner: Muse)**:
     1. **BTC L2 peg-in bridge** (2-of-3 P2SH BTC peg + `nLockTime` unilateral refund) or
@@ -463,7 +463,7 @@ soft-forks post-quantum signatures. To minimize L1 quantum exposure on the bridg
     3. **Rust port** of `xmr_swap.py` into `rust/crates/` / `poc-rs` (constant-time
        Ed25519 + secp256k1 DLEQ/adaptor) + DEX relay swap negotiation;
     4. **Phase B (later)**: bridged $H_{\text{XMR}}$ Confidential Asset inside the shielded
-       pool for instant sub-second XMR ↔ BTC ↔ USDT ↔ OMNI swaps, Guardian Vaults, and CFDs.
+       pool for instant sub-second XMR ↔ BTC ↔ USDT ↔ MSC swaps, Guardian Vaults, and CFDs.
 - **PQ-Safe Monero-Style Shielded Subaddresses (`rust/crates/mastercoin-shielded/src/subaddress.rs`)**:
   - **Off-chain unlinkability + `O(1)` scanning + FIPS 203 ML-KEM-768**: eliminates off-chain
     address correlation when sharing receiving addresses across counterparties, invoices, or
