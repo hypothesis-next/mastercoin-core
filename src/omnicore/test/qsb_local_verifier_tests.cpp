@@ -396,4 +396,41 @@ BOOST_AUTO_TEST_CASE(pinning_with_tx_rejects_spoofed_pubkey_and_tampered_locktim
     BOOST_CHECK(!real_pk.Verify(sh_tampered, pin_der));
 }
 
+BOOST_AUTO_TEST_CASE(qsb_pubkey_accepts_uncompressed_65b_and_recid2_r_plus_n)
+{
+    // Dual-on-curve r = 2 (both x = 2 and x = 2 + N lie on secp256k1)
+    std::vector<unsigned char> pin_sig = {0x30, 0x06, 0x02, 0x01, 0x02, 0x02, 0x01, 0x2a, 0x01};
+    uint256 sh = uint256S("1111111111111111111111111111111111111111111111111111111111111111");
+
+    // Recover recid=2 (x = 2 + N) in both compressed (33B) and uncompressed (65B) form
+    CPubKey comp2, uncomp2;
+    BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(sh, pin_sig, 2, comp2, /*compressed=*/true));
+    BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(sh, pin_sig, 2, uncomp2, /*compressed=*/false));
+    BOOST_CHECK_EQUAL(comp2.size(), 33u);
+    BOOST_CHECK_EQUAL(uncomp2.size(), 65u);
+    BOOST_CHECK_EQUAL(uncomp2[0], 0x04);
+
+    std::vector<unsigned char> comp_vec(comp2.begin(), comp2.end());
+    std::vector<unsigned char> uncomp_vec(uncomp2.begin(), uncomp2.end());
+    BOOST_CHECK(IsValidQSBPubKey(comp_vec));
+    BOOST_CHECK(IsValidQSBPubKey(uncomp_vec));
+    BOOST_CHECK(!IsValidCompressedPubKey(uncomp_vec));
+
+    // Reject hybrid (0x06/0x07), wrong length, and tampered off-curve Y coordinate
+    std::vector<unsigned char> hybrid_vec = uncomp_vec;
+    hybrid_vec[0] = 0x06;
+    BOOST_CHECK(!IsValidQSBPubKey(hybrid_vec));
+
+    std::vector<unsigned char> wrong_len(64, 0x04);
+    BOOST_CHECK(!IsValidQSBPubKey(wrong_len));
+
+    std::vector<unsigned char> off_curve_65 = uncomp_vec;
+    off_curve_65[64] ^= 0x01;
+    BOOST_CHECK(!IsValidQSBPubKey(off_curve_65));
+
+    // Verify uncompressed recid=2 key verifies pin_sig against sighash
+    std::vector<unsigned char> pin_der(pin_sig.begin(), pin_sig.end() - 1);
+    BOOST_CHECK(uncomp2.Verify(sh, pin_der));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

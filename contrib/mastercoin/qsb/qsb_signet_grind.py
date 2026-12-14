@@ -70,6 +70,11 @@ def compress_pubkey(point) -> bytes:
     return prefix + x.to_bytes(32, "big")
 
 
+def encode_uncompressed_pubkey(point) -> bytes:
+    x, y = point
+    return b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+
 def parse_minimal_der_with_hashtype(sig: bytes):
     """Strict BIP 66 DER + 1-byte sighash parser returning (r, s, hashtype) or None."""
     if len(sig) < 9 or len(sig) > 73:
@@ -116,8 +121,8 @@ def is_valid_der_low_s_puzzle(puzzle_hash: bytes) -> bool:
     return s <= (SECP_N // 2)
 
 
-def recover_pubkeys(sighash_bytes: bytes, der_sig_with_hashtype: bytes):
-    """Recover all valid compressed secp256k1 pubkeys for recid 0..3."""
+def recover_pubkeys(sighash_bytes: bytes, der_sig_with_hashtype: bytes, include_uncompressed: bool = False):
+    """Recover valid secp256k1 pubkeys for recid 0..3 (compressed 33B, plus uncompressed 65B when requested)."""
     parsed = parse_minimal_der_with_hashtype(der_sig_with_hashtype)
     if parsed is None:
         return []
@@ -141,6 +146,8 @@ def recover_pubkeys(sighash_bytes: bytes, der_sig_with_hashtype: bytes):
         q = _point_add(_point_mul(s_rinv, (x, y)), _point_mul(neg_z_rinv, SECP_G))
         if q is not None:
             out.append((recid, compress_pubkey(q)))
+            if include_uncompressed:
+                out.append((recid, encode_uncompressed_pubkey(q)))
     return out
 
 
@@ -301,11 +308,11 @@ def verify_solution(bundle: dict, qsb_sequence: int, locktime: int, r1_indices, 
     sig_r2 = bytes.fromhex(bundle["sig_r2"])
     hash_mode = bundle["hash_mode"]
 
-    # 1. Pinning check (nonce recovery + low-S DER + key_puzzle recovery)
+    # 1. Pinning check (8-way compressed + uncompressed nonce recovery + low-S DER + key_puzzle recovery)
     pin_sc = find_and_delete(full_script, pin_sig)
     pin_sh = compute_legacy_sighash_all(bundle, pin_sc, qsb_sequence, locktime)
     pin_hit = None
-    for recid, pk in recover_pubkeys(pin_sh, pin_sig):
+    for recid, pk in recover_pubkeys(pin_sh, pin_sig, include_uncompressed=True):
         ph = puzzle_hash(pk, hash_mode)
         if _check_puzzle_recoverable(bundle, full_script, ph, qsb_sequence, locktime):
             pin_hit = (recid, pk.hex(), ph.hex())
@@ -313,7 +320,7 @@ def verify_solution(bundle: dict, qsb_sequence: int, locktime: int, r1_indices, 
     if pin_hit is None:
         return False, "Pinning puzzle FAILED: (sequence, locktime) does not yield a recoverable BIP 66 low-S DER puzzle"
 
-    # 2. Round 1 & Round 2 checks
+    # 2. Round 1 & Round 2 checks (8-way compressed + uncompressed nonce recovery)
     for r_num, sig_r, dummy_key, indices, expected_len in [
         (1, sig_r1, "round1_dummy_sigs", r1_indices, bundle["t1_signed"] + bundle["t1_bonus"]),
         (2, sig_r2, "round2_dummy_sigs", r2_indices, bundle["t2_signed"] + bundle["t2_bonus"]),
@@ -328,7 +335,7 @@ def verify_solution(bundle: dict, qsb_sequence: int, locktime: int, r1_indices, 
             sc = find_and_delete(sc, bytes.fromhex(dummies[idx]))
         sh = compute_legacy_sighash_all(bundle, sc, qsb_sequence, locktime)
         hit = None
-        for recid, pk in recover_pubkeys(sh, sig_r):
+        for recid, pk in recover_pubkeys(sh, sig_r, include_uncompressed=True):
             ph = puzzle_hash(pk, hash_mode)
             if _check_puzzle_recoverable(bundle, full_script, ph, qsb_sequence, locktime):
                 hit = (recid, pk.hex(), ph.hex())
@@ -337,6 +344,47 @@ def verify_solution(bundle: dict, qsb_sequence: int, locktime: int, r1_indices, 
             return False, f"Round {r_num} puzzle FAILED: subset {indices} does not yield a recoverable BIP 66 low-S DER puzzle"
 
     return True, f"ALL 3 PUZZLES + KEY_PUZZLE RECOVERY VERIFIED (pin recid={pin_hit[0]}, hash_mode={hash_mode})"
+
+
+def compute_gpu_ec_constants_for_sig(sig_bytes: bytes) -> dict:
+    """Precompute secp256k1 scalar & affine point constants for recid 0/1 (x=r) and recid 2/3 (x=r+N)."""
+    parsed = parse_minimal_der_with_hashtype(sig_bytes)
+    if parsed is None:
+        raise ValueError("invalid DER signature")
+    r, s, hashtype = parsed
+    r_inv = pow(r, SECP_N - 2, SECP_N)
+    neg_r_inv = (-r_inv) % SECP_N
+    u2 = (s * r_inv) % SECP_N
+    y_sq = (pow(r, 3, SECP_P) + 7) % SECP_P
+    y = pow(y_sq, (SECP_P + 1) // 4, SECP_P)
+    if (y * y) % SECP_P != y_sq:
+        raise ValueError(f"signature r={hex(r)} is not a valid secp256k1 x-coordinate")
+    if y & 1:
+        y = SECP_P - y
+    u2r = _point_mul(u2, (r, y))
+    entry = {
+        "r": hex(r),
+        "s": hex(s),
+        "hashtype": hashtype,
+        "r_inv": hex(r_inv),
+        "neg_r_inv": hex(neg_r_inv),
+        "u2R_x": hex(u2r[0]),
+        "u2R_y": hex(u2r[1]),
+        "r_plus_n_on_curve": False,
+        "allow_uncompressed_key_nonce": True,
+    }
+    x_n = r + SECP_N
+    if x_n < SECP_P:
+        yn_sq = (pow(x_n, 3, SECP_P) + 7) % SECP_P
+        yn = pow(yn_sq, (SECP_P + 1) // 4, SECP_P)
+        if (yn * yn) % SECP_P == yn_sq:
+            if yn & 1:
+                yn = SECP_P - yn
+            u2rn = _point_mul(u2, (x_n, yn))
+            entry["r_plus_n_on_curve"] = True
+            entry["u2R_n_x"] = hex(u2rn[0])
+            entry["u2R_n_y"] = hex(u2rn[1])
+    return entry
 
 
 def run_cli(cli_args, method, *params):
@@ -388,30 +436,13 @@ def cmd_prepare(args):
     if len(set(all_dummies)) != len(all_dummies):
         raise SystemExit("SAFETY ABORT: round1_dummy_sigs and round2_dummy_sigs contain duplicates")
 
-    # Compute EC scalar constants for pin_sig, sig_r1, sig_r2 to feed CUDA kernels directly
+    # Compute EC scalar & affine point constants (including r+N when dual-on-curve) for CUDA kernels
     gpu_constants = {}
     for label, key in [("pin", "pin_sig"), ("round1", "sig_r1"), ("round2", "sig_r2")]:
-        parsed = parse_minimal_der_with_hashtype(bytes.fromhex(bundle[key]))
-        if parsed is None:
-            raise SystemExit(f"ERROR: invalid DER signature in bundle[{key}]")
-        r, s, hashtype = parsed
-        r_inv = pow(r, SECP_N - 2, SECP_N)
-        neg_r_inv = (-r_inv) % SECP_N
-        u2 = (s * r_inv) % SECP_N
-        y_sq = (pow(r, 3, SECP_P) + 7) % SECP_P
-        y = pow(y_sq, (SECP_P + 1) // 4, SECP_P)
-        if y & 1:
-            y = SECP_P - y
-        u2r = _point_mul(u2, (r, y))
-        gpu_constants[label] = {
-            "r": hex(r),
-            "s": hex(s),
-            "hashtype": hashtype,
-            "r_inv": hex(r_inv),
-            "neg_r_inv": hex(neg_r_inv),
-            "u2R_x": hex(u2r[0]),
-            "u2R_y": hex(u2r[1]),
-        }
+        try:
+            gpu_constants[label] = compute_gpu_ec_constants_for_sig(bytes.fromhex(bundle[key]))
+        except ValueError as exc:
+            raise SystemExit(f"ERROR: invalid DER signature in bundle[{key}]: {exc}")
 
     bundle["gpu_ec_constants"] = gpu_constants
     out_path = Path(args.out)

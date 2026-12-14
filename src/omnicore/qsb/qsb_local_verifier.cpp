@@ -196,6 +196,25 @@ bool IsValidCompressedPubKey(const std::vector<unsigned char>& pubkey)
     return pk.IsFullyValid();
 }
 
+bool IsValidQSBPubKey(const std::vector<unsigned char>& pubkey)
+{
+    // Legacy SigVersion::BASE QSB scripts accept both 33-byte compressed
+    // (0x02/0x03) and 65-byte uncompressed (0x04) secp256k1 public keys.
+    if (pubkey.size() == CPubKey::COMPRESSED_SIZE) {
+        if (pubkey[0] != 0x02 && pubkey[0] != 0x03) {
+            return false;
+        }
+    } else if (pubkey.size() == CPubKey::SIZE) {
+        if (pubkey[0] != 0x04) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    CPubKey pk(pubkey);
+    return pk.IsFullyValid();
+}
+
 // ---------------------------------------------------------------------------
 // Pinning verification
 // ---------------------------------------------------------------------------
@@ -206,10 +225,10 @@ bool VerifyPinningResult(
     QSBVerifyError& error,
     QSBHashMode hash_mode)
 {
-    // 1. Validate recovered pubkey is a valid compressed secp256k1 public key
-    if (!IsValidCompressedPubKey(result.recovered_pubkey)) {
+    // 1. Validate recovered pubkey is a valid compressed (33B) or uncompressed (65B) secp256k1 public key
+    if (!IsValidQSBPubKey(result.recovered_pubkey)) {
         error.code = "INVALID_PUBKEY";
-        error.message = "Recovered pubkey is not a valid 33-byte compressed secp256k1 public key";
+        error.message = "Recovered pubkey is not a valid 33-byte compressed or 65-byte uncompressed secp256k1 public key";
         return false;
     }
 

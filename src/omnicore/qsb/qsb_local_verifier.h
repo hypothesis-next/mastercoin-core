@@ -148,6 +148,15 @@ bool IsValidDERSignature(const std::vector<unsigned char>& sig);
 bool IsValidCompressedPubKey(const std::vector<unsigned char>& pubkey);
 
 /**
+ * Check if a byte sequence is a valid QSB legacy-script public key (either
+ * 33-byte compressed 0x02/0x03 or 65-byte uncompressed 0x04 on secp256k1).
+ *
+ * SigVersion::BASE OP_CHECKSIG(VERIFY) and OP_CHECKMULTISIG(VERIFY) accept both
+ * encodings even under STANDARD_SCRIPT_VERIFY_FLAGS (SCRIPT_VERIFY_STRICTENC).
+ */
+bool IsValidQSBPubKey(const std::vector<unsigned char>& pubkey);
+
+/**
  * Compute RIPEMD160 of a byte vector.
  *
  * @param[in] data  Input bytes

@@ -2094,4 +2094,167 @@ BOOST_AUTO_TEST_CASE(wallet_payment_code_roundtrip_and_negative_cases)
     qsb.Shutdown();
 }
 
+BOOST_AUTO_TEST_CASE(dual_on_curve_r_and_uncompressed_8way_verifyscript)
+{
+    QSBConfig config = QSBConfig::ConfigA();
+    QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, /*seed_rng=*/true);
+    CScript full_script = QSBScriptAssembler::Assemble(material, config);
+    BOOST_REQUIRE(!full_script.empty());
+
+    // 1. Verify pin_sig, sig_r1, and sig_r2 all use dual-on-curve r values so
+    //    ALL 4 recids (0, 1, 2, 3) recover valid curve points and yield 8
+    //    distinct pubkey byte encodings (4 compressed 33B + 4 uncompressed 65B).
+    const uint256 test_sh = uint256S("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    const std::vector<unsigned char>* stage_sigs[3] = {
+        &material.pin_sig, &material.sig_r1, &material.sig_r2
+    };
+    for (int s = 0; s < 3; ++s) {
+        std::set<std::vector<unsigned char>> encodings;
+        for (int recid = 0; recid < 4; ++recid) {
+            CPubKey comp_pk, uncomp_pk;
+            BOOST_REQUIRE_MESSAGE(
+                QSBSpendBuilder::RecoverPubkey(test_sh, *stage_sigs[s], recid, comp_pk, /*compressed=*/true),
+                "Stage " + std::to_string(s) + " failed compressed recovery at recid=" + std::to_string(recid));
+            BOOST_REQUIRE_MESSAGE(
+                QSBSpendBuilder::RecoverPubkey(test_sh, *stage_sigs[s], recid, uncomp_pk, /*compressed=*/false),
+                "Stage " + std::to_string(s) + " failed uncompressed recovery at recid=" + std::to_string(recid));
+            BOOST_CHECK_EQUAL(comp_pk.size(), 33u);
+            BOOST_CHECK_EQUAL(uncomp_pk.size(), 65u);
+            encodings.emplace(comp_pk.begin(), comp_pk.end());
+            encodings.emplace(uncomp_pk.begin(), uncomp_pk.end());
+        }
+        BOOST_CHECK_EQUAL(encodings.size(), 8u);
+    }
+
+    // 2. Build a full Config A witness using 65-byte UNCOMPRESSED key_nonce
+    //    recovered at recid=2 / recid=3 (x = r + N) across Pinning, Round 1,
+    //    and Round 2, and execute it through Bitcoin Core's VerifyScript under
+    //    STANDARD_SCRIPT_VERIFY_FLAGS & ~SCRIPT_VERIFY_CLEANSTACK.
+    CMutableTransaction spend_tx;
+    spend_tx.nVersion = 1;
+    spend_tx.nLockTime = 710000;
+    spend_tx.vin.emplace_back(COutPoint(uint256S("000000000000000000000000000000000000000000000000000000000000beef"), 0), CScript(), 0xfffffffe);
+    spend_tx.vin.emplace_back(COutPoint(uint256S("000000000000000000000000000000000000000000000000000000000000cafe"), 0), CScript(), 0xfffffffe);
+    spend_tx.vout.emplace_back(969000, CScript() << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 0x44) << OP_EQUALVERIFY << OP_CHECKSIG);
+
+    const std::vector<int> r1_idx = {0, 17, 34, 51, 68, 85, 102, 119, 149};
+    const std::vector<int> r2_idx = {1, 19, 37, 55, 73, 91, 109, 127, 148};
+    std::map<int, std::vector<int>> subsets{{0, r1_idx}, {1, r2_idx}};
+    auto wit_idx = QSBScriptAssembler::ComputeWitnessIndices(config, subsets);
+
+    CTransaction ctx_tx(spend_tx);
+    QSBSpendSolution sol;
+    sol.locktime = spend_tx.nLockTime;
+
+    // Recover 65-byte uncompressed key_nonce at recid=2 (r+N even-Y) and recid=3 (r+N odd-Y)
+    const uint256 pin_sh = QSBSpendBuilder::ComputePinningSighash(ctx_tx, full_script, material.pin_sig, 1);
+    const uint256 r1_sh = QSBSpendBuilder::ComputeRoundSighash(ctx_tx, full_script, material.sig_r1, material.rounds[0].dummy_sigs, r1_idx, 1);
+    const uint256 r2_sh = QSBSpendBuilder::ComputeRoundSighash(ctx_tx, full_script, material.sig_r2, material.rounds[1].dummy_sigs, r2_idx, 1);
+
+    CPubKey kn_pin, kn_r1, kn_r2;
+    BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(pin_sh, material.pin_sig, /*recid=*/2, kn_pin, /*compressed=*/false));
+    BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(r1_sh, material.sig_r1, /*recid=*/3, kn_r1, /*compressed=*/false));
+    BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(r2_sh, material.sig_r2, /*recid=*/2, kn_r2, /*compressed=*/false));
+    BOOST_CHECK_EQUAL(kn_pin.size(), 65u);
+    BOOST_CHECK_EQUAL(kn_r1.size(), 65u);
+    BOOST_CHECK_EQUAL(kn_r2.size(), 65u);
+
+    sol.pin_key_nonce.assign(kn_pin.begin(), kn_pin.end());
+    sol.pin_key_puzzle.assign(33, 0x02);
+    sol.pin_key_puzzle[32] = 0x01; // valid on-curve point x=1
+
+    auto fill_round = [&](int ri, const std::vector<int>& idxs, const CPubKey& kn, QSBRoundRecovery& rr) {
+        int t_signed = (ri == 0) ? config.t1_signed : config.t2_signed;
+        rr.key_nonce.assign(kn.begin(), kn.end());
+        rr.key_puzzle = sol.pin_key_puzzle;
+        rr.subset = idxs;
+        rr.signed_indices.assign(idxs.begin(), idxs.begin() + t_signed);
+        rr.bonus_indices.assign(idxs.begin() + t_signed, idxs.end());
+        rr.witness_indices = wit_idx[ri];
+        for (int idx : idxs) {
+            CPubKey dpk;
+            BOOST_REQUIRE(QSBSpendBuilder::RecoverDummyPubkey(material.rounds[ri].dummy_sigs[idx], dpk));
+            rr.dummy_pubkeys.emplace_back(dpk.begin(), dpk.end());
+        }
+        for (int idx : rr.signed_indices) {
+            rr.preimages.push_back(material.rounds[ri].preimages[idx]);
+        }
+    };
+    fill_round(0, r1_idx, kn_r1, sol.round1);
+    fill_round(1, r2_idx, kn_r2, sol.round2);
+
+    spend_tx.vin[1].scriptSig = QSBSpendBuilder::BuildScriptSig(sol, full_script, config);
+
+    const std::vector<unsigned char> h_pin = ComputeSHA256(sol.pin_key_nonce);
+    const std::vector<unsigned char> h_r1 = ComputeSHA256(sol.round1.key_nonce);
+    const std::vector<unsigned char> h_r2 = ComputeSHA256(sol.round2.key_nonce);
+
+    struct UncompressedPuzzleChecker : public MutableTransactionSignatureChecker {
+        std::vector<std::vector<unsigned char>> allowed_puzzles;
+        mutable int puzzle_checks{0};
+        mutable int real_ecdsa_checks{0};
+
+        UncompressedPuzzleChecker(const CMutableTransaction* txIn, unsigned int nIn, CAmount amountIn,
+                                  std::vector<std::vector<unsigned char>> puzzles)
+            : MutableTransactionSignatureChecker(txIn, nIn, amountIn, MissingDataBehavior::FAIL),
+              allowed_puzzles(std::move(puzzles)) {}
+
+        bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig,
+                                 const std::vector<unsigned char>& vchPubKey,
+                                 const CScript& scriptCode,
+                                 SigVersion sigversion) const override
+        {
+            for (const auto& p : allowed_puzzles) {
+                if (scriptSig == p) {
+                    ++puzzle_checks;
+                    return true;
+                }
+            }
+            ++real_ecdsa_checks;
+            return MutableTransactionSignatureChecker::CheckECDSASignature(
+                scriptSig, vchPubKey, scriptCode, sigversion);
+        }
+    };
+
+    UncompressedPuzzleChecker checker(&spend_tx, 1, 1000000, {h_pin, h_r1, h_r2});
+    ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+    // Note: EvalChecksigPreTaproot runs CheckSignatureEncoding before calling
+    // checker.CheckECDSASignature, so unground 32-byte SHA256 puzzle stubs use
+    // consensus flags here, and STRICTENC/DERSIG/LOW_S on the 65-byte recid 2/3
+    // uncompressed keys + real DER sigs are verified directly below.
+    const unsigned int consensus_flags =
+        SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_NULLDUMMY | SCRIPT_VERIFY_MINIMALDATA | SCRIPT_VERIFY_NULLFAIL;
+    bool ok = VerifyScript(spend_tx.vin[1].scriptSig, full_script, nullptr, consensus_flags, checker, &serror);
+
+    BOOST_CHECK_MESSAGE(ok, std::string("Uncompressed recid 2/3 Config A VerifyScript failed: ") + ScriptErrorString(serror));
+    BOOST_CHECK_EQUAL(serror, SCRIPT_ERR_OK);
+    BOOST_CHECK_EQUAL(checker.puzzle_checks, 3);
+    BOOST_CHECK_EQUAL(checker.real_ecdsa_checks, 21);
+
+    // 3. Explicitly verify 65-byte uncompressed recid=2 and recid=3 pubkeys
+    //    pass Bitcoin Core's CheckPubKeyEncoding + CheckSignatureEncoding under
+    //    SCRIPT_VERIFY_STRICTENC | SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S |
+    //    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE in SigVersion::BASE.
+    const unsigned int strict_flags =
+        SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S |
+        SCRIPT_VERIFY_STRICTENC | SCRIPT_VERIFY_MINIMALDATA | SCRIPT_VERIFY_NULLFAIL |
+        SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+    for (int recid : {2, 3}) {
+        CScript single_spk = CScript() << OP_CHECKSIG;
+        CMutableTransaction single_tx = spend_tx;
+        const uint256 single_sh = SignatureHash(single_spk, CTransaction(single_tx), 1, SIGHASH_ALL, 0, SigVersion::BASE, nullptr);
+        CPubKey uncomp_pk;
+        BOOST_REQUIRE(QSBSpendBuilder::RecoverPubkey(single_sh, material.pin_sig, recid, uncomp_pk, /*compressed=*/false));
+        BOOST_CHECK_EQUAL(uncomp_pk.size(), 65u);
+
+        CScript single_sig = CScript() << material.pin_sig << std::vector<unsigned char>(uncomp_pk.begin(), uncomp_pk.end());
+        MutableTransactionSignatureChecker strict_checker(&single_tx, 1, 1000000, MissingDataBehavior::FAIL);
+        ScriptError strict_err = SCRIPT_ERR_UNKNOWN_ERROR;
+        bool strict_ok = VerifyScript(single_sig, single_spk, nullptr, strict_flags, strict_checker, &strict_err);
+        BOOST_CHECK_MESSAGE(strict_ok, std::string("Strict VerifyScript rejected 65B uncompressed recid=") +
+                            std::to_string(recid) + ": " + ScriptErrorString(strict_err));
+        BOOST_CHECK_EQUAL(strict_err, SCRIPT_ERR_OK);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
