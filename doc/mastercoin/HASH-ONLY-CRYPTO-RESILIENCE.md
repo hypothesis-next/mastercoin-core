@@ -1,0 +1,109 @@
+# Post-Algebraic & Hash-Only Cryptographic Resilience
+
+**Status:** Normative Threat Model, Migration Playbook & PR-1 Implementation Specification (`main` — issue #271).  
+**Companion specs:** [QSB-ADOPTION.md](QSB-ADOPTION.md), [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md), [DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md).
+
+---
+
+## 1. Threat Hierarchy: Beyond ECC, RSA, and Structured Lattices
+
+Most post-quantum roadmaps assume only Shor's algorithm against elliptic-curve (`secp256k1`, `Ed25519`, `X25519`) and integer-factorization (`RSA`) groups while trusting structured module-lattice problems (`ML-KEM`, `ML-DSA`) indefinitely. Mastercoin Core adopts a stricter **four-tier cryptographic survival model**:
+
+| Tier | Adversary Capability | Broken Assumptions | Surviving Primitives |
+| --- | --- | --- | --- |
+| **Tier 0** *(Today)* | Classical polynomial-time compute | Weak PRNGs, nonce reuse, timing leaks | `secp256k1`, `X25519`, `ML-KEM-768`, `SHA-256`, `SHA-3`/`SHAKE256`, `RIPEMD-160` |
+| **Tier 1** *(Slow ECC Break — hours/days per key)* | Early CRQC or sub-exponential ECC advance | Exposed raw ECC public keys at rest (`P2TR`, reused `P2PKH`/`P2SH`, static stealth keys) | Single-use `HASH160`/`SHA-256` UTXOs (`10`-min mempool window < break time), `QSB`, `ML-KEM-768`, symmetric hashes |
+| **Tier 2** *(Fast ECC Break — seconds/minutes per key)* | Mature Shor CRQC | **All** ECDSA/Schnorr signatures (including in-flight mempool spends) and **Pedersen commitment computational binding** (`log_G(H)`) | `QSB` (`HORS`), `ML-KEM-768`, `SLH-DSA`/WOTS+-Merkle, STARKs, symmetric hashes, Pedersen *hiding* (unconditional) |
+| **Tier 3** *(Post-Algebraic — ECC + RSA + Lattice Failure)* | Simultaneous CRQC + algebraic lattice cryptanalysis | `secp256k1`, `Ed25519`, `X25519`, `RSA`, **and** `ML-KEM` / `ML-DSA` | **Cryptographic hashes & symmetric primitives only:** `SHA-256`, `HMAC-SHA256`, `SHA-3`/`SHAKE256`, `RIPEMD-160`, `QSB`, `WOTS+`/`SLH-DSA`, STARKs, PSK-mixed envelopes |
+
+**Core design principle:** Unstructured cryptographic hash functions (`SHA-256`, `SHA-3`/`SHAKE256`) possess no hidden abelian group or module-lattice ring structure. Even against a fault-tolerant quantum computer, Grover's search yields at most a quadratic $\sqrt{N}$ speedup — leaving 256-bit preimage and MAC keys at **128-bit post-quantum security** and 256-bit collision resistance against classical/BHT bounds well above operational thresholds.
+
+---
+
+## 2. Honest Layer-by-Layer Survival Audit
+
+| Component | Tier 1 (Slow ECC Break) | Tier 2 (Fast ECC Break) | Tier 3 (ECC + Lattice Break) | Required Action / Mitigation |
+| --- | --- | --- | --- | --- |
+| **Taproot (`P2TR`, `bc1p...`) & reused L1 addresses** | **BROKEN at rest** (raw 32B/33B pubkey sits on-chain) | **BROKEN** | **BROKEN** | Enforce **Strict At-Rest Quantum Hygiene** (`mastercoin-tx --quantum-safe-hygiene`): never park funds in `P2TR` or reuse a spent `vin` address as `change`. |
+| **Fresh single-use `P2PKH` / `P2SH` / `P2WPKH` / `P2WSH`** | **SAFE at rest** (`HASH160` / `SHA-256` hides pubkey until spend) | **VULNERABLE in mempool** (pubkey revealed in `scriptSig`/witness) | **VULNERABLE in mempool** | Rotate addresses on every spend today; migrate long-term reserves to `QSB` (`qs1...`) or pre-bind `MCQR` hash-only recovery roots (§3.2). |
+| **L1 QSB (`src/omnicore/qsb/`, `qs1...`)** | **SAFE** | **SAFE** | **SAFE (100% hash-based)** | Complete #65 Signet milestone & #118 audit so `QSB_BLOCK` is ready for mainnet activation without delay. |
+| **`mastercoin-shielded` note confidentiality (retroactive HNDL)** | **SAFE** (`ML-KEM-768 + X25519`) | **SAFE** (`ML-KEM-768` survives Shor) | **DEGRADES without PSK** (if `ML-KEM-768` also falls) | Mix optional 256-bit symmetric Pre-Shared Key (`psk`) into envelope KDF (`derive_psk_hybrid_key`, §4.1) so peer/co-op traffic remains `HMAC-SHA256` / `SHAKE256`-hard under Tier 3. |
+| **`mastercoin-shielded` Pedersen hiding (`C = v*H + r*G`)** | **SAFE** | **SAFE (Unconditional)** | **SAFE (Unconditional)** | Information-theoretically hiding: every candidate value $v'$ has an opening $r'$ for the same point $C$. |
+| **`mastercoin-shielded` soundness (Bulletproofs / Triptych binding)** | **SAFE** unless discrete log solved live during epoch | **BROKEN** (knowing $\log_G(H_{\text{asset}})$ forges in-pool supply) | **BROKEN** | Capped at L1 reserve boundary (`src/omnicore/tally.cpp` + issuer `Type 185` freeze). Upgrade pool soundness to **hash-only `shielded v3`** (`SLH-DSA`/WOTS+ + hash commitments + STARKs, §4.2). |
+| **L2 Multisig Escrow, Mode A1 DLCs & Adaptor Swaps** | **SAFE at rest** in `P2SH-P2WSH` (`SHA-256` script hash); **Taproot swaps exposed while locked** | **BROKEN** (ECDSA/Schnorr forgery) | **BROKEN** | Keep escrow/DLC funding in `P2SH-P2WSH` (`3...`) rather than `P2TR`; transition long-lived locks to hash-locked / QSB / covenant scripts as L1 activates them. |
+
+---
+
+## 3. L1 Protections Shipped in PR-1 (`mastercoin-wire` & `mastercoin-tx`)
+
+### 3.1 Strict At-Rest Quantum Hygiene (`mastercoin-tx::quantum_hygiene`)
+
+Before any L1 consensus change activates on mainnet, wallet and CLI transaction builders can eliminate **100% of Tier-1 at-rest ECC exposure** by enforcing two deterministic rules (`QuantumHygienePolicy::StrictAtRest`, `--quantum-safe-hygiene`):
+
+1. **Reject Raw-Pubkey-At-Rest (`P2TR`) Outputs & Inputs:** Taproot (`OP_1 <32-byte x-only pubkey>`) publishes the spendable elliptic-curve point directly in `scriptPubKey` at funding time, giving an attacker unlimited offline time to run Shor's algorithm before the owner ever spends. Under `StrictAtRest`, outputs must commit via `HASH160` (`P2PKH`, `P2SH`, `P2WPKH`), `SHA-256` (`P2WSH`), or `QSB` (`qs1...`).
+2. **Reject Sender-to-Change Address Reuse:** Spending an input reveals its raw `secp256k1` public key on-chain forever. Sending BTC change or Mastercoin reference outputs back to any input's address turns a hashed-at-rest address into a permanently exposed-key address. `StrictAtRest` hard-rejects transactions whose `change_address` or recipient `scriptPubKey` matches any known input address.
+
+Offline audit command for any raw transaction:
+```sh
+mastercoin-tx audit-quantum --tx <raw_tx_hex>
+```
+
+### 3.2 Pure-Hash `WOTS+-SHA256` & `HashMerkle` Signatures (`mastercoin-wire::pq_hash`)
+
+To ensure Mastercoin has an in-tree, zero-dependency (`std`-only) signature and commitment layer that relies **exclusively on `SHA-256` and `HMAC-SHA256`** (zero ECC, zero RSA, zero lattices), `mastercoin-wire::pq_hash` implements:
+
+1. **`WOTS+-SHA256` (`w = 16`, `n = 32`, `len = 67` chains: `len_1 = 64` base-16 message digits + `len_2 = 3` base-16 checksum digits):**
+   - Domain-separated tweakable chain function (`Mastercoin:WOTS+:Chain:v1`) binding the 32-byte `pub_seed`, leaf index (`u32`), chain index (`u8`), and step index (`u8`) — preventing multi-target and cross-tree preimage reuse (RFC 8391 / NIST FIPS 205 `SLH-DSA-SHA2` design).
+   - Secret seeds are zeroized with volatile writes + `SeqCst` compiler fence on `Drop` and carry a fail-closed one-time-use latch (`WotsPlusSecretKey::sign_once`).
+2. **Many-Time `HashMerkleKeypair` (XMSS-style binary Merkle tree, height `h in 1..=10`, up to `1,024` signatures per 32-byte root):**
+   - Compresses `2^h` deterministic `WOTS+-SHA256` public keys into a single **32-byte `root`** (`Mastercoin:HashMerkle:Node:v1`), tracking a monotonic `next_leaf` cursor so no one-time leaf is ever reused.
+   - Signature size: `1 (height) + 4 (leaf_idx) + 32 (pub_seed) + 2,144 (WOTS+) + 32 * h (auth_path)` bytes (`2,309` bytes at `h = 4`; `2,501` bytes at `h = 10`), verifiable in ~0.2 ms in pure Rust using only `SHA-256`.
+
+### 3.3 L1 Quantum-Emergency Recovery Binding (`MCQR` v1 over Type 200 `AnyData`)
+
+Because Mastercoin L1 balances live in an explicit node state table (`src/omnicore/tally.cpp`) rather than opaque Bitcoin scripts, holders can pre-register a **32-byte pure-hash recovery commitment** on Bitcoin L1 *today* — with **zero L1 consensus fork** — using mainnet-live Type 200 (`MSC_TYPE_ANYDATA`):
+
+```text
+Offset  Size  Field         Description
+0..4    4 B   magic         ASCII "MCQR" (Mastercoin Quantum Recovery)
+4       1 B   version       0x01
+5       1 B   scheme        0x01 = HashMerkle-WOTS+-SHA256 root (32B)
+                            0x02 = Reserved (SLH-DSA-SHA2-128s pk root, 32B)
+                            0x03 = QSB commitment digest SHA256(scriptPubKey) (32B)
+6..38   32 B  pq_root       32-byte pure-hash public root committed by vin[0]
+```
+
+- **Total `AnyData` payload:** `38` bytes (`42` bytes encoded with Type 200 header `0x0000_00c8`), fitting easily inside a single standard 80-byte Class C `OP_RETURN` transaction (`mastercoin-tx build-pq-recovery-bind`).
+- **Binding & Rotation Semantics:** An `MCQR` v1 transaction binds its authenticated L1 sender (`vin[0]`) to `pq_root` as of its confirmation block height `H_bind`. If an address rotates its `MCQR` binding while classical ECDSA is still healthy, the latest confirmed binding strictly prior to an emergency cutoff height `H_cutoff` governs.
+- **Emergency Circuit-Breaker Protocol (if Tier-2/3 Fast ECC Break Strikes Bitcoin L1):**
+  1. **Snapshot & Bridge Freeze:** Maintainers and issuers freeze L1-exposed federated reserve addresses (`Type 185` on managed properties) and pin a pre-break Bitcoin block height `H_cutoff` (before mempool ECDSA hijacks began).
+  2. **Hash-Only Ownership Proof:** Any holder whose address recorded an `MCQR` commitment at `H_bind <= H_cutoff` (or holds a `qs1...` QSB balance) signs the deterministic length-prefixed claim digest `SHA256("Mastercoin:MCQR:Claim:v1" || len16_be(network) || network || len16_be(sender_addr) || sender_addr || H_cutoff_u32_be || len16_be(new_pq_dest) || new_pq_dest)` (with `network in {"mainnet", "testnet", "signet", "regtest"}`) using their `HashMerkle` / QSB secret key — proving ownership of their `tally.cpp` balance with **zero reliance on ECC, RSA, or lattices**.
+
+---
+
+## 4. L2 Post-Algebraic Hardening Roadmap (`mastercoin-shielded`)
+
+### 4.1 PSK-Mixed Hybrid Envelopes (Tier-3 HNDL Protection)
+
+`mastercoin-wire::pq_hash::derive_psk_hybrid_key` defines the canonical three-way key combiner (with each secret/context slice bounded to `<= 65,536` bytes):
+
+```text
+PRK = HMAC-SHA256(key = "Mastercoin:PSK-Hybrid-KDF:v1",
+                  msg = len32(classical_ss) || classical_ss
+                     || len32(pq_kem_ss)    || pq_kem_ss
+                     || psk_flag            || psk_32
+                     || len32(context)      || context)
+OKM = HMAC-SHA256(key = PRK, msg = "expand\x01")
+```
+
+- Security holds if **at least one** of `(X25519, ML-KEM-768, 256-bit symmetric PSK)` remains unbroken.
+- Counterparties, enterprise desks, or private stablecoin co-ops that configure a 256-bit out-of-band `psk` retain 128-bit quantum confidentiality (Grover bound on `HMAC-SHA256` / `SHAKE256`) even under full **Tier-3 simultaneous ECC + lattice collapse**.
+- **PR-2 wiring:** Plumbs `--psk-file` into `mastercoin-shielded` (`pq_kem.rs` + `poc-rs` mirror) once active `mastercoin-shielded` PRs (#263/#265/#268) merge.
+
+### 4.2 Pinning `shielded v3` Strictly to Hash-Only Soundness
+
+To eliminate the Tier-2/Tier-3 Pedersen discrete-log forgery vector (`log_G(H_asset)`), the reserved `shielded v3` upgrade target ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §4.2) is pinned strictly to **hash-only assumptions** (dropping lattice `ML-DSA`):
+
+1. **Hash-Only Value & Asset Commitments:** Replace `C = v*H_asset + r*G` with `C = SHA256("Mastercoin:NoteCommit:v3" || asset_id_u32_be || amount_u64_be || blinding_32)` (`mastercoin-wire::pq_hash::hash_commit_256`), achieving collision-resistant computational binding against quantum adversaries alongside 256-bit hiding entropy.
+2. **Hash-Only Spend Authorization:** Stateless `SLH-DSA-SHA2-128s` (NIST FIPS 205 SPHINCS+) or `HashMerkle` (`WOTS+-SHA256`) note spend keys — zero lattice or elliptic-curve assumptions.
+3. **Hash-Only Zero-Knowledge Conservation:** Transparent hash-based STARK proofs (FRI over `SHA-256`/`SHA-3` Merkle commitments) proving Merkle membership, nullifier uniqueness, and 64-bit multi-asset sum conservation with zero trusted setup and zero discrete-log assumptions.

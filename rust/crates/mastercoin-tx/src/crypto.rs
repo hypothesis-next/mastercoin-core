@@ -391,6 +391,33 @@ pub fn validate_compressed_pubkey(pubkey: &[u8; 33]) -> Result<(), String> {
     Point::from_compressed(pubkey).map(|_| ())
 }
 
+/// Validate a 33-byte compressed or 65-byte uncompressed SEC1 `secp256k1` public key and derive
+/// its canonical `(compressed_33, uncompressed_65, bip86_taproot_xonly)` encodings.
+pub fn expand_sec1_pubkey_derivations(
+    sec1: &[u8],
+) -> Result<([u8; 33], [u8; 65], Option<[u8; 32]>), String> {
+    let pt = Point::from_sec1(sec1)?;
+    let comp = pt.to_compressed().ok_or("pubkey point at infinity")?;
+    let uncomp = pt.to_uncompressed().ok_or("pubkey point at infinity")?;
+    let mut even_pk33 = [0u8; 33];
+    even_pk33[0] = 0x02;
+    even_pk33[1..33].copy_from_slice(&comp[1..33]);
+    let taproot_xonly = if let Ok(p_even) = Point::from_compressed(&even_pk33) {
+        let tweak = U256::from_be_bytes(&tagged_hash("TapTweak", &comp[1..33]));
+        if tweak.cmp_u256(&N) == std::cmp::Ordering::Less {
+            p_even
+                .add(&Point::generator().mul_scalar(tweak))
+                .to_affine()
+                .map(|(qx, _)| qx.to_be_bytes())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((comp, uncomp, taproot_xonly))
+}
+
 /// Decoded Bitcoin private key (redacted `Debug`, zeroized on `Drop`).
 #[derive(Clone)]
 pub struct SecretKey {
