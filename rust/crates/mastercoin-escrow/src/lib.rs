@@ -20,6 +20,7 @@ pub mod receipt_merkle;
 pub mod reputation;
 pub mod wot;
 pub mod wot_mirror;
+pub mod wot_pq;
 pub mod wot_store;
 
 pub use dispute::{
@@ -75,6 +76,12 @@ pub use wot_mirror::{
     SubmitOutcome, WotMirrorClient, WotMirrorServer, MAX_CURSOR_FILE_BYTES,
     MAX_MIRROR_FEED_FILE_BYTES, MAX_MIRROR_FEED_ITEMS, MAX_MIRROR_ITEMS_PER_SIGNER,
     MAX_MIRROR_REVOCATIONS_PER_SIGNER, MAX_TRACKED_MIRRORS,
+};
+pub use wot_pq::{
+    verify_pubkey_controls_bond_address, BondCapacityLedger, BondDelegationProof,
+    BondRevocationProof, PostAlgebraicMode, PqIdentityBinding, PqWotAttestation, PqWotOverlay,
+    FULL_BOND_SHARE_BPS, MAX_BOND_DELEGATIONS, MAX_DELEGATIONS_PER_BOND_ADDR, MAX_PQ_ATTESTATIONS,
+    MAX_PQ_IDENTITY_BINDINGS,
 };
 pub use wot_store::{
     export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,
