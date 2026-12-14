@@ -1,12 +1,17 @@
 //! `mastercoin-shielded` — Production zero-dependency Mastercoin Phase 4 Shielded Pool Crate.
 //!
 //! Graduated from `contrib/mastercoin/poc-rs` under Phase 4 security gate **P4-F8**:
-//! - [`zeroize`]: volatile memory scrubbing (`Drop` zeroization) & constant-time comparison.
-//! - [`secp256k1`]: branchless constant-time field reduction, Jacobian addition/doubling,
-//!   and fixed-256-bit `mul_g_ct` / `scalar_mul_ct`.
+//! - [`zeroize`]: volatile memory scrubbing (`Drop` zeroization) & fixed-length byte
+//!   comparison (`ct_eq_bytes` with `core::hint::black_box` barrier).
+//! - [`secp256k1`]: field/scalar arithmetic, complete Jacobian `add_ct` / `double_ct` /
+//!   `to_affine_ct`, and fixed-256-bit `mul_g_ct` / `scalar_mul_ct` hardened toward
+//!   constant time + differential KATs (pre-audit; compiled machine code has not yet been
+//!   formally verified — see module doc and `#[ignore]` `tests/timing_harness.rs`).
 //! - [`shielded_m2`]: single-nullifier Triptych-only (`P4-F7`) Blinded Confidential Asset
 //!   transfers with 64-bit Bulletproofs and 1-of-K Asset Surjection Proofs.
-//! - [`pq_kem`]: FIPS 203 ML-KEM-768 + X25519 hybrid post-quantum note envelopes.
+//! - [`pq_kem`]: FIPS 203 ML-KEM-768 (division-free Barrett reduction & `compress`,
+//!   hardened toward constant time + differential ACVP/RFC/X-Wing KATs) + RFC 7748 X25519
+//!   hybrid post-quantum note envelopes.
 //! - [`wal`]: crash-safe checksummed WAL with torn-tail truncation (`recover_wal_truncate`)
 //!   and 48-byte pool-bound `MSC1` L1 checkpoint codec.
 //! - [`operator`]: production Rust federation operator signer HTTP daemon and M-of-N
@@ -28,6 +33,7 @@ pub mod shielded_m2;
 pub mod shielded_v2;
 pub mod subaddress;
 pub mod surjection;
+pub mod timing;
 pub mod triptych;
 pub mod wal;
 pub mod wallet_daemon;

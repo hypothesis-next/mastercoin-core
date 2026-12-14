@@ -226,7 +226,7 @@ impl BitcoinRpcClient {
 
     /// Query UTXO set (`gettxout <txid> <vout> true`). Returns `None` if spent or unknown.
     pub fn get_tx_out(&self, txid: &str, vout: u32) -> Result<Option<BitcoinTxOutInfo>, SwapError> {
-        let params = format!(r#"["{}",{},true]"#, txid, vout);
+        let params = format!(r#"["{}",{},true]"#, json_escape(txid), vout);
         let resp = self.call_raw("gettxout", &params)?;
         if resp.contains(r#""result":null"#) {
             return Ok(None);
@@ -244,11 +244,207 @@ impl BitcoinRpcClient {
 
     /// Broadcast a signed raw transaction hex via `sendrawtransaction`, returning its txid.
     pub fn send_raw_transaction(&self, tx_hex: &str) -> Result<String, SwapError> {
-        let params = format!(r#"["{}"]"#, tx_hex);
+        let params = format!(r#"["{}"]"#, json_escape(tx_hex));
         let resp = self.call_raw("sendrawtransaction", &params)?;
         extract_json_string(&resp, "result")
             .ok_or_else(|| SwapError::Rpc(format!("missing txid in sendrawtransaction: {resp}")))
     }
+
+    /// Generate a fresh receiving address (`getnewaddress <label> <address_type>`).
+    pub fn get_new_address(&self, label: &str, address_type: &str) -> Result<String, SwapError> {
+        let params = format!(r#"["{}","{}"]"#, json_escape(label), json_escape(address_type));
+        let resp = self.call_raw("getnewaddress", &params)?;
+        extract_json_string(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing address in getnewaddress: {resp}")))
+    }
+
+    /// Resolve an address's exact `scriptPubKey` bytes via `getaddressinfo` (falling back to `validateaddress`).
+    pub fn get_address_script_pubkey(&self, address: &str) -> Result<Vec<u8>, SwapError> {
+        let params = format!(r#"["{}"]"#, json_escape(address));
+        let resp = self
+            .call_raw("getaddressinfo", &params)
+            .or_else(|_| self.call_raw("validateaddress", &params))?;
+        let spk_hex = extract_json_string(&resp, "scriptPubKey")
+            .ok_or_else(|| SwapError::Rpc(format!("missing scriptPubKey in address info: {resp}")))?;
+        mastercoin_wire::hex::decode(&spk_hex)
+            .map_err(|e| SwapError::Rpc(format!("invalid scriptPubKey hex: {e}")))
+    }
+
+    /// Send exact satoshis to `address` via `sendtoaddress`, returning the broadcast txid.
+    pub fn send_to_address(&self, address: &str, amount_sats: u64) -> Result<String, SwapError> {
+        let btc_str = format_sats_as_btc(amount_sats);
+        let params = format!(r#"["{}",{}]"#, json_escape(address), btc_str);
+        let resp = self.call_raw("sendtoaddress", &params)?;
+        extract_json_string(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing txid in sendtoaddress: {resp}")))
+    }
+
+    /// Fetch raw serialized transaction hex (`getrawtransaction <txid> false`).
+    pub fn get_raw_transaction_hex(&self, txid: &str) -> Result<String, SwapError> {
+        let params = format!(r#"["{}",false]"#, json_escape(txid));
+        let resp = self.call_raw("getrawtransaction", &params)?;
+        extract_json_string(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing hex in getrawtransaction: {resp}")))
+    }
+
+    /// Query confirmation count for a transaction (`getrawtransaction <txid> true`).
+    /// Returns `0` if the transaction is currently in the mempool (unconfirmed).
+    pub fn get_raw_transaction_confirmations(&self, txid: &str) -> Result<u64, SwapError> {
+        let params = format!(r#"["{}",true]"#, json_escape(txid));
+        let resp = self.call_raw("getrawtransaction", &params)?;
+        Ok(extract_json_u64(&resp, "confirmations").unwrap_or(0))
+    }
+
+    /// Locate the `(vout, value_sats)` in `txid` matching `expected_spk` by deserializing the raw tx.
+    pub fn find_vout_for_script_pubkey(
+        &self,
+        txid: &str,
+        expected_spk: &[u8],
+    ) -> Result<(u32, u64), SwapError> {
+        let raw_hex = self.get_raw_transaction_hex(txid)?;
+        let raw_bytes = mastercoin_wire::hex::decode(&raw_hex)
+            .map_err(|e| SwapError::Rpc(format!("invalid raw tx hex: {e}")))?;
+        let tx = mastercoin_wire::tx::Transaction::deserialize(&raw_bytes)
+            .map_err(|e| SwapError::Rpc(format!("deserialize raw tx {txid}: {e}")))?;
+        for (idx, out) in tx.outputs.iter().enumerate() {
+            if out.script_pubkey == expected_spk {
+                return Ok((idx as u32, out.value));
+            }
+        }
+        Err(SwapError::InvalidProof(format!(
+            "tx {txid} has no output matching expected scriptPubKey"
+        )))
+    }
+
+    /// Query `getblockhash <height>`.
+    pub fn get_block_hash(&self, height: u64) -> Result<String, SwapError> {
+        let params = format!("[{height}]");
+        let resp = self.call_raw("getblockhash", &params)?;
+        extract_json_string(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing hash in getblockhash: {resp}")))
+    }
+
+    /// Return txids in a block (`getblock <hash> 1`).
+    pub fn get_block_txids(&self, block_hash: &str) -> Result<Vec<String>, SwapError> {
+        let params = format!(r#"["{}",1]"#, json_escape(block_hash));
+        let resp = self.call_raw("getblock", &params)?;
+        Ok(extract_json_string_array(&resp, "tx"))
+    }
+
+    /// Return current mempool txids (`getrawmempool false`).
+    pub fn get_raw_mempool(&self) -> Result<Vec<String>, SwapError> {
+        let resp = self.call_raw("getrawmempool", "[false]")?;
+        Ok(extract_json_string_array(&resp, "result"))
+    }
+
+    /// Scan mempool and blocks from `start_height..=tip` for a transaction spending `(funding_txid, funding_vout)`.
+    pub fn find_spending_txid(
+        &self,
+        funding_txid: &str,
+        funding_vout: u32,
+        start_height: u64,
+    ) -> Result<Option<String>, SwapError> {
+        let target_outpoint = mastercoin_wire::tx::OutPoint::from_display_hex(funding_txid, funding_vout)
+            .map_err(|e| SwapError::InvalidProof(format!("invalid funding_txid: {e}")))?;
+
+        let check_txid = |txid: &str| -> bool {
+            let Ok(raw_hex) = self.get_raw_transaction_hex(txid) else {
+                return false;
+            };
+            let Ok(raw) = mastercoin_wire::hex::decode(&raw_hex) else {
+                return false;
+            };
+            let Ok(tx) = mastercoin_wire::tx::Transaction::deserialize(&raw) else {
+                return false;
+            };
+            tx.inputs
+                .iter()
+                .any(|inp| inp.previous_output == target_outpoint)
+        };
+
+        if let Ok(mempool) = self.get_raw_mempool() {
+            for txid in mempool {
+                if check_txid(&txid) {
+                    return Ok(Some(txid));
+                }
+            }
+        }
+        let tip = self.get_block_count()?;
+        let from = start_height.min(tip);
+        for h in (from..=tip).rev() {
+            let bhash = self.get_block_hash(h)?;
+            for txid in self.get_block_txids(&bhash)? {
+                if check_txid(&txid) {
+                    return Ok(Some(txid));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Mine `blocks` on regtest (`generatetoaddress <blocks> <address>`).
+    pub fn generate_to_address(&self, blocks: u32, address: &str) -> Result<Vec<String>, SwapError> {
+        let params = format!(r#"[{},"{}"]"#, blocks, json_escape(address));
+        let resp = self.call_raw("generatetoaddress", &params)?;
+        Ok(extract_json_string_array(&resp, "result"))
+    }
+}
+
+/// Escape a string for safe inclusion inside a JSON string literal.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format satoshis as an exact 8-decimal BTC JSON number string (no float precision loss).
+pub fn format_sats_as_btc(sats: u64) -> String {
+    let whole = sats / 100_000_000;
+    let frac = sats % 100_000_000;
+    format!("{whole}.{frac:08}")
+}
+
+fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let needle = format!(r#""{}""#, key);
+    let Some(idx) = json.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &json[idx + needle.len()..];
+    let Some(lb) = rest.find('[') else {
+        return Vec::new();
+    };
+    let after = &rest[lb + 1..];
+    let Some(rb) = after.find(']') else {
+        return Vec::new();
+    };
+    let inside = &after[..rb];
+    let mut out = Vec::new();
+    let mut chars = inside.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let mut s = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    break;
+                }
+                s.push(ch);
+            }
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
@@ -307,4 +503,21 @@ fn extract_btc_as_sats(json: &str, key: &str) -> Option<u64> {
     }
     let frac: u64 = frac_padded.parse().ok()?;
     whole.checked_mul(100_000_000)?.checked_add(frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_json_escape_prevents_rpc_injection() {
+        let malicious = "aa\",true],\"method\":\"sendtoaddress\"\n\t\\";
+        let escaped = json_escape(malicious);
+        assert!(!escaped.contains("\n"));
+        assert!(!escaped.contains("\t"));
+        assert_eq!(
+            escaped,
+            r#"aa\",true],\"method\":\"sendtoaddress\"\n\t\\"#
+        );
+    }
 }

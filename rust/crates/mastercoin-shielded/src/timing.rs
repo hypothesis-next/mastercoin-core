@@ -1,0 +1,593 @@
+//! Std-only network response-timing equalization helpers (`timing.rs`).
+//!
+//! Applies the worst-case latency-equalization principle (buffering every response to a
+//! deterministic minimum duration or fixed monotonic release tick) so secret-dependent
+//! processing differences — note decryption hits vs misses, spent/pending nullifier
+//! lookups, proof verification success vs failure, wallet balance scans, and Bearer
+//! authentication failures — do not leak through request latency.
+//!
+//! Zero external dependencies (`std::time::Instant` + `std::thread`).
+
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Default upper bound on concurrent in-flight HTTP handler threads per shielded daemon
+/// (`ShieldedPoolServer`, `OperatorSignerServer`, `ShieldedWalletServer`).
+///
+/// Decoupling per-connection response pacing from the `accept()` loop eliminates
+/// head-of-line blocking (so one client's slot sleep cannot stall another client's
+/// accept latency), while capping active threads prevents thread-exhaustion DoS.
+pub const DEFAULT_MAX_CONCURRENT_HTTP_CONNS: usize = 32;
+
+/// Default minimum response duration (ms) for M2 transfer verification endpoints
+/// (`POST /v2/transfer`, `POST /v2/epoch/submit`) on `ShieldedPoolServer`.
+pub const DEFAULT_POOL_TRANSFER_PAD_MS: u64 = 150;
+/// Default minimum response duration (ms) for authenticated pool admin endpoints
+/// (`POST /v2/pegin`, `POST /v2/epoch/flush`) on `ShieldedPoolServer`.
+pub const DEFAULT_POOL_ADMIN_PAD_MS: u64 = 20;
+/// Default minimum response duration (ms) for authenticated operator checkpoint signing
+/// (`POST /sign/checkpoint` and auth failures) on `OperatorSignerServer`.
+pub const DEFAULT_OPERATOR_SIGN_PAD_MS: u64 = 20;
+/// Default minimum response duration (ms) for fast authenticated wallet endpoints
+/// (`GET /wallet/balance`, `/wallet/address`, `/wallet/status`, `/wallet/subaddresses`,
+/// `POST /wallet/subaddress`, `POST /wallet/pegin-payload`, `POST /wallet/export-seed`, `401`).
+pub const DEFAULT_WALLET_FAST_PAD_MS: u64 = 20;
+/// Default base minimum response duration (ms) for `POST /wallet/sync` (including `401`/`502`/empty).
+pub const DEFAULT_WALLET_SYNC_PAD_MS: u64 = 50;
+/// Default per-fetched-note duration budget (ms) added on top of `sync_pad_ms` in `POST /wallet/sync`.
+/// Because the fetched pool note count `N` is public (`/v2/notes`), adding `N * sync_per_note_ms`
+/// keeps `0`-hit and `N`-hit scans on the exact same deadline even for large sync batches.
+pub const DEFAULT_WALLET_SYNC_PER_NOTE_MS: u64 = 10;
+/// Default minimum response duration (ms) for KDF-bearing wallet endpoints
+/// (`POST /wallet/backup`, `POST /wallet/restore`).
+pub const DEFAULT_WALLET_KDF_PAD_MS: u64 = 200;
+/// Default minimum response duration (ms) for M2 proving wallet endpoints
+/// (`POST /wallet/send`, `POST /wallet/cover`).
+pub const DEFAULT_WALLET_SEND_PAD_MS: u64 = 1_000;
+/// Default block-scan equalization floor (ms) for the `mastercoin-shielded-bridge watch` CLI daemon.
+pub const DEFAULT_BRIDGE_CLI_SCAN_PAD_MS: u64 = 50;
+
+/// Convert nanoseconds (`u128`) into a `Duration`, saturating on overflow.
+fn nanos_to_duration(nanos: u128) -> Duration {
+    let secs = (nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
+    let subsec = (nanos % 1_000_000_000) as u32;
+    Duration::new(secs, subsec)
+}
+
+/// Compute the next strictly-future slot boundary on a fixed monotonic tick grid
+/// anchored at `origin` with step `interval` (`origin + k * interval > after`).
+///
+/// Reused by both `--flush-interval-secs` pool epoch batching and bridge poll loops so
+/// work duration never drifts subsequent slot phases and overruns advance cleanly to the
+/// next grid boundary without an O(overrun/interval) loop.
+pub fn next_grid_tick(origin: Instant, interval: Duration, after: Instant) -> Instant {
+    let step_nanos = interval.as_nanos();
+    if step_nanos == 0 {
+        return after;
+    }
+    let elapsed_nanos = after.saturating_duration_since(origin).as_nanos();
+    let slots = (elapsed_nanos / step_nanos).saturating_add(1);
+    origin
+        .checked_add(nanos_to_duration(slots.saturating_mul(step_nanos)))
+        .unwrap_or(after)
+}
+
+/// Monotonic response-timing pacer supporting fixed slot lengths and/or fixed-tick release.
+///
+/// Implements the worst-case beam-buffering / slot-equalization rule:
+/// - Fast responses are held until the deterministic slot deadline
+///   `started_at + min_duration + extra_min` (or snapped up to `origin + k * tick` when
+///   `tick > 0`).
+/// - **Overrun rounding:** If processing overruns its initial slot (`finished_at > d1`),
+///   the pacer rounds **up** to the next slot boundary rather than returning early:
+///   - When `tick > 0`: `origin + ceil((finished_at - origin) / tick) * tick`.
+///   - When `tick == 0` and `slot = min_duration + extra_min > 0`:
+///     `started_at + ceil((finished_at - started_at) / slot) * slot`.
+///
+/// Because `started_at`, `min_duration`, `extra_min` (public-only, e.g. public pool note count),
+/// and `tick` are independent of secret state, both fast error/miss paths and slow success/hit
+/// paths release on the same slot schedule.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponsePacer {
+    origin: Instant,
+    min_duration: Duration,
+    tick: Duration,
+}
+
+impl ResponsePacer {
+    /// Create a pacer with `min_duration_ms` floor and optional `tick_ms` release grid (`0` = off).
+    pub fn new(origin: Instant, min_duration_ms: u64, tick_ms: u64) -> Self {
+        Self {
+            origin,
+            min_duration: Duration::from_millis(min_duration_ms),
+            tick: Duration::from_millis(tick_ms),
+        }
+    }
+
+    /// Disabled pacer (no artificial delay; returns immediately).
+    pub fn disabled(origin: Instant) -> Self {
+        Self::new(origin, 0, 0)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.min_duration.is_zero() || !self.tick.is_zero()
+    }
+
+    /// Compute the deterministic release deadline for a request that arrived at `started_at`
+    /// and completed processing at `finished_at`, optionally adding a public-only `extra_min`
+    /// budget (e.g., proportional to public note count).
+    ///
+    /// If `finished_at` overran the initial slot, the returned deadline is rounded **up** to
+    /// the next slot boundary so overruns never return early off-grid.
+    pub fn deadline_for_completion(
+        &self,
+        started_at: Instant,
+        finished_at: Instant,
+        extra_min: Duration,
+    ) -> Option<Instant> {
+        let slot = self.min_duration.saturating_add(extra_min);
+        if slot.is_zero() && self.tick.is_zero() {
+            return None;
+        }
+        let earliest = started_at.checked_add(slot).unwrap_or(started_at);
+        let effective_now = if finished_at > started_at {
+            finished_at
+        } else {
+            started_at
+        };
+
+        if !self.tick.is_zero() {
+            let tick_nanos = self.tick.as_nanos();
+            if tick_nanos == 0 {
+                return Some(earliest);
+            }
+            let floor = earliest.max(effective_now);
+            let since_origin = floor.saturating_duration_since(self.origin).as_nanos();
+            let slots = since_origin.div_ceil(tick_nanos).max(1);
+            let target_nanos = slots.saturating_mul(tick_nanos);
+            return self
+                .origin
+                .checked_add(nanos_to_duration(target_nanos))
+                .or(Some(floor));
+        }
+
+        // Fixed per-request slot length `slot = min_duration + extra_min` (> 0):
+        // fast responses wait for slot 1 (`started_at + slot`); overruns round up to
+        // `started_at + ceil(elapsed / slot) * slot`.
+        let slot_nanos = slot.as_nanos();
+        let elapsed_nanos = effective_now.saturating_duration_since(started_at).as_nanos();
+        let slots = elapsed_nanos.div_ceil(slot_nanos).max(1);
+        let target_nanos = slots.saturating_mul(slot_nanos);
+        started_at
+            .checked_add(nanos_to_duration(target_nanos))
+            .or(Some(earliest))
+    }
+
+    /// Compute the initial (non-overrun) deterministic release deadline for a request that
+    /// arrived at `started_at`, optionally adding a public-only `extra_min` budget.
+    pub fn deadline_for(&self, started_at: Instant, extra_min: Duration) -> Option<Instant> {
+        self.deadline_for_completion(started_at, started_at, extra_min)
+    }
+
+    /// Hold the current thread until the deterministic release deadline for `started_at`
+    /// (rounding up to the next slot if work overran the initial slot).
+    pub fn wait_from(&self, started_at: Instant) {
+        self.wait_from_with_extra(started_at, Duration::ZERO);
+    }
+
+    /// Hold the current thread until the deterministic release deadline for `started_at`
+    /// plus a public-only `extra_min` duration (rounding up to the next slot on overrun).
+    pub fn wait_from_with_extra(&self, started_at: Instant, extra_min: Duration) {
+        let finished_at = Instant::now();
+        if let Some(deadline) = self.deadline_for_completion(started_at, finished_at, extra_min) {
+            sleep_until_deadline(deadline);
+        }
+    }
+}
+
+/// Lock-free RAII concurrency cap for bounded per-connection HTTP handler threads.
+#[derive(Clone, Debug)]
+pub struct ConcurrencyCap {
+    active: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// RAII permit acquired from [`ConcurrencyCap::try_acquire`]; decrements the active
+/// connection count automatically when dropped (including on unwind).
+#[derive(Debug)]
+pub struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ConcurrencyCap {
+    pub fn new(max: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max: max.max(1),
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<ConnectionPermit> {
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnectionPermit {
+                        active: self.active.clone(),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Wait up to `timeout` for all in-flight connection permits to drain (used during
+    /// graceful daemon `stop()` so handlers finish before callers tear down temp files).
+    pub fn wait_until_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.active_count() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Sleep cleanly until `deadline` using coarse OS sleeps followed by short cooperative yields
+/// in the final sub-millisecond window so release jitter stays tight without burning CPU.
+pub fn sleep_until_deadline(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining > Duration::from_millis(2) {
+            thread::sleep(remaining - Duration::from_millis(1));
+        } else if remaining > Duration::from_micros(500) {
+            thread::sleep(Duration::from_micros(250));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
+/// Response-timing equalization policy for [`crate::pool_server::ShieldedPoolServer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolTimingPolicy {
+    /// Minimum response duration (ms) for `POST /v2/transfer` and `POST /v2/epoch/submit`
+    /// across all outcomes (valid proof, nullifier hit, bad proof, parse error, `batch_only` 403).
+    pub transfer_pad_ms: u64,
+    /// Minimum response duration (ms) for `POST /v2/pegin` and `POST /v2/epoch/flush`
+    /// across all outcomes (`401`, `400`, `409`, `503`, `200`).
+    pub admin_pad_ms: u64,
+    /// Optional fixed-tick release grid (ms). When `> 0`, padded responses are released only
+    /// on aligned monotonic tick boundaries `>= started_at + pad_ms`. `0` = fixed-minimum only.
+    pub tick_ms: u64,
+}
+
+impl Default for PoolTimingPolicy {
+    fn default() -> Self {
+        Self {
+            transfer_pad_ms: DEFAULT_POOL_TRANSFER_PAD_MS,
+            admin_pad_ms: DEFAULT_POOL_ADMIN_PAD_MS,
+            tick_ms: 0,
+        }
+    }
+}
+
+impl PoolTimingPolicy {
+    /// Disable all pool response-timing equalization (useful for before/after benchmarks).
+    pub fn disabled() -> Self {
+        Self {
+            transfer_pad_ms: 0,
+            admin_pad_ms: 0,
+            tick_ms: 0,
+        }
+    }
+}
+
+/// Response-timing equalization policy for [`crate::operator::OperatorSignerServer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperatorTimingPolicy {
+    /// Minimum response duration (ms) for `POST /sign/checkpoint` and all non-`/health`
+    /// authenticated routes (`401`, `404`, `400`, `200`).
+    pub sign_pad_ms: u64,
+    /// Optional fixed-tick release grid (ms). `0` = fixed-minimum only.
+    pub tick_ms: u64,
+}
+
+impl Default for OperatorTimingPolicy {
+    fn default() -> Self {
+        Self {
+            sign_pad_ms: DEFAULT_OPERATOR_SIGN_PAD_MS,
+            tick_ms: 0,
+        }
+    }
+}
+
+impl OperatorTimingPolicy {
+    /// Disable operator response-timing equalization (useful for before/after benchmarks).
+    pub fn disabled() -> Self {
+        Self {
+            sign_pad_ms: 0,
+            tick_ms: 0,
+        }
+    }
+}
+
+/// Response-timing equalization policy for [`crate::wallet_daemon::ShieldedWalletServer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalletTimingPolicy {
+    /// Minimum response duration (ms) for fast authenticated wallet endpoints
+    /// (`GET /wallet/balance`, `/wallet/address`, `/wallet/status`, `/wallet/subaddresses`,
+    /// `/wallet/audit-key`, `POST /wallet/subaddress`, `POST /wallet/pegin-payload`,
+    /// `POST /wallet/export-seed`, and `401`/`404`).
+    pub fast_pad_ms: u64,
+    /// Base minimum response duration (ms) for `POST /wallet/sync` (including `401`/`502`/0-note).
+    pub sync_pad_ms: u64,
+    /// Additional public-only budget (ms) per newly fetched pool note in `POST /wallet/sync`
+    /// so `0`-hit and `N`-hit scans finish on the same deterministic deadline.
+    pub sync_per_note_ms: u64,
+    /// Minimum response duration (ms) for KDF endpoints (`POST /wallet/backup`, `POST /wallet/restore`).
+    pub kdf_pad_ms: u64,
+    /// Minimum response duration (ms) for M2 proving endpoints (`POST /wallet/send`, `POST /wallet/cover`).
+    pub send_pad_ms: u64,
+    /// Optional fixed-tick release grid (ms). `0` = fixed-minimum only.
+    pub tick_ms: u64,
+}
+
+impl Default for WalletTimingPolicy {
+    fn default() -> Self {
+        Self {
+            fast_pad_ms: DEFAULT_WALLET_FAST_PAD_MS,
+            sync_pad_ms: DEFAULT_WALLET_SYNC_PAD_MS,
+            sync_per_note_ms: DEFAULT_WALLET_SYNC_PER_NOTE_MS,
+            kdf_pad_ms: DEFAULT_WALLET_KDF_PAD_MS,
+            send_pad_ms: DEFAULT_WALLET_SEND_PAD_MS,
+            tick_ms: 0,
+        }
+    }
+}
+
+impl WalletTimingPolicy {
+    /// Disable all wallet response-timing equalization (useful for before/after benchmarks).
+    pub fn disabled() -> Self {
+        Self {
+            fast_pad_ms: 0,
+            sync_pad_ms: 0,
+            sync_per_note_ms: 0,
+            kdf_pad_ms: 0,
+            send_pad_ms: 0,
+            tick_ms: 0,
+        }
+    }
+}
+
+/// Outbound pacing / equalization policy for [`crate::l1_bridge::L1BridgeWatcher`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BridgeTimingPolicy {
+    /// Minimum duration (ms) for each `scan_and_mint_pegins` cycle so blocks with registered
+    /// deposit-intent hits and blocks with zero hits take the same wall-clock time. `0` = off.
+    pub scan_pad_ms: u64,
+    /// Optional minimum spacing (ms) per L1 peg-out broadcast in `flush_pegouts_for_epoch`. `0` = off.
+    pub pegout_pace_ms: u64,
+    /// Optional fixed-tick release grid (ms) for scan completion and peg-out pacing. `0` = off.
+    pub tick_ms: u64,
+}
+
+impl BridgeTimingPolicy {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Sensible default for the long-running `mastercoin-shielded-bridge watch` CLI daemon.
+    pub fn cli_default() -> Self {
+        Self {
+            scan_pad_ms: DEFAULT_BRIDGE_CLI_SCAN_PAD_MS,
+            pegout_pace_ms: 0,
+            tick_ms: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_disabled_has_no_deadline() {
+        let origin = Instant::now();
+        let p = ResponsePacer::disabled(origin);
+        assert!(!p.is_enabled());
+        assert!(p.deadline_for(origin, Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn pacer_fixed_min_and_fixed_tick_deadlines_are_secret_independent() {
+        let origin = Instant::now();
+        let start = origin + Duration::from_millis(13);
+
+        // Fixed minimum: exact start + 40ms
+        let p_min = ResponsePacer::new(origin, 40, 0);
+        let d_min = p_min.deadline_for(start, Duration::ZERO).unwrap();
+        assert_eq!(d_min.duration_since(start), Duration::from_millis(40));
+
+        // Fixed tick: start(13ms) + min(40ms) = 53ms -> snaps to tick 75ms (3 * 25ms)
+        let p_tick = ResponsePacer::new(origin, 40, 25);
+        let d_tick = p_tick.deadline_for(start, Duration::ZERO).unwrap();
+        assert_eq!(d_tick.duration_since(origin), Duration::from_millis(75));
+
+        // Public extra budget (e.g. 4 fetched notes * 10ms = 40ms):
+        // start(13ms) + min(40ms) + extra(40ms) = 93ms -> snaps to tick 100ms (4 * 25ms)
+        let d_extra = p_tick
+            .deadline_for(start, Duration::from_millis(40))
+            .unwrap();
+        assert_eq!(d_extra.duration_since(origin), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn pacer_overrun_rounds_up_to_next_slot_fixed_min_and_fixed_tick() {
+        let origin = Instant::now();
+        let start = origin + Duration::from_millis(13);
+
+        // 1. Fixed per-request slot (40ms, tick=0):
+        let p_min = ResponsePacer::new(origin, 40, 0);
+        // Fast response (5ms elapsed) -> slot 1 (+40ms)
+        let d_fast = p_min
+            .deadline_for_completion(start, start + Duration::from_millis(5), Duration::ZERO)
+            .unwrap();
+        assert_eq!(d_fast.duration_since(start), Duration::from_millis(40));
+
+        // Exact boundary (40ms elapsed) -> slot 1 (+40ms)
+        let d_exact = p_min
+            .deadline_for_completion(start, start + Duration::from_millis(40), Duration::ZERO)
+            .unwrap();
+        assert_eq!(d_exact.duration_since(start), Duration::from_millis(40));
+
+        // Overrun by 1ns (40ms + 1ns elapsed) -> rounded up to slot 2 (+80ms)
+        let d_over_1ns = p_min
+            .deadline_for_completion(
+                start,
+                start + Duration::from_millis(40) + Duration::from_nanos(1),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert_eq!(d_over_1ns.duration_since(start), Duration::from_millis(80));
+
+        // Overrun by 15ms (55ms elapsed) -> rounded up to slot 2 (+80ms)
+        let d_over_15 = p_min
+            .deadline_for_completion(start, start + Duration::from_millis(55), Duration::ZERO)
+            .unwrap();
+        assert_eq!(d_over_15.duration_since(start), Duration::from_millis(80));
+
+        // Multi-slot overrun (81ms elapsed) -> rounded up to slot 3 (+120ms)
+        let d_over_multi = p_min
+            .deadline_for_completion(start, start + Duration::from_millis(81), Duration::ZERO)
+            .unwrap();
+        assert_eq!(d_over_multi.duration_since(start), Duration::from_millis(120));
+
+        // Public extra budget (40ms + 20ms = 60ms slot): overrun at 65ms -> slot 2 (+120ms)
+        let d_extra_over = p_min
+            .deadline_for_completion(
+                start,
+                start + Duration::from_millis(65),
+                Duration::from_millis(20),
+            )
+            .unwrap();
+        assert_eq!(d_extra_over.duration_since(start), Duration::from_millis(120));
+
+        // 2. Fixed monotonic tick grid (min=40ms, tick=25ms, origin+13ms start):
+        // Initial deadline: 13 + 40 = 53ms -> tick 75ms (3 * 25ms)
+        let p_tick = ResponsePacer::new(origin, 40, 25);
+        // Finished within initial tick (at origin+70ms) -> stays on tick 75ms
+        let dt_within = p_tick
+            .deadline_for_completion(start, origin + Duration::from_millis(70), Duration::ZERO)
+            .unwrap();
+        assert_eq!(dt_within.duration_since(origin), Duration::from_millis(75));
+
+        // Finished exactly on tick 75ms -> stays on tick 75ms
+        let dt_exact = p_tick
+            .deadline_for_completion(start, origin + Duration::from_millis(75), Duration::ZERO)
+            .unwrap();
+        assert_eq!(dt_exact.duration_since(origin), Duration::from_millis(75));
+
+        // Overran tick 75ms by 1ms (finished at origin+76ms) -> rounded up to next tick 100ms
+        let dt_over = p_tick
+            .deadline_for_completion(start, origin + Duration::from_millis(76), Duration::ZERO)
+            .unwrap();
+        assert_eq!(dt_over.duration_since(origin), Duration::from_millis(100));
+
+        // Multi-tick overrun (finished at origin+101ms) -> rounded up to tick 125ms
+        let dt_multi = p_tick
+            .deadline_for_completion(start, origin + Duration::from_millis(101), Duration::ZERO)
+            .unwrap();
+        assert_eq!(dt_multi.duration_since(origin), Duration::from_millis(125));
+    }
+
+    #[test]
+    fn pacer_waits_at_least_min_duration() {
+        let origin = Instant::now();
+        let p = ResponsePacer::new(origin, 15, 0);
+        let t0 = Instant::now();
+        p.wait_from(t0);
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+    }
+
+    #[test]
+    fn pacer_live_overrun_waits_until_next_slot() {
+        let origin = Instant::now();
+        let p = ResponsePacer::new(origin, 20, 0);
+        let t0 = Instant::now();
+        // Simulate work overrunning the 20ms slot (~25ms)
+        thread::sleep(Duration::from_millis(25));
+        p.wait_from(t0);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(40),
+            "overrun must round up to slot 2 (>= 40ms), got {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn next_grid_tick_advances_monotonically_without_drift() {
+        let origin = Instant::now();
+        let step = Duration::from_millis(100);
+        assert_eq!(
+            next_grid_tick(origin, step, origin).duration_since(origin),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            next_grid_tick(origin, step, origin + Duration::from_millis(99))
+                .duration_since(origin),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            next_grid_tick(origin, step, origin + Duration::from_millis(100))
+                .duration_since(origin),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            next_grid_tick(origin, step, origin + Duration::from_millis(345))
+                .duration_since(origin),
+            Duration::from_millis(400)
+        );
+    }
+
+    #[test]
+    fn concurrency_cap_enforces_limit_and_releases_on_drop() {
+        let cap = ConcurrencyCap::new(2);
+        assert_eq!(cap.active_count(), 0);
+        let p1 = cap.try_acquire().expect("slot 1");
+        let p2 = cap.try_acquire().expect("slot 2");
+        assert_eq!(cap.active_count(), 2);
+        assert!(cap.try_acquire().is_none(), "3rd slot must be rejected");
+        drop(p1);
+        assert_eq!(cap.active_count(), 1);
+        let p3 = cap.try_acquire().expect("slot freed after drop");
+        assert_eq!(cap.active_count(), 2);
+        drop(p2);
+        drop(p3);
+        assert_eq!(cap.active_count(), 0);
+    }
+}

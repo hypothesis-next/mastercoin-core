@@ -227,7 +227,7 @@ impl MoneroWalletRpcClient {
             endpoint: endpoint.into(),
             basic_auth: None,
             socks5_proxy: None,
-            timeout_ms: 10_000,
+            timeout_ms: 60_000,
         }
     }
 
@@ -359,6 +359,44 @@ impl MoneroWalletRpcClient {
     pub fn refresh(&self) -> Result<(), SwapError> {
         let _ = self.call_raw("refresh", "{}")?;
         Ok(())
+    }
+
+    /// `get_balance` -> `(balance_piconero, unlocked_balance_piconero)` for account 0.
+    pub fn get_balance(&self) -> Result<(u64, u64), SwapError> {
+        let resp = self.call_raw("get_balance", r#"{"account_index":0}"#)?;
+        let balance = extract_json_u64(&resp, "balance")
+            .ok_or_else(|| SwapError::Rpc(format!("missing balance in get_balance: {resp}")))?;
+        let unlocked = extract_json_u64(&resp, "unlocked_balance").ok_or_else(|| {
+            SwapError::Rpc(format!("missing unlocked_balance in get_balance: {resp}"))
+        })?;
+        Ok((balance, unlocked))
+    }
+
+    /// `open_wallet` -> open an existing wallet file in `monero-wallet-rpc`.
+    pub fn open_wallet(&self, filename: &str, password: &str) -> Result<(), SwapError> {
+        let params = format!(
+            r#"{{"filename":"{}","password":"{}"}}"#,
+            json_escape(filename),
+            json_escape(password)
+        );
+        let _ = self.call_raw("open_wallet", &params)?;
+        Ok(())
+    }
+
+    /// `close_wallet` -> close and save the currently open wallet.
+    pub fn close_wallet(&self) -> Result<(), SwapError> {
+        let _ = self.call_raw("close_wallet", "{}")?;
+        Ok(())
+    }
+
+    /// `get_transfer_by_txid` -> `(amount_piconero, confirmations, unlocked)`.
+    pub fn get_transfer_by_txid(&self, txid: &str) -> Result<(u64, u64, bool), SwapError> {
+        let params = format!(r#"{{"txid":"{}"}}"#, json_escape(txid));
+        let resp = self.call_raw("get_transfer_by_txid", &params)?;
+        let amount = extract_json_u64(&resp, "amount").unwrap_or(0);
+        let confs = extract_json_u64(&resp, "confirmations").unwrap_or(0);
+        let unlocked = resp.contains(r#""unlocked": true"#) || resp.contains(r#""unlocked":true"#);
+        Ok((amount, confs, unlocked))
     }
 }
 
