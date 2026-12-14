@@ -25,19 +25,24 @@ import base64
 import copy
 import datetime
 import hashlib
+import hmac
+import http.server
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import sys
+import threading
+import time
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 COLAB_NOTEBOOK_URL = (
     "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/"
-    "blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb"
+    "blob/main/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb"
 )
 
 # Any key containing one of these substrings is unconditionally forbidden
@@ -599,7 +604,9 @@ def _build_worker_launch_instructions(
             f"{range_line}\n"
             f"# Paste into {provider.upper()} / SSH GPU terminal:\n"
             f"{recreate}\n"
-            f"# Then run avihu28/Quantum-Safe-Bitcoin-Transactions (config_a/gpu) on [{start}, {end}).\n"
+            f"# Then auto-build & run the bundled midstate-cached CUDA solver:\n"
+            f"python3 contrib/mastercoin/qsb/qsb_gpu_runner.py run "
+            f"--bundle grind_bundle.json --stage {stage} --worker {shlex.quote(worker_id)}\n"
         )
     if provider == "morpheus":
         return (
@@ -613,13 +620,14 @@ def _build_worker_launch_instructions(
             f"{range_line}\n"
             f"# Share this ZERO-SECRET bundle token + range with your collaborator ({worker_id}):\n"
             f"# Public token: {token}\n"
-            f"# Collaborator imports grind_bundle.json via `qsb_cloud_gpu.py` or Colab, grinds [{start}, {end}),\n"
+            f"# Collaborator runs `qsb_gpu_runner.py run --token \"QSB1:...\" --stage {stage}` (or Colab),\n"
             f"# and sends back either the hit values or their grind_checkpoint.json for `checkpoint merge`.\n"
         )
     return (
         f"{range_line}\n"
-        f"# Local NVIDIA GPU using {shlex.quote(str(bundle_path))}:\n"
-        f"# Run avihu28/Quantum-Safe-Bitcoin-Transactions (config_a/gpu) over range [{start}, {end}).\n"
+        f"# Local NVIDIA GPU (auto-compiles CUDA with midstate caching + 8-bit G table):\n"
+        f"python3 contrib/mastercoin/qsb/qsb_gpu_runner.py run "
+        f"--bundle {shlex.quote(str(bundle_path))} --stage {stage} --worker {shlex.quote(worker_id)}\n"
     )
 
 
@@ -1020,6 +1028,373 @@ def merge_checkpoints(
     return merged
 
 
+MAX_COORDINATOR_BODY_BYTES = 65_536
+DEFAULT_PINNING_LEASE_SIZE = 50_000_000
+DEFAULT_ROUND_LEASE_SIZE = 50_000
+MAX_PINNING_LEASE_SIZE = 500_000_000
+MAX_ROUND_LEASE_SIZE = 1_000_000
+
+
+class FleetCoordinator:
+    """Thread-safe zero-secret lease coordinator for live multi-GPU QSB grinding.
+
+    - Dynamically leases non-overlapping chunks across local PCs, RunPod, Vast.ai,
+      Colab, Morpheus, and collaborators.
+    - Automatically reclaims expired leases if a remote GPU disconnects.
+    - Immediately signals `stop: true` on `/v1/heartbeat` when another worker solves
+      the active stage, flipping the fleet to Round 1 & Round 2 in parallel automatically.
+    - Persists every stage hit atomically to `grind_checkpoint.json` and auto-exports
+      a Mastercoin-Qt compatible `gpu_solution.json` once all 3 stages are solved.
+    """
+
+    def __init__(
+        self,
+        bundle: Dict[str, Any],
+        ckpt_path: Path,
+        *,
+        token: str,
+        solution_out: Optional[Path] = None,
+        lease_secs: float = 900.0,
+        pinning_chunk: int = DEFAULT_PINNING_LEASE_SIZE,
+        round_chunk: int = DEFAULT_ROUND_LEASE_SIZE,
+        seq_base: int = 0x80000000,
+        lt_min: int = 500_000_000,
+        lt_span: int = 1_000_000_000,
+        verify_hits: bool = True,
+        test_prefix_bytes: int = 0,
+    ) -> None:
+        ok, errs = audit_public_bundle(bundle)
+        if not ok:
+            raise ValueError("; ".join(errs))
+        if not token or len(token) < 16:
+            raise ValueError("coordinator token must be at least 16 characters")
+        if lease_secs <= 0:
+            raise ValueError("lease_secs must be positive")
+
+        self.bundle = copy.deepcopy(bundle)
+        self.bundle_sha256 = compute_bundle_sha256(self.bundle)
+        self.ckpt_path = Path(ckpt_path)
+        self.solution_out = Path(solution_out) if solution_out is not None else None
+        self.token = token
+        self.lease_secs = float(lease_secs)
+        self.pinning_chunk = max(1, int(pinning_chunk))
+        self.round_chunk = max(1, int(round_chunk))
+        self.seq_base = int(seq_base)
+        self.lt_min = int(lt_min)
+        self.lt_span = int(lt_span)
+        self.verify_hits = bool(verify_hits)
+        self.test_prefix_bytes = int(test_prefix_bytes)
+
+        self._lock = threading.Lock()
+        self.ckpt = init_checkpoint(self.bundle, self.ckpt_path)
+        self._active_leases: Dict[str, Dict[str, Any]] = {}
+        self._round_toggle = 0
+        self._solution_exported = False
+        if summarize_checkpoint(self.ckpt)["ready_to_assemble"] and self.solution_out is not None:
+            export_qt_solution(self.ckpt, out_path=self.solution_out)
+            self._solution_exported = True
+
+    def check_token(self, auth_header: Optional[str]) -> bool:
+        if not auth_header or not auth_header.startswith("Bearer "):
+            return False
+        provided = auth_header[7:].strip()
+        return hmac.compare_digest(provided.encode("utf-8"), self.token.encode("utf-8"))
+
+    def _prune_solved_leases_locked(self) -> None:
+        to_remove = []
+        for lid, lease in self._active_leases.items():
+            skey = _stage_key(lease["stage"])
+            if self.ckpt[skey]["status"] == "solved":
+                to_remove.append(lid)
+        for lid in to_remove:
+            self._active_leases.pop(lid, None)
+
+    def _choose_stage_locked(self) -> Optional[str]:
+        summary = summarize_checkpoint(self.ckpt)
+        if summary["ready_to_assemble"]:
+            return None
+        nxt = summary["next_stages"]
+        if len(nxt) == 1:
+            return nxt[0]
+        # Balance active workers between round1 and round2 in parallel
+        now = time.monotonic()
+        r1_active = sum(
+            1 for l in self._active_leases.values()
+            if l["stage"] == "round1" and l["expires_mono"] > now
+        )
+        r2_active = sum(
+            1 for l in self._active_leases.values()
+            if l["stage"] == "round2" and l["expires_mono"] > now
+        )
+        if r1_active < r2_active:
+            return "round1"
+        if r2_active < r1_active:
+            return "round2"
+        stage = "round1" if (self._round_toggle % 2 == 0) else "round2"
+        self._round_toggle += 1
+        return stage
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            self._prune_solved_leases_locked()
+            now = time.monotonic()
+            active = [
+                {
+                    "lease_id": lid,
+                    "worker": l["worker"],
+                    "stage": l["stage"],
+                    "start": l["start"],
+                    "end": l["end"],
+                    "expired": l["expires_mono"] <= now,
+                }
+                for lid, l in self._active_leases.items()
+            ]
+            return {
+                "summary": summarize_checkpoint(self.ckpt),
+                "active_leases": active,
+                "solution_exported": self._solution_exported,
+                "solution_out": str(self.solution_out) if self.solution_out else None,
+            }
+
+    def lease_work(self, worker: str, requested_size: Optional[int] = None) -> Dict[str, Any]:
+        wname = str(worker or "gpu-worker").strip()[:64] or "gpu-worker"
+        _audit_no_secrets({"worker": wname}, context="lease_request")
+        with self._lock:
+            self._prune_solved_leases_locked()
+            stage = self._choose_stage_locked()
+            if stage is None:
+                return {"action": "done", "summary": summarize_checkpoint(self.ckpt)}
+
+            now = time.monotonic()
+            # Reclaim any expired lease for this stage first so dead workers never leave holes
+            for old_lid, old in list(self._active_leases.items()):
+                if old["stage"] == stage and old["expires_mono"] <= now:
+                    self._active_leases.pop(old_lid, None)
+                    new_lid = secrets.token_hex(12)
+                    lease = {
+                        "lease_id": new_lid,
+                        "worker": wname,
+                        "stage": stage,
+                        "start": old["start"],
+                        "end": old["end"],
+                        "reclaimed_from": old["worker"],
+                        "expires_mono": now + self.lease_secs,
+                    }
+                    self._active_leases[new_lid] = lease
+                    return self._format_lease_response_locked(lease)
+
+            default_sz = self.pinning_chunk if stage == "pinning" else self.round_chunk
+            max_sz = MAX_PINNING_LEASE_SIZE if stage == "pinning" else MAX_ROUND_LEASE_SIZE
+            if requested_size is not None and not isinstance(requested_size, bool):
+                size = max(1, min(int(requested_size), max_sz))
+            else:
+                size = default_sz
+
+            start, end = claim_non_overlapping_range(
+                self.ckpt, stage, size, worker=wname, ckpt_path=self.ckpt_path
+            )
+            lid = secrets.token_hex(12)
+            lease = {
+                "lease_id": lid,
+                "worker": wname,
+                "stage": stage,
+                "start": start,
+                "end": end,
+                "expires_mono": now + self.lease_secs,
+            }
+            self._active_leases[lid] = lease
+            return self._format_lease_response_locked(lease)
+
+    def _format_lease_response_locked(self, lease: Dict[str, Any]) -> Dict[str, Any]:
+        stage = lease["stage"]
+        fixed_seq = self.ckpt["stage1_pinning"]["sequence"] if stage != "pinning" else None
+        fixed_lt = self.ckpt["stage1_pinning"]["locktime"] if stage != "pinning" else None
+        return {
+            "action": "work",
+            "lease_id": lease["lease_id"],
+            "stage": stage,
+            "start": lease["start"],
+            "end": lease["end"],
+            "fixed_sequence": fixed_seq,
+            "fixed_locktime": fixed_lt,
+            "seq_base": self.seq_base,
+            "lt_min": self.lt_min,
+            "lt_span": self.lt_span,
+            "lease_secs": self.lease_secs,
+            "reclaimed_from": lease.get("reclaimed_from"),
+        }
+
+    def heartbeat(self, lease_id: str, worker: str) -> Dict[str, Any]:
+        with self._lock:
+            self._prune_solved_leases_locked()
+            lease = self._active_leases.get(lease_id)
+            if lease is None:
+                # Stage was solved by another worker or lease expired
+                return {"ok": True, "stop": True, "summary": summarize_checkpoint(self.ckpt)}
+            skey = _stage_key(lease["stage"])
+            if self.ckpt[skey]["status"] == "solved":
+                self._active_leases.pop(lease_id, None)
+                return {"ok": True, "stop": True, "summary": summarize_checkpoint(self.ckpt)}
+            lease["expires_mono"] = time.monotonic() + self.lease_secs
+            lease["last_worker"] = str(worker or lease["worker"])[:64]
+            return {"ok": True, "stop": False, "summary": summarize_checkpoint(self.ckpt)}
+
+    def submit_hit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        _audit_no_secrets(payload, context="hit_payload")
+        stage = payload.get("stage")
+        if stage not in ("pinning", "round1", "round2"):
+            raise ValueError(f"invalid stage '{stage}'")
+        worker = str(payload.get("worker", "gpu-worker"))[:64]
+        lease_id = payload.get("lease_id")
+        wall_secs = payload.get("wall_secs")
+        cost_usd = payload.get("cost_usd")
+
+        with self._lock:
+            skey = _stage_key(stage)
+            if self.ckpt[skey]["status"] == "solved":
+                # Already solved by another racing worker — idempotent acknowledge
+                if lease_id:
+                    self._active_leases.pop(lease_id, None)
+                return {
+                    "accepted": False,
+                    "duplicate": True,
+                    "summary": summarize_checkpoint(self.ckpt),
+                }
+
+            seq = payload.get("sequence") if stage == "pinning" else self.ckpt["stage1_pinning"]["sequence"]
+            lt = payload.get("locktime") if stage == "pinning" else self.ckpt["stage1_pinning"]["locktime"]
+            idxs = payload.get("indices") if stage != "pinning" else None
+
+            if stage != "pinning" and self.ckpt["stage1_pinning"]["status"] != "solved":
+                raise ValueError("cannot submit round1/round2 hit before stage1_pinning is solved")
+
+            if self.verify_hits and "full_script_hex" in self.bundle:
+                qsb_dir = str(Path(__file__).resolve().parent)
+                if qsb_dir not in sys.path:
+                    sys.path.insert(0, qsb_dir)
+                import qsb_gpu_runner as qgr  # lazy import keeps qsb_cloud_gpu standalone
+
+                ok_hit, msg = qgr.verify_stage_hit_local(
+                    self.bundle,
+                    stage,
+                    sequence=seq,
+                    locktime=lt,
+                    indices=idxs,
+                    test_prefix_bytes=self.test_prefix_bytes,
+                )
+                if not ok_hit:
+                    raise ValueError(f"submitted hit failed cryptographic verification: {msg}")
+
+            record_stage_hit(
+                self.ckpt,
+                stage,
+                sequence=seq if stage == "pinning" else None,
+                locktime=lt if stage == "pinning" else None,
+                indices=idxs if stage != "pinning" else None,
+                worker=worker,
+                wall_secs=wall_secs,
+                cost_usd=cost_usd,
+                ckpt_path=self.ckpt_path,
+            )
+            self._prune_solved_leases_locked()
+            summary = summarize_checkpoint(self.ckpt)
+            if summary["ready_to_assemble"] and self.solution_out is not None:
+                export_qt_solution(self.ckpt, out_path=self.solution_out)
+                self._solution_exported = True
+            return {
+                "accepted": True,
+                "duplicate": False,
+                "summary": summary,
+                "solution_exported": self._solution_exported,
+            }
+
+
+def create_fleet_server(
+    coordinator: FleetCoordinator,
+    bind: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    quiet: bool = False,
+) -> http.server.ThreadingHTTPServer:
+    """Creates a hardened stdlib `ThreadingHTTPServer` bound to `coordinator`."""
+
+    class FleetHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            if not quiet:
+                super().log_message(fmt, *args)
+
+        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
+            raw = (json.dumps(obj) + "\n").encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _require_auth(self) -> bool:
+            if not coordinator.check_token(self.headers.get("Authorization")):
+                self._send_json(401, {"error": "unauthorized"})
+                return False
+            return True
+
+        def _read_json_body(self) -> Optional[Dict[str, Any]]:
+            cl_raw = self.headers.get("Content-Length", "0")
+            try:
+                cl = int(cl_raw)
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return None
+            if cl < 0 or cl > MAX_COORDINATOR_BODY_BYTES:
+                self._send_json(413, {"error": f"request body exceeds {MAX_COORDINATOR_BODY_BYTES} bytes"})
+                return None
+            body = self.rfile.read(cl) if cl > 0 else b"{}"
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"error": "malformed JSON body"})
+                return None
+            if not isinstance(data, dict):
+                self._send_json(400, {"error": "JSON body must be an object"})
+                return None
+            return data
+
+        def do_GET(self) -> None:
+            if not self._require_auth():
+                return
+            if self.path == "/v1/status":
+                self._send_json(200, coordinator.status())
+            elif self.path == "/v1/bundle":
+                self._send_json(200, {"bundle_sha256": coordinator.bundle_sha256, "bundle": coordinator.bundle})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if not self._require_auth():
+                return
+            data = self._read_json_body()
+            if data is None:
+                return
+            try:
+                if self.path == "/v1/lease":
+                    resp = coordinator.lease_work(data.get("worker", "gpu-worker"), data.get("size"))
+                    self._send_json(200, resp)
+                elif self.path == "/v1/heartbeat":
+                    resp = coordinator.heartbeat(str(data.get("lease_id", "")), str(data.get("worker", "")))
+                    self._send_json(200, resp)
+                elif self.path == "/v1/hit":
+                    resp = coordinator.submit_hit(data)
+                    self._send_json(200, resp)
+                else:
+                    self._send_json(404, {"error": "not found"})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+
+    class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    return _ReusableThreadingHTTPServer((bind, port), FleetHandler)
+
+
 def detect_local_gpu() -> Dict[str, Any]:
     """Detects whether a local NVIDIA CUDA GPU toolchain is present."""
     nvidia_smi = shutil.which("nvidia-smi")
@@ -1089,6 +1464,43 @@ def cmd_fleet(args: argparse.Namespace) -> None:
             print(json.dumps(plan, indent=2))
         else:
             print(format_fleet_plan_text(plan), end="")
+    elif args.fleet_cmd == "serve":
+        bundle = json.loads(Path(args.bundle).read_text(encoding="utf-8"))
+        token = args.token or secrets.token_hex(24)
+        coord = FleetCoordinator(
+            bundle,
+            Path(args.checkpoint),
+            token=token,
+            solution_out=Path(args.solution_out) if args.solution_out else None,
+            lease_secs=args.lease_secs,
+            pinning_chunk=args.pinning_chunk,
+            round_chunk=args.round_chunk,
+        )
+        server = create_fleet_server(coord, bind=args.bind, port=args.port)
+        host, actual_port = server.server_address[:2]
+        url = f"http://{host}:{actual_port}"
+        print("=== QSB LIVE FLEET COORDINATOR (ZERO PRIVATE KEYS — PUBLIC BUNDLE AUDIT: PASS) ===")
+        print(f"Listening:     {url}")
+        print(f"Bundle SHA256: {coord.bundle_sha256}")
+        print(f"Checkpoint:    {args.checkpoint}")
+        print(f"Solution Out:  {args.solution_out}")
+        print(f"Bearer Token:  {token}")
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            print("NOTE: Bound to a non-loopback address. Prefer an SSH tunnel or HTTPS reverse proxy for remote GPUs.")
+        print("")
+        print("# Paste this 1 command on EVERY GPU box (local PC, RunPod, Vast.ai, friend's PC):")
+        print(
+            f"python3 contrib/mastercoin/qsb/qsb_gpu_runner.py worker "
+            f"--coordinator {shlex.quote(url)} --token {shlex.quote(token)} --worker <GPU_NAME>"
+        )
+        print("# (Or paste COORDINATOR_URL and COORDINATOR_TOKEN into Step 1 of Google Colab!)")
+        print("# Press Ctrl-C to stop.", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nShutting down QSB Fleet Coordinator cleanly.")
+        finally:
+            server.server_close()
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> None:
@@ -1199,6 +1611,21 @@ def main() -> None:
     )
     p_fl_plan.add_argument("--json", action="store_true", help="Emit machine-readable JSON plan")
     p_fl_plan.set_defaults(func=cmd_fleet)
+
+    p_fl_srv = fl_sub.add_parser(
+        "serve",
+        help="Start live zero-secret HTTP coordinator for auto-switching multi-GPU workers",
+    )
+    p_fl_srv.add_argument("--bundle", required=True, help="Path to public-only grind_bundle.json")
+    p_fl_srv.add_argument("--checkpoint", default="grind_checkpoint.json")
+    p_fl_srv.add_argument("--solution-out", default="gpu_solution.json")
+    p_fl_srv.add_argument("--bind", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_fl_srv.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_fl_srv.add_argument("--token", default="", help="Bearer auth token (auto-generated if omitted)")
+    p_fl_srv.add_argument("--lease-secs", type=float, default=900.0, help="Lease TTL before auto-reclaim")
+    p_fl_srv.add_argument("--pinning-chunk", type=int, default=DEFAULT_PINNING_LEASE_SIZE)
+    p_fl_srv.add_argument("--round-chunk", type=int, default=DEFAULT_ROUND_LEASE_SIZE)
+    p_fl_srv.set_defaults(func=cmd_fleet)
 
     p_ck = sub.add_parser("checkpoint", help="Crash-proof checkpoint & resume across Colab/GPU restarts")
     ck_sub = p_ck.add_subparsers(dest="ckpt_cmd", required=True)
