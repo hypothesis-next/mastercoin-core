@@ -33,7 +33,7 @@ use mastercoin_wire::pq_hash::{
 use mastercoin_wire::script::{
     p2pkh_script_pubkey, p2sh_p2wpkh_redeem_script, p2sh_script_pubkey, p2wpkh_script_pubkey,
 };
-use mastercoin_wire::{Address, Network};
+use mastercoin_wire::{Address, AddressKind, Network};
 
 use crate::wot::{AttestationKind, WotRole, MAX_BOND_ADDRESS_BYTES};
 
@@ -48,8 +48,12 @@ pub const MAX_PQ_IDENTITY_BINDINGS: usize = 4_096;
 pub const MAX_PQ_ATTESTATIONS: usize = 16_384;
 /// Maximum active `BondDelegationProof` entries stored in [`BondCapacityLedger`].
 pub const MAX_BOND_DELEGATIONS: usize = 4_096;
+/// Maximum revocation tombstones stored in [`BondCapacityLedger`].
+pub const MAX_BOND_REVOCATIONS: usize = 16_384;
 /// Maximum distinct `(operator_pubkey, role)` delegations permitted from a single `bond_address`.
 pub const MAX_DELEGATIONS_PER_BOND_ADDR: usize = 32;
+/// Maximum consumed one-time WOTS+ `(pq_root, leaf_index)` pairs tracked per overlay or ledger.
+pub const MAX_TRACKED_WOTS_LEAVES: usize = 65_536;
 /// 100.00% bond capacity in basis points.
 pub const FULL_BOND_SHARE_BPS: u16 = 10_000;
 
@@ -65,7 +69,11 @@ pub enum PostAlgebraicMode {
 }
 
 fn canonical_network_tag(tag: &str) -> Result<(&'static str, Network), String> {
-    match tag.trim().to_ascii_lowercase().as_str() {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("network tag length must be in 1..=32".to_string());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
         "mainnet" | "main" => Ok(("mainnet", Network::Mainnet)),
         "testnet" | "test" => Ok(("testnet", Network::Testnet)),
         "signet" => Ok(("signet", Network::Testnet)),
@@ -95,7 +103,8 @@ fn escape_json(s: &str) -> String {
 
 /// Verify that `compressed_pubkey` cryptographically controls `bond_address` on `network_tag`
 /// via standard hashed-at-rest single-key Bitcoin/Mastercoin templates (`P2PKH` compressed or
-/// uncompressed, `P2WPKH`, or `P2SH-P2WPKH`).
+/// uncompressed, `P2WPKH`, or `P2SH-P2WPKH`), returning the canonical encoded address string
+/// (normalizing BIP-173 Bech32 to lowercase while preserving Base58Check identically).
 ///
 /// Taproot (`P2TR`) addresses are intentionally rejected for long-lived operator bonds because
 /// `P2TR` exposes a raw `secp256k1` public key on-chain at rest (`HASH-ONLY-CRYPTO-RESILIENCE.md` §3.1).
@@ -103,8 +112,8 @@ pub fn verify_pubkey_controls_bond_address(
     compressed_pubkey: &[u8; 33],
     network_tag: &str,
     bond_address: &str,
-) -> Result<(), String> {
-    let (_, expected_net) = canonical_network_tag(network_tag)?;
+) -> Result<String, String> {
+    let (canonical_net, expected_net) = canonical_network_tag(network_tag)?;
     let trimmed = bond_address.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_BOND_ADDRESS_BYTES {
         return Err(format!(
@@ -114,10 +123,21 @@ pub fn verify_pubkey_controls_bond_address(
     }
     let parsed = Address::parse(trimmed)
         .map_err(|e| format!("invalid bond_address '{}': {}", trimmed, e))?;
-    if parsed.network != expected_net {
+    // Bech32/Bech32m HRPs distinguish testnet (`tb`) vs regtest (`bcrt`), whereas Base58 P2PKH/P2SH
+    // share version bytes (0x6f / 0xc4) across testnet, signet, and regtest (`Address::parse` yields Testnet).
+    let is_witness = matches!(
+        parsed.kind,
+        AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
+    );
+    let net_ok = if is_witness {
+        parsed.network == expected_net
+    } else {
+        (parsed.network == Network::Mainnet) == (expected_net == Network::Mainnet)
+    };
+    if !net_ok {
         return Err(format!(
             "bond_address network {:?} does not match expected network '{}'",
-            parsed.network, network_tag
+            parsed.network, canonical_net
         ));
     }
     let (pk33, pk65, _) = expand_sec1_pubkey_derivations(compressed_pubkey)?;
@@ -137,7 +157,7 @@ pub fn verify_pubkey_controls_bond_address(
                 .to_string(),
         );
     }
-    Ok(())
+    Ok(parsed.encode())
 }
 
 fn compute_pq_identity_bind_digest(
@@ -284,6 +304,7 @@ impl PqIdentityBinding {
         role: WotRole,
         bound_at: u64,
     ) -> Result<Self, String> {
+        validate_compressed_pubkey(&identity_pubkey)?;
         if let Some(sk) = identity_sk {
             if sk.compressed_pubkey() != identity_pubkey {
                 return Err("identity_sk does not match identity_pubkey".to_string());
@@ -293,6 +314,12 @@ impl PqIdentityBinding {
         let new_root = new_pq_kp.root();
         if ct_eq_32(&prev_root, &new_root) {
             return Err("new_pq_kp root must differ from prev_pq_kp root".to_string());
+        }
+        if prev_pq_kp.remaining_signatures() == 0 {
+            return Err("prev_pq_kp has no remaining WOTS+ leaves".to_string());
+        }
+        if new_pq_kp.remaining_signatures() == 0 {
+            return Err("new_pq_kp has no remaining WOTS+ leaves".to_string());
         }
         let digest = compute_pq_identity_bind_digest(
             1,
@@ -335,11 +362,16 @@ impl PqIdentityBinding {
     }
 
     /// Verify cryptographic signatures on this binding under `mode`.
-    /// Note: Initial (non-rotation) bindings ALWAYS require `ecdsa_signature` to prove initial
-    /// linkage to `identity_pubkey`, whereas rotations under `HashOnlyEmergency` require only
-    /// pure-SHA256 `previous_pq_signature` + `pq_signature`.
+    /// - Under `HybridDual`, requires BOTH valid `ecdsa_signature` AND pure-SHA256 `pq_signature`
+    ///   (plus `previous_pq_signature` if rotating).
+    /// - Under `HashOnlyEmergency`, initial ECDSA-bootstrapped bindings (`previous_pq_root == None`)
+    ///   are **rejected** (preventing a Shor adversary from hijacking unbound `secp256k1` keys);
+    ///   only pure-SHA256 rotations anchored to `previous_pq_root` are accepted.
     pub fn verify(&self, mode: PostAlgebraicMode) -> Result<bool, String> {
         self.validate_fields()?;
+        if mode == PostAlgebraicMode::HashOnlyEmergency && self.previous_pq_root.is_none() {
+            return Ok(false);
+        }
         let digest = self.signing_digest();
 
         // Pure-SHA256 proof-of-possession under `pq_root` is ALWAYS mandatory.
@@ -355,8 +387,7 @@ impl PqIdentityBinding {
             }
         }
 
-        let need_ecdsa = mode == PostAlgebraicMode::HybridDual || self.previous_pq_root.is_none();
-        if need_ecdsa {
+        if mode == PostAlgebraicMode::HybridDual {
             let Some(ref ecdsa_sig) = self.ecdsa_signature else {
                 return Ok(false);
             };
@@ -454,32 +485,50 @@ pub struct PqWotAttestation {
 }
 
 impl PqWotAttestation {
-    fn validate_fields(&self) -> Result<(), String> {
-        if self.version != 1 {
-            return Err(format!("unsupported PqWotAttestation version {}", self.version));
+    fn validate_raw_fields(
+        version: u8,
+        issuer_pubkey: &[u8; 33],
+        issuer_pq_root: &[u8; 32],
+        subject_pubkey: &[u8; 33],
+        subject_pq_root: Option<&[u8; 32]>,
+        kind: AttestationKind,
+    ) -> Result<(), String> {
+        if version != 1 {
+            return Err(format!("unsupported PqWotAttestation version {}", version));
         }
-        validate_compressed_pubkey(&self.issuer_pubkey)?;
-        validate_compressed_pubkey(&self.subject_pubkey)?;
-        if self.issuer_pubkey == self.subject_pubkey {
+        validate_compressed_pubkey(issuer_pubkey)?;
+        validate_compressed_pubkey(subject_pubkey)?;
+        if issuer_pubkey == subject_pubkey {
             return Err("self-attestation (issuer_pubkey == subject_pubkey) is forbidden".to_string());
         }
-        if ct_eq_32(&self.issuer_pq_root, &[0u8; 32]) {
+        if ct_eq_32(issuer_pq_root, &[0u8; 32]) {
             return Err("issuer_pq_root must not be all-zero".to_string());
         }
-        if let Some(ref subj_root) = self.subject_pq_root {
+        if let Some(subj_root) = subject_pq_root {
             if ct_eq_32(subj_root, &[0u8; 32]) {
                 return Err("subject_pq_root must not be all-zero".to_string());
             }
-            if ct_eq_32(subj_root, &self.issuer_pq_root) {
+            if ct_eq_32(subj_root, issuer_pq_root) {
                 return Err("self-attestation (issuer_pq_root == subject_pq_root) is forbidden".to_string());
             }
         }
-        if let AttestationKind::Vouch { weight } = self.kind {
+        if let AttestationKind::Vouch { weight } = kind {
             if weight == 0 || weight > 100 {
                 return Err("vouch weight must be in 1..=100".to_string());
             }
         }
         Ok(())
+    }
+
+    fn validate_fields(&self) -> Result<(), String> {
+        Self::validate_raw_fields(
+            self.version,
+            &self.issuer_pubkey,
+            &self.issuer_pq_root,
+            &self.subject_pubkey,
+            self.subject_pq_root.as_ref(),
+            self.kind,
+        )
     }
 
     pub fn signing_digest(&self) -> [u8; 32] {
@@ -497,7 +546,8 @@ impl PqWotAttestation {
     }
 
     /// Create a dual-signed (`HybridDual`) or pure-SHA256 (`HashOnlyEmergency`, `issuer_sk = None`)
-    /// post-algebraic WoT vouch or revocation.
+    /// post-algebraic WoT vouch or revocation. Pre-validates all fields before consuming a
+    /// stateful `WOTS+-SHA256` leaf.
     #[allow(clippy::too_many_arguments)]
     pub fn create_signed(
         issuer_pubkey: [u8; 33],
@@ -516,6 +566,17 @@ impl PqWotAttestation {
             }
         }
         let issuer_pq_root = issuer_pq_kp.root();
+        Self::validate_raw_fields(
+            1,
+            &issuer_pubkey,
+            &issuer_pq_root,
+            &subject_pubkey,
+            subject_pq_root.as_ref(),
+            kind,
+        )?;
+        if issuer_pq_kp.remaining_signatures() == 0 {
+            return Err("issuer_pq_kp has no remaining WOTS+ leaves".to_string());
+        }
         let digest = compute_pq_attestation_digest(
             1,
             &issuer_pubkey,
@@ -571,6 +632,40 @@ impl PqWotAttestation {
         }
         Ok(true)
     }
+
+    pub fn to_json(&self) -> String {
+        let subj_root_json = match &self.subject_pq_root {
+            Some(r) => format!("\"{}\"", hex::encode(r)),
+            None => "null".to_string(),
+        };
+        let ecdsa_json = match &self.ecdsa_signature {
+            Some(s) => format!("\"{}\"", hex::encode(s)),
+            None => "null".to_string(),
+        };
+        let kind_fields = match self.kind {
+            AttestationKind::Vouch { weight } => {
+                format!("\"attestation\":\"vouch\",\"weight\":{}", weight)
+            }
+            AttestationKind::Revoke { reason_hash } => format!(
+                "\"attestation\":\"revoke\",\"reason_hash\":\"{}\"",
+                hex::encode(&reason_hash)
+            ),
+        };
+        format!(
+            "{{\"kind\":\"pq_wot_attestation\",\"version\":{},\"issuer_pubkey\":\"{}\",\"issuer_pq_root\":\"{}\",\"subject_pubkey\":\"{}\",\"subject_pq_root\":{},\"role\":\"{}\",{},\"issued_at\":{},\"note_hash\":\"{}\",\"ecdsa_signature\":{},\"pq_signature\":\"{}\"}}",
+            self.version,
+            hex::encode(&self.issuer_pubkey),
+            hex::encode(&self.issuer_pq_root),
+            hex::encode(&self.subject_pubkey),
+            subj_root_json,
+            self.role.as_str(),
+            kind_fields,
+            self.issued_at,
+            hex::encode(&self.note_hash),
+            ecdsa_json,
+            hex::encode(&self.pq_signature.to_bytes()),
+        )
+    }
 }
 
 /// Post-algebraic Web-of-Trust registry enforcing Shor-resistant `pq_root` rotation locks and
@@ -578,6 +673,8 @@ impl PqWotAttestation {
 #[derive(Debug, Clone, Default)]
 pub struct PqWotOverlay {
     bindings: HashMap<([u8; 33], WotRole), PqIdentityBinding>,
+    /// Verified historical and active `pq_root` lineage per `(identity_pubkey, role)`.
+    verified_root_lineage: HashMap<([u8; 33], WotRole), HashSet<[u8; 32]>>,
     /// Anti-replay tracking of consumed `(pq_root, leaf_index)` one-time WOTS+ leaves!
     used_wots_leaves: HashSet<([u8; 32], u32)>,
     attestations: HashMap<([u8; 33], [u8; 33], WotRole), PqWotAttestation>,
@@ -595,8 +692,10 @@ impl PqWotOverlay {
     }
 
     /// Ingest a [`PqIdentityBinding`], enforcing:
-    /// 1. Valid signature(s) under `mode`.
-    /// 2. WOTS+ one-time leaf non-reuse (`(pq_root, leaf_index)` never accepted for two distinct digests).
+    /// 1. Valid signature(s) under `mode` (initial ECDSA-bootstrapped bindings are rejected under
+    ///    `HashOnlyEmergency`).
+    /// 2. WOTS+ one-time leaf non-reuse (`(pq_root, leaf_index)` never accepted for two distinct digests),
+    ///    checked atomically prior to any state mutation.
     /// 3. **Shor-resistant rotation lock:** If `(identity_pubkey, role)` already has a registered
     ///    `pq_root`, replacement requires `bound_at > existing.bound_at` AND
     ///    `previous_pq_root == Some(existing.pq_root)` (verified via `previous_pq_signature`).
@@ -605,11 +704,22 @@ impl PqWotOverlay {
         binding: PqIdentityBinding,
         mode: PostAlgebraicMode,
     ) -> Result<(), String> {
+        if mode == PostAlgebraicMode::HashOnlyEmergency && binding.previous_pq_root.is_none() {
+            return Err(
+                "HashOnlyEmergency rejects initial ECDSA-bootstrapped PqIdentityBinding; pre-registered PQ root rotation required"
+                    .to_string(),
+            );
+        }
         if !binding.verify(mode)? {
             return Err("PqIdentityBinding cryptographic verification failed".to_string());
         }
         let key = (binding.identity_pubkey, binding.role);
-        match self.bindings.get(&key) {
+        let new_leaf = (binding.pq_root, binding.pq_signature.leaf_index);
+        if self.used_wots_leaves.contains(&new_leaf) {
+            return Err("WOTS+ one-time leaf index on pq_root was already consumed".to_string());
+        }
+
+        let prev_leaf = match self.bindings.get(&key) {
             None => {
                 if binding.previous_pq_root.is_some() {
                     return Err(
@@ -623,6 +733,7 @@ impl PqWotOverlay {
                         MAX_PQ_IDENTITY_BINDINGS
                     ));
                 }
+                None
             }
             Some(existing) => {
                 if binding.bound_at <= existing.bound_at {
@@ -643,32 +754,44 @@ impl PqWotOverlay {
                             .to_string(),
                     );
                 }
-                let prev_leaf = (
-                    prev_root,
-                    binding.previous_pq_signature.as_ref().unwrap().leaf_index,
-                );
-                if self.used_wots_leaves.contains(&prev_leaf) {
+                let Some(ref prev_sig) = binding.previous_pq_signature else {
+                    return Err("missing previous_pq_signature on rotation binding".to_string());
+                };
+                let pl = (prev_root, prev_sig.leaf_index);
+                if pl == new_leaf || self.used_wots_leaves.contains(&pl) {
                     return Err(
                         "WOTS+ one-time leaf index on previous_pq_root was already consumed"
                             .to_string(),
                     );
                 }
-                self.used_wots_leaves.insert(prev_leaf);
+                Some(pl)
             }
+        };
+
+        let needed_leaves = if prev_leaf.is_some() { 2 } else { 1 };
+        if self.used_wots_leaves.len().saturating_add(needed_leaves) > MAX_TRACKED_WOTS_LEAVES {
+            return Err(format!(
+                "PqWotOverlay tracked WOTS+ leaf cap ({}) reached",
+                MAX_TRACKED_WOTS_LEAVES
+            ));
         }
 
-        let new_leaf = (binding.pq_root, binding.pq_signature.leaf_index);
-        if self.used_wots_leaves.contains(&new_leaf) {
-            return Err("WOTS+ one-time leaf index on pq_root was already consumed".to_string());
+        // All checks passed; mutate overlay state atomically.
+        if let Some(pl) = prev_leaf {
+            self.used_wots_leaves.insert(pl);
         }
         self.used_wots_leaves.insert(new_leaf);
+        self.verified_root_lineage
+            .entry(key)
+            .or_default()
+            .insert(binding.pq_root);
         self.bindings.insert(key, binding);
         Ok(())
     }
 
     /// Ingest a [`PqWotAttestation`], requiring `issuer_pq_root` to match the issuer's active
-    /// registered `PqIdentityBinding` for `att.role` (or `WotRole::Arbiter` / any registered role
-    /// via `expected_issuer_role`), enforcing WOTS+ leaf uniqueness and monotonic `issued_at`.
+    /// registered `PqIdentityBinding` for `issuer_binding_role`, enforcing WOTS+ leaf uniqueness,
+    /// capacity caps, and monotonic `issued_at`.
     pub fn ingest_attestation(
         &mut self,
         att: PqWotAttestation,
@@ -696,6 +819,12 @@ impl PqWotOverlay {
         if self.used_wots_leaves.contains(&leaf_key) {
             return Err("WOTS+ one-time leaf index on issuer_pq_root was already consumed".to_string());
         }
+        if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
+            return Err(format!(
+                "PqWotOverlay tracked WOTS+ leaf cap ({}) reached",
+                MAX_TRACKED_WOTS_LEAVES
+            ));
+        }
         self.used_wots_leaves.insert(leaf_key);
         self.attestations.insert(att_key, att);
         Ok(())
@@ -703,7 +832,11 @@ impl PqWotOverlay {
 
     /// Evaluate pure-SHA256 direct hop-1 trust from `trusted_seeds` (`[(seed_pubkey, seed_role)]`)
     /// toward `(subject_pubkey, subject_role)`: returns `(net_vouch_weight, revoked_by_seed)`.
-    /// If ANY trusted seed issued a `Revoke`, `revoked_by_seed` is `true` and weight is `0`.
+    /// - Deduplicates `seed_pubkey` entries so duplicate seeds never double-count weight.
+    /// - If ANY trusted seed issued a `Revoke`, `revoked_by_seed` is `true` and weight is `0`.
+    /// - For `Vouch` attestations pinning `subject_pq_root = Some(req_root)`, requires
+    ///   `(subject_pubkey, subject_role)` to have an active `PqIdentityBinding` whose verified
+    ///   `pq_root` lineage includes `req_root`.
     pub fn evaluate_seed_posture(
         &self,
         trusted_seeds: &[([u8; 33], WotRole)],
@@ -711,6 +844,8 @@ impl PqWotOverlay {
         subject_role: WotRole,
     ) -> (u32, bool) {
         let mut total_weight = 0u32;
+        let mut evaluated_seed_pks: HashSet<[u8; 33]> = HashSet::with_capacity(trusted_seeds.len());
+        let subj_key = (*subject_pubkey, subject_role);
         for &(seed_pk, seed_role) in trusted_seeds {
             let Some(bound) = self.bindings.get(&(seed_pk, seed_role)) else {
                 continue;
@@ -725,9 +860,22 @@ impl PqWotOverlay {
             if !ct_eq_32(&att.issuer_pq_root, &bound.pq_root) {
                 continue;
             }
+            if !evaluated_seed_pks.insert(seed_pk) {
+                continue;
+            }
             match att.kind {
                 AttestationKind::Revoke { .. } => return (0, true),
                 AttestationKind::Vouch { weight } => {
+                    if let Some(ref req_subj_root) = att.subject_pq_root {
+                        let lineage_ok = self.bindings.contains_key(&subj_key)
+                            && self
+                                .verified_root_lineage
+                                .get(&subj_key)
+                                .map_or(false, |set| set.contains(req_subj_root));
+                        if !lineage_ok {
+                            continue;
+                        }
+                    }
                     total_weight = total_weight.saturating_add(weight as u32);
                 }
             }
@@ -802,14 +950,21 @@ pub struct BondDelegationProof {
 }
 
 impl BondDelegationProof {
-    fn validate_fields(&self) -> Result<&'static str, String> {
+    fn validate_fields(&self) -> Result<(&'static str, String), String> {
         if self.version != 1 {
             return Err(format!("unsupported BondDelegationProof version {}", self.version));
         }
         let (canonical_net, _) = canonical_network_tag(&self.network)?;
         validate_compressed_pubkey(&self.bond_pubkey)?;
         validate_compressed_pubkey(&self.operator_pubkey)?;
-        verify_pubkey_controls_bond_address(&self.bond_pubkey, canonical_net, &self.bond_address)?;
+        let canonical_addr =
+            verify_pubkey_controls_bond_address(&self.bond_pubkey, canonical_net, &self.bond_address)?;
+        if self.bond_address != canonical_addr {
+            return Err(format!(
+                "bond_address '{}' is not in canonical encoded form '{}'",
+                self.bond_address, canonical_addr
+            ));
+        }
         if self.share_bps == 0 || self.share_bps > FULL_BOND_SHARE_BPS {
             return Err(format!(
                 "share_bps {} must be in 1..={}",
@@ -835,15 +990,15 @@ impl BondDelegationProof {
                 )
             }
         }
-        Ok(canonical_net)
+        Ok((canonical_net, canonical_addr))
     }
 
     pub fn signing_digest(&self) -> Result<[u8; 32], String> {
-        let canonical_net = self.validate_fields()?;
+        let (canonical_net, canonical_addr) = self.validate_fields()?;
         Ok(compute_bond_delegation_digest(
             self.version,
             canonical_net,
-            &self.bond_address,
+            &canonical_addr,
             &self.bond_pubkey,
             self.bond_pq_root.as_ref(),
             &self.operator_pubkey,
@@ -855,7 +1010,8 @@ impl BondDelegationProof {
     }
 
     /// Create a signed `BondDelegationProof` from the key controlling `bond_address` (with optional
-    /// post-algebraic `HashMerkle` dual-signature from `bond_pq_kp`).
+    /// post-algebraic `HashMerkle` dual-signature from `bond_pq_kp`). Canonicalizes `bond_address`
+    /// and validates all fields before consuming any stateful `WOTS+-SHA256` leaf.
     #[allow(clippy::too_many_arguments)]
     pub fn create_signed(
         network: &str,
@@ -870,12 +1026,30 @@ impl BondDelegationProof {
     ) -> Result<Self, String> {
         let (canonical_net, _) = canonical_network_tag(network)?;
         let bond_pubkey = bond_sk.compressed_pubkey();
-        verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+        validate_compressed_pubkey(&operator_pubkey)?;
+        let canonical_addr =
+            verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+        if share_bps == 0 || share_bps > FULL_BOND_SHARE_BPS {
+            return Err(format!(
+                "share_bps {} must be in 1..={}",
+                share_bps, FULL_BOND_SHARE_BPS
+            ));
+        }
+        if let Some(exp) = expires_at {
+            if exp <= issued_at {
+                return Err("expires_at must be strictly greater than issued_at".to_string());
+            }
+        }
+        if let Some(ref kp) = bond_pq_kp {
+            if kp.remaining_signatures() == 0 {
+                return Err("bond_pq_kp has no remaining WOTS+ leaves".to_string());
+            }
+        }
         let bond_pq_root = bond_pq_kp.as_ref().map(|kp| kp.root());
         let digest = compute_bond_delegation_digest(
             1,
             canonical_net,
-            &bond_address,
+            &canonical_addr,
             &bond_pubkey,
             bond_pq_root.as_ref(),
             &operator_pubkey,
@@ -895,7 +1069,7 @@ impl BondDelegationProof {
         let proof = Self {
             version: 1,
             network: canonical_net.to_string(),
-            bond_address: bond_address.trim().to_string(),
+            bond_address: canonical_addr,
             bond_pubkey,
             bond_pq_root,
             operator_pubkey,
@@ -917,7 +1091,7 @@ impl BondDelegationProof {
     }
 
     /// Verify this `BondDelegationProof`:
-    /// - Always verifies `bond_pubkey` algebraically derives `bond_address`.
+    /// - Always verifies `bond_pubkey` algebraically derives canonical `bond_address`.
     /// - When `expected_l1_mcqr_root` is `Some(root)`, requires `self.bond_pq_root == Some(*root)`
     ///   and verifies `self.pq_signature` via pure `SHA-256`!
     /// - Under `PostAlgebraicMode::HashOnlyEmergency`, requires `pq_signature` (and
@@ -945,7 +1119,7 @@ impl BondDelegationProof {
             if !verify_hash_merkle_signature(pq_root, &digest, pq_sig) {
                 return Ok(false);
             }
-        } else if mode == PostAlgebraicMode::HashOnlyEmergency {
+        } else if mode == PostAlgebraicMode::HashOnlyEmergency || expected_l1_mcqr_root.is_some() {
             return Ok(false);
         }
 
@@ -999,6 +1173,37 @@ impl BondDelegationProof {
     }
 }
 
+fn compute_bond_revocation_digest(
+    version: u8,
+    canonical_net: &str,
+    canonical_bond_address: &str,
+    bond_pubkey: &[u8; 33],
+    bond_pq_root: Option<&[u8; 32]>,
+    operator_pubkey: &[u8; 33],
+    role: WotRole,
+    revoked_at: u64,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(224);
+    buf.extend_from_slice(BOND_REVOCATION_DOMAIN);
+    buf.push(version);
+    buf.extend_from_slice(&(canonical_net.len() as u16).to_be_bytes());
+    buf.extend_from_slice(canonical_net.as_bytes());
+    buf.extend_from_slice(&(canonical_bond_address.len() as u16).to_be_bytes());
+    buf.extend_from_slice(canonical_bond_address.as_bytes());
+    buf.extend_from_slice(bond_pubkey);
+    match bond_pq_root {
+        None => buf.push(0x00),
+        Some(r) => {
+            buf.push(0x01);
+            buf.extend_from_slice(r);
+        }
+    }
+    buf.extend_from_slice(operator_pubkey);
+    buf.push(role as u8);
+    buf.extend_from_slice(&revoked_at.to_be_bytes());
+    sha256(&buf)
+}
+
 /// Signed revocation allowing a bond holder / OG underwriter to immediately withdraw delegated
 /// `MSC` bond capacity from `(operator_pubkey, role)` (`COMMERCE-PRIMITIVES.md` §1.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1016,39 +1221,53 @@ pub struct BondRevocationProof {
 }
 
 impl BondRevocationProof {
-    pub fn signing_digest(&self) -> Result<[u8; 32], String> {
+    fn validate_fields(&self) -> Result<(&'static str, String), String> {
         if self.version != 1 {
             return Err(format!("unsupported BondRevocationProof version {}", self.version));
         }
         let (canonical_net, _) = canonical_network_tag(&self.network)?;
         validate_compressed_pubkey(&self.bond_pubkey)?;
         validate_compressed_pubkey(&self.operator_pubkey)?;
-        verify_pubkey_controls_bond_address(&self.bond_pubkey, canonical_net, &self.bond_address)?;
-        let mut buf = Vec::with_capacity(224);
-        buf.extend_from_slice(BOND_REVOCATION_DOMAIN);
-        buf.push(self.version);
-        buf.extend_from_slice(&(canonical_net.len() as u16).to_be_bytes());
-        buf.extend_from_slice(canonical_net.as_bytes());
-        let addr_trimmed = self.bond_address.trim();
-        buf.extend_from_slice(&(addr_trimmed.len() as u16).to_be_bytes());
-        buf.extend_from_slice(addr_trimmed.as_bytes());
-        buf.extend_from_slice(&self.bond_pubkey);
-        match &self.bond_pq_root {
-            None => buf.push(0x00),
-            Some(r) => {
+        let canonical_addr =
+            verify_pubkey_controls_bond_address(&self.bond_pubkey, canonical_net, &self.bond_address)?;
+        if self.bond_address != canonical_addr {
+            return Err(format!(
+                "bond_address '{}' is not in canonical encoded form '{}'",
+                self.bond_address, canonical_addr
+            ));
+        }
+        match (&self.bond_pq_root, &self.pq_signature) {
+            (Some(r), Some(_)) => {
                 if ct_eq_32(r, &[0u8; 32]) {
                     return Err("bond_pq_root must not be all-zero".to_string());
                 }
-                buf.push(0x01);
-                buf.extend_from_slice(r);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "bond_pq_root and pq_signature must either both be Some or both be None"
+                        .to_string(),
+                )
             }
         }
-        buf.extend_from_slice(&self.operator_pubkey);
-        buf.push(self.role as u8);
-        buf.extend_from_slice(&self.revoked_at.to_be_bytes());
-        Ok(sha256(&buf))
+        Ok((canonical_net, canonical_addr))
     }
 
+    pub fn signing_digest(&self) -> Result<[u8; 32], String> {
+        let (canonical_net, canonical_addr) = self.validate_fields()?;
+        Ok(compute_bond_revocation_digest(
+            self.version,
+            canonical_net,
+            &canonical_addr,
+            &self.bond_pubkey,
+            self.bond_pq_root.as_ref(),
+            &self.operator_pubkey,
+            self.role,
+            self.revoked_at,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn create_signed(
         network: &str,
         bond_address: String,
@@ -1059,33 +1278,54 @@ impl BondRevocationProof {
         role: WotRole,
         revoked_at: u64,
     ) -> Result<Self, String> {
+        validate_compressed_pubkey(&bond_pubkey)?;
+        validate_compressed_pubkey(&operator_pubkey)?;
         if let Some(sk) = bond_sk {
             if sk.compressed_pubkey() != bond_pubkey {
                 return Err("bond_sk does not match bond_pubkey".to_string());
             }
         }
+        if bond_sk.is_none() && bond_pq_kp.is_none() {
+            return Err("BondRevocationProof requires at least one of bond_sk or bond_pq_kp".to_string());
+        }
         let (canonical_net, _) = canonical_network_tag(network)?;
+        let canonical_addr =
+            verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+        if let Some(ref kp) = bond_pq_kp {
+            if kp.remaining_signatures() == 0 {
+                return Err("bond_pq_kp has no remaining WOTS+ leaves".to_string());
+            }
+        }
         let bond_pq_root = bond_pq_kp.as_ref().map(|kp| kp.root());
-        let mut rev = Self {
-            version: 1,
-            network: canonical_net.to_string(),
-            bond_address: bond_address.trim().to_string(),
-            bond_pubkey,
-            bond_pq_root,
-            operator_pubkey,
+        let digest = compute_bond_revocation_digest(
+            1,
+            canonical_net,
+            &canonical_addr,
+            &bond_pubkey,
+            bond_pq_root.as_ref(),
+            &operator_pubkey,
             role,
             revoked_at,
-            ecdsa_signature: None,
-            pq_signature: None,
-        };
-        let digest = rev.signing_digest()?;
-        rev.ecdsa_signature = bond_sk.map(|sk| sk.sign_ecdsa_der(&digest));
-        rev.pq_signature = match bond_pq_kp.as_mut() {
+        );
+        let ecdsa_signature = bond_sk.map(|sk| sk.sign_ecdsa_der(&digest));
+        let pq_signature = match bond_pq_kp.as_mut() {
             Some(kp) => Some(
                 kp.sign_next(&digest)
                     .map_err(|e| format!("HashMerkle sign failed: {}", e))?,
             ),
             None => None,
+        };
+        let rev = Self {
+            version: 1,
+            network: canonical_net.to_string(),
+            bond_address: canonical_addr,
+            bond_pubkey,
+            bond_pq_root,
+            operator_pubkey,
+            role,
+            revoked_at,
+            ecdsa_signature,
+            pq_signature,
         };
         let mode = if rev.ecdsa_signature.is_some() {
             PostAlgebraicMode::HybridDual
@@ -1116,7 +1356,7 @@ impl BondRevocationProof {
             if !verify_hash_merkle_signature(pq_root, &digest, pq_sig) {
                 return Ok(false);
             }
-        } else if mode == PostAlgebraicMode::HashOnlyEmergency {
+        } else if mode == PostAlgebraicMode::HashOnlyEmergency || expected_l1_mcqr_root.is_some() {
             return Ok(false);
         }
         if mode == PostAlgebraicMode::HashOnlyEmergency {
@@ -1127,20 +1367,48 @@ impl BondRevocationProof {
         };
         verify_ecdsa_der(&self.bond_pubkey, &digest, ecdsa_sig)
     }
+
+    pub fn to_json(&self) -> String {
+        let pq_root_json = match &self.bond_pq_root {
+            Some(r) => format!("\"{}\"", hex::encode(r)),
+            None => "null".to_string(),
+        };
+        let ecdsa_json = match &self.ecdsa_signature {
+            Some(s) => format!("\"{}\"", hex::encode(s)),
+            None => "null".to_string(),
+        };
+        let pq_sig_json = match &self.pq_signature {
+            Some(s) => format!("\"{}\"", hex::encode(&s.to_bytes())),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"kind\":\"bond_revocation\",\"version\":{},\"network\":\"{}\",\"bond_address\":\"{}\",\"bond_pubkey\":\"{}\",\"bond_pq_root\":{},\"operator_pubkey\":\"{}\",\"role\":\"{}\",\"revoked_at\":{},\"ecdsa_signature\":{},\"pq_signature\":{}}}",
+            self.version,
+            escape_json(&self.network),
+            escape_json(&self.bond_address),
+            hex::encode(&self.bond_pubkey),
+            pq_root_json,
+            hex::encode(&self.operator_pubkey),
+            self.role.as_str(),
+            self.revoked_at,
+            ecdsa_json,
+            pq_sig_json,
+        )
+    }
 }
 
 /// Cryptographic bond-attribution and anti-double-counting ledger (`MASTERCOIN-SPEC.md` §2.5).
 ///
 /// Tracks verified [`BondDelegationProof`]s and [`BondRevocationProof`]s, enforcing:
-/// 1. `bond_pubkey` cryptographically controls `bond_address` (defeating 0-`MSC` whale spoofing).
-/// 2. Active non-expired allocations per `(network, bond_address)` satisfy `∑ share_bps ≤ 10,000`
-///    (defeating 1-to-`N` underwriter over-leverage).
+/// 1. `bond_pubkey` cryptographically controls canonical `bond_address` (defeating 0-`MSC` whale spoofing).
+/// 2. Active non-expired allocations per `(network, canonical_bond_address)` satisfy
+///    `∑ share_bps ≤ 10,000` (defeating 1-to-`N` underwriter over-leverage and Bech32 case-alias bypass).
 /// 3. Optional L1 `MCQR` pure-SHA256 root anchoring for Tier-3 post-ECC resilience.
 #[derive(Debug, Clone, Default)]
 pub struct BondCapacityLedger {
-    /// Keyed by `(canonical_network, bond_address) -> ((operator_pubkey, role) -> BondDelegationProof)`.
+    /// Keyed by `(canonical_network, canonical_bond_address) -> ((operator_pubkey, role) -> BondDelegationProof)`.
     delegations: HashMap<(String, String), HashMap<([u8; 33], WotRole), BondDelegationProof>>,
-    /// High-water revocation timestamp per `(canonical_network, bond_address, operator_pubkey, role)`.
+    /// High-water revocation timestamp per `(canonical_network, canonical_bond_address, operator_pubkey, role)`.
     revocations: HashMap<(String, String, [u8; 33], WotRole), u64>,
     used_wots_leaves: HashSet<([u8; 32], u32)>,
     total_entries: usize,
@@ -1152,7 +1420,7 @@ impl BondCapacityLedger {
     }
 
     /// Ingest a [`BondDelegationProof`] as of `now_unix`, enforcing `∑ share_bps ≤ 10,000` across
-    /// all active non-expired delegations on `(network, bond_address)`.
+    /// all active non-expired delegations on `(network, canonical_bond_address)`.
     pub fn ingest_delegation(
         &mut self,
         proof: BondDelegationProof,
@@ -1160,14 +1428,14 @@ impl BondCapacityLedger {
         mode: PostAlgebraicMode,
         expected_l1_mcqr_root: Option<&[u8; 32]>,
     ) -> Result<(), String> {
-        let (canonical_net, _) = canonical_network_tag(&proof.network)?;
+        let (canonical_net, canonical_addr) = proof.validate_fields()?;
         if proof.is_expired_at(now_unix) {
             return Err("BondDelegationProof is already expired".to_string());
         }
         if !proof.verify(mode, expected_l1_mcqr_root)? {
             return Err("BondDelegationProof cryptographic verification failed".to_string());
         }
-        let addr_key = (canonical_net.to_string(), proof.bond_address.trim().to_string());
+        let addr_key = (canonical_net.to_string(), canonical_addr);
         let op_key = (proof.operator_pubkey, proof.role);
         let rev_key = (
             addr_key.0.clone(),
@@ -1183,34 +1451,43 @@ impl BondCapacityLedger {
             }
         }
 
-        let per_addr = self.delegations.entry(addr_key).or_default();
-        if let Some(existing) = per_addr.get(&op_key) {
-            if proof.issued_at <= existing.issued_at {
-                return Err(
-                    "stale BondDelegationProof (issued_at must be strictly newer)".to_string(),
-                );
+        let existing_per_addr = self.delegations.get(&addr_key);
+        let is_new = match existing_per_addr.and_then(|m| m.get(&op_key)) {
+            Some(existing) => {
+                if proof.issued_at <= existing.issued_at {
+                    return Err(
+                        "stale BondDelegationProof (issued_at must be strictly newer)".to_string(),
+                    );
+                }
+                false
             }
-        } else {
-            if per_addr.len() >= MAX_DELEGATIONS_PER_BOND_ADDR {
-                return Err(format!(
-                    "per-bond_address delegation cap ({}) reached",
-                    MAX_DELEGATIONS_PER_BOND_ADDR
-                ));
+            None => {
+                let cur_addr_len = existing_per_addr.map_or(0, |m| m.len());
+                if cur_addr_len >= MAX_DELEGATIONS_PER_BOND_ADDR {
+                    return Err(format!(
+                        "per-bond_address delegation cap ({}) reached",
+                        MAX_DELEGATIONS_PER_BOND_ADDR
+                    ));
+                }
+                if self.total_entries >= MAX_BOND_DELEGATIONS {
+                    return Err(format!(
+                        "BondCapacityLedger cap ({}) reached",
+                        MAX_BOND_DELEGATIONS
+                    ));
+                }
+                true
             }
-            if self.total_entries >= MAX_BOND_DELEGATIONS {
-                return Err(format!(
-                    "BondCapacityLedger cap ({}) reached",
-                    MAX_BOND_DELEGATIONS
-                ));
-            }
-        }
+        };
 
         // Compute total active share_bps across all OTHER non-expired operators on this `bond_address`.
-        let other_active_bps: u32 = per_addr
-            .iter()
-            .filter(|&(k, p)| *k != op_key && !p.is_expired_at(now_unix))
-            .map(|(_, p)| p.share_bps as u32)
-            .sum();
+        let other_active_bps: u32 = existing_per_addr
+            .map(|m| {
+                m.iter()
+                    .filter(|&(k, p)| *k != op_key && !p.is_expired_at(now_unix))
+                    .map(|(_, p)| p.share_bps as u32)
+                    .sum()
+            })
+            .unwrap_or(0);
         let new_total_bps = other_active_bps + (proof.share_bps as u32);
         if new_total_bps > FULL_BOND_SHARE_BPS as u32 {
             return Err(format!(
@@ -1219,16 +1496,30 @@ impl BondCapacityLedger {
             ));
         }
 
-        if let (Some(pq_root), Some(pq_sig)) = (&proof.bond_pq_root, &proof.pq_signature) {
+        let pending_leaf = if let (Some(pq_root), Some(pq_sig)) = (&proof.bond_pq_root, &proof.pq_signature) {
             let leaf_key = (*pq_root, pq_sig.leaf_index);
             if self.used_wots_leaves.contains(&leaf_key) {
                 return Err("WOTS+ one-time leaf index on bond_pq_root was already consumed".to_string());
             }
+            if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
+                return Err(format!(
+                    "BondCapacityLedger tracked WOTS+ leaf cap ({}) reached",
+                    MAX_TRACKED_WOTS_LEAVES
+                ));
+            }
+            Some(leaf_key)
+        } else {
+            None
+        };
+
+        // All checks passed; mutate ledger state atomically.
+        if let Some(leaf_key) = pending_leaf {
             self.used_wots_leaves.insert(leaf_key);
         }
-
-        let is_new = !per_addr.contains_key(&op_key);
-        per_addr.insert(op_key, proof);
+        self.delegations
+            .entry(addr_key)
+            .or_default()
+            .insert(op_key, proof);
         if is_new {
             self.total_entries += 1;
         }
@@ -1236,44 +1527,83 @@ impl BondCapacityLedger {
     }
 
     /// Ingest a [`BondRevocationProof`], immediately stripping delegated bond credit for
-    /// `(operator_pubkey, role)` on `(network, bond_address)`.
+    /// `(operator_pubkey, role)` on `(network, canonical_bond_address)`.
     pub fn ingest_revocation(
         &mut self,
         rev: BondRevocationProof,
         mode: PostAlgebraicMode,
         expected_l1_mcqr_root: Option<&[u8; 32]>,
     ) -> Result<(), String> {
-        let (canonical_net, _) = canonical_network_tag(&rev.network)?;
+        let (canonical_net, canonical_addr) = rev.validate_fields()?;
         if !rev.verify(mode, expected_l1_mcqr_root)? {
             return Err("BondRevocationProof cryptographic verification failed".to_string());
         }
-        if let (Some(pq_root), Some(pq_sig)) = (&rev.bond_pq_root, &rev.pq_signature) {
+        let addr_key = (canonical_net.to_string(), canonical_addr);
+        let op_key = (rev.operator_pubkey, rev.role);
+        let rev_key = (
+            addr_key.0.clone(),
+            addr_key.1.clone(),
+            rev.operator_pubkey,
+            rev.role,
+        );
+
+        if let Some(existing) = self
+            .delegations
+            .get(&addr_key)
+            .and_then(|m| m.get(&op_key))
+        {
+            if rev.revoked_at < existing.issued_at {
+                return Err(
+                    "stale BondRevocationProof (revoked_at < active delegation issued_at)"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(&prev_rev) = self.revocations.get(&rev_key) {
+            if rev.revoked_at <= prev_rev {
+                return Err(
+                    "stale BondRevocationProof (revoked_at must be strictly newer than existing revocation)"
+                        .to_string(),
+                );
+            }
+        } else if self.revocations.len() >= MAX_BOND_REVOCATIONS {
+            return Err(format!(
+                "BondCapacityLedger revocation cap ({}) reached",
+                MAX_BOND_REVOCATIONS
+            ));
+        }
+
+        let pending_leaf = if let (Some(pq_root), Some(pq_sig)) = (&rev.bond_pq_root, &rev.pq_signature) {
             let leaf_key = (*pq_root, pq_sig.leaf_index);
             if self.used_wots_leaves.contains(&leaf_key) {
                 return Err("WOTS+ one-time leaf index on bond_pq_root was already consumed".to_string());
             }
+            if self.used_wots_leaves.len() >= MAX_TRACKED_WOTS_LEAVES {
+                return Err(format!(
+                    "BondCapacityLedger tracked WOTS+ leaf cap ({}) reached",
+                    MAX_TRACKED_WOTS_LEAVES
+                ));
+            }
+            Some(leaf_key)
+        } else {
+            None
+        };
+
+        // All checks passed; mutate ledger state atomically and prune empty inner maps.
+        if let Some(leaf_key) = pending_leaf {
             self.used_wots_leaves.insert(leaf_key);
         }
-        let addr_key = (canonical_net.to_string(), rev.bond_address.trim().to_string());
-        let op_key = (rev.operator_pubkey, rev.role);
+        let mut prune_addr = false;
         if let Some(per_addr) = self.delegations.get_mut(&addr_key) {
-            if let Some(existing) = per_addr.get(&op_key) {
-                if rev.revoked_at < existing.issued_at {
-                    return Err(
-                        "stale BondRevocationProof (revoked_at < active delegation issued_at)"
-                            .to_string(),
-                    );
-                }
-            }
             if per_addr.remove(&op_key).is_some() {
                 self.total_entries = self.total_entries.saturating_sub(1);
             }
+            prune_addr = per_addr.is_empty();
         }
-        let rev_key = (addr_key.0, addr_key.1, rev.operator_pubkey, rev.role);
-        let entry = self.revocations.entry(rev_key).or_insert(0);
-        if rev.revoked_at > *entry {
-            *entry = rev.revoked_at;
+        if prune_addr {
+            self.delegations.remove(&addr_key);
         }
+        self.revocations.insert(rev_key, rev.revoked_at);
         Ok(())
     }
 
@@ -1299,7 +1629,14 @@ impl BondCapacityLedger {
         let Ok((canonical_net, _)) = canonical_network_tag(network) else {
             return 0;
         };
-        let addr_key = (canonical_net.to_string(), bond_address.trim().to_string());
+        let trimmed = bond_address.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_BOND_ADDRESS_BYTES {
+            return 0;
+        }
+        let Ok(parsed_addr) = Address::parse(trimmed) else {
+            return 0;
+        };
+        let addr_key = (canonical_net.to_string(), parsed_addr.encode());
         let Some(proof) = self
             .delegations
             .get(&addr_key)
@@ -1679,6 +2016,342 @@ mod tests {
                 Some(&og_mcqr_root),
             ),
             0
+        );
+    }
+
+    #[test]
+    fn test_qa_hardening_revocation_pairing_bech32_case_regtest_base58_lineage_and_leaf_safety() {
+        // 1. `BondRevocationProof` forged `(bond_pq_root = Some(mcqr_root), pq_signature = None)`
+        //    bypass attempt in `HybridDual` MUST fail `verify` / `ingest_revocation`!
+        let bond_sk = SecretKey::from_bytes([0x41; 32], Network::Mainnet).unwrap();
+        let op_a_sk = SecretKey::from_bytes([0x42; 32], Network::Mainnet).unwrap();
+        let op_b_sk = SecretKey::from_bytes([0x43; 32], Network::Mainnet).unwrap();
+        let mut bond_pq = HashMerkleKeypair::from_seed([0xd1; 32], 3).unwrap();
+        let mcqr_root = bond_pq.root();
+        let p2wpkh_lower =
+            Address::p2wpkh_from_pubkey(&bond_sk.compressed_pubkey(), Network::Mainnet).encode();
+        let p2wpkh_upper = p2wpkh_lower.to_ascii_uppercase();
+
+        // Pre-validation before `sign_next()` must NOT burn a WOTS+ leaf on caller input errors
+        let leaves_before = bond_pq.remaining_signatures();
+        assert!(BondDelegationProof::create_signed(
+            "mainnet",
+            p2wpkh_lower.clone(),
+            &bond_sk,
+            Some(&mut bond_pq),
+            op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            0, // invalid share_bps
+            1_700_000_100,
+            None,
+        )
+        .is_err());
+        assert_eq!(bond_pq.remaining_signatures(), leaves_before);
+
+        // 2. BIP-173 Bech32 uppercase vs lowercase canonicalization:
+        //    `create_signed` with uppercase `BC1Q...` normalizes to lowercase `bc1q...`,
+        //    a tampered struct carrying non-canonical `BC1Q...` is rejected by `verify()`,
+        //    and delegating 60% via `BC1Q...` + 50% via `bc1q...` is blocked at `11_000 > 10_000`!
+        let del_via_upper = BondDelegationProof::create_signed(
+            "mainnet",
+            p2wpkh_upper.clone(),
+            &bond_sk,
+            Some(&mut bond_pq),
+            op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            6_000,
+            1_700_000_100,
+            None,
+        )
+        .unwrap();
+        assert_eq!(del_via_upper.bond_address, p2wpkh_lower);
+        assert!(del_via_upper.to_json().contains("\"kind\":\"bond_delegation\""));
+
+        let mut tampered_upper = del_via_upper.clone();
+        tampered_upper.bond_address = p2wpkh_upper.clone();
+        assert!(tampered_upper
+            .verify(PostAlgebraicMode::HybridDual, Some(&mcqr_root))
+            .is_err());
+
+        let mut ledger = BondCapacityLedger::new();
+        ledger
+            .ingest_delegation(
+                del_via_upper,
+                1_700_000_200,
+                PostAlgebraicMode::HybridDual,
+                Some(&mcqr_root),
+            )
+            .unwrap();
+        // Querying `credited_bond_willets` with uppercase `BC1Q...` normalizes and returns exact credit
+        assert_eq!(
+            ledger.credited_bond_willets(
+                "mainnet",
+                &p2wpkh_upper,
+                &op_a_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                100_0000_0000,
+                1_700_000_200,
+                Some(&mcqr_root),
+            ),
+            60_0000_0000
+        );
+
+        let del_b_over = BondDelegationProof::create_signed(
+            "mainnet",
+            p2wpkh_lower.clone(),
+            &bond_sk,
+            Some(&mut bond_pq),
+            op_b_sk.compressed_pubkey(),
+            WotRole::PoolOperator,
+            5_000,
+            1_700_000_110,
+            None,
+        )
+        .unwrap();
+        assert!(ledger
+            .ingest_delegation(
+                del_b_over,
+                1_700_000_200,
+                PostAlgebraicMode::HybridDual,
+                Some(&mcqr_root),
+            )
+            .is_err());
+
+        // Forged revocation with `bond_pq_root = Some(mcqr_root)` and `pq_signature = None` MUST fail!
+        let forged_digest = compute_bond_revocation_digest(
+            1,
+            "mainnet",
+            &p2wpkh_lower,
+            &bond_sk.compressed_pubkey(),
+            Some(&mcqr_root),
+            &op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            1_700_000_300,
+        );
+        let forged_rev = BondRevocationProof {
+            version: 1,
+            network: "mainnet".to_string(),
+            bond_address: p2wpkh_lower.clone(),
+            bond_pubkey: bond_sk.compressed_pubkey(),
+            bond_pq_root: Some(mcqr_root),
+            operator_pubkey: op_a_sk.compressed_pubkey(),
+            role: WotRole::Arbiter,
+            revoked_at: 1_700_000_300,
+            ecdsa_signature: Some(bond_sk.sign_ecdsa_der(&forged_digest)),
+            pq_signature: None,
+        };
+        assert!(forged_rev
+            .verify(PostAlgebraicMode::HybridDual, Some(&mcqr_root))
+            .is_err());
+        assert!(ledger
+            .ingest_revocation(forged_rev, PostAlgebraicMode::HybridDual, Some(&mcqr_root))
+            .is_err());
+
+        // Stale revocation (`revoked_at < existing.issued_at`) MUST NOT consume `used_wots_leaves`,
+        // and valid revocation of the sole delegation prunes `ledger.delegations`!
+        let leaves_used_before = ledger.used_wots_leaves.len();
+        let stale_rev = BondRevocationProof::create_signed(
+            "mainnet",
+            p2wpkh_lower.clone(),
+            Some(&bond_sk),
+            bond_sk.compressed_pubkey(),
+            Some(&mut bond_pq),
+            op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            1_700_000_050, // < 1_700_000_100
+        )
+        .unwrap();
+        assert!(stale_rev.to_json().contains("\"kind\":\"bond_revocation\""));
+        assert!(ledger
+            .ingest_revocation(stale_rev, PostAlgebraicMode::HybridDual, Some(&mcqr_root))
+            .is_err());
+        assert_eq!(ledger.used_wots_leaves.len(), leaves_used_before);
+
+        let valid_rev = BondRevocationProof::create_signed(
+            "mainnet",
+            p2wpkh_upper,
+            Some(&bond_sk),
+            bond_sk.compressed_pubkey(),
+            Some(&mut bond_pq),
+            op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            1_700_000_400,
+        )
+        .unwrap();
+        ledger
+            .ingest_revocation(valid_rev, PostAlgebraicMode::HybridDual, Some(&mcqr_root))
+            .unwrap();
+        assert!(ledger.delegations.is_empty());
+
+        // 3. Regtest Base58 `P2PKH` (`m...`/`n...`) and `P2SH-P2WPKH` (`2...`) MUST succeed on `"regtest"`,
+        //    whereas Testnet Bech32 (`tb1q...`) MUST fail on `"regtest"`!
+        let reg_sk = SecretKey::from_bytes([0x51; 32], Network::Regtest).unwrap();
+        let reg_p2pkh =
+            Address::p2pkh_from_pubkey(&reg_sk.compressed_pubkey(), Network::Regtest).encode();
+        let reg_p2sh =
+            Address::p2sh_p2wpkh_from_pubkey(&reg_sk.compressed_pubkey(), Network::Regtest)
+                .encode();
+        let tb_p2wpkh =
+            Address::p2wpkh_from_pubkey(&reg_sk.compressed_pubkey(), Network::Testnet).encode();
+        assert!(BondDelegationProof::create_signed(
+            "regtest",
+            reg_p2pkh,
+            &reg_sk,
+            None,
+            op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            5_000,
+            1_700_000_100,
+            None,
+        )
+        .is_ok());
+        assert!(BondDelegationProof::create_signed(
+            "regtest",
+            reg_p2sh,
+            &reg_sk,
+            None,
+            op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            5_000,
+            1_700_000_100,
+            None,
+        )
+        .is_ok());
+        assert!(BondDelegationProof::create_signed(
+            "regtest",
+            tb_p2wpkh,
+            &reg_sk,
+            None,
+            op_a_sk.compressed_pubkey(),
+            WotRole::Arbiter,
+            5_000,
+            1_700_000_100,
+            None,
+        )
+        .is_err());
+
+        // 4. `HashOnlyEmergency` MUST reject initial ECDSA-bootstrapped `PqIdentityBinding`,
+        //    and `evaluate_seed_posture` MUST enforce `subject_pq_root` lineage & deduplicate seeds!
+        let seed_sk = SecretKey::from_bytes([0x61; 32], Network::Mainnet).unwrap();
+        let subj_sk = SecretKey::from_bytes([0x62; 32], Network::Mainnet).unwrap();
+        let mut seed_pq = HashMerkleKeypair::from_seed([0xe1; 32], 3).unwrap();
+        let mut subj_pq_1 = HashMerkleKeypair::from_seed([0xe2; 32], 3).unwrap();
+        let mut subj_pq_2 = HashMerkleKeypair::from_seed([0xe3; 32], 3).unwrap();
+        let mut hijacker_pq = HashMerkleKeypair::from_seed([0xe4; 32], 2).unwrap();
+
+        let init_seed = PqIdentityBinding::create_initial(
+            &seed_sk,
+            &mut seed_pq,
+            WotRole::Arbiter,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(!init_seed
+            .verify(PostAlgebraicMode::HashOnlyEmergency)
+            .unwrap());
+
+        let mut overlay = PqWotOverlay::new();
+        assert!(overlay
+            .ingest_identity_binding(init_seed.clone(), PostAlgebraicMode::HashOnlyEmergency)
+            .is_err());
+        overlay
+            .ingest_identity_binding(init_seed, PostAlgebraicMode::HybridDual)
+            .unwrap();
+
+        // Seed vouches for `subj_sk` pinned to `subj_pq_1.root()`
+        let vouch = PqWotAttestation::create_signed(
+            seed_sk.compressed_pubkey(),
+            Some(&seed_sk),
+            &mut seed_pq,
+            subj_sk.compressed_pubkey(),
+            Some(subj_pq_1.root()),
+            WotRole::PoolOperator,
+            AttestationKind::Vouch { weight: 75 },
+            1_700_000_100,
+            [0x11; 32],
+        )
+        .unwrap();
+        assert!(vouch.to_json().contains("\"kind\":\"pq_wot_attestation\""));
+        overlay
+            .ingest_attestation(vouch, WotRole::Arbiter, PostAlgebraicMode::HybridDual)
+            .unwrap();
+
+        // Duplicate seed list `[(seed, Arbiter), (seed, Arbiter)]`
+        let dup_seeds = vec![
+            (seed_sk.compressed_pubkey(), WotRole::Arbiter),
+            (seed_sk.compressed_pubkey(), WotRole::Arbiter),
+        ];
+        // Before `subj_sk` registers `subj_pq_1`, pinned vouch yields 0 weight!
+        assert_eq!(
+            overlay.evaluate_seed_posture(
+                &dup_seeds,
+                &subj_sk.compressed_pubkey(),
+                WotRole::PoolOperator
+            ),
+            (0, false)
+        );
+
+        // If hijacker binds `subj_sk` to `hijacker_pq` first on an isolated node, pinned vouch STILL yields 0!
+        let mut hijacked_overlay = overlay.clone();
+        let hijack_bind = PqIdentityBinding::create_initial(
+            &subj_sk,
+            &mut hijacker_pq,
+            WotRole::PoolOperator,
+            1_700_000_150,
+        )
+        .unwrap();
+        hijacked_overlay
+            .ingest_identity_binding(hijack_bind, PostAlgebraicMode::HybridDual)
+            .unwrap();
+        assert_eq!(
+            hijacked_overlay.evaluate_seed_posture(
+                &dup_seeds,
+                &subj_sk.compressed_pubkey(),
+                WotRole::PoolOperator
+            ),
+            (0, false)
+        );
+
+        // Once honest `subj_sk` binds `subj_pq_1` AND rotates `subj_pq_1 -> subj_pq_2`,
+        // `evaluate_seed_posture` credits 75 (NOT 150 from duplicate seed!) across both!
+        let subj_bind_1 = PqIdentityBinding::create_initial(
+            &subj_sk,
+            &mut subj_pq_1,
+            WotRole::PoolOperator,
+            1_700_000_150,
+        )
+        .unwrap();
+        overlay
+            .ingest_identity_binding(subj_bind_1, PostAlgebraicMode::HybridDual)
+            .unwrap();
+        assert_eq!(
+            overlay.evaluate_seed_posture(
+                &dup_seeds,
+                &subj_sk.compressed_pubkey(),
+                WotRole::PoolOperator
+            ),
+            (75, false)
+        );
+
+        let subj_rot_2 = PqIdentityBinding::create_rotation(
+            subj_sk.compressed_pubkey(),
+            None,
+            &mut subj_pq_1,
+            &mut subj_pq_2,
+            WotRole::PoolOperator,
+            1_700_000_200,
+        )
+        .unwrap();
+        overlay
+            .ingest_identity_binding(subj_rot_2, PostAlgebraicMode::HashOnlyEmergency)
+            .unwrap();
+        assert_eq!(
+            overlay.evaluate_seed_posture(
+                &dup_seeds,
+                &subj_sk.compressed_pubkey(),
+                WotRole::PoolOperator
+            ),
+            (75, false)
         );
     }
 }
