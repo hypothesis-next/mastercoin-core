@@ -158,6 +158,18 @@ point of failure: buyer, seller, and **three agents**, 3-of-5.
   convention variant is a *signal and a hostage to reputation*, not a
   protocol-guaranteed penalty. Claiming otherwise in wallet UI would
   be dishonest and this sketch forbids it.
+- **OG-underwritten bonding & WoT separation:** when the bond is
+  posted in fixed-supply `MSC` (`#1`), early-stage supply scarcity
+  creates a natural anti-Sybil bootstrap — new agents either acquire
+  `MSC` OTC from existing holders or are **co-bonded / underwritten**
+  by a holder who locks `MSC` alongside a signed `AgentCard` vouch
+  (§1.7), putting their own non-freezable stake behind the agent.
+  Because `MSC` is a fungible bearer asset once transferred, holding
+  `MSC` alone does **not** constitute an ongoing Web of Trust; wallets
+  must pair bond checks with explicit cryptographic WoT attestations,
+  trade-receipt history, and conservative bond caps (§1.7), and must
+  never treat OG provenance as protocol-enforced slashing or a
+  permissioned gate on becoming an agent.
 - An agent who is never called on earns the release fee for standing
   ready; an agent who is called on earns it for deciding. Fee sizing
   is a market matter, not specified here.
