@@ -11,6 +11,7 @@ Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-t
 - **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 execution plan, `MSC` value-proposition thesis, and standing merge/activation gates.
 - **[WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md)** — Source audit of all 10 capabilities promised in *The Second Bitcoin Whitepaper* against `src/omnicore/`, with links to every shipped or specified completion.
 - **[FEATURE-GATES.md](FEATURE-GATES.md)** — Machine-verified inventory of all 33 `src/omnicore/rules.{h,cpp}` activation gates (`python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`).
+- **[OPERATOR-CONFIG.md](OPERATOR-CONFIG.md)** — Machine-verified inventory of all 13 C++ `-omni*` daemon flags and 68 Rust service configuration fields with `secret`/`public` sensitivity and MCP redaction parity (`python3 contrib/mastercoin/tools/operator_config_inventory.py --check doc/mastercoin/OPERATOR-CONFIG.md --require-mcp-redaction`).
 - **[authority-rotation.md](authority-rotation.md)** — Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for feature activations, deactivations, and alerts.
 
 ## 2. L1 Protocol Extensions & Whitepaper Completions

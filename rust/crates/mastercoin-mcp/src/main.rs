@@ -15,7 +15,7 @@ fn usage() {
          \n\
          Options:\n\
            --network <signet|regtest|mainnet>  Active network (default: signet)\n\
-           --allow-mainnet                     Explicitly allow QSB funding on mainnet (default: off)\n\
+           --allow-mainnet                     Explicitly allow mutating QSB/shielded spends on mainnet (default: off)\n\
            --rpc-addr <127.0.0.1:port>         Local omnicored or mastercoin-proxy RPC (default: 127.0.0.1:38332)\n\
            --rpc-wallet <name>                 Optional Bitcoin/Omni Core wallet name\n\
            --rpc-user <user>                   Optional RPC username (or env MASTERCOIN_RPC_USER)\n\
@@ -27,20 +27,163 @@ fn usage() {
            --wot-store <path>                  Optional local Private WOT store JSON (or env MASTERCOIN_WOT_STORE)\n\
            --wot-mirrors <m1,m2,...>           Optional comma-separated WOT mirrors (or env MASTERCOIN_WOT_MIRRORS)\n\
            --socks5 <127.0.0.1:port>           Optional loopback Tor SOCKS5 proxy for .onion mirrors (or env MASTERCOIN_SOCKS5)\n\
+           --approval-audit-log <path>         Optional append-only JSONL approval audit log (or env MASTERCOIN_APPROVAL_AUDIT_LOG)\n\
+           --actor-id <id>                     Actor principal ID for approval audit snapshots (default: local-mcp-operator)\n\
+           --actor-role <role>                 Actor role for approval audit snapshots (repeatable or CSV, max 16; default: operator)\n\
            -h, --help                          Show this help message"
     );
 }
 
-fn parse_csv_mirrors(csv: &str) -> Result<Vec<String>, String> {
+fn parse_csv_list(csv: &str, flag_name: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for part in csv.split(',') {
         let t = part.trim();
         if t.is_empty() {
-            return Err("empty entry in --wot-mirrors list".to_string());
+            return Err(format!("empty entry in {} list", flag_name));
         }
         out.push(t.to_string());
     }
     Ok(out)
+}
+
+fn parse_csv_mirrors(csv: &str) -> Result<Vec<String>, String> {
+    parse_csv_list(csv, "--wot-mirrors")
+}
+
+fn apply_cli_args<I>(cfg: &mut McpConfig, mut args: I) -> Result<bool, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut custom_roles_started = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(true),
+            "--allow-mainnet" => cfg.allow_mainnet = true,
+            "--network" => {
+                cfg.network = args
+                    .next()
+                    .ok_or_else(|| "missing value for --network".to_string())?;
+            }
+            "--rpc-addr" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --rpc-addr".to_string())?;
+                cfg.rpc_addr = v
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --rpc-addr '{}': {}", v, e))?;
+            }
+            "--rpc-wallet" => {
+                cfg.rpc_wallet = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --rpc-wallet".to_string())?,
+                );
+            }
+            "--rpc-user" => {
+                cfg.rpc_user = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --rpc-user".to_string())?,
+                );
+            }
+            "--rpc-pass" => {
+                cfg.rpc_pass = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --rpc-pass".to_string())?,
+                );
+            }
+            "--proxy-key" => {
+                cfg.proxy_api_key = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --proxy-key".to_string())?,
+                );
+            }
+            "--shielded-addr" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --shielded-addr".to_string())?;
+                cfg.shielded_addr = v
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --shielded-addr '{}': {}", v, e))?;
+            }
+            "--shielded-token" => {
+                cfg.shielded_token_hex = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --shielded-token".to_string())?,
+                );
+            }
+            "--sponsor-addr" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --sponsor-addr".to_string())?;
+                cfg.sponsor_addr = v
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --sponsor-addr '{}': {}", v, e))?;
+            }
+            "--wot-store" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --wot-store".to_string())?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err("--wot-store path cannot be empty".to_string());
+                }
+                cfg.wot_store = Some(PathBuf::from(trimmed));
+            }
+            "--wot-mirrors" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --wot-mirrors".to_string())?;
+                cfg.wot_mirrors = parse_csv_mirrors(&v)
+                    .map_err(|e| format!("invalid --wot-mirrors: {}", e))?;
+            }
+            "--socks5" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --socks5".to_string())?;
+                let trimmed = v.trim();
+                cfg.socks5_proxy = Some(
+                    trimmed
+                        .parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --socks5 '{}': {}", trimmed, e))?,
+                );
+            }
+            "--approval-audit-log" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --approval-audit-log".to_string())?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err("--approval-audit-log path cannot be empty".to_string());
+                }
+                cfg.approval_audit_log = Some(PathBuf::from(trimmed));
+            }
+            "--actor-id" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --actor-id".to_string())?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err("--actor-id cannot be empty".to_string());
+                }
+                cfg.actor_id = trimmed.to_string();
+            }
+            "--actor-role" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --actor-role".to_string())?;
+                let parsed_roles = parse_csv_list(&v, "--actor-role")
+                    .map_err(|e| format!("invalid --actor-role: {}", e))?;
+                if !custom_roles_started {
+                    cfg.actor_roles.clear();
+                    custom_roles_started = true;
+                }
+                cfg.actor_roles.extend(parsed_roles);
+            }
+            other => {
+                return Err(format!("unknown option: {}", other));
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn main() {
@@ -71,119 +214,39 @@ fn main() {
             });
         }
     }
-
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                usage();
-                return;
-            }
-            "--allow-mainnet" => cfg.allow_mainnet = true,
-            "--network" => {
-                cfg.network = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --network");
-                    std::process::exit(2);
-                });
-            }
-            "--rpc-addr" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --rpc-addr");
-                    std::process::exit(2);
-                });
-                cfg.rpc_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
-                    eprintln!("invalid --rpc-addr '{}': {}", v, e);
-                    std::process::exit(2);
-                });
-            }
-            "--rpc-wallet" => {
-                cfg.rpc_wallet = Some(args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --rpc-wallet");
-                    std::process::exit(2);
-                }));
-            }
-            "--rpc-user" => {
-                cfg.rpc_user = Some(args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --rpc-user");
-                    std::process::exit(2);
-                }));
-            }
-            "--rpc-pass" => {
-                cfg.rpc_pass = Some(args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --rpc-pass");
-                    std::process::exit(2);
-                }));
-            }
-            "--proxy-key" => {
-                cfg.proxy_api_key = Some(args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --proxy-key");
-                    std::process::exit(2);
-                }));
-            }
-            "--shielded-addr" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --shielded-addr");
-                    std::process::exit(2);
-                });
-                cfg.shielded_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
-                    eprintln!("invalid --shielded-addr '{}': {}", v, e);
-                    std::process::exit(2);
-                });
-            }
-            "--shielded-token" => {
-                cfg.shielded_token_hex = Some(args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --shielded-token");
-                    std::process::exit(2);
-                }));
-            }
-            "--sponsor-addr" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --sponsor-addr");
-                    std::process::exit(2);
-                });
-                cfg.sponsor_addr = v.parse::<SocketAddr>().unwrap_or_else(|e| {
-                    eprintln!("invalid --sponsor-addr '{}': {}", v, e);
-                    std::process::exit(2);
-                });
-            }
-            "--wot-store" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --wot-store");
-                    std::process::exit(2);
-                });
-                let trimmed = v.trim();
-                if trimmed.is_empty() {
-                    eprintln!("--wot-store path cannot be empty");
-                    std::process::exit(2);
-                }
-                cfg.wot_store = Some(PathBuf::from(trimmed));
-            }
-            "--wot-mirrors" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --wot-mirrors");
-                    std::process::exit(2);
-                });
-                cfg.wot_mirrors = parse_csv_mirrors(&v).unwrap_or_else(|e| {
-                    eprintln!("invalid --wot-mirrors: {}", e);
-                    std::process::exit(2);
-                });
-            }
-            "--socks5" => {
-                let v = args.next().unwrap_or_else(|| {
-                    eprintln!("missing value for --socks5");
-                    std::process::exit(2);
-                });
-                let trimmed = v.trim();
-                cfg.socks5_proxy = Some(trimmed.parse::<SocketAddr>().unwrap_or_else(|e| {
-                    eprintln!("invalid --socks5 '{}': {}", trimmed, e);
-                    std::process::exit(2);
-                }));
-            }
-            other => {
-                eprintln!("unknown option: {}", other);
-                usage();
+    cfg.approval_audit_log = std::env::var("MASTERCOIN_APPROVAL_AUDIT_LOG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Ok(raw_actor) = std::env::var("MASTERCOIN_ACTOR_ID") {
+        let t = raw_actor.trim();
+        if !t.is_empty() {
+            cfg.actor_id = t.to_string();
+        }
+    }
+    if let Ok(raw_roles) = std::env::var("MASTERCOIN_ACTOR_ROLES") {
+        let t = raw_roles.trim();
+        if !t.is_empty() {
+            cfg.actor_roles = parse_csv_list(t, "MASTERCOIN_ACTOR_ROLES").unwrap_or_else(|e| {
+                eprintln!("invalid MASTERCOIN_ACTOR_ROLES: {}", e);
                 std::process::exit(2);
+            });
+        }
+    }
+
+    match apply_cli_args(&mut cfg, std::env::args().skip(1)) {
+        Ok(true) => {
+            usage();
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("{}", e);
+            if e.starts_with("unknown option:") {
+                usage();
             }
+            std::process::exit(2);
         }
     }
 
@@ -205,5 +268,54 @@ fn main() {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_wires_approval_audit_log_actor_id_and_roles() {
+        let mut cfg = McpConfig::default();
+        let raw = [
+            "--approval-audit-log",
+            "/tmp/mcp-audit.jsonl",
+            "--actor-id",
+            "steward-cli-1",
+            "--actor-role",
+            "steward",
+            "--actor-role",
+            "operator,auditor",
+        ]
+        .into_iter()
+        .map(String::from);
+
+        let help = apply_cli_args(&mut cfg, raw).unwrap();
+        assert!(!help);
+        assert_eq!(cfg.approval_audit_log, Some(PathBuf::from("/tmp/mcp-audit.jsonl")));
+        assert_eq!(cfg.actor_id, "steward-cli-1");
+        assert_eq!(cfg.actor_roles, vec!["steward", "operator", "auditor"]);
+        assert!(cfg.validate().is_ok());
+
+        // Reject empty --actor-role / --actor-id / --approval-audit-log
+        for bad in [
+            vec!["--actor-role", ""],
+            vec!["--actor-id", "  "],
+            vec!["--approval-audit-log", ""],
+        ] {
+            let mut c = McpConfig::default();
+            assert!(apply_cli_args(&mut c, bad.into_iter().map(String::from)).is_err());
+        }
+
+        // Reject > 16 --actor-role entries at validate()
+        let mut many_cfg = McpConfig::default();
+        let mut many_args = Vec::new();
+        for i in 0..17 {
+            many_args.push("--actor-role".to_string());
+            many_args.push(format!("r{}", i));
+        }
+        apply_cli_args(&mut many_cfg, many_args.into_iter()).unwrap();
+        assert!(many_cfg.validate().is_err());
     }
 }

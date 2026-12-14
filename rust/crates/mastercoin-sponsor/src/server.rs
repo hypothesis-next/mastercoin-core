@@ -24,8 +24,8 @@ use mastercoin_wire::{hex, Address, OutPoint};
 
 use crate::dex::{parse_orderbook_json, simulate_metadex_swap};
 use crate::relay::{
-    BatchRecipientSpec, FinalizeRequest, GaslessRelay, PrepareBatchRequest, PrepareRequest,
-    PrepareSwapRequest,
+    BatchRecipientSpec, FinalizeRequest, GaslessRelay, PrepareBatchRequest, PrepareError,
+    PrepareRequest, PrepareSwapRequest,
 };
 
 const UI_INDEX_HTML: &str = include_str!("../../../../contrib/mastercoin/ui/index.html");
@@ -456,8 +456,11 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 }
             }
 
+            let budget_snap = relay.epoch_budget_snapshot(GaslessRelay::now_unix());
+            let budget_rem = budget_snap.remaining_sats(relay.policy.max_epoch_budget_sats);
+
             let j = format!(
-                "{{\"ok\":true,\"sponsor_address\":\"{}\",\"available_utxos\":{},\"active_leases\":{},\"available_sats\":{},\"total_sponsored_txs\":{},\"total_sponsored_sats\":{},\"allowed_properties\":[{}],\"fee_rate_sat_vb\":{},\"max_sponsor_cost_sats\":{},\"max_txs_per_sender\":{},\"window_secs\":{}{}}}",
+                "{{\"ok\":true,\"sponsor_address\":\"{}\",\"available_utxos\":{},\"active_leases\":{},\"available_sats\":{},\"total_sponsored_txs\":{},\"total_sponsored_sats\":{},\"allowed_properties\":[{}],\"fee_rate_sat_vb\":{},\"max_sponsor_cost_sats\":{},\"max_txs_per_sender\":{},\"window_secs\":{},\"max_epoch_budget_sats\":{},\"epoch_secs\":{},\"epoch_committed_sats\":{},\"epoch_reserved_sats\":{},\"epoch_pinned_expired_sats\":{},\"epoch_remaining_sats\":{}{}}}",
                 relay.sponsor_change_address.to_base58(),
                 avail,
                 leases,
@@ -469,6 +472,12 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 relay.policy.max_sponsor_cost_sats,
                 relay.policy.max_txs_per_sender,
                 relay.policy.window_secs,
+                relay.policy.max_epoch_budget_sats,
+                relay.policy.epoch_secs,
+                budget_snap.committed_sats,
+                budget_snap.reserved_sats,
+                budget_snap.pinned_expired_sats,
+                budget_rem,
                 live_extra
             );
             write_http(&mut stream, 200, "application/json", j.as_bytes())
@@ -478,7 +487,7 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 Ok(r) => r,
                 Err(e) => return write_json_error(&mut stream, 400, &e),
             };
-            match relay.prepare(&req, GaslessRelay::now_unix()) {
+            match relay.prepare_with_cancellation_receipt(&req, GaslessRelay::now_unix()) {
                 Ok(res) => {
                     let j = format!(
                         "{{\"lease_id\":\"{}\",\"unsigned_tx_hex\":\"{}\",\"payload_hex\":\"{}\",\"fee_sats\":{},\"sponsor_cost_sats\":{},\"expires_at_unix\":{}}}",
@@ -491,7 +500,7 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                     );
                     write_http(&mut stream, 200, "application/json", j.as_bytes())
                 }
-                Err(e) => write_json_error(&mut stream, 422, &e),
+                Err(e) => write_prepare_error(&mut stream, e),
             }
         }
         ("POST", "/api/v1/sponsor/prepare-batch") => {
@@ -499,7 +508,7 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 Ok(r) => r,
                 Err(e) => return write_json_error(&mut stream, 400, &e),
             };
-            match relay.prepare_batch(&req, GaslessRelay::now_unix()) {
+            match relay.prepare_batch_with_cancellation_receipt(&req, GaslessRelay::now_unix()) {
                 Ok(res) => {
                     let j = format!(
                         "{{\"lease_id\":\"{}\",\"unsigned_tx_hex\":\"{}\",\"payload_hex\":\"{}\",\"recipients\":{},\"fee_sats\":{},\"sponsor_cost_sats\":{},\"expires_at_unix\":{}}}",
@@ -513,7 +522,7 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                     );
                     write_http(&mut stream, 200, "application/json", j.as_bytes())
                 }
-                Err(e) => write_json_error(&mut stream, 422, &e),
+                Err(e) => write_prepare_error(&mut stream, e),
             }
         }
         ("POST", "/api/v1/sponsor/prepare-swap") => {
@@ -521,7 +530,7 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                 Ok(r) => r,
                 Err(e) => return write_json_error(&mut stream, 400, &e),
             };
-            match relay.prepare_swap(&req, GaslessRelay::now_unix()) {
+            match relay.prepare_swap_with_cancellation_receipt(&req, GaslessRelay::now_unix()) {
                 Ok(res) => {
                     let j = format!(
                         "{{\"lease_id\":\"{}\",\"unsigned_tx_hex\":\"{}\",\"payload_hex\":\"{}\",\"fee_sats\":{},\"sponsor_cost_sats\":{},\"expires_at_unix\":{}}}",
@@ -534,7 +543,7 @@ fn handle_connection(mut stream: TcpStream, relay: &GaslessRelay) -> Result<(), 
                     );
                     write_http(&mut stream, 200, "application/json", j.as_bytes())
                 }
-                Err(e) => write_json_error(&mut stream, 422, &e),
+                Err(e) => write_prepare_error(&mut stream, e),
             }
         }
         ("POST", "/api/v1/sponsor/finalize") => {
@@ -1690,4 +1699,19 @@ fn write_http(
 fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) -> Result<(), String> {
     let body = format!("{{\"error\":\"{}\"}}", escape_json(msg));
     write_http(stream, status, "application/json", body.as_bytes())
+}
+
+fn write_prepare_error(stream: &mut TcpStream, err: PrepareError) -> Result<(), String> {
+    match err {
+        PrepareError::Cancelled { message, receipt } => {
+            let body = format!(
+                "{{\"error\":\"{}\",\"reason_code\":\"{}\",\"cancellation_receipt\":{}}}",
+                escape_json(&message),
+                receipt.reason_code.as_str(),
+                receipt.to_json()
+            );
+            write_http(stream, 422, "application/json", body.as_bytes())
+        }
+        PrepareError::Rejected(msg) => write_json_error(stream, 422, &msg),
+    }
 }

@@ -11,9 +11,12 @@
 //!   secret-like keys (while allowing `exportqsbgrind`'s public `txin0_preimage_hex` and
 //!   `contains_preimages: false`).
 //! - Safe-by-default spending: mutating tools (`qsb_fund_address`, `shielded_send_private`)
-//!   return a DRY-RUN preview unless `"confirm": true` is explicitly passed, and
-//!   `qsb_fund_address` refuses mainnet unless `--allow-mainnet` is explicitly set.
+//!   enforce pre-key `(network, allow_mainnet)` scope and bounded `actor_roles` snapshots,
+//!   record secret-scrubbed append-only JSONL approval audit entries, return a DRY-RUN
+//!   preview unless `"confirm": true` is explicitly passed, and refuse mainnet unless
+//!   `--allow-mainnet` is explicitly set.
 
+pub mod approval_audit;
 pub mod http;
 pub mod json;
 
@@ -26,6 +29,10 @@ use mastercoin_escrow::{
 };
 use mastercoin_wire::hex;
 
+use crate::approval_audit::{
+    enforce_pre_key_mutating_scope, record_approval_decision, scrub_arguments_for_audit,
+    validate_actor_principal, PreKeyFenceError, DEFAULT_ACTOR_ID, DEFAULT_ACTOR_ROLE,
+};
 use crate::http::{base64_encode, call_omnicore_rpc, http_request, is_loopback, tcp_reachable};
 use crate::json::{obj, parse_json, Json};
 
@@ -33,7 +40,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const COLAB_NOTEBOOK_URL: &str =
     "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
 
-const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
+pub(crate) const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "preimage",
     "privkey",
     "private_key",
@@ -46,9 +53,16 @@ const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "password",
     "hors_sk",
     "spend_sk",
+    "rpc_pass",
+    "api_key",
+    "token_hex",
+    "rpc_auth",
+    "basic_auth",
+    "expected_auth",
 ];
 
-const ALLOWED_PUBLIC_PREIMAGE_KEYS: &[&str] = &["txin0_preimage_hex", "contains_preimages"];
+pub(crate) const ALLOWED_PUBLIC_PREIMAGE_KEYS: &[&str] =
+    &["txin0_preimage_hex", "contains_preimages"];
 
 const REQUIRED_QSB_FIELDS: &[&str] = &[
     "funding_txid",
@@ -75,6 +89,9 @@ pub struct McpConfig {
     pub wot_store: Option<PathBuf>,
     pub socks5_proxy: Option<SocketAddr>,
     pub wot_mirrors: Vec<String>,
+    pub approval_audit_log: Option<PathBuf>,
+    pub actor_id: String,
+    pub actor_roles: Vec<String>,
 }
 
 impl Default for McpConfig {
@@ -93,12 +110,24 @@ impl Default for McpConfig {
             wot_store: None,
             socks5_proxy: None,
             wot_mirrors: Vec::new(),
+            approval_audit_log: None,
+            actor_id: DEFAULT_ACTOR_ID.to_string(),
+            actor_roles: vec![DEFAULT_ACTOR_ROLE.to_string()],
         }
     }
 }
 
 impl McpConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if self.network.trim().is_empty() {
+            return Err("--network must not be empty".to_string());
+        }
+        validate_actor_principal(&self.actor_id, &self.actor_roles)?;
+        if let Some(ref log_path) = self.approval_audit_log {
+            if log_path.as_os_str().is_empty() {
+                return Err("--approval-audit-log path cannot be empty".to_string());
+            }
+        }
         if !is_loopback(&self.rpc_addr) {
             return Err(format!("refusing non-loopback --rpc-addr {}", self.rpc_addr));
         }
@@ -431,7 +460,7 @@ fn tool_definitions() -> Vec<Json> {
         ),
         tool_def(
             "shielded_send_private",
-            "Send a private, post-quantum encrypted Mastercoin transfer (0 vB on L1, ML-KEM-768 + 64-bit Bulletproofs). Returns DRY-RUN preview unless confirm=true.",
+            "Send a private, post-quantum encrypted Mastercoin transfer (0 vB on L1, ML-KEM-768 + 64-bit Bulletproofs). Returns DRY-RUN preview unless confirm=true. Refuses mainnet unless --allow-mainnet is set.",
             schema_obj(
                 vec![
                     ("spend_pk", prop_str("Recipient 33-byte compressed spend_pk hex")),
@@ -701,20 +730,79 @@ fn tool_qsb_create_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
 }
 
 fn tool_qsb_fund_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
-    if cfg.network.eq_ignore_ascii_case("mainnet") && !cfg.allow_mainnet {
+    if let Err(err) = enforce_pre_key_mutating_scope("qsb_fund_address", cfg) {
+        return match err {
+            PreKeyFenceError::InvalidPrincipal(msg) => (true, msg),
+            PreKeyFenceError::NetworkScopeRefused(msg) => {
+                let _ = record_approval_decision(
+                    cfg,
+                    "qsb_fund_address",
+                    args,
+                    false,
+                    "scope_refused: mainnet disabled without --allow-mainnet",
+                );
+                (true, msg)
+            }
+        };
+    }
+    let (_scrubbed, had_secret_keys) = scrub_arguments_for_audit(args);
+    if had_secret_keys {
+        let _ = record_approval_decision(
+            cfg,
+            "qsb_fund_address",
+            args,
+            false,
+            "refused: forbidden secret-like argument key scrubbed",
+        );
         return (
             true,
-            "REFUSED: qsb_fund_address is disabled on mainnet unless mastercoin-mcp is started with --allow-mainnet."
-                .to_string(),
+            "REFUSED: forbidden secret-like field in tool arguments.".to_string(),
         );
     }
     let Some(qsb_id) = args.get("qsb_id").and_then(Json::as_str) else {
+        let _ = record_approval_decision(
+            cfg,
+            "qsb_fund_address",
+            args,
+            false,
+            "invalid_arguments: missing qsb_id",
+        );
         return (true, "missing required argument 'qsb_id'".to_string());
     };
+    if qsb_id.trim().to_ascii_lowercase().starts_with("qs1")
+        && !cfg.network.trim().eq_ignore_ascii_case("mainnet")
+    {
+        let _ = record_approval_decision(
+            cfg,
+            "qsb_fund_address",
+            args,
+            false,
+            "scope_refused: mainnet qs1 target on non-mainnet config",
+        );
+        return (
+            true,
+            "REFUSED: mainnet QSB address (qs1...) does not match active non-mainnet --network scope."
+                .to_string(),
+        );
+    }
     let Some(amount) = args.get("amount_btc").and_then(Json::as_f64) else {
+        let _ = record_approval_decision(
+            cfg,
+            "qsb_fund_address",
+            args,
+            false,
+            "invalid_arguments: missing amount_btc",
+        );
         return (true, "missing required argument 'amount_btc'".to_string());
     };
     if !amount.is_finite() || amount < 0.00035 || amount > 0.1 {
+        let _ = record_approval_decision(
+            cfg,
+            "qsb_fund_address",
+            args,
+            false,
+            "invalid_arguments: amount_btc out of safety bounds",
+        );
         return (
             true,
             "REFUSED: amount_btc must be between 0.00035 BTC (above ~29,826 sat QSB dust) and 0.1 BTC safety cap."
@@ -723,6 +811,11 @@ fn tool_qsb_fund_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
     }
     let confirm = args.get("confirm").and_then(Json::as_bool).unwrap_or(false);
     if !confirm {
+        if let Err(e) =
+            record_approval_decision(cfg, "qsb_fund_address", args, false, "dry_run_unconfirmed")
+        {
+            return (true, format!("REFUSED: approval audit log error: {}", e));
+        }
         return (
             false,
             obj(vec![
@@ -740,6 +833,10 @@ fn tool_qsb_fund_address(args: &Json, cfg: &McpConfig) -> (bool, String) {
             ])
             .to_json_string(),
         );
+    }
+
+    if let Err(e) = record_approval_decision(cfg, "qsb_fund_address", args, true, "confirmed") {
+        return (true, format!("REFUSED: approval audit log error: {}", e));
     }
 
     let params = Json::Array(vec![Json::Str(qsb_id.to_string()), Json::Number(amount)]).to_json_string();
@@ -1041,28 +1138,108 @@ fn tool_shielded_sync_pool(cfg: &McpConfig) -> (bool, String) {
 }
 
 fn tool_shielded_send_private(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    if let Err(err) = enforce_pre_key_mutating_scope("shielded_send_private", cfg) {
+        return match err {
+            PreKeyFenceError::InvalidPrincipal(msg) => (true, msg),
+            PreKeyFenceError::NetworkScopeRefused(msg) => {
+                let _ = record_approval_decision(
+                    cfg,
+                    "shielded_send_private",
+                    args,
+                    false,
+                    "scope_refused: mainnet disabled without --allow-mainnet",
+                );
+                (true, msg)
+            }
+        };
+    }
+    let (_scrubbed, had_secret_keys) = scrub_arguments_for_audit(args);
+    if had_secret_keys {
+        let _ = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "refused: forbidden secret-like argument key scrubbed",
+        );
+        return (
+            true,
+            "REFUSED: forbidden secret-like field in tool arguments.".to_string(),
+        );
+    }
     let Some(spend_pk) = args.get("spend_pk").and_then(Json::as_str) else {
+        let _ = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "invalid_arguments: missing spend_pk",
+        );
         return (true, "missing required argument 'spend_pk'".to_string());
     };
     let Some(x25519_pk) = args.get("x25519_pk").and_then(Json::as_str) else {
+        let _ = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "invalid_arguments: missing x25519_pk",
+        );
         return (true, "missing required argument 'x25519_pk'".to_string());
     };
     let Some(mlkem768_ek) = args.get("mlkem768_ek").and_then(Json::as_str) else {
+        let _ = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "invalid_arguments: missing mlkem768_ek",
+        );
         return (true, "missing required argument 'mlkem768_ek'".to_string());
     };
     let Some(asset_id) = args.get("asset_id").and_then(Json::as_u64) else {
+        let _ = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "invalid_arguments: missing asset_id",
+        );
         return (true, "missing required argument 'asset_id'".to_string());
     };
     let Some(amount) = args.get("amount").and_then(Json::as_u64) else {
+        let _ = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "invalid_arguments: missing amount",
+        );
         return (true, "missing required argument 'amount'".to_string());
     };
     if amount == 0 {
+        let _ = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "invalid_arguments: amount must be > 0",
+        );
         return (true, "amount must be > 0".to_string());
     }
     let memo = args.get("memo").and_then(Json::as_str).unwrap_or("");
     let confirm = args.get("confirm").and_then(Json::as_bool).unwrap_or(false);
 
     if !confirm {
+        if let Err(e) = record_approval_decision(
+            cfg,
+            "shielded_send_private",
+            args,
+            false,
+            "dry_run_unconfirmed",
+        ) {
+            return (true, format!("REFUSED: approval audit log error: {}", e));
+        }
         return (
             false,
             obj(vec![
@@ -1082,6 +1259,11 @@ fn tool_shielded_send_private(args: &Json, cfg: &McpConfig) -> (bool, String) {
             ])
             .to_json_string(),
         );
+    }
+
+    if let Err(e) = record_approval_decision(cfg, "shielded_send_private", args, true, "confirmed")
+    {
+        return (true, format!("REFUSED: approval audit log error: {}", e));
     }
 
     let payload = obj(vec![
@@ -1642,7 +1824,16 @@ mod tests {
         assert!(dry.contains("dry_run"));
         assert!(dry.contains("\"isError\":false"));
 
-        // Mainnet refused without --allow-mainnet
+        // Shielded send dry-run by default on signet
+        let sh_dry = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":100000000}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(sh_dry.contains("dry_run"));
+        assert!(sh_dry.contains("\"isError\":false"));
+
+        // Mainnet refused without --allow-mainnet across BOTH mutating tools
         cfg.network = "mainnet".to_string();
         let main_err = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qs1abc","amount_btc":0.001,"confirm":true}}}"#,
@@ -1652,13 +1843,13 @@ mod tests {
         assert!(main_err.contains("REFUSED"));
         assert!(main_err.contains("\"isError\":true"));
 
-        // Shielded send dry-run by default
-        let sh_dry = handle_mcp_line(
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":100000000}}}"#,
+        let sh_main_err = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":100000000,"confirm":true}}}"#,
             &cfg,
         )
         .unwrap();
-        assert!(sh_dry.contains("dry_run"));
+        assert!(sh_main_err.contains("REFUSED"));
+        assert!(sh_main_err.contains("\"isError\":true"));
     }
 
     #[test]
@@ -2286,5 +2477,391 @@ mod tests {
         assert!(r_bad_pid.contains("\"isError\":true"), "r_bad_pid: {r_bad_pid}");
 
         rpc_thread.join().unwrap();
+    }
+
+    fn unique_temp_audit_log_path(tag: &str) -> PathBuf {
+        use mastercoin_escrow::privacy::fill_os_random;
+        let mut rnd = [0u8; 8];
+        fill_os_random(&mut rnd).unwrap();
+        std::env::temp_dir().join(format!(
+            "mc_mcp_audit_{}_{}.jsonl",
+            tag,
+            hex::encode(&rnd)
+        ))
+    }
+
+    #[test]
+    fn shielded_send_and_qsb_fund_mainnet_refused_before_any_network_io() {
+        let shielded_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        shielded_listener.set_nonblocking(true).unwrap();
+        let shielded_addr = shielded_listener.local_addr().unwrap();
+
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        rpc_listener.set_nonblocking(true).unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+
+        let log_path = unique_temp_audit_log_path("mainnet_scope");
+
+        let mut cfg = McpConfig::default();
+        cfg.network = "mainnet".to_string();
+        cfg.allow_mainnet = false;
+        cfg.shielded_addr = shielded_addr;
+        cfg.rpc_addr = rpc_addr;
+        cfg.shielded_token_hex = Some("SECRET_SHIELDED_BEARER_TOKEN_111".to_string());
+        cfg.rpc_user = Some("rpcadmin".to_string());
+        cfg.rpc_pass = Some("SECRET_RPC_PASSWORD_222".to_string());
+        cfg.proxy_api_key = Some("SECRET_PROXY_KEY_333".to_string());
+        cfg.approval_audit_log = Some(log_path.clone());
+        cfg.actor_id = "mainnet-guard-tester".to_string();
+        cfg.actor_roles = vec!["operator".to_string(), "auditor".to_string()];
+
+        // 1. shielded_send_private refused on mainnet (confirm=true AND confirm=false) with ZERO socket connections
+        for (req_id, confirm_val) in [(70, "false"), (71, "true")] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"method":"tools/call","params":{{"name":"shielded_send_private","arguments":{{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":100000000,"confirm":{confirm_val}}}}}}}"#
+            );
+            let resp = handle_mcp_line(&req, &cfg).unwrap();
+            assert!(resp.contains("\"isError\":true"), "got: {resp}");
+            assert!(resp.contains("REFUSED"), "got: {resp}");
+            assert!(resp.contains("shielded_send_private"), "got: {resp}");
+        }
+        assert_eq!(
+            shielded_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "shielded socket must receive ZERO outbound connections on mainnet scope refusal"
+        );
+
+        // 2. qsb_fund_address also refused on mainnet with ZERO socket connections
+        let qsb_req = r#"{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qs1abc","amount_btc":0.001,"confirm":true}}}"#;
+        let qsb_resp = handle_mcp_line(qsb_req, &cfg).unwrap();
+        assert!(qsb_resp.contains("\"isError\":true") && qsb_resp.contains("REFUSED"));
+        assert_eq!(
+            rpc_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "rpc socket must receive ZERO outbound connections on mainnet scope refusal"
+        );
+
+        // 3. Cross-network qs1... mainnet address on signet is also refused with ZERO socket connections
+        let mut signet_cfg = cfg.clone();
+        signet_cfg.network = "signet".to_string();
+        let cross_resp = handle_mcp_line(qsb_req, &signet_cfg).unwrap();
+        assert!(cross_resp.contains("\"isError\":true") && cross_resp.contains("REFUSED"));
+        assert_eq!(
+            rpc_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // 4. Audit log recorded all 4 scope refusals with approved:false and zero leaked credentials
+        let raw_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!raw_log.contains("SECRET_SHIELDED_BEARER_TOKEN_111"));
+        assert!(!raw_log.contains("SECRET_RPC_PASSWORD_222"));
+        assert!(!raw_log.contains("SECRET_PROXY_KEY_333"));
+        let lines: Vec<&str> = raw_log.lines().collect();
+        assert_eq!(lines.len(), 4);
+        for line in lines {
+            let entry = parse_json(line).unwrap();
+            assert_eq!(
+                entry.get("schema").and_then(Json::as_str),
+                Some(approval_audit::APPROVAL_AUDIT_SCHEMA)
+            );
+            assert_eq!(entry.get("approved").and_then(Json::as_bool), Some(false));
+            assert_eq!(
+                entry.get("actor_id").and_then(Json::as_str),
+                Some("mainnet-guard-tester")
+            );
+            assert!(entry
+                .get("reason")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .contains("scope_refused"));
+        }
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn approval_audit_jsonl_records_dry_run_and_confirmed_with_defensive_role_snapshots() {
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+        let rpc_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = rpc_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"{"result":{"txid":"deadbeef"},"error":null,"id":"mcp"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let sh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let sh_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = sh_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = r#"{"ok":true,"commitment":"02abcd"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let log_path = unique_temp_audit_log_path("dry_vs_confirmed");
+        let mut cfg = McpConfig::default();
+        cfg.network = "signet".to_string();
+        cfg.rpc_addr = rpc_addr;
+        cfg.shielded_addr = sh_addr;
+        cfg.shielded_token_hex = Some("tok_audit_test".to_string());
+        cfg.approval_audit_log = Some(log_path.clone());
+        cfg.actor_id = "steward-operator-7".to_string();
+        cfg.actor_roles = vec!["operator".to_string(), "qsb-approver".to_string()];
+
+        // 1. qsb_fund_address dry-run (confirm=false)
+        let r1 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qst1abc","amount_btc":0.002,"confirm":false}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r1.contains("dry_run") && r1.contains("\"isError\":false"));
+
+        // Mutate cfg.actor_roles before confirmed call to verify line 1 preserved its defensive snapshot
+        cfg.actor_roles.push("treasury-cosigner".to_string());
+
+        // 2. qsb_fund_address confirmed (confirm=true)
+        let r2 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qst1abc","amount_btc":0.002,"confirm":true}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r2.contains("deadbeef") && r2.contains("\"isError\":false"), "r2: {r2}");
+
+        // 3. shielded_send_private dry-run (confirm omitted)
+        let r3 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":82,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":5000}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r3.contains("dry_run") && r3.contains("\"isError\":false"));
+
+        // 4. shielded_send_private confirmed (confirm=true)
+        let r4 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":83,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":5000,"confirm":true}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r4.contains("02abcd") && r4.contains("\"isError\":false"), "r4: {r4}");
+
+        let raw_log = std::fs::read_to_string(&log_path).unwrap();
+        let parsed_lines: Vec<Json> = raw_log
+            .lines()
+            .map(|l| parse_json(l).expect("valid JSONL line"))
+            .collect();
+        assert_eq!(parsed_lines.len(), 4);
+
+        let roles_of = |entry: &Json| -> Vec<String> {
+            match entry.get("actor_roles") {
+                Some(Json::Array(arr)) => arr
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect(),
+                other => panic!("expected actor_roles array, got {:?}", other),
+            }
+        };
+
+        assert_eq!(parsed_lines[0].get("tool_name").and_then(Json::as_str), Some("qsb_fund_address"));
+        assert_eq!(parsed_lines[0].get("approved").and_then(Json::as_bool), Some(false));
+        assert_eq!(parsed_lines[0].get("reason").and_then(Json::as_str), Some("dry_run_unconfirmed"));
+        assert_eq!(parsed_lines[0].get("actor_id").and_then(Json::as_str), Some("steward-operator-7"));
+        assert_eq!(roles_of(&parsed_lines[0]), vec!["operator", "qsb-approver"]);
+
+        assert_eq!(parsed_lines[1].get("tool_name").and_then(Json::as_str), Some("qsb_fund_address"));
+        assert_eq!(parsed_lines[1].get("approved").and_then(Json::as_bool), Some(true));
+        assert_eq!(parsed_lines[1].get("reason").and_then(Json::as_str), Some("confirmed"));
+        assert_eq!(
+            roles_of(&parsed_lines[1]),
+            vec!["operator", "qsb-approver", "treasury-cosigner"]
+        );
+
+        assert_eq!(
+            parsed_lines[2].get("tool_name").and_then(Json::as_str),
+            Some("shielded_send_private")
+        );
+        assert_eq!(parsed_lines[2].get("approved").and_then(Json::as_bool), Some(false));
+
+        assert_eq!(
+            parsed_lines[3].get("tool_name").and_then(Json::as_str),
+            Some("shielded_send_private")
+        );
+        assert_eq!(parsed_lines[3].get("approved").and_then(Json::as_bool), Some(true));
+
+        for entry in &parsed_lines {
+            assert_eq!(
+                entry.get("schema").and_then(Json::as_str),
+                Some("mastercoin.mcp-approval-audit/v1")
+            );
+            assert_eq!(entry.get("network").and_then(Json::as_str), Some("signet"));
+            assert!(entry.get("timestamp_unix").and_then(Json::as_u64).unwrap_or(0) > 0);
+            let sha = entry.get("request_sha256").and_then(Json::as_str).unwrap();
+            assert_eq!(sha.len(), 64);
+            assert!(sha.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+
+        rpc_thread.join().unwrap();
+        sh_thread.join().unwrap();
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn malformed_actor_roles_and_actor_id_refused_before_credential_or_socket_access() {
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        rpc_listener.set_nonblocking(true).unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+
+        let sh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        sh_listener.set_nonblocking(true).unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+
+        let log_path = unique_temp_audit_log_path("malformed_roles");
+
+        let too_many_roles: Vec<String> = (0..17).map(|i| format!("role-{}", i)).collect();
+        let bad_configs: Vec<(String, Vec<String>)> = vec![
+            ("op".to_string(), too_many_roles),
+            ("op".to_string(), vec!["".to_string()]),
+            ("op".to_string(), vec!["operator".to_string(), "   ".to_string()]),
+            ("op".to_string(), vec!["op\ninjected".to_string()]),
+            ("".to_string(), vec!["operator".to_string()]),
+            ("   ".to_string(), vec!["operator".to_string()]),
+        ];
+
+        for (bad_id, bad_roles) in bad_configs {
+            let mut cfg = McpConfig::default();
+            cfg.rpc_addr = rpc_addr;
+            cfg.shielded_addr = sh_addr;
+            cfg.rpc_user = Some("u".to_string());
+            cfg.rpc_pass = Some("p".to_string());
+            cfg.shielded_token_hex = Some("tok".to_string());
+            cfg.approval_audit_log = Some(log_path.clone());
+            cfg.actor_id = bad_id;
+            cfg.actor_roles = bad_roles;
+
+            assert!(cfg.validate().is_err());
+
+            let r_qsb = handle_mcp_line(
+                r#"{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qst1abc","amount_btc":0.001,"confirm":true}}}"#,
+                &cfg,
+            )
+            .unwrap();
+            assert!(r_qsb.contains("\"isError\":true") && r_qsb.contains("REFUSED"));
+
+            let r_sh = handle_mcp_line(
+                r#"{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":1000,"confirm":true}}}"#,
+                &cfg,
+            )
+            .unwrap();
+            assert!(r_sh.contains("\"isError\":true") && r_sh.contains("REFUSED"));
+        }
+
+        assert_eq!(
+            rpc_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            sh_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // Malformed actor_roles must also never create a malformed row in the JSONL audit file (#201).
+        assert!(!log_path.exists());
+    }
+
+    #[test]
+    fn forbidden_secret_substrings_scrubbed_and_never_written_to_jsonl_audit_log() {
+        let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        rpc_listener.set_nonblocking(true).unwrap();
+        let rpc_addr = rpc_listener.local_addr().unwrap();
+
+        let sh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        sh_listener.set_nonblocking(true).unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+
+        let log_path = unique_temp_audit_log_path("secret_scrub");
+
+        let mut cfg = McpConfig::default();
+        cfg.rpc_addr = rpc_addr;
+        cfg.shielded_addr = sh_addr;
+        cfg.rpc_pass = Some("DAEMON_RPC_SECRET_PASS_777".to_string());
+        cfg.shielded_token_hex = Some("SHIELDED_SECRET_TOK_888".to_string());
+        cfg.approval_audit_log = Some(log_path.clone());
+
+        // Attempt mutating calls polluted with FORBIDDEN_SECRET_SUBSTRINGS keys (top-level, nested, and key-embedded)
+        let qsb_secret_call = r#"{"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"name":"qsb_fund_address","arguments":{"qsb_id":"qst1abc","amount_btc":0.001,"confirm":true,"privkey":"L5SuperSecretWif999","hors_sk":"HorsSecretKey111","mnemonic":"abandon secret seed phrase","privkey_KeyNameLeak222":"val"}}}"#;
+        let resp_qsb = handle_mcp_line(qsb_secret_call, &cfg).unwrap();
+        assert!(resp_qsb.contains("\"isError\":true") && resp_qsb.contains("REFUSED"));
+
+        let sh_secret_call = r#"{"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":1000,"confirm":true,"spend_sk":"SpendSecret333","nested":{"password":"Hunter2Password444","preimage":"RawPreimage555"}}}}"#;
+        let resp_sh = handle_mcp_line(sh_secret_call, &cfg).unwrap();
+        assert!(resp_sh.contains("\"isError\":true") && resp_sh.contains("REFUSED"));
+
+        // Zero network I/O occurred
+        assert_eq!(
+            rpc_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            sh_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let raw_log = std::fs::read_to_string(&log_path).unwrap();
+        for forbidden_leak in [
+            "L5SuperSecretWif999",
+            "HorsSecretKey111",
+            "abandon secret seed phrase",
+            "KeyNameLeak222",
+            "SpendSecret333",
+            "Hunter2Password444",
+            "RawPreimage555",
+            "DAEMON_RPC_SECRET_PASS_777",
+            "SHIELDED_SECRET_TOK_888",
+            "privkey",
+            "hors_sk",
+            "mnemonic",
+            "spend_sk",
+            "password",
+            "preimage",
+        ] {
+            assert!(
+                !raw_log.contains(forbidden_leak),
+                "audit log leaked forbidden secret token '{forbidden_leak}': {raw_log}"
+            );
+        }
+
+        // Verify request_sha256 equals the digest of the scrubbed clean arguments (secret values never entered SHA-256)
+        let lines: Vec<Json> = raw_log
+            .lines()
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let expected_clean_qsb = parse_json(
+            r#"{"amount_btc":0.001,"confirm":true,"qsb_id":"qst1abc"}"#,
+        )
+        .unwrap();
+        let (expected_qsb_sha, had_sec) =
+            approval_audit::canonical_scrubbed_request_sha256(&expected_clean_qsb);
+        assert!(!had_sec);
+        assert_eq!(
+            lines[0].get("request_sha256").and_then(Json::as_str),
+            Some(expected_qsb_sha.as_str())
+        );
+        assert_eq!(lines[0].get("approved").and_then(Json::as_bool), Some(false));
+        assert_eq!(lines[1].get("approved").and_then(Json::as_bool), Some(false));
+
+        let _ = std::fs::remove_file(&log_path);
     }
 }

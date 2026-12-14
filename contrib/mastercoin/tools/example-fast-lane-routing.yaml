@@ -1,0 +1,244 @@
+# Mastercoin Core — Declarative Fast-Lane & Consensus-Gate Routing Bundle
+#
+# Adopted from Ductor (github.com/ductor-io/ductor, PR #188) by Alex Gibson (realtydev), Apache-2.0, re-implemented in stdlib Python for mastercoin-core.
+# Adopted from Ductor (github.com/ductor-io/ductor) by Alex Gibson (realtydev), Apache-2.0, re-implemented for mastercoin-core.
+#
+# Literal declarative bundle rules:
+#   - No secret/env templating interpolation, YAML tags, or YAML anchors/aliases.
+#   - Rules evaluate in ascending priority order (1..=999) and terminate at an
+#     unconditional priority: 999 catch-all rule.
+#   - Workflow versions use strictly numeric digit strings ("1").
+
+schema: "mastercoin.routing-bundle/v1"
+bundle_id: "mastercoin-fast-lane"
+description: "Declarative routing policy for Mastercoin Core consensus gates, QSB CUDA grinding, independent QA, WoT escrow arbitration, and std-only Rust/contrib workers."
+require_unconditional_catchall: true
+
+workflows:
+  - family_slug: "consensus-maintainer-gate"
+    version: "1"
+    description: "Hold C++ L1 consensus (src/) and CI/release changes for human maintainer review."
+    pool_name: "maintainer-consensus-gate"
+    enabled: true
+
+  - family_slug: "qsb-prefix-grind"
+    version: "1"
+    description: "GPU-accelerated QSB prefix/nonce grinding on CUDA worker pool."
+    pool_name: "qsb-cuda-grinders"
+    enabled: true
+
+  - family_slug: "independent-qa-review"
+    version: "1"
+    description: "Adversarial QA verification in a fresh context by a non-author reviewer."
+    pool_name: "independent-qa"
+    enabled: true
+
+  - family_slug: "wot-escrow-arbitration"
+    version: "1"
+    description: "2-of-3 Web-of-Trust escrow dispute arbitration by bonded MSC arbiters."
+    pool_name: "wot-arbiter-pool"
+    enabled: true
+
+  - family_slug: "fast-lane-rust-contrib"
+    version: "1"
+    description: "Default fast-lane execution for std-only rust/, contrib/, docs, and test tasks."
+    pool_name: "rust-contrib-workers"
+    enabled: true
+
+pools:
+  - name: "maintainer-consensus-gate"
+    strategy: "direct_hold"
+    description: "Direct hold gate for L1 C++ consensus (src/) and CI/release modifications."
+    claim_budget_max_unreleased: 1
+    claim_lease_ttl_secs: 300
+    enabled: true
+
+  - name: "qsb-cuda-grinders"
+    strategy: "weighted_round_robin"
+    description: "CUDA-capable QSB grinding nodes under 85% CPU saturation."
+    claim_budget_max_unreleased: 4
+    claim_lease_ttl_secs: 120
+    recipient_filter: "recipient.cuda == true && recipient.cpu_pct <= 85"
+    enabled: true
+
+  - name: "independent-qa"
+    strategy: "weighted_round_robin"
+    description: "Independent QA reviewers enforcing author separation and CPU headroom."
+    claim_budget_max_unreleased: 2
+    claim_lease_ttl_secs: 180
+    recipient_filter: "recipient.cpu_pct <= 85"
+    enabled: true
+
+  - name: "wot-arbiter-pool"
+    strategy: "weighted_round_robin"
+    description: "Bonded Web-of-Trust arbiters (>= 1.0 MSC = 100,000,000 willets/sats)."
+    claim_budget_max_unreleased: 2
+    claim_lease_ttl_secs: 600
+    recipient_filter: "recipient.wot_role == 'arbiter' && recipient.msc_bond_sats >= 100000000 && recipient.cpu_pct <= 85"
+    enabled: true
+
+  - name: "rust-contrib-workers"
+    strategy: "weighted_round_robin"
+    description: "General std-only Rust workspace, contrib tooling, docs, and test workers."
+    claim_budget_max_unreleased: 4
+    claim_lease_ttl_secs: 180
+    recipient_filter: "recipient.cpu_pct <= 85"
+    enabled: true
+
+recipients:
+  - name: "cuda-grinder-a100"
+    id: "grinder-a100"
+    pool_name: "qsb-cuda-grinders"
+    weight: 4
+    cuda: true
+    cpu_pct: 25
+    region: "us-west"
+    enabled: true
+    attributes:
+      gpu_model: "A100-80GB"
+      sm_arch: "sm_80"
+
+  - name: "cuda-grinder-rtx4090"
+    id: "grinder-4090"
+    pool_name: "qsb-cuda-grinders"
+    weight: 3
+    cuda: true
+    cpu_pct: 40
+    region: "us-east"
+    enabled: true
+    attributes:
+      gpu_model: "RTX-4090"
+      sm_arch: "sm_89"
+
+  - name: "cpu-standby-grinder"
+    id: "grinder-cpu-only"
+    pool_name: "qsb-cuda-grinders"
+    weight: 1
+    cuda: false
+    cpu_pct: 20
+    region: "eu-central"
+    enabled: true
+
+  - name: "qa-reviewer-alpha"
+    id: "agent-alpha"
+    pool_name: "independent-qa"
+    weight: 3
+    cpu_pct: 30
+    region: "us-east"
+    enabled: true
+    attributes:
+      suite_runner: "cargo-and-unittest"
+
+  - name: "qa-reviewer-beta"
+    id: "agent-beta"
+    pool_name: "independent-qa"
+    weight: 2
+    cpu_pct: 35
+    region: "eu-west"
+    enabled: true
+    attributes:
+      suite_runner: "cargo-and-unittest"
+
+  - name: "wot-arbiter-1"
+    id: "arbiter-1"
+    pool_name: "wot-arbiter-pool"
+    weight: 3
+    wot_role: "arbiter"
+    msc_bond_sats: 500000000
+    cpu_pct: 20
+    region: "us-east"
+    enabled: true
+
+  - name: "wot-arbiter-2"
+    id: "arbiter-2"
+    pool_name: "wot-arbiter-pool"
+    weight: 2
+    wot_role: "arbiter"
+    msc_bond_sats: 150000000
+    cpu_pct: 30
+    region: "eu-central"
+    enabled: true
+
+  - name: "wot-observer-underbonded"
+    id: "arbiter-probation"
+    pool_name: "wot-arbiter-pool"
+    weight: 5
+    wot_role: "arbiter"
+    msc_bond_sats: 50000000
+    cpu_pct: 15
+    region: "us-west"
+    enabled: true
+
+  - name: "rust-worker-alpha"
+    id: "agent-alpha"
+    pool_name: "rust-contrib-workers"
+    weight: 3
+    cpu_pct: 40
+    region: "us-east"
+    enabled: true
+    attributes:
+      toolchain: "rustc-std-only"
+
+  - name: "rust-worker-gamma"
+    id: "agent-gamma"
+    pool_name: "rust-contrib-workers"
+    weight: 2
+    cpu_pct: 45
+    region: "us-west"
+    enabled: true
+    attributes:
+      toolchain: "rustc-std-only"
+
+rules:
+  - name: "consensus-and-ci-hold"
+    priority: 10
+    pool_name: "maintainer-consensus-gate"
+    expression: "routable.touches_src || routable.touches_ci_release"
+    description: "Hold any PR or task touching src/ L1 consensus or CI/release configuration."
+    workflow:
+      family_slug: "consensus-maintainer-gate"
+      version: "1"
+    enabled: true
+
+  - name: "qsb-cuda-grind"
+    priority: 50
+    pool_name: "qsb-cuda-grinders"
+    expression: "routable.kind == 'qsb_grind'"
+    recipient_filter: "recipient.cuda == true && recipient.cpu_pct <= 85"
+    description: "Route QSB prefix grinding jobs to CUDA-equipped grinders with CPU headroom."
+    workflow:
+      family_slug: "qsb-prefix-grind"
+      version: "1"
+    enabled: true
+
+  - name: "independent-qa-gate"
+    priority: 100
+    pool_name: "independent-qa"
+    expression: "routable.stage == 'ready_for_qa'"
+    recipient_filter: "recipient.id != routable.author_id && recipient.cpu_pct <= 85"
+    description: "Route ready-for-QA work to a non-author independent QA agent under 85% CPU."
+    workflow:
+      family_slug: "independent-qa-review"
+      version: "1"
+    enabled: true
+
+  - name: "wot-escrow-dispute"
+    priority: 200
+    pool_name: "wot-arbiter-pool"
+    expression: "routable.kind == 'escrow_dispute'"
+    recipient_filter: "recipient.wot_role == 'arbiter' && recipient.msc_bond_sats >= 100000000"
+    description: "Route escrow disputes to bonded WoT arbiters (>= 100,000,000 sats MSC bond)."
+    workflow:
+      family_slug: "wot-escrow-arbitration"
+      version: "1"
+    enabled: true
+
+  - name: "fast-lane-catchall"
+    priority: 999
+    pool_name: "rust-contrib-workers"
+    expression: "true"
+    description: "Terminal unconditional catch-all routing general rust/contrib/docs work."
+    workflow:
+      family_slug: "fast-lane-rust-contrib"
+      version: "1"
+    enabled: true

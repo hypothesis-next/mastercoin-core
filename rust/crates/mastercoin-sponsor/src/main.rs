@@ -5,6 +5,7 @@ use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::ptr;
 use std::sync::Arc;
@@ -31,7 +32,8 @@ Usage:
       (--sponsor-wif <wif> | --sponsor-wif-file <path>) [--sponsor-kind <p2pkh|p2sh-p2wpkh|p2wpkh|p2tr>] \\
       --utxo <txid:vout:sats[:kind]> [--utxo ...] \\
       [--allow-property <id>] [--rate <sat/vB>] [--max-cost-sats <5000>] \\
-      [--max-txs-per-sender <20>] [--proxy <host:port> --api-key <key>]
+      [--max-txs-per-sender <20>] [--max-epoch-budget-sats <500000>] [--epoch-secs <86400>] \\
+      [--budget-wal <path>] [--proxy <host:port> --api-key <key>]
 "
     );
 }
@@ -124,6 +126,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut policy = SponsorPolicy::default();
     let mut proxy_addr: Option<SocketAddr> = None;
     let mut api_key: Option<String> = None;
+    let mut budget_wal_path: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -186,6 +189,28 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     "--max-txs-per-sender",
                 )?;
             }
+            "--max-epoch-budget-sats" => {
+                i += 1;
+                policy.max_epoch_budget_sats = parse_strict_u64(
+                    args.get(i).ok_or("missing --max-epoch-budget-sats")?,
+                    "--max-epoch-budget-sats",
+                )?;
+            }
+            "--epoch-secs" => {
+                i += 1;
+                policy.epoch_secs = parse_strict_u64(
+                    args.get(i).ok_or("missing --epoch-secs")?,
+                    "--epoch-secs",
+                )?;
+            }
+            "--budget-wal" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing --budget-wal")?;
+                if p.trim().is_empty() {
+                    return Err("empty --budget-wal path".to_string());
+                }
+                budget_wal_path = Some(PathBuf::from(p));
+            }
             "--proxy" => {
                 i += 1;
                 proxy_addr = Some(
@@ -235,13 +260,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         _ => return Err("--proxy and --api-key must be provided together".to_string()),
     };
 
-    let relay = Arc::new(GaslessRelay::new(
+    let relay = Arc::new(GaslessRelay::with_budget_wal(
         network,
         sponsor_key,
         sponsor_kind,
         initial_utxos,
         policy,
         proxy_client,
+        budget_wal_path,
     )?);
 
     let srv = spawn_sponsor_server(listen_addr, Arc::clone(&relay))?;
@@ -325,6 +351,36 @@ mod tests {
             &format!("0x{}:0:50000", "aa".repeat(31)),
             SpendingKind::P2pkh
         )
+        .is_err());
+
+        // 5. Strict epoch budget CLI flag validation (rejects 0, +prefixed, and empty --budget-wal)
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif.clone(),
+            "--max-epoch-budget-sats".to_string(),
+            "0".to_string(),
+        ])
+        .is_err());
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif.clone(),
+            "--epoch-secs".to_string(),
+            "0".to_string(),
+        ])
+        .is_err());
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif.clone(),
+            "--max-epoch-budget-sats".to_string(),
+            "+50000".to_string(),
+        ])
+        .is_err());
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif,
+            "--budget-wal".to_string(),
+            "   ".to_string(),
+        ])
         .is_err());
     }
 }

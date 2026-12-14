@@ -2,16 +2,23 @@
 //!
 //! Security model:
 //! - User's key NEVER leaves their device.
-//! - `prepare` constructs an unsigned Class C transaction with `vin[0]` = user UTXO and
-//!   `vin[1]` = leased sponsor UTXO, enforcing property whitelist, sender quota, and
-//!   `sponsor_cost_sats <= policy.max_sponsor_cost_sats`.
+//! - `prepare` normalizes canonical prepare-intent digests for idempotent retries, resolves fee
+//!   quotes fail-closed, validates property whitelists, spender-adverse ceiling fee caps,
+//!   per-sender sliding-window quotas, and global WAL-backed epoch pool budgets **before**
+//!   locking any sponsor UTXO — emitting a signed `SponsorCancellationReceipt` on any policy refusal.
 //! - `finalize` checks that the transaction skeleton and outputs are byte-for-byte unchanged,
-//!   cryptographically verifies the user's ECDSA signature on `vin[0]` against `sender_address`,
-//!   and only then co-signs `vin[1]` with the sponsor key.
+//!   cryptographically verifies the user's signature on `vin[0]` against `sender_address`,
+//!   co-signs `vin[1]` with the sponsor key, and commits actual satoshi spend to the epoch budget.
+//!
+//! Adopted from Ductor (github.com/ductor-io/ductor, PRs #174, #187, #204) by Alex Gibson (realtydev), Apache-2.0, re-implemented for mastercoin-core.
 
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::ProxyRpcClient;
 use mastercoin_tx::sighash::{
     bip143_p2wpkh_sighash, bip341_keypath_sighash, legacy_p2pkh_sighash, sign_p2pkh_input,
@@ -19,17 +26,25 @@ use mastercoin_tx::sighash::{
 };
 use mastercoin_tx::{
     build_class_c_tx, build_send_to_many, verify_bip340_schnorr, verify_ecdsa_der,
-    BuildClassCRequest, BuildSendToManyRequest, SecretKey, SendToManyRecipient, SpendingKind,
-    UtxoInput,
+    BuildClassCRequest, BuildSendToManyRequest, BuiltTransaction, SecretKey, SendToManyRecipient,
+    SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
-use mastercoin_wire::hash::hash160;
+use mastercoin_wire::hash::{hash160, sha256};
 use mastercoin_wire::script::p2sh_p2wpkh_script_sig;
+use mastercoin_wire::tx::MAX_MONEY_SATS;
 use mastercoin_wire::{hex, Address, AddressKind, Network, OmniPayload, OutPoint, Transaction};
 
 use crate::dex::{is_test_ecosystem, parse_omni_amount_str, MAX_OMNI_AMOUNT};
-use crate::policy::{SenderQuotaTracker, SponsorPolicy};
+use crate::policy::{
+    checked_fee_sats_ceil, fee_rate_sat_vb_from_sat_kvb_ceil, EpochBudgetSnapshot,
+    EpochBudgetTracker, SenderQuotaTracker, SponsorPolicy,
+};
 use crate::pool::{SponsorPool, SponsorUtxo};
+use crate::receipt::{
+    canonicalize_sender_str, compute_prepare_intent_id, SponsorCancelReason,
+    SponsorCancellationReceipt,
+};
 
 /// Maximum satoshis above the 3x Omni dust threshold allowed on a gasless user's `vin[0]` anchor.
 /// Prevents accidental sweep of large user BTC UTXOs into `sponsor_change_address`.
@@ -37,6 +52,177 @@ pub const MAX_USER_ANCHOR_EXCESS_SATS: u64 = 1_000;
 
 /// Maximum hex-encoded length accepted for `user_signed_tx_hex` (100 KiB raw transaction cap).
 pub const MAX_USER_SIGNED_TX_HEX_LEN: usize = 200_000;
+
+/// Maximum cached prepare intents (active leases + signed cancellation receipts) kept in memory.
+pub const MAX_CACHED_INTENTS: usize = 16_384;
+
+/// Synthetic high-value UTXO amount used strictly for pre-lock ceiling cost modeling.
+const DRY_RUN_SPONSOR_INPUT_SATS: u64 = 100_000_000;
+
+/// Dynamic or static fee quote input for fail-closed sponsor fee resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeeQuote {
+    /// Fee rate in satoshis per virtual byte (`>= 1`; `0` fails closed).
+    SatPerVb(u64),
+    /// Fractional fee rate in satoshis per 1,000 virtual bytes (`>= 1`; `0` fails closed;
+    /// always rounds UP via spender-adverse ceiling arithmetic).
+    SatPerKvb(u64),
+}
+
+impl FeeQuote {
+    /// Convert to a positive integer `sat/vB` rate using spender-adverse ceiling rounding,
+    /// failing closed on `0`.
+    pub fn to_effective_sat_vb_ceil(self) -> Result<u64, String> {
+        match self {
+            FeeQuote::SatPerVb(0) => {
+                Err("fee quote unavailable: resolved 0 sat/vB (fail-closed)".to_string())
+            }
+            FeeQuote::SatPerVb(rate) => Ok(rate),
+            FeeQuote::SatPerKvb(rate_kvb) => fee_rate_sat_vb_from_sat_kvb_ceil(rate_kvb),
+        }
+    }
+}
+
+/// Validate a resolved fee quote fail-closed.
+///
+/// Rejects `Err(...)`, `Ok(None)`, `Ok(Some(FeeQuote::SatPerVb(0)))`, and
+/// `Ok(Some(FeeQuote::SatPerKvb(0)))`.
+pub fn resolve_fee_quote_fail_closed(
+    quote_result: Result<Option<FeeQuote>, String>,
+) -> Result<FeeQuote, String> {
+    let quote = quote_result
+        .map_err(|e| format!("fee quote unavailable: {}", e))?
+        .ok_or_else(|| "fee quote unavailable: oracle returned None".to_string())?;
+    let _ = quote.to_effective_sat_vb_ceil()?;
+    Ok(quote)
+}
+
+/// Parse a Bitcoin Core / `mastercoin-proxy` `estimatesmartfee` JSON-RPC response fail-closed
+/// into `FeeQuote::SatPerKvb(sat_per_kvb)`.
+pub fn parse_estimatesmartfee_quote_fail_closed(
+    status_code: u16,
+    body: &str,
+) -> Result<FeeQuote, String> {
+    if status_code != 200 {
+        return Err(format!(
+            "estimatesmartfee failed with HTTP status {}",
+            status_code
+        ));
+    }
+    if jsonrpc_has_error(body) {
+        return Err("estimatesmartfee returned JSON-RPC error".to_string());
+    }
+    let res_idx = body
+        .find("\"result\"")
+        .ok_or_else(|| "estimatesmartfee missing result field".to_string())?;
+    let after_key = &body[res_idx + "\"result\"".len()..];
+    let colon = after_key
+        .find(':')
+        .ok_or_else(|| "estimatesmartfee malformed result field".to_string())?;
+    let result_part = after_key[colon + 1..].trim_start();
+    if !result_part.starts_with('{') {
+        return Err("estimatesmartfee result is not a JSON object".to_string());
+    }
+    if let Some(err_idx) = result_part.find("\"errors\"") {
+        let after_err = &result_part[err_idx + "\"errors\"".len()..];
+        if let Some(c) = after_err.find(':') {
+            let arr = after_err[c + 1..].trim_start();
+            if arr.starts_with('[') && !arr[1..].trim_start().starts_with(']') {
+                return Err("estimatesmartfee reported estimation errors".to_string());
+            }
+        }
+    }
+    let fr_idx = result_part
+        .find("\"feerate\"")
+        .ok_or_else(|| "estimatesmartfee missing feerate".to_string())?;
+    let after_fr = &result_part[fr_idx + "\"feerate\"".len()..];
+    let fr_colon = after_fr
+        .find(':')
+        .ok_or_else(|| "estimatesmartfee malformed feerate".to_string())?;
+    let val = after_fr[fr_colon + 1..].trim_start();
+    let token_len = val
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    if token_len == 0 {
+        return Err("estimatesmartfee feerate is not a positive decimal".to_string());
+    }
+    if let Some(next_b) = val.as_bytes().get(token_len).copied() {
+        if !matches!(next_b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+            return Err("estimatesmartfee feerate contains unsupported trailing token".to_string());
+        }
+    }
+    let sat_per_kvb = parse_omni_amount_str(&val[..token_len], true)
+        .ok_or_else(|| "estimatesmartfee feerate invalid BTC/kvB decimal".to_string())?;
+    if sat_per_kvb == 0 || sat_per_kvb > MAX_MONEY_SATS {
+        return Err("estimatesmartfee feerate out of valid range (must be >= 1 sat/kvB)".to_string());
+    }
+    Ok(FeeQuote::SatPerKvb(sat_per_kvb))
+}
+
+/// Structured failure returned by receipt-aware `prepare` methods.
+#[derive(Debug, Clone)]
+pub enum PrepareError {
+    /// Policy or fee-quote refusal accompanied by a signed, offline-verifiable cancellation receipt.
+    /// Invariant: zero sponsor UTXOs were locked and nothing was broadcast.
+    Cancelled {
+        message: String,
+        receipt: SponsorCancellationReceipt,
+    },
+    /// Structural validation, pool exhaustion, or transport failure outside the 5 policy reasons.
+    Rejected(String),
+}
+
+impl PrepareError {
+    pub fn receipt(&self) -> Option<&SponsorCancellationReceipt> {
+        match self {
+            PrepareError::Cancelled { receipt, .. } => Some(receipt),
+            PrepareError::Rejected(_) => None,
+        }
+    }
+
+    pub fn into_receipt(self) -> Option<SponsorCancellationReceipt> {
+        match self {
+            PrepareError::Cancelled { receipt, .. } => Some(receipt),
+            PrepareError::Rejected(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PrepareError::Cancelled { message, .. } => f.write_str(message),
+            PrepareError::Rejected(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn spending_kind_tag(kind: SpendingKind) -> u8 {
+    match kind {
+        SpendingKind::P2pkh => 1,
+        SpendingKind::P2shP2wpkh => 2,
+        SpendingKind::P2wpkh => 3,
+        SpendingKind::P2tr => 4,
+    }
+}
+
+fn spending_kind_weight_wu(kind: SpendingKind) -> usize {
+    let (base, wit) = kind.to_vsize_input_type().byte_sizes();
+    base * 4 + wit
+}
+
+fn normalize_outpoint_for_intent(txid_str: &str, vout: u32) -> OutPoint {
+    let trimmed = txid_str.trim();
+    if let Ok(op) = parse_strict_txid_outpoint(trimmed, vout) {
+        op
+    } else {
+        OutPoint {
+            txid: sha256(trimmed.to_ascii_lowercase().as_bytes()),
+            vout,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PrepareRequest {
@@ -48,6 +234,22 @@ pub struct PrepareRequest {
     pub property_id: u32,
     pub amount: u64,
     pub recipient_address: String,
+}
+
+impl PrepareRequest {
+    /// Compute the normalized 64-char hex canonical prepare-intent digest for this request.
+    pub fn intent_id(&self) -> String {
+        let outpoint = normalize_outpoint_for_intent(&self.sender_txid, self.sender_vout);
+        let canonical_recip = canonicalize_sender_str(&self.recipient_address);
+        let mut payload = Vec::with_capacity(32 + canonical_recip.len());
+        payload.extend_from_slice(b"simple_send\0");
+        payload.push(spending_kind_tag(self.sender_kind));
+        payload.extend_from_slice(&self.sender_value_sats.to_be_bytes());
+        payload.extend_from_slice(&self.amount.to_be_bytes());
+        payload.extend_from_slice(&(canonical_recip.len() as u32).to_le_bytes());
+        payload.extend_from_slice(canonical_recip.as_bytes());
+        compute_prepare_intent_id(&self.sender_address, &outpoint, self.property_id, &payload)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +269,25 @@ pub struct PrepareBatchRequest {
     pub recipients: Vec<BatchRecipientSpec>,
 }
 
+impl PrepareBatchRequest {
+    /// Compute the normalized 64-char hex canonical prepare-intent digest for this batch request.
+    pub fn intent_id(&self) -> String {
+        let outpoint = normalize_outpoint_for_intent(&self.sender_txid, self.sender_vout);
+        let mut payload = Vec::with_capacity(32 + self.recipients.len() * 48);
+        payload.extend_from_slice(b"send_to_many\0");
+        payload.push(spending_kind_tag(self.sender_kind));
+        payload.extend_from_slice(&self.sender_value_sats.to_be_bytes());
+        payload.extend_from_slice(&(self.recipients.len() as u32).to_le_bytes());
+        for r in &self.recipients {
+            let canon_addr = canonicalize_sender_str(&r.address);
+            payload.extend_from_slice(&(canon_addr.len() as u32).to_le_bytes());
+            payload.extend_from_slice(canon_addr.as_bytes());
+            payload.extend_from_slice(&r.amount.to_be_bytes());
+        }
+        compute_prepare_intent_id(&self.sender_address, &outpoint, self.property_id, &payload)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PrepareSwapRequest {
     pub sender_address: String,
@@ -82,6 +303,28 @@ pub struct PrepareSwapRequest {
     pub amount_desired: u64,
     /// If true, builds Type 27 `MetaDexCancelPair` instead of Type 25 `MetaDexTrade`.
     pub cancel_pair: bool,
+}
+
+impl PrepareSwapRequest {
+    /// Compute the normalized 64-char hex canonical prepare-intent digest for this swap request.
+    pub fn intent_id(&self) -> String {
+        let outpoint = normalize_outpoint_for_intent(&self.sender_txid, self.sender_vout);
+        let mut payload = Vec::with_capacity(48);
+        payload.extend_from_slice(b"metadex\0");
+        payload.push(spending_kind_tag(self.sender_kind));
+        payload.extend_from_slice(&self.sender_value_sats.to_be_bytes());
+        payload.push(u8::from(self.cancel_pair));
+        payload.extend_from_slice(&self.property_for_sale.to_be_bytes());
+        payload.extend_from_slice(&self.amount_for_sale.to_be_bytes());
+        payload.extend_from_slice(&self.property_desired.to_be_bytes());
+        payload.extend_from_slice(&self.amount_desired.to_be_bytes());
+        compute_prepare_intent_id(
+            &self.sender_address,
+            &outpoint,
+            self.property_for_sale,
+            &payload,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,9 +354,136 @@ pub struct FinalizeResponse {
     pub broadcasted: bool,
 }
 
+#[derive(Debug, Clone)]
+enum CachedPrepareOutcome {
+    ActiveLease(PrepareResponse),
+    Cancelled(SponsorCancellationReceipt),
+}
+
+#[derive(Debug, Clone)]
+struct ActiveLeaseTrack {
+    intent_id: String,
+    expires_at_unix: u64,
+}
+
 struct RelayInner {
     pool: SponsorPool,
     quotas: SenderQuotaTracker,
+    epoch_budget: EpochBudgetTracker,
+    intent_cache: HashMap<String, CachedPrepareOutcome>,
+    active_lease_tracks: HashMap<String, ActiveLeaseTrack>,
+    observed_utxo_kinds: Vec<SpendingKind>,
+    fee_quote_override: Option<Result<Option<FeeQuote>, String>>,
+    live_fee_quote_conf_target: Option<u32>,
+}
+
+impl RelayInner {
+    fn observe_kind(&mut self, kind: SpendingKind) {
+        if !self.observed_utxo_kinds.contains(&kind) {
+            self.observed_utxo_kinds.push(kind);
+        }
+    }
+
+    fn worst_case_sponsor_kind(&self, fallback: SpendingKind) -> SpendingKind {
+        self.observed_utxo_kinds
+            .iter()
+            .copied()
+            .max_by_key(|&k| spending_kind_weight_wu(k))
+            .unwrap_or(fallback)
+    }
+
+    /// Reconcile unsigned `prepare` leases whose TTL has elapsed: `SponsorPool::evict_expired`
+    /// reclaims the untouched UTXOs back into `available`, and their unsigned budget reservations
+    /// are explicitly released as returned-unspent. (Any reservation NOT in `active_lease_tracks`,
+    /// such as an indeterminate broadcast or a crash-recovered WAL reservation, is left to
+    /// `EpochBudgetTracker::sync_clock` to pin in `pinned_expired_sats`.)
+    fn reconcile_expired_unsigned_leases(&mut self, now_unix: u64, epoch_secs: u64) {
+        self.pool.evict_expired(now_unix);
+        let expired_leases: Vec<(String, String)> = self
+            .active_lease_tracks
+            .iter()
+            .filter_map(|(lease_id, track)| {
+                if now_unix >= track.expires_at_unix {
+                    Some((lease_id.clone(), track.intent_id.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (lease_id, intent_id) in expired_leases {
+            self.active_lease_tracks.remove(&lease_id);
+            if matches!(
+                self.intent_cache.get(&intent_id),
+                Some(CachedPrepareOutcome::ActiveLease(r)) if r.lease_id == lease_id
+            ) {
+                self.intent_cache.remove(&intent_id);
+            }
+            let _ = self
+                .epoch_budget
+                .release_returned(&lease_id, now_unix, epoch_secs);
+        }
+        let _ = self.epoch_budget.sync_clock(now_unix, epoch_secs);
+    }
+
+    fn check_cached_intent(
+        &mut self,
+        intent_id: &str,
+        now_unix: u64,
+        lease_ttl_secs: u64,
+        epoch_secs: u64,
+    ) -> Option<Result<PrepareResponse, SponsorCancellationReceipt>> {
+        self.reconcile_expired_unsigned_leases(now_unix, epoch_secs);
+        let outcome = self.intent_cache.get(intent_id).cloned()?;
+        match outcome {
+            CachedPrepareOutcome::ActiveLease(resp) => {
+                if now_unix < resp.expires_at_unix
+                    && self.active_lease_tracks.contains_key(&resp.lease_id)
+                {
+                    Some(Ok(resp))
+                } else {
+                    self.intent_cache.remove(intent_id);
+                    None
+                }
+            }
+            CachedPrepareOutcome::Cancelled(receipt) => {
+                if now_unix < receipt.timestamp_unix.saturating_add(lease_ttl_secs) {
+                    Some(Err(receipt))
+                } else {
+                    self.intent_cache.remove(intent_id);
+                    None
+                }
+            }
+        }
+    }
+
+    fn insert_intent_cache(
+        &mut self,
+        intent_id: String,
+        outcome: CachedPrepareOutcome,
+        now_unix: u64,
+        lease_ttl_secs: u64,
+    ) {
+        if !self.intent_cache.contains_key(&intent_id)
+            && self.intent_cache.len() >= MAX_CACHED_INTENTS
+        {
+            let active_tracks = &self.active_lease_tracks;
+            self.intent_cache.retain(|_, v| match v {
+                CachedPrepareOutcome::ActiveLease(r) => {
+                    now_unix < r.expires_at_unix && active_tracks.contains_key(&r.lease_id)
+                }
+                CachedPrepareOutcome::Cancelled(rec) => {
+                    now_unix < rec.timestamp_unix.saturating_add(lease_ttl_secs)
+                }
+            });
+            if self.intent_cache.len() >= MAX_CACHED_INTENTS {
+                if let Some(evict_key) = self.intent_cache.keys().next().cloned() {
+                    self.intent_cache.remove(&evict_key);
+                }
+            }
+        }
+        self.intent_cache.insert(intent_id, outcome);
+    }
 }
 
 pub struct GaslessRelay {
@@ -135,7 +505,37 @@ impl GaslessRelay {
         policy: SponsorPolicy,
         proxy_client: Option<ProxyRpcClient>,
     ) -> Result<Self, String> {
+        Self::with_budget_wal(
+            network,
+            sponsor_key,
+            sponsor_kind,
+            initial_utxos,
+            policy,
+            proxy_client,
+            None,
+        )
+    }
+
+    pub fn with_budget_wal(
+        network: Network,
+        sponsor_key: SecretKey,
+        sponsor_kind: SpendingKind,
+        initial_utxos: Vec<SponsorUtxo>,
+        policy: SponsorPolicy,
+        proxy_client: Option<ProxyRpcClient>,
+        budget_wal_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         policy.validate()?;
+        let epoch_budget = EpochBudgetTracker::open(budget_wal_path)?;
+        let mut observed_utxo_kinds = Vec::new();
+        for u in &initial_utxos {
+            if !observed_utxo_kinds.contains(&u.kind) {
+                observed_utxo_kinds.push(u.kind);
+            }
+        }
+        if observed_utxo_kinds.is_empty() {
+            observed_utxo_kinds.push(sponsor_kind);
+        }
         let sponsor_change_address =
             sponsor_address_for_kind(&sponsor_key, sponsor_kind, network);
         Ok(Self {
@@ -148,6 +548,12 @@ impl GaslessRelay {
             inner: Mutex::new(RelayInner {
                 pool: SponsorPool::new(initial_utxos),
                 quotas: SenderQuotaTracker::default(),
+                epoch_budget,
+                intent_cache: HashMap::new(),
+                active_lease_tracks: HashMap::new(),
+                observed_utxo_kinds,
+                fee_quote_override: None,
+                live_fee_quote_conf_target: None,
             }),
         })
     }
@@ -165,9 +571,85 @@ impl GaslessRelay {
             .map_err(|_| "sponsor relay internal state lock poisoned".to_string())
     }
 
-    fn return_utxo_best_effort(&self, utxo: SponsorUtxo) {
+    /// Configure an explicit dynamic fee-quote override (used for testing fail-closed quote outages
+    /// or injecting externally polled `FeeQuote::SatPerKvb` / `FeeQuote::SatPerVb` quotes).
+    pub fn set_fee_quote_override(&self, quote: Option<Result<Option<FeeQuote>, String>>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.fee_quote_override = quote;
+        }
+    }
+
+    /// Enable or disable live `estimatesmartfee(conf_target)` fee quoting through `proxy_client`.
+    /// When enabled (`Some(blocks)`), any missing `proxy_client`, RPC error, or `0` feerate
+    /// fails closed with `SponsorCancelReason::FeeQuoteUnavailable`.
+    pub fn set_live_fee_quote_conf_target(&self, conf_target: Option<u32>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.live_fee_quote_conf_target = conf_target;
+        }
+    }
+
+    /// Return the current global pool epoch budget accounting snapshot.
+    pub fn epoch_budget_snapshot(&self, now_unix: u64) -> EpochBudgetSnapshot {
+        let Ok(mut guard) = self.inner.lock() else {
+            return EpochBudgetSnapshot {
+                epoch_index: 0,
+                committed_sats: 0,
+                reserved_sats: 0,
+                pinned_expired_sats: 0,
+                active_reservations: 0,
+            };
+        };
+        guard.reconcile_expired_unsigned_leases(now_unix, self.policy.epoch_secs);
+        guard
+            .epoch_budget
+            .snapshot(now_unix, self.policy.epoch_secs)
+            .unwrap_or(EpochBudgetSnapshot {
+                epoch_index: 0,
+                committed_sats: 0,
+                reserved_sats: 0,
+                pinned_expired_sats: 0,
+                active_reservations: 0,
+            })
+    }
+
+    /// Retrieve a cached signed cancellation receipt by canonical `intent_id` if still within TTL.
+    pub fn get_cancellation_receipt(
+        &self,
+        intent_id: &str,
+        now_unix: u64,
+    ) -> Option<SponsorCancellationReceipt> {
+        let mut guard = self.inner.lock().ok()?;
+        match guard.check_cached_intent(
+            intent_id,
+            now_unix,
+            self.policy.lease_ttl_secs,
+            self.policy.epoch_secs,
+        )? {
+            Ok(_) => None,
+            Err(receipt) => Some(receipt),
+        }
+    }
+
+    fn release_failed_finalize(&self, lease_id: &str, utxo: SponsorUtxo, now_unix: u64, pin_spend: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.pool.return_utxo(utxo);
+            if let Some(track) = guard.active_lease_tracks.remove(lease_id) {
+                if matches!(
+                    guard.intent_cache.get(&track.intent_id),
+                    Some(CachedPrepareOutcome::ActiveLease(r)) if r.lease_id == lease_id
+                ) {
+                    guard.intent_cache.remove(&track.intent_id);
+                }
+            }
+            if pin_spend {
+                let _ = guard
+                    .epoch_budget
+                    .pin_unreturned(lease_id, now_unix, self.policy.epoch_secs);
+            } else {
+                let _ = guard
+                    .epoch_budget
+                    .release_returned(lease_id, now_unix, self.policy.epoch_secs);
+            }
         }
     }
 
@@ -179,12 +661,11 @@ impl GaslessRelay {
         }
     }
 
-    pub fn pool_snapshot(&self) -> (usize, usize, u64, u64, u64) {
+    pub fn pool_snapshot_at(&self, now_unix: u64) -> (usize, usize, u64, u64, u64) {
         let Ok(mut guard) = self.inner.lock() else {
             return (0, 0, 0, 0, 0);
         };
-        let now = Self::now_unix();
-        guard.pool.evict_expired(now);
+        guard.reconcile_expired_unsigned_leases(now_unix, self.policy.epoch_secs);
         (
             guard.pool.available_count(),
             guard.pool.active_lease_count(),
@@ -194,30 +675,424 @@ impl GaslessRelay {
         )
     }
 
+    pub fn pool_snapshot(&self) -> (usize, usize, u64, u64, u64) {
+        self.pool_snapshot_at(Self::now_unix())
+    }
+
     pub fn add_sponsor_utxo(&self, utxo: SponsorUtxo) {
         if let Ok(mut guard) = self.inner.lock() {
+            guard.observe_kind(utxo.kind);
             guard.pool.add_utxo(utxo);
         }
     }
 
-    /// Phase 1: Validate policy, lease a sponsor UTXO, and return an unsigned Class C draft.
-    pub fn prepare(&self, req: &PrepareRequest, now_unix: u64) -> Result<PrepareResponse, String> {
-        if !self.policy.is_property_allowed(req.property_id) {
-            return Err(format!(
-                "property {} is not whitelisted for gasless fee sponsorship",
-                req.property_id
-            ));
+    fn current_fee_quote_input(&self) -> Result<Result<Option<FeeQuote>, String>, String> {
+        let (override_q, live_target) = {
+            let guard = self.lock_inner()?;
+            (
+                guard.fee_quote_override.clone(),
+                guard.live_fee_quote_conf_target,
+            )
+        };
+        if let Some(ov) = override_q {
+            return Ok(ov);
         }
-        if req.amount == 0 || req.amount > MAX_OMNI_AMOUNT {
-            return Err("amount must be in 1..=MAX_INT_8_BYTES (i64::MAX)".to_string());
+        if let Some(conf_target) = live_target {
+            if conf_target == 0 {
+                return Ok(Err("invalid estimatesmartfee conf_target 0".to_string()));
+            }
+            let Some(ref client) = self.proxy_client else {
+                return Ok(Err(
+                    "live fee quote requested without upstream proxy_client".to_string(),
+                ));
+            };
+            let quote_res = client
+                .estimate_smart_fee(conf_target)
+                .and_then(|resp| parse_estimatesmartfee_quote_fail_closed(resp.status_code, &resp.body))
+                .map(Some);
+            return Ok(quote_res);
+        }
+        Ok(Ok(Some(FeeQuote::SatPerVb(self.policy.fee_rate_sat_vb))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_and_cache_cancellation(
+        &self,
+        guard: &mut RelayInner,
+        intent_id: &str,
+        sender: &str,
+        property_id: u32,
+        requested_cost_sats: Option<u64>,
+        policy_cap_sats: u64,
+        reason: SponsorCancelReason,
+        now_unix: u64,
+        message: String,
+    ) -> PrepareError {
+        match SponsorCancellationReceipt::sign(
+            &self.sponsor_key,
+            intent_id.to_string(),
+            sender.to_string(),
+            property_id,
+            requested_cost_sats,
+            policy_cap_sats,
+            reason,
+            now_unix,
+        ) {
+            Ok(receipt) => {
+                guard.insert_intent_cache(
+                    intent_id.to_string(),
+                    CachedPrepareOutcome::Cancelled(receipt.clone()),
+                    now_unix,
+                    self.policy.lease_ttl_secs,
+                );
+                PrepareError::Cancelled { message, receipt }
+            }
+            Err(sign_err) => PrepareError::Rejected(format!(
+                "{} (failed signing cancellation receipt: {})",
+                message, sign_err
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_guarded_prepare<F>(
+        &self,
+        intent_id: String,
+        sender_addr: Address,
+        sender_kind: SpendingKind,
+        sender_value_sats: u64,
+        property_id: u32,
+        lease_token_amount: u64,
+        effective_fee_rate_sat_vb: u64,
+        now_unix: u64,
+        build_fn: F,
+    ) -> Result<PrepareResponse, PrepareError>
+    where
+        F: Fn(&SponsorUtxo, u64) -> Result<BuiltTransaction, String>,
+    {
+        let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+
+        if let Some(cached) = guard.check_cached_intent(
+            &intent_id,
+            now_unix,
+            self.policy.lease_ttl_secs,
+            self.policy.epoch_secs,
+        ) {
+            return cached.map_err(|receipt| PrepareError::Cancelled {
+                message: format!(
+                    "cached sponsor cancellation ({})",
+                    receipt.reason_code.as_str()
+                ),
+                receipt,
+            });
         }
 
-        let sender_addr = Address::parse(&req.sender_address)
-            .map_err(|e| format!("invalid sender_address: {}", e))?;
-        let recipient_addr = Address::parse(&req.recipient_address)
-            .map_err(|e| format!("invalid recipient_address: {}", e))?;
+        let canonical_sender = sender_addr.encode();
+
+        // 1. Pre-lock dry-run ceiling cost estimation using worst-case configured sponsor input kind.
+        //    Validates transaction builder rules and computes spender-adverse ceiling satoshi cost
+        //    BEFORE touching SenderQuotaTracker, EpochBudgetTracker, or SponsorPool!
+        let worst_kind = guard.worst_case_sponsor_kind(self.sponsor_kind);
+        let dry_utxo = SponsorUtxo {
+            outpoint: OutPoint {
+                txid: [0u8; 32],
+                vout: 0,
+            },
+            value_sats: DRY_RUN_SPONSOR_INPUT_SATS,
+            kind: worst_kind,
+        };
+        let dry_built = build_fn(&dry_utxo, effective_fee_rate_sat_vb)
+            .map_err(PrepareError::Rejected)?;
+        let _ = checked_fee_sats_ceil(
+            dry_built.modeled_vsize as u64,
+            effective_fee_rate_sat_vb,
+        )
+        .map_err(PrepareError::Rejected)?;
+        let ceiling_cost_sats = DRY_RUN_SPONSOR_INPUT_SATS.saturating_sub(dry_built.change_sats);
+
+        if ceiling_cost_sats > self.policy.max_sponsor_cost_sats {
+            let msg = format!(
+                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat (sender UTXO must hold at least dust)",
+                ceiling_cost_sats, self.policy.max_sponsor_cost_sats
+            );
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &canonical_sender,
+                property_id,
+                Some(ceiling_cost_sats),
+                self.policy.max_sponsor_cost_sats,
+                SponsorCancelReason::CapExceeded,
+                now_unix,
+                msg,
+            ));
+        }
+
+        // 2. Per-sender sliding-window quota check (before UTXO lock).
+        if let Err(quota_err) = guard.quotas.check_and_record(
+            &canonical_sender,
+            now_unix,
+            self.policy.max_txs_per_sender,
+            self.policy.window_secs,
+        ) {
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &canonical_sender,
+                property_id,
+                Some(ceiling_cost_sats),
+                self.policy.max_sponsor_cost_sats,
+                SponsorCancelReason::SenderQuotaExceeded,
+                now_unix,
+                quota_err,
+            ));
+        }
+
+        // 3. Global pool epoch budget pre-check (before UTXO lock).
+        if let Err(budget_err) = guard.epoch_budget.check_available(
+            ceiling_cost_sats,
+            now_unix,
+            self.policy.max_epoch_budget_sats,
+            self.policy.epoch_secs,
+        ) {
+            guard.quotas.rollback_last(&canonical_sender, now_unix);
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &canonical_sender,
+                property_id,
+                Some(ceiling_cost_sats),
+                self.policy.max_epoch_budget_sats,
+                SponsorCancelReason::EpochBudgetExceeded,
+                now_unix,
+                budget_err,
+            ));
+        }
+
+        // 4. Acquire a real sponsor UTXO from SponsorPool.
+        let sponsor_utxo = match guard.pool.acquire_utxo(now_unix, ceiling_cost_sats) {
+            Ok(u) => u,
+            Err(e) => {
+                guard.quotas.rollback_last(&canonical_sender, now_unix);
+                return Err(PrepareError::Rejected(e));
+            }
+        };
+
+        let built = match build_fn(&sponsor_utxo, effective_fee_rate_sat_vb) {
+            Ok(b) => b,
+            Err(e) => {
+                guard.pool.return_utxo(sponsor_utxo);
+                guard.quotas.rollback_last(&canonical_sender, now_unix);
+                return Err(PrepareError::Rejected(e));
+            }
+        };
+
+        // Re-verify actual cost (e.g. if sub-dust change was absorbed into miner fee on a small UTXO).
+        let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
+        if sponsor_cost_sats > self.policy.max_sponsor_cost_sats {
+            guard.pool.return_utxo(sponsor_utxo);
+            guard.quotas.rollback_last(&canonical_sender, now_unix);
+            let msg = format!(
+                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat",
+                sponsor_cost_sats, self.policy.max_sponsor_cost_sats
+            );
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &canonical_sender,
+                property_id,
+                Some(sponsor_cost_sats),
+                self.policy.max_sponsor_cost_sats,
+                SponsorCancelReason::CapExceeded,
+                now_unix,
+                msg,
+            ));
+        }
+
+        let reserve_sats = ceiling_cost_sats.max(sponsor_cost_sats);
+        if reserve_sats > ceiling_cost_sats {
+            if let Err(budget_err) = guard.epoch_budget.check_available(
+                reserve_sats,
+                now_unix,
+                self.policy.max_epoch_budget_sats,
+                self.policy.epoch_secs,
+            ) {
+                guard.pool.return_utxo(sponsor_utxo);
+                guard.quotas.rollback_last(&canonical_sender, now_unix);
+                return Err(self.sign_and_cache_cancellation(
+                    &mut guard,
+                    &intent_id,
+                    &canonical_sender,
+                    property_id,
+                    Some(reserve_sats),
+                    self.policy.max_epoch_budget_sats,
+                    SponsorCancelReason::EpochBudgetExceeded,
+                    now_unix,
+                    budget_err,
+                ));
+            }
+        }
+
+        let expires_at_unix = now_unix.saturating_add(self.policy.lease_ttl_secs);
+        let unsigned_tx_hex = hex::encode(&built.tx.serialize());
+        let payload_hex = built.payload_hex.clone();
+        let fee_sats = built.fee_sats;
+
+        let lease = guard.pool.insert_lease(
+            sender_addr,
+            sender_kind,
+            sender_value_sats,
+            property_id,
+            lease_token_amount,
+            sponsor_utxo,
+            built.tx,
+            fee_sats,
+            built.change_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        );
+
+        if let Err(wal_err) = guard.epoch_budget.reserve(
+            &lease.lease_id,
+            reserve_sats,
+            expires_at_unix,
+            now_unix,
+            self.policy.max_epoch_budget_sats,
+            self.policy.epoch_secs,
+        ) {
+            if let Ok(rolled) = guard.pool.take_lease(&lease.lease_id, now_unix) {
+                guard.pool.return_utxo(rolled.sponsor_utxo);
+            }
+            guard.quotas.rollback_last(&canonical_sender, now_unix);
+            return Err(PrepareError::Rejected(wal_err));
+        }
+
+        let resp = PrepareResponse {
+            lease_id: lease.lease_id.clone(),
+            unsigned_tx_hex,
+            payload_hex,
+            fee_sats,
+            sponsor_cost_sats,
+            expires_at_unix,
+        };
+
+        guard.active_lease_tracks.insert(
+            lease.lease_id,
+            ActiveLeaseTrack {
+                intent_id: intent_id.clone(),
+                expires_at_unix,
+            },
+        );
+        guard.insert_intent_cache(
+            intent_id,
+            CachedPrepareOutcome::ActiveLease(resp.clone()),
+            now_unix,
+            self.policy.lease_ttl_secs,
+        );
+
+        Ok(resp)
+    }
+
+    /// Phase 1: Validate policy, lease a sponsor UTXO, and return an unsigned Class C draft.
+    pub fn prepare(&self, req: &PrepareRequest, now_unix: u64) -> Result<PrepareResponse, String> {
+        self.prepare_with_cancellation_receipt(req, now_unix)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Phase 1 (receipt-aware): Identical to [`Self::prepare`], returning a signed
+    /// [`SponsorCancellationReceipt`] inside [`PrepareError::Cancelled`] on any policy or
+    /// fail-closed fee-quote refusal with zero sponsor UTXOs locked.
+    pub fn prepare_with_cancellation_receipt(
+        &self,
+        req: &PrepareRequest,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, PrepareError> {
+        let quote_input = self
+            .current_fee_quote_input()
+            .map_err(PrepareError::Rejected)?;
+        self.prepare_with_quote(req, quote_input, now_unix)
+    }
+
+    /// Phase 1 with explicit resolved fee quote (supports `None` / `Err` / `0` fail-closed testing
+    /// and fractional `FeeQuote::SatPerKvb` upward rounding).
+    pub fn prepare_with_quote(
+        &self,
+        req: &PrepareRequest,
+        fee_quote: Result<Option<FeeQuote>, String>,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, PrepareError> {
+        let intent_id = req.intent_id();
+        {
+            let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+            if let Some(cached) = guard.check_cached_intent(
+                &intent_id,
+                now_unix,
+                self.policy.lease_ttl_secs,
+                self.policy.epoch_secs,
+            ) {
+                return cached.map_err(|receipt| PrepareError::Cancelled {
+                    message: format!(
+                        "cached sponsor cancellation ({})",
+                        receipt.reason_code.as_str()
+                    ),
+                    receipt,
+                });
+            }
+        }
+
+        let effective_fee_rate_sat_vb = match resolve_fee_quote_fail_closed(fee_quote)
+            .and_then(|q| q.to_effective_sat_vb_ceil())
+        {
+            Ok(rate) => rate,
+            Err(quote_err) => {
+                let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+                return Err(self.sign_and_cache_cancellation(
+                    &mut guard,
+                    &intent_id,
+                    &req.sender_address,
+                    req.property_id,
+                    None,
+                    self.policy.max_sponsor_cost_sats,
+                    SponsorCancelReason::FeeQuoteUnavailable,
+                    now_unix,
+                    quote_err,
+                ));
+            }
+        };
+
+        if !self.policy.is_property_allowed(req.property_id) {
+            let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+            let msg = format!(
+                "property {} is not whitelisted for gasless fee sponsorship",
+                req.property_id
+            );
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &req.sender_address,
+                req.property_id,
+                None,
+                self.policy.max_sponsor_cost_sats,
+                SponsorCancelReason::PropertyUnconfigured,
+                now_unix,
+                msg,
+            ));
+        }
+
+        if req.amount == 0 || req.amount > MAX_OMNI_AMOUNT {
+            return Err(PrepareError::Rejected(
+                "amount must be in 1..=MAX_INT_8_BYTES (i64::MAX)".to_string(),
+            ));
+        }
+
+        let sender_addr = Address::parse(req.sender_address.trim())
+            .map_err(|e| PrepareError::Rejected(format!("invalid sender_address: {}", e)))?;
+        let recipient_addr = Address::parse(req.recipient_address.trim())
+            .map_err(|e| PrepareError::Rejected(format!("invalid recipient_address: {}", e)))?;
         if !self.addr_matches_network(&sender_addr) || !self.addr_matches_network(&recipient_addr) {
-            return Err("sender and recipient addresses must match relay network".to_string());
+            return Err(PrepareError::Rejected(
+                "sender and recipient addresses must match relay network".to_string(),
+            ));
         }
 
         // Enforce strict Omni dust anchor bounds on vin[0]:
@@ -232,166 +1107,209 @@ impl GaslessRelay {
             DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         );
         if req.sender_value_sats < sender_min_dust {
-            return Err(format!(
+            return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
                 req.sender_value_sats, sender_min_dust
-            ));
+            )));
         }
         let max_anchor = sender_min_dust
             .max(recip_min_dust)
             .saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
-            return Err(format!(
+            return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
                 req.sender_value_sats, max_anchor
-            ));
+            )));
         }
 
-        let sender_outpoint = parse_strict_txid_outpoint(&req.sender_txid, req.sender_vout)?;
+        let sender_outpoint = parse_strict_txid_outpoint(req.sender_txid.trim(), req.sender_vout)
+            .map_err(PrepareError::Rejected)?;
 
         // When upstream proxy is configured, verify vin[0] exists on-chain with exact value & scriptPubKey
         if let Some(client) = &self.proxy_client {
             verify_sender_utxo_onchain(
                 client,
-                &req.sender_txid,
+                req.sender_txid.trim(),
                 req.sender_vout,
                 req.sender_value_sats,
                 &sender_addr,
-            )?;
+            )
+            .map_err(PrepareError::Rejected)?;
         }
 
-        let mut guard = self.lock_inner()?;
-        let canonical_sender = sender_addr.encode();
-        guard.quotas.check_and_record(
-            &canonical_sender,
-            now_unix,
-            self.policy.max_txs_per_sender,
-            self.policy.window_secs,
-        )?;
+        let property_id = req.property_id;
+        let amount = req.amount;
+        let sender_value_sats = req.sender_value_sats;
+        let sender_kind = req.sender_kind;
 
-        let sponsor_utxo = guard
-            .pool
-            .acquire_utxo(now_unix, self.policy.max_sponsor_cost_sats)?;
-
-        // Build UNSIGNED Class C transaction (secret_key: None on both inputs)
-        let build_res = build_class_c_tx(&BuildClassCRequest {
-            payload: OmniPayload::SimpleSend {
-                property_id: req.property_id,
-                amount: req.amount,
-            },
-            recipient: Some(recipient_addr),
-            sender_inputs: vec![UtxoInput {
-                outpoint: sender_outpoint,
-                value_sats: req.sender_value_sats,
-                kind: req.sender_kind,
-                secret_key: None,
-            }],
-            fee_inputs: vec![UtxoInput {
-                outpoint: sponsor_utxo.outpoint.clone(),
-                value_sats: sponsor_utxo.value_sats,
-                kind: sponsor_utxo.kind,
-                secret_key: None,
-            }],
-            change_address: self.sponsor_change_address.clone(),
-            fee_rate_sat_vb: self.policy.fee_rate_sat_vb,
-            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
-            reference_amount_sats: None,
-        });
-
-        let built = match build_res {
-            Ok(b) => b,
-            Err(e) => {
-                guard.pool.return_utxo(sponsor_utxo);
-                return Err(e);
-            }
-        };
-
-        // Net cost borne by the sponsor = sponsor_input - sponsor_change
-        let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
-        if sponsor_cost_sats > self.policy.max_sponsor_cost_sats {
-            guard.pool.return_utxo(sponsor_utxo);
-            return Err(format!(
-                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat (sender UTXO must hold at least dust)",
-                sponsor_cost_sats, self.policy.max_sponsor_cost_sats
-            ));
-        }
-
-        let expires_at_unix = now_unix.saturating_add(self.policy.lease_ttl_secs);
-        let unsigned_tx_hex = hex::encode(&built.tx.serialize());
-        let payload_hex = built.payload_hex.clone();
-        let fee_sats = built.fee_sats;
-
-        let lease = guard.pool.insert_lease(
+        self.execute_guarded_prepare(
+            intent_id,
             sender_addr,
-            req.sender_kind,
-            req.sender_value_sats,
-            req.property_id,
-            req.amount,
-            sponsor_utxo,
-            built.tx,
-            fee_sats,
-            built.change_sats,
-            sponsor_cost_sats,
-            expires_at_unix,
-        );
-
-        Ok(PrepareResponse {
-            lease_id: lease.lease_id,
-            unsigned_tx_hex,
-            payload_hex,
-            fee_sats,
-            sponsor_cost_sats,
-            expires_at_unix,
-        })
+            sender_kind,
+            sender_value_sats,
+            property_id,
+            amount,
+            effective_fee_rate_sat_vb,
+            now_unix,
+            |utxo, fee_rate_vb| {
+                build_class_c_tx(&BuildClassCRequest {
+                    payload: OmniPayload::SimpleSend {
+                        property_id,
+                        amount,
+                    },
+                    recipient: Some(recipient_addr.clone()),
+                    sender_inputs: vec![UtxoInput {
+                        outpoint: sender_outpoint.clone(),
+                        value_sats: sender_value_sats,
+                        kind: sender_kind,
+                        secret_key: None,
+                    }],
+                    fee_inputs: vec![UtxoInput {
+                        outpoint: utxo.outpoint.clone(),
+                        value_sats: utxo.value_sats,
+                        kind: utxo.kind,
+                        secret_key: None,
+                    }],
+                    change_address: self.sponsor_change_address.clone(),
+                    fee_rate_sat_vb: fee_rate_vb,
+                    min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+                    reference_amount_sats: None,
+                })
+            },
+        )
     }
 
     /// Phase 1 (Send-to-Many Type 7): Validate property whitelist, recipient count (1..=7,
     /// matching Bitcoin Core's 83-byte `MAX_OP_RETURN_RELAY`), `FEATURE_AMOUNTBOUNDS`
-    /// (`1..=i64::MAX` per leg and total), dust anchor ceiling, and sender quota; lease a
-    /// sponsor UTXO; and return an unsigned Class C Type 7 `SendToMany` draft.
+    /// (`1..=i64::MAX` per leg and total), dust anchor ceiling, sender quota, and epoch budget;
+    /// lease a sponsor UTXO; and return an unsigned Class C Type 7 `SendToMany` draft.
     pub fn prepare_batch(
         &self,
         req: &PrepareBatchRequest,
         now_unix: u64,
     ) -> Result<PrepareResponse, String> {
+        self.prepare_batch_with_cancellation_receipt(req, now_unix)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn prepare_batch_with_cancellation_receipt(
+        &self,
+        req: &PrepareBatchRequest,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, PrepareError> {
+        let quote_input = self
+            .current_fee_quote_input()
+            .map_err(PrepareError::Rejected)?;
+        self.prepare_batch_with_quote(req, quote_input, now_unix)
+    }
+
+    pub fn prepare_batch_with_quote(
+        &self,
+        req: &PrepareBatchRequest,
+        fee_quote: Result<Option<FeeQuote>, String>,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, PrepareError> {
+        let intent_id = req.intent_id();
+        {
+            let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+            if let Some(cached) = guard.check_cached_intent(
+                &intent_id,
+                now_unix,
+                self.policy.lease_ttl_secs,
+                self.policy.epoch_secs,
+            ) {
+                return cached.map_err(|receipt| PrepareError::Cancelled {
+                    message: format!(
+                        "cached sponsor cancellation ({})",
+                        receipt.reason_code.as_str()
+                    ),
+                    receipt,
+                });
+            }
+        }
+
+        let effective_fee_rate_sat_vb = match resolve_fee_quote_fail_closed(fee_quote)
+            .and_then(|q| q.to_effective_sat_vb_ceil())
+        {
+            Ok(rate) => rate,
+            Err(quote_err) => {
+                let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+                return Err(self.sign_and_cache_cancellation(
+                    &mut guard,
+                    &intent_id,
+                    &req.sender_address,
+                    req.property_id,
+                    None,
+                    self.policy.max_sponsor_cost_sats,
+                    SponsorCancelReason::FeeQuoteUnavailable,
+                    now_unix,
+                    quote_err,
+                ));
+            }
+        };
+
         if !self.policy.is_property_allowed(req.property_id) {
-            return Err(format!(
+            let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+            let msg = format!(
                 "property {} is not whitelisted for gasless fee sponsorship",
                 req.property_id
+            );
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &req.sender_address,
+                req.property_id,
+                None,
+                self.policy.max_sponsor_cost_sats,
+                SponsorCancelReason::PropertyUnconfigured,
+                now_unix,
+                msg,
             ));
         }
+
         if req.recipients.is_empty() || req.recipients.len() > 7 {
-            return Err(format!(
+            return Err(PrepareError::Rejected(format!(
                 "gasless batch payout requires 1..=7 recipients (standard 83B OP_RETURN relay limit, got {})",
                 req.recipients.len()
+            )));
+        }
+
+        let sender_addr = Address::parse(req.sender_address.trim())
+            .map_err(|e| PrepareError::Rejected(format!("invalid sender_address: {}", e)))?;
+        if !self.addr_matches_network(&sender_addr) {
+            return Err(PrepareError::Rejected(
+                "sender_address must match relay network".to_string(),
             ));
         }
 
-        let sender_addr = Address::parse(&req.sender_address)
-            .map_err(|e| format!("invalid sender_address: {}", e))?;
-        if !self.addr_matches_network(&sender_addr) {
-            return Err("sender_address must match relay network".to_string());
-        }
-
-        let mut parsed_recipients: Vec<SendToManyRecipient> = Vec::with_capacity(req.recipients.len());
+        let mut parsed_recipients: Vec<SendToManyRecipient> =
+            Vec::with_capacity(req.recipients.len());
         let mut total_amount: u64 = 0;
         let mut max_recip_dust: u64 = 0;
         for (idx, r) in req.recipients.iter().enumerate() {
-            let addr = Address::parse(&r.address)
-                .map_err(|e| format!("invalid recipients[{}].address: {}", idx, e))?;
+            let addr = Address::parse(r.address.trim()).map_err(|e| {
+                PrepareError::Rejected(format!("invalid recipients[{}].address: {}", idx, e))
+            })?;
             if !self.addr_matches_network(&addr) {
-                return Err(format!("recipients[{}].address must match relay network", idx));
+                return Err(PrepareError::Rejected(format!(
+                    "recipients[{}].address must match relay network",
+                    idx
+                )));
             }
             if r.amount == 0 || r.amount > MAX_OMNI_AMOUNT {
-                return Err(format!(
+                return Err(PrepareError::Rejected(format!(
                     "recipients[{}].amount must be in 1..=MAX_INT_8_BYTES (i64::MAX)",
                     idx
-                ));
+                )));
             }
             total_amount = total_amount
                 .checked_add(r.amount)
                 .filter(|&sum| sum <= MAX_OMNI_AMOUNT)
-                .ok_or_else(|| "batch total amount exceeds MAX_INT_8_BYTES (i64::MAX)".to_string())?;
+                .ok_or_else(|| {
+                    PrepareError::Rejected(
+                        "batch total amount exceeds MAX_INT_8_BYTES (i64::MAX)".to_string(),
+                    )
+                })?;
             let r_dust =
                 omni_dust_threshold(&addr.script_pubkey(), DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
             if r_dust > max_recip_dust {
@@ -409,111 +1327,71 @@ impl GaslessRelay {
             DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         );
         if req.sender_value_sats < sender_min_dust {
-            return Err(format!(
+            return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
                 req.sender_value_sats, sender_min_dust
-            ));
+            )));
         }
         let max_anchor = sender_min_dust
             .max(max_recip_dust)
             .saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
-            return Err(format!(
+            return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
                 req.sender_value_sats, max_anchor
-            ));
+            )));
         }
 
-        let sender_outpoint = parse_strict_txid_outpoint(&req.sender_txid, req.sender_vout)?;
+        let sender_outpoint = parse_strict_txid_outpoint(req.sender_txid.trim(), req.sender_vout)
+            .map_err(PrepareError::Rejected)?;
 
         if let Some(client) = &self.proxy_client {
             verify_sender_utxo_onchain(
                 client,
-                &req.sender_txid,
+                req.sender_txid.trim(),
                 req.sender_vout,
                 req.sender_value_sats,
                 &sender_addr,
-            )?;
+            )
+            .map_err(PrepareError::Rejected)?;
         }
 
-        let mut guard = self.lock_inner()?;
-        let canonical_sender = sender_addr.encode();
-        guard.quotas.check_and_record(
-            &canonical_sender,
-            now_unix,
-            self.policy.max_txs_per_sender,
-            self.policy.window_secs,
-        )?;
+        let property_id = req.property_id;
+        let sender_value_sats = req.sender_value_sats;
+        let sender_kind = req.sender_kind;
 
-        let sponsor_utxo = guard
-            .pool
-            .acquire_utxo(now_unix, self.policy.max_sponsor_cost_sats)?;
-
-        let build_res = build_send_to_many(&BuildSendToManyRequest {
-            property_id: req.property_id,
-            recipients: parsed_recipients,
-            sender_inputs: vec![UtxoInput {
-                outpoint: sender_outpoint,
-                value_sats: req.sender_value_sats,
-                kind: req.sender_kind,
-                secret_key: None,
-            }],
-            fee_inputs: vec![UtxoInput {
-                outpoint: sponsor_utxo.outpoint.clone(),
-                value_sats: sponsor_utxo.value_sats,
-                kind: sponsor_utxo.kind,
-                secret_key: None,
-            }],
-            change_address: self.sponsor_change_address.clone(),
-            fee_rate_sat_vb: self.policy.fee_rate_sat_vb,
-            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
-            allow_large_op_return: false,
-        });
-
-        let built = match build_res {
-            Ok(b) => b,
-            Err(e) => {
-                guard.pool.return_utxo(sponsor_utxo);
-                return Err(e);
-            }
-        };
-
-        let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
-        if sponsor_cost_sats > self.policy.max_sponsor_cost_sats {
-            guard.pool.return_utxo(sponsor_utxo);
-            return Err(format!(
-                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat",
-                sponsor_cost_sats, self.policy.max_sponsor_cost_sats
-            ));
-        }
-
-        let expires_at_unix = now_unix.saturating_add(self.policy.lease_ttl_secs);
-        let unsigned_tx_hex = hex::encode(&built.tx.serialize());
-        let payload_hex = built.payload_hex.clone();
-        let fee_sats = built.fee_sats;
-
-        let lease = guard.pool.insert_lease(
+        self.execute_guarded_prepare(
+            intent_id,
             sender_addr,
-            req.sender_kind,
-            req.sender_value_sats,
-            req.property_id,
+            sender_kind,
+            sender_value_sats,
+            property_id,
             total_amount,
-            sponsor_utxo,
-            built.tx,
-            fee_sats,
-            built.change_sats,
-            sponsor_cost_sats,
-            expires_at_unix,
-        );
-
-        Ok(PrepareResponse {
-            lease_id: lease.lease_id,
-            unsigned_tx_hex,
-            payload_hex,
-            fee_sats,
-            sponsor_cost_sats,
-            expires_at_unix,
-        })
+            effective_fee_rate_sat_vb,
+            now_unix,
+            |utxo, fee_rate_vb| {
+                build_send_to_many(&BuildSendToManyRequest {
+                    property_id,
+                    recipients: parsed_recipients.clone(),
+                    sender_inputs: vec![UtxoInput {
+                        outpoint: sender_outpoint.clone(),
+                        value_sats: sender_value_sats,
+                        kind: sender_kind,
+                        secret_key: None,
+                    }],
+                    fee_inputs: vec![UtxoInput {
+                        outpoint: utxo.outpoint.clone(),
+                        value_sats: utxo.value_sats,
+                        kind: utxo.kind,
+                        secret_key: None,
+                    }],
+                    change_address: self.sponsor_change_address.clone(),
+                    fee_rate_sat_vb: fee_rate_vb,
+                    min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+                    allow_large_op_return: false,
+                })
+            },
+        )
     }
 
     /// Phase 1 (MetaDEx): Validate pair whitelist, lease a sponsor UTXO, and return an unsigned
@@ -528,30 +1406,114 @@ impl GaslessRelay {
         req: &PrepareSwapRequest,
         now_unix: u64,
     ) -> Result<PrepareResponse, String> {
+        self.prepare_swap_with_cancellation_receipt(req, now_unix)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn prepare_swap_with_cancellation_receipt(
+        &self,
+        req: &PrepareSwapRequest,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, PrepareError> {
+        let quote_input = self
+            .current_fee_quote_input()
+            .map_err(PrepareError::Rejected)?;
+        self.prepare_swap_with_quote(req, quote_input, now_unix)
+    }
+
+    pub fn prepare_swap_with_quote(
+        &self,
+        req: &PrepareSwapRequest,
+        fee_quote: Result<Option<FeeQuote>, String>,
+        now_unix: u64,
+    ) -> Result<PrepareResponse, PrepareError> {
+        let intent_id = req.intent_id();
+        {
+            let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+            if let Some(cached) = guard.check_cached_intent(
+                &intent_id,
+                now_unix,
+                self.policy.lease_ttl_secs,
+                self.policy.epoch_secs,
+            ) {
+                return cached.map_err(|receipt| PrepareError::Cancelled {
+                    message: format!(
+                        "cached sponsor cancellation ({})",
+                        receipt.reason_code.as_str()
+                    ),
+                    receipt,
+                });
+            }
+        }
+
+        let effective_fee_rate_sat_vb = match resolve_fee_quote_fail_closed(fee_quote)
+            .and_then(|q| q.to_effective_sat_vb_ceil())
+        {
+            Ok(rate) => rate,
+            Err(quote_err) => {
+                let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+                return Err(self.sign_and_cache_cancellation(
+                    &mut guard,
+                    &intent_id,
+                    &req.sender_address,
+                    req.property_for_sale,
+                    None,
+                    self.policy.max_sponsor_cost_sats,
+                    SponsorCancelReason::FeeQuoteUnavailable,
+                    now_unix,
+                    quote_err,
+                ));
+            }
+        };
+
         if req.property_for_sale == 0
             || req.property_desired == 0
             || req.property_for_sale == req.property_desired
         {
-            return Err(
+            return Err(PrepareError::Rejected(
                 "property_for_sale and property_desired must be distinct non-zero IDs".to_string(),
-            );
+            ));
         }
         if is_test_ecosystem(req.property_for_sale) != is_test_ecosystem(req.property_desired) {
-            return Err(
+            return Err(PrepareError::Rejected(
                 "cross-ecosystem MetaDEx trades between main and test ecosystems are invalid"
                     .to_string(),
-            );
+            ));
         }
         if !self.policy.is_property_allowed(req.property_for_sale) {
-            return Err(format!(
+            let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+            let msg = format!(
                 "property_for_sale {} is not whitelisted for gasless sponsorship",
                 req.property_for_sale
+            );
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &req.sender_address,
+                req.property_for_sale,
+                None,
+                self.policy.max_sponsor_cost_sats,
+                SponsorCancelReason::PropertyUnconfigured,
+                now_unix,
+                msg,
             ));
         }
         if !self.policy.is_property_allowed(req.property_desired) {
-            return Err(format!(
+            let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
+            let msg = format!(
                 "property_desired {} is not whitelisted for gasless sponsorship",
                 req.property_desired
+            );
+            return Err(self.sign_and_cache_cancellation(
+                &mut guard,
+                &intent_id,
+                &req.sender_address,
+                req.property_desired,
+                None,
+                self.policy.max_sponsor_cost_sats,
+                SponsorCancelReason::PropertyUnconfigured,
+                now_unix,
+                msg,
             ));
         }
 
@@ -562,13 +1524,15 @@ impl GaslessRelay {
             }
         } else {
             if req.amount_for_sale == 0 || req.amount_desired == 0 {
-                return Err("amount_for_sale and amount_desired must be > 0".to_string());
+                return Err(PrepareError::Rejected(
+                    "amount_for_sale and amount_desired must be > 0".to_string(),
+                ));
             }
             if req.amount_for_sale > MAX_OMNI_AMOUNT || req.amount_desired > MAX_OMNI_AMOUNT {
-                return Err(
+                return Err(PrepareError::Rejected(
                     "amount_for_sale and amount_desired must not exceed MAX_INT_8_BYTES (i64::MAX)"
                         .to_string(),
-                );
+                ));
             }
             OmniPayload::MetaDexTrade {
                 property_for_sale: req.property_for_sale,
@@ -578,10 +1542,12 @@ impl GaslessRelay {
             }
         };
 
-        let sender_addr = Address::parse(&req.sender_address)
-            .map_err(|e| format!("invalid sender_address: {}", e))?;
+        let sender_addr = Address::parse(req.sender_address.trim())
+            .map_err(|e| PrepareError::Rejected(format!("invalid sender_address: {}", e)))?;
         if !self.addr_matches_network(&sender_addr) {
-            return Err("sender_address must match relay network".to_string());
+            return Err(PrepareError::Rejected(
+                "sender_address must match relay network".to_string(),
+            ));
         }
 
         let sender_min_dust = omni_dust_threshold(
@@ -589,114 +1555,75 @@ impl GaslessRelay {
             DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         );
         if req.sender_value_sats < sender_min_dust {
-            return Err(format!(
+            return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
                 req.sender_value_sats, sender_min_dust
-            ));
+            )));
         }
         let max_anchor = sender_min_dust.saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
-            return Err(format!(
+            return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
                 req.sender_value_sats, max_anchor
-            ));
+            )));
         }
 
-        let sender_outpoint = parse_strict_txid_outpoint(&req.sender_txid, req.sender_vout)?;
+        let sender_outpoint = parse_strict_txid_outpoint(req.sender_txid.trim(), req.sender_vout)
+            .map_err(PrepareError::Rejected)?;
 
         if let Some(client) = &self.proxy_client {
             verify_sender_utxo_onchain(
                 client,
-                &req.sender_txid,
+                req.sender_txid.trim(),
                 req.sender_vout,
                 req.sender_value_sats,
                 &sender_addr,
-            )?;
+            )
+            .map_err(PrepareError::Rejected)?;
         }
 
-        let mut guard = self.lock_inner()?;
-        let canonical_sender = sender_addr.encode();
-        guard.quotas.check_and_record(
-            &canonical_sender,
-            now_unix,
-            self.policy.max_txs_per_sender,
-            self.policy.window_secs,
-        )?;
+        let sender_addr_ref = sender_addr.clone();
+        let sender_value_sats = req.sender_value_sats;
+        let sender_kind = req.sender_kind;
 
-        let sponsor_utxo = guard
-            .pool
-            .acquire_utxo(now_unix, self.policy.max_sponsor_cost_sats)?;
-
-        // Return exact sender_value_sats dust anchor back to sender_addr at vout[2]
-        let build_res = build_class_c_tx(&BuildClassCRequest {
-            payload,
-            recipient: Some(sender_addr.clone()),
-            sender_inputs: vec![UtxoInput {
-                outpoint: sender_outpoint,
-                value_sats: req.sender_value_sats,
-                kind: req.sender_kind,
-                secret_key: None,
-            }],
-            fee_inputs: vec![UtxoInput {
-                outpoint: sponsor_utxo.outpoint.clone(),
-                value_sats: sponsor_utxo.value_sats,
-                kind: sponsor_utxo.kind,
-                secret_key: None,
-            }],
-            change_address: self.sponsor_change_address.clone(),
-            fee_rate_sat_vb: self.policy.fee_rate_sat_vb,
-            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
-            reference_amount_sats: Some(req.sender_value_sats),
-        });
-
-        let built = match build_res {
-            Ok(b) => b,
-            Err(e) => {
-                guard.pool.return_utxo(sponsor_utxo);
-                return Err(e);
-            }
-        };
-
-        let sponsor_cost_sats = sponsor_utxo.value_sats.saturating_sub(built.change_sats);
-        if sponsor_cost_sats > self.policy.max_sponsor_cost_sats {
-            guard.pool.return_utxo(sponsor_utxo);
-            return Err(format!(
-                "net sponsor cost {} sat exceeds policy max_sponsor_cost_sats {} sat",
-                sponsor_cost_sats, self.policy.max_sponsor_cost_sats
-            ));
-        }
-
-        let expires_at_unix = now_unix.saturating_add(self.policy.lease_ttl_secs);
-        let unsigned_tx_hex = hex::encode(&built.tx.serialize());
-        let payload_hex = built.payload_hex.clone();
-        let fee_sats = built.fee_sats;
-
-        let lease = guard.pool.insert_lease(
+        self.execute_guarded_prepare(
+            intent_id,
             sender_addr,
-            req.sender_kind,
-            req.sender_value_sats,
+            sender_kind,
+            sender_value_sats,
             req.property_for_sale,
             req.amount_for_sale,
-            sponsor_utxo,
-            built.tx,
-            fee_sats,
-            built.change_sats,
-            sponsor_cost_sats,
-            expires_at_unix,
-        );
-
-        Ok(PrepareResponse {
-            lease_id: lease.lease_id,
-            unsigned_tx_hex,
-            payload_hex,
-            fee_sats,
-            sponsor_cost_sats,
-            expires_at_unix,
-        })
+            effective_fee_rate_sat_vb,
+            now_unix,
+            |utxo, fee_rate_vb| {
+                // Return exact sender_value_sats dust anchor back to sender_addr at vout[2]
+                build_class_c_tx(&BuildClassCRequest {
+                    payload: payload.clone(),
+                    recipient: Some(sender_addr_ref.clone()),
+                    sender_inputs: vec![UtxoInput {
+                        outpoint: sender_outpoint.clone(),
+                        value_sats: sender_value_sats,
+                        kind: sender_kind,
+                        secret_key: None,
+                    }],
+                    fee_inputs: vec![UtxoInput {
+                        outpoint: utxo.outpoint.clone(),
+                        value_sats: utxo.value_sats,
+                        kind: utxo.kind,
+                        secret_key: None,
+                    }],
+                    change_address: self.sponsor_change_address.clone(),
+                    fee_rate_sat_vb: fee_rate_vb,
+                    min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+                    reference_amount_sats: Some(sender_value_sats),
+                })
+            },
+        )
     }
 
-    /// Phase 2: Verify untouched skeleton + user's ECDSA signature on `vin[0]`, co-sign `vin[1]`,
-    /// chain sponsor change output, and broadcast through `mastercoin-proxy`.
+    /// Phase 2: Verify untouched skeleton + user's signature on `vin[0]`, co-sign `vin[1]`,
+    /// commit actual satoshi spend to `EpochBudgetTracker`, chain sponsor change output,
+    /// and broadcast through `mastercoin-proxy`.
     pub fn finalize(
         &self,
         req: &FinalizeRequest,
@@ -720,13 +1647,14 @@ impl GaslessRelay {
 
         let lease = {
             let mut guard = self.lock_inner()?;
+            guard.reconcile_expired_unsigned_leases(now_unix, self.policy.epoch_secs);
             guard.pool.take_lease(&req.lease_id, now_unix)?
         };
 
         // Prevent unauthenticated SponsorPool poisoning DoS: when an upstream proxy is configured,
         // callers cannot skip broadcast and commit an unbroadcast phantom change outpoint.
         if self.proxy_client.is_some() && !req.broadcast {
-            self.return_utxo_best_effort(lease.sponsor_utxo);
+            self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
             return Err(
                 "broadcast must be true when upstream proxy_client is configured".to_string(),
             );
@@ -734,7 +1662,7 @@ impl GaslessRelay {
 
         // 1. Strict skeleton & output equality check (anti-tamper)
         if let Err(e) = verify_unchanged_skeleton(&lease.draft_tx, &tx) {
-            self.return_utxo_best_effort(lease.sponsor_utxo);
+            self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
             return Err(e);
         }
 
@@ -761,7 +1689,7 @@ impl GaslessRelay {
             lease.sender_value_sats,
             Some(&prevouts),
         ) {
-            self.return_utxo_best_effort(lease.sponsor_utxo);
+            self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
             return Err(e);
         }
 
@@ -779,7 +1707,7 @@ impl GaslessRelay {
             }
         };
         if let Err(e) = sign_res {
-            self.return_utxo_best_effort(lease.sponsor_utxo);
+            self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
             return Err(e);
         }
 
@@ -792,18 +1720,28 @@ impl GaslessRelay {
             let client = match self.proxy_client.as_ref() {
                 Some(c) => c,
                 None => {
-                    self.return_utxo_best_effort(lease.sponsor_utxo);
+                    self.release_failed_finalize(
+                        &lease.lease_id,
+                        lease.sponsor_utxo,
+                        now_unix,
+                        false,
+                    );
                     return Err(
                         "broadcast requested but no upstream proxy_client configured".to_string(),
                     );
                 }
             };
             match client.send_raw_transaction(&raw_tx_hex) {
-                Ok(resp) if resp.status_code == 200 && !resp.body.contains("\"error\":{") => {
+                Ok(resp) if resp.status_code == 200 && !jsonrpc_has_error(&resp.body) => {
                     broadcasted = true;
                 }
                 Ok(resp) => {
-                    self.return_utxo_best_effort(lease.sponsor_utxo);
+                    self.release_failed_finalize(
+                        &lease.lease_id,
+                        lease.sponsor_utxo,
+                        now_unix,
+                        false,
+                    );
                     return Err(format!(
                         "proxy rejected sponsored broadcast (HTTP {}): {}",
                         resp.status_code,
@@ -811,20 +1749,45 @@ impl GaslessRelay {
                     ));
                 }
                 Err(e) => {
-                    self.return_utxo_best_effort(lease.sponsor_utxo);
+                    // Indeterminate transport failure after signing vin[1]: keep budget spend pinned!
+                    self.release_failed_finalize(
+                        &lease.lease_id,
+                        lease.sponsor_utxo,
+                        now_unix,
+                        true,
+                    );
                     return Err(format!("proxy broadcast transport error: {}", e));
                 }
             }
         }
 
-        // 5. Commit lease & chain sponsor change UTXO ONLY after successful broadcast
-        //    (or in explicit offline unit-test mode when self.proxy_client.is_none()).
+        // 5. Commit lease, record actual satoshi spend in EpochBudgetTracker, & chain sponsor change UTXO
+        //    ONLY after successful broadcast (or in explicit offline unit-test mode when self.proxy_client.is_none()).
         let change_spk = self.sponsor_change_address.script_pubkey();
         let chained = {
             let mut guard = self.lock_inner()?;
-            guard
-                .pool
-                .commit_finalized(&lease, &tx, &change_spk, self.sponsor_kind)
+            if let Some(track) = guard.active_lease_tracks.remove(&lease.lease_id) {
+                if matches!(
+                    guard.intent_cache.get(&track.intent_id),
+                    Some(CachedPrepareOutcome::ActiveLease(r)) if r.lease_id == lease.lease_id
+                ) {
+                    guard.intent_cache.remove(&track.intent_id);
+                }
+            }
+            let _ = guard.epoch_budget.commit(
+                &lease.lease_id,
+                lease.sponsor_cost_sats,
+                now_unix,
+                self.policy.epoch_secs,
+            );
+            let out =
+                guard
+                    .pool
+                    .commit_finalized(&lease, &tx, &change_spk, self.sponsor_kind);
+            if out.is_some() {
+                guard.observe_kind(self.sponsor_kind);
+            }
+            out
         };
 
         Ok(FinalizeResponse {

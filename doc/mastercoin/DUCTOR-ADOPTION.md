@@ -1,11 +1,10 @@
 # Adopting Ductor Mechanisms into Mastercoin: Architecture Fit, Built Tooling, and Verification Checklists
 
-Status: active adoption (`Part 2` consensus feature-gate inventory shipped and
-enforced on `main`; `Part 1` & `Part 3` mechanisms partially landed across
-`rust/` and specified below for `contrib/mastercoin/tools/` and the `std`-only
-Rust service crates). Initial adoption PR: `mastercoin-MSC/mastercoin-core#47`
-(merged 2026-12-12); expanded specification & verification checklists tracked
-under `mastercoin-MSC/mastercoin-core#249`. Companion precedent:
+Status: active & implemented (`D-0` through `D-5` shipped across
+`contrib/mastercoin/tools/` and `rust/crates/{mastercoin-mcp,mastercoin-sponsor,mastercoin-escrow}`).
+Initial adoption PR: `mastercoin-MSC/mastercoin-core#47` (merged 2026-12-12);
+expanded specification: `#249` / PR `#250`; full `D-1`–`D-5` implementation:
+`mastercoin-MSC/mastercoin-core#253`. Companion precedent:
 [QSB-ADOPTION.md](QSB-ADOPTION.md) (see
 [../../CONTRIBUTING.md](../../CONTRIBUTING.md) §Attribution & maintainer).
 
@@ -123,15 +122,15 @@ flowchart TD
 
 ### Adoption status matrix
 
-| # | Mechanism family | Upstream Ductor PRs | Mastercoin target(s) | Status on `main` |
+| # | Mechanism family | Upstream Ductor PRs | Mastercoin implementation | Status on `main` |
 | --- | --- | --- | --- | --- |
-| **1** | Scope-first key access & role-snapshotted approval audit | `#175`, `#186`, `#201`, `#203` | [authority-rotation.md](authority-rotation.md), `rust/crates/mastercoin-mcp`, `rust/crates/mastercoin-issuer` | **Partially built** (`mastercoin-mcp` dry-run/`confirm`/`--allow-mainnet` + secret scrubbing live; durable role-snapshot manifest specified in §1.1) |
-| **2** | Multi-scope spend caps, fail-closed pricing & signed cancellation receipts | `#174`, `#187`, `#204`, `clearing-surfaces.md` | `rust/crates/mastercoin-sponsor`, [PEG-DESIGN.md](PEG-DESIGN.md), [design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md) | **Partially built** (`SponsorPolicy` property whitelist, per-tx sat cap & sliding-window quota live; signed cancel receipts & pool ceilings specified in §1.2) |
-| **3** | Declarative routing bundles, strategy registry & CEL predicates | `#188`, `ADR 007`, `ADR 008` | `contrib/mastercoin/tools/` lane router, `mastercoin-escrow` (`wot.rs`), `mastercoin-sponsor` | **Specified** (ready for `stdlib`/`std`-only bundle parser & validator in §1.3) |
-| **4** | Code-generated operator-config inventory & drift gate | `#189` | `contrib/mastercoin/tools/feature_gate_inventory.py`, [FEATURE-GATES.md](FEATURE-GATES.md); Phase 2: daemon/Rust config inventory | **Built & enforced** for all 33 L1 consensus gates (`--check` + 7 unit tests in Part 2); Phase 2 Rust/daemon secret inventory specified in §1.4 |
-| **5** | Held-settlement dispute freeze & prorated partial-refund receipts | `#173`, `#209` | `rust/crates/mastercoin-escrow/src/flow.rs`, [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.3 | **Partially built** (chained Class C `SettlementLeg` partial splits & `agent_fee_amount` live; coordinator dispute-freeze lock & prorated fee rounding specified in §3.1) |
-| **6** | Offline settlement receipt verification & rotatable witness trust manifests | `#199`, `#205`, `#210` | `mastercoin-sponsor`, `mastercoin-escrow`, `mastercoin-mcp`, [BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md) | **Specified** (offline CLI verifier & generation-ordered trust manifest in §3.2) |
-| **7** | RFC 9162 §2.1 ordered Merkle selective-disclosure receipt proofs | `#211` | `rust/crates/mastercoin-shielded`, `rust/crates/mastercoin-escrow/src/privacy.rs`, [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) | **Specified** (composes with `"MSC1"` L1 anchors & programmable disclosure in §3.3) |
+| **1** | Scope-first key access & role-snapshotted approval audit | `#175`, `#186`, `#201`, `#203` | [`activation_approval_manifest.py`](../../contrib/mastercoin/tools/activation_approval_manifest.py), [`approval_audit.rs`](../../rust/crates/mastercoin-mcp/src/approval_audit.rs), [authority-rotation.md](authority-rotation.md) | **Built & enforced (`D-1`)** (steward pre-key scope verifier + `mastercoin-mcp` pre-key `allow_mainnet` gate & `0600` JSONL role-snapshot audit log) |
+| **2** | Multi-scope spend caps, fail-closed pricing & signed cancellation receipts | `#174`, `#187`, `#204`, `clearing-surfaces.md` | [`receipt.rs`](../../rust/crates/mastercoin-sponsor/src/receipt.rs), [`policy.rs`](../../rust/crates/mastercoin-sponsor/src/policy.rs), [`relay.rs`](../../rust/crates/mastercoin-sponsor/src/relay.rs), [PEG-DESIGN.md](PEG-DESIGN.md) | **Built & enforced (`D-2`)** (`SponsorCancellationReceipt` across 5 reason codes with zero UTXO lock, WAL-backed `EpochBudgetTracker`, fail-closed fee quotes, `ceil` rounding & normalized intent idempotency) |
+| **3** | Declarative routing bundles, strategy registry & CEL predicates | `#188`, `ADR 007`, `ADR 008` | [`routing_bundle_validator.py`](../../contrib/mastercoin/tools/routing_bundle_validator.py), [`example-fast-lane-routing.yaml`](../../contrib/mastercoin/tools/example-fast-lane-routing.yaml) | **Built & enforced (`D-3`)** (`stdlib` literal YAML/JSON parser, hand-written CEL-subset validator/evaluator & checked-in Fast Lane + `WotRole::Arbiter` routing bundle) |
+| **4** | Code-generated operator-config inventory & drift gate | `#189` | [`feature_gate_inventory.py`](../../contrib/mastercoin/tools/feature_gate_inventory.py) -> [FEATURE-GATES.md](FEATURE-GATES.md); [`operator_config_inventory.py`](../../contrib/mastercoin/tools/operator_config_inventory.py) -> [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md) | **Built & enforced (`D-0`, `D-4`)** (33 L1 consensus gates + 13 C++ `-omni*` flags & 68 Rust config fields with `secret`/`public` classification & 100% MCP redaction parity) |
+| **5** | Held-settlement dispute freeze & prorated partial-refund receipts | `#173`, `#209` | [`dispute.rs`](../../rust/crates/mastercoin-escrow/src/dispute.rs), [`flow.rs`](../../rust/crates/mastercoin-escrow/src/flow.rs), [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.3 | **Built & enforced (`D-5`)** (`HeldEscrowCoordinator` active-dispute hold freeze, checked `u128` floor-prorated `agent_fee_amount` splits & `SignedDisputeReceipt`) |
+| **6** | Offline settlement receipt verification & rotatable witness trust manifests | `#199`, `#205`, `#210` | [`receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs), [`receipt.rs`](../../rust/crates/mastercoin-sponsor/src/receipt.rs), [BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md) | **Built & enforced (`D-2`, `D-5`)** (`verify_offline_receipt_proof`, `OrderedTrustManifest` supporting `v1` genesis & rotated `v2` witness generations) |
+| **7** | RFC 9162 §2.1 ordered Merkle selective-disclosure receipt proofs | `#211` | [`receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs), `rust/crates/mastercoin-shielded`, [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) | **Built & enforced (`D-5`)** (RFC 9162 §2.1 `0x00`/`0x01` domain-separated non-padded Merkle trees & full-history-gated `export_selective_receipt_proof`) |
 
 ---
 
@@ -742,72 +741,91 @@ rules on `main`, and carries the attribution block from [Credit](#credit).
 - [x] `python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`
       and all `7` unit tests in `contrib/mastercoin/tools/tests/` pass.
 
-### Deliverable D-1 — Steward & MCP pre-key scope fence + approval audit log (`#175` / `#186` / `#201` pattern)
+### Deliverable D-1 — Steward & MCP pre-key scope fence + approval audit log (`#175` / `#186` / `#201` pattern, issue `#253`) — **SHIPPED**
 
-Green =
-- [ ] `ActivationApprovalManifest` schema and `stdlib`-only verifier in
-      `contrib/mastercoin/tools/` validate `(network, target_gate, feature_id,
+- [x] [`contrib/mastercoin/tools/activation_approval_manifest.py`](../../contrib/mastercoin/tools/activation_approval_manifest.py)
+      (`stdlib`-only) validates `(network, target_gate, feature_id,
       activation_block, stage0_replay_sha256, actor_id, actor_roles)` against
-      `feature_gate_inventory.py` output *before* any signing RPC/key call.
-- [ ] Negative tests verify zero keystore/RPC decryption or signing invocations
-      (`decrypts == 0` / `rpc_calls == 0`) when network mismatches, `actor_roles`
-      is malformed (`> 16` entries or empty role strings), or target gate is
-      `RETIRED` (`FEES_FEATURE_BLOCK`, `MSC_BET_BLOCK`).
-- [ ] `mastercoin-mcp` enforces pre-key `(network, allow_mainnet)` scope across
-      both `qsb_fund_address` and `shielded_send_private` and records
-      append-only JSONL approval decisions (both approved `"confirm": true`
-      executions and rejected turnovers) with caller role snapshots and
-      `FORBIDDEN_SECRET_SUBSTRINGS` scrubbing verified by
-      `cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-mcp`.
+      `feature_gate_inventory.py` output *before* invoking `sign_callback`.
+- [x] Negative tests in
+      [`test_activation_approval_manifest.py`](../../contrib/mastercoin/tools/tests/test_activation_approval_manifest.py)
+      verify zero signing-callback invocations (`callback_calls == 0`) when
+      network mismatches, `actor_roles` is malformed (`> 16` entries, duplicates,
+      2D lists, or empty strings), or target gate is `RETIRED`
+      (`FEES_FEATURE_BLOCK`, `MSC_BET_BLOCK`).
+- [x] [`rust/crates/mastercoin-mcp/src/approval_audit.rs`](../../rust/crates/mastercoin-mcp/src/approval_audit.rs)
+      and [`lib.rs`](../../rust/crates/mastercoin-mcp/src/lib.rs) enforce
+      pre-key `(network, allow_mainnet)` scope across both `qsb_fund_address`
+      and `shielded_send_private` (`0` daemon TCP connections on refusal) and
+      record append-only `0600` JSONL approval decisions (`approved: true` and
+      `approved: false`) with defensive `actor_roles` snapshots and
+      `FORBIDDEN_SECRET_SUBSTRINGS` scrubbing (`cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-mcp`).
 
-### Deliverable D-2 — Sponsor fail-closed quotes, pool budgets, and signed cancellation receipts (`#174` / `#187` / `#204` pattern)
+### Deliverable D-2 — Sponsor fail-closed quotes, pool budgets, and signed cancellation receipts (`#174` / `#187` / `#204` pattern, issue `#253`) — **SHIPPED**
 
-Green =
-- [ ] `mastercoin-sponsor` emits a signed `SponsorCancellationReceipt` with
-      closed reason codes (`sponsor_cap_exceeded`,
+- [x] [`rust/crates/mastercoin-sponsor/src/receipt.rs`](../../rust/crates/mastercoin-sponsor/src/receipt.rs)
+      and [`relay.rs`](../../rust/crates/mastercoin-sponsor/src/relay.rs) emit
+      RFC 6979 low-S secp256k1 signed `SponsorCancellationReceipt` artifacts
+      with closed reason codes (`sponsor_cap_exceeded`,
       `sponsor_property_unconfigured`, `sponsor_sender_quota_exceeded`,
-      `sponsor_fee_quote_unavailable`) when refusing a `prepare`/`finalize`
-      request, locking **zero** sponsor UTXOs and broadcasting nothing.
-- [ ] Durable pool/epoch satoshi spend ceiling accompanies `SenderQuotaTracker`
-      so `MAX_TRACKED_SENDERS` (`16,384`) sender eviction under random-address
-      churn cannot exceed the operator's aggregate BTC sponsorship cap.
-- [ ] Unavailable fee estimation fails closed before UTXO selection, fee
-      calculations round up (`ceil`) against the spender, and normalized intent
-      digests return idempotent responses on duplicate `prepare` retries.
+      `sponsor_fee_quote_unavailable`, `sponsor_epoch_budget_exceeded`) on
+      `prepare` refusals (including HTTP `422` `/api/v1/sponsor/prepare*`
+      responses), locking **zero** sponsor UTXOs and broadcasting nothing.
+- [x] WAL-backed `EpochBudgetTracker` (`max_epoch_budget_sats`, `epoch_secs`,
+      `RESERVE`/`COMMIT`/`RELEASE`/`PIN`) in
+      [`policy.rs`](../../rust/crates/mastercoin-sponsor/src/policy.rs) pairs
+      with `SenderQuotaTracker` so `> MAX_TRACKED_SENDERS` (`16,384`) Sybil
+      address-rotation churn cannot exceed the operator's aggregate BTC
+      sponsorship ceiling.
+- [x] Unavailable/zero `estimatesmartfee` quotes fail closed before UTXO
+      selection, `checked_fee_sats_ceil` / `checked_fee_sats_from_sat_kvb_ceil`
+      round up (`ceil`) against the spender, and `compute_prepare_intent_id`
+      returns idempotent leases or cached cancellation receipts on duplicate
+      `prepare` retries (`cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-sponsor`).
 
-### Deliverable D-3 — Declarative routing bundle parser & CEL-subset validator (`#188` pattern)
+### Deliverable D-3 — Declarative routing bundle parser & CEL-subset validator (`#188` pattern, issue `#253`) — **SHIPPED**
 
-Green =
-- [ ] `contrib/mastercoin/tools/` (or a `std`-only Rust module) parses literal
-      routing bundles (`pools`, `recipients`, `rules`, `workflows`), rejecting
-      unknown keys, secret interpolation, unregistered strategy names,
-      duplicate handles, and rules lacking a terminal `priority: 999` catch-all.
-- [ ] Unit tests validate Mastercoin's checked-in Fast Lane & WoT arbitrator
-      example bundle (`cpu_pct <= 85`, `touches_src` maintainer hold,
-      `author_id != qa_id` independent QA constraint, and `has_cuda` solver
-      routing).
+- [x] [`contrib/mastercoin/tools/routing_bundle_validator.py`](../../contrib/mastercoin/tools/routing_bundle_validator.py)
+      (`stdlib`-only, zero `eval()`) parses literal YAML/JSON routing bundles
+      (`pools`, `recipients`, `rules`, `workflows`), rejecting unknown keys,
+      `${...}` secret interpolation, YAML tags/anchors, unregistered strategies,
+      non-numeric workflow versions (`"v1"`), duplicate handles, and rules
+      lacking an enabled `priority: 999` catch-all.
+- [x] [`test_routing_bundle_validator.py`](../../contrib/mastercoin/tools/tests/test_routing_bundle_validator.py)
+      validates [`example-fast-lane-routing.yaml`](../../contrib/mastercoin/tools/example-fast-lane-routing.yaml)
+      (`python3 contrib/mastercoin/tools/routing_bundle_validator.py --check contrib/mastercoin/tools/example-fast-lane-routing.yaml`)
+      across `touches_src` maintainer holds, `has_cuda` QSB grinders,
+      `recipient.id != routable.author_id` independent QA, `WotRole::Arbiter`
+      `MSC` bond pools, and `cpu_pct <= 85` guards.
 
-### Deliverable D-4 — Operator-config & secret-sensitivity inventory (`#189` Phase 2)
+### Deliverable D-4 — Operator-config & secret-sensitivity inventory (`#189` Phase 2, issue `#253`) — **SHIPPED**
 
-Green =
-- [ ] Generator inventories `-omni*` daemon flags and `rust/crates/*` service
+- [x] [`contrib/mastercoin/tools/operator_config_inventory.py`](../../contrib/mastercoin/tools/operator_config_inventory.py)
+      inventories all `13` C++ `-omni*` daemon flags (isolating the `4`
+      consensus-authority overrides) and `68` fields across `12` Rust service
       config structs (`McpConfig`, `SponsorPolicy`, `mastercoin-proxy`,
-      `mastercoin-shielded`, `mastercoin-indexer`), classifying each setting by
-      `restart_required` and `sensitivity` (`secret` vs. `public`).
-- [ ] `--check` mode fails on undocumented flags, drifted defaults, or any
-      `sensitivity: "secret"` field name omitted from `mastercoin-mcp`'s secret
-      redaction list.
+      `mastercoin-shielded`, `mastercoin-indexer`), rendering
+      [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md) with `restart_required` and
+      `secret`/`public` sensitivity classifications (`0 UNPARSED`).
+- [x] `python3 contrib/mastercoin/tools/operator_config_inventory.py --check doc/mastercoin/OPERATOR-CONFIG.md --require-mcp-redaction`
+      and [`test_operator_config_inventory.py`](../../contrib/mastercoin/tools/tests/test_operator_config_inventory.py)
+      enforce zero doc drift and 100% `FORBIDDEN_SECRET_SUBSTRINGS` coverage
+      across all `7` workspace `SECRET` fields.
 
-### Deliverable D-5 — Escrow dispute-freeze / floor-proration & RFC 9162 offline receipt proofs (`#173` / `#199` / `#205` / `#209` / `#211` pattern)
+### Deliverable D-5 — Escrow dispute-freeze / floor-proration & RFC 9162 offline receipt proofs (`#173` / `#199` / `#205` / `#209` / `#211` pattern, issue `#253`) — **SHIPPED**
 
-Green =
-- [ ] `mastercoin-escrow` coordinator state machine refuses happy-path release
-      co-signing while an open dispute references the funding `OutPoint`, and
-      computes `refund_partial` `agent_fee_amount` splits via checked `u128`
-      floor proration with zero base-unit residual.
-- [ ] Standalone offline receipt verifier validates signed sponsor/escrow
-      receipts against an ordered public-key trust manifest (supporting key
-      rotation across generations) and RFC 9162 §2.1 (`0x00` leaf / `0x01`
-      internal node) selective-disclosure Merkle inclusion paths, rejecting
-      1-satoshi payout mutations, policy-hash mutations, and out-of-window leaf
-      indices in unit tests.
+- [x] [`rust/crates/mastercoin-escrow/src/dispute.rs`](../../rust/crates/mastercoin-escrow/src/dispute.rs)
+      (`HeldEscrowCoordinator`) freezes happy-path release/capture while a
+      dispute is active on the funding `OutPoint`, resolves `Uphold`,
+      `RefundFull`, and `RefundPartial` via checked `u128` floor proration up to
+      `i64::MAX` with zero base-unit residual, bounds warranty reversals to net
+      captured funds, and emits signed `SignedDisputeReceipt` + `flow.rs`
+      `SettlementLeg` vectors.
+- [x] [`rust/crates/mastercoin-escrow/src/receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs)
+      implements RFC 9162 §2.1 (`0x00` leaf / `0x01` internal node) non-padded
+      ordered Merkle trees, `OrderedTrustManifest` (`v1` genesis + rotated `v2`
+      witness key generations), full-history-gated
+      `export_selective_receipt_proof`, and standalone offline
+      `verify_offline_receipt_proof` rejecting 1-unit payout mutations,
+      policy-hash mutations, corrupted early journal entries, and out-of-window
+      leaf indices (`cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-escrow`).

@@ -12,16 +12,27 @@
 pub mod dex;
 pub mod policy;
 pub mod pool;
+pub mod receipt;
 pub mod relay;
 pub mod server;
 
 pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
-pub use policy::{SenderQuotaTracker, SponsorPolicy, MAX_TRACKED_SENDERS};
+pub use policy::{
+    checked_fee_sats_ceil, checked_fee_sats_from_sat_kvb_ceil, fee_rate_sat_vb_from_sat_kvb_ceil,
+    vsize_from_weight_ceil, EpochBudgetSnapshot, EpochBudgetTracker, SenderQuotaTracker,
+    SponsorPolicy, DEFAULT_EPOCH_SECS, DEFAULT_MAX_EPOCH_BUDGET_SATS, MAX_TRACKED_SENDERS,
+};
 pub use pool::{SponsorLease, SponsorPool, SponsorUtxo};
+pub use receipt::{
+    canonicalize_sender_str, compute_prepare_intent_id, SponsorCancelReason,
+    SponsorCancellationReceipt, SPONSOR_CANCEL_RECEIPT_SCHEMA, SPONSOR_CANCEL_SIGNING_PREFIX,
+};
 pub use relay::{
-    verify_unchanged_skeleton, verify_user_vin0_signature, BatchRecipientSpec, FinalizeRequest,
-    FinalizeResponse, GaslessRelay, PrepareBatchRequest, PrepareRequest, PrepareResponse,
-    PrepareSwapRequest, MAX_USER_SIGNED_TX_HEX_LEN,
+    parse_estimatesmartfee_quote_fail_closed, resolve_fee_quote_fail_closed,
+    verify_unchanged_skeleton, verify_user_vin0_signature, BatchRecipientSpec, FeeQuote,
+    FinalizeRequest, FinalizeResponse, GaslessRelay, PrepareBatchRequest, PrepareError,
+    PrepareRequest, PrepareResponse, PrepareSwapRequest, MAX_CACHED_INTENTS,
+    MAX_USER_SIGNED_TX_HEX_LEN,
 };
 pub use server::{spawn_sponsor_server, RunningSponsorServer};
 
@@ -59,6 +70,7 @@ mod tests {
             max_txs_per_sender,
             window_secs: 3_600,
             lease_ttl_secs: 120,
+            ..SponsorPolicy::default()
         };
         let relay = GaslessRelay::new(
             Network::Regtest,
@@ -663,6 +675,7 @@ mod tests {
                 max_txs_per_sender: 10,
                 window_secs: 3600,
                 lease_ttl_secs: 120,
+                ..SponsorPolicy::default()
             },
             None,
         )
@@ -730,6 +743,7 @@ mod tests {
                     max_txs_per_sender: 5,
                     window_secs: 3600,
                     lease_ttl_secs: 120,
+                    ..SponsorPolicy::default()
                 },
                 None,
             )
@@ -883,6 +897,7 @@ mod tests {
                 max_txs_per_sender: 5,
                 window_secs: 3600,
                 lease_ttl_secs: 120,
+                ..SponsorPolicy::default()
             },
             None,
         )
@@ -1350,6 +1365,7 @@ mod tests {
                 max_txs_per_sender: 5,
                 window_secs: 3600,
                 lease_ttl_secs: 120,
+                ..SponsorPolicy::default()
             },
             None,
         )
@@ -1400,5 +1416,1088 @@ mod tests {
             )
             .expect("finalize mixed-kind sponsor + P2TR user");
         assert!(!fin.raw_tx_hex.is_empty());
+    }
+
+    #[test]
+    fn all_five_sponsor_cancel_reasons_zero_utxo_lock_and_http_receipts() {
+        let sponsor_sk = test_key(101);
+        let sponsor_pk = sponsor_sk.compressed_pubkey();
+        let utxo = SponsorUtxo {
+            outpoint: OutPoint {
+                txid: [0x91; 32],
+                vout: 0,
+            },
+            value_sats: 200_000,
+            kind: SpendingKind::P2pkh,
+        };
+        // A 2-in P2PKH + OP_RETURN + change + P2PKH ref tx is ~405 vB -> ~2,025 sat at 5 sat/vB.
+        // Set max_sponsor_cost_sats = 3_000, max_txs_per_sender = 1, max_epoch_budget_sats = 3_500.
+        let relay = Arc::new(
+            GaslessRelay::new(
+                Network::Regtest,
+                sponsor_sk,
+                SpendingKind::P2pkh,
+                vec![utxo],
+                SponsorPolicy {
+                    allowed_properties: vec![3],
+                    fee_rate_sat_vb: 5,
+                    max_sponsor_cost_sats: 3_000,
+                    max_txs_per_sender: 1,
+                    window_secs: 3_600,
+                    lease_ttl_secs: 120,
+                    max_epoch_budget_sats: 3_500,
+                    epoch_secs: 86_400,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+
+        let alice_sk = test_key(102);
+        let alice_addr = Address::p2pkh_from_pubkey(&alice_sk.compressed_pubkey(), Network::Regtest);
+        let bob_sk = test_key(103);
+        let bob_addr = Address::p2pkh_from_pubkey(&bob_sk.compressed_pubkey(), Network::Regtest);
+        let merchant_addr =
+            Address::p2pkh_from_pubkey(&test_key(104).compressed_pubkey(), Network::Regtest);
+        let t0 = 1_700_100_000u64;
+
+        let assert_zero_locked_and_valid = |r: &SponsorCancellationReceipt,
+                                            expected: SponsorCancelReason,
+                                            expected_str: &str,
+                                            expect_cost: bool| {
+            let (avail, locked_utxos, avail_sats, tot_txs, tot_sats) =
+                relay.pool_snapshot_at(t0);
+            assert_eq!(locked_utxos, 0, "locked_utxos must be 0 on {}", expected_str);
+            assert_eq!(avail, 1, "sponsor UTXO must remain available");
+            assert_eq!(avail_sats, 200_000);
+            assert_eq!(tot_txs, 0);
+            assert_eq!(tot_sats, 0);
+            assert_eq!(r.schema, SPONSOR_CANCEL_RECEIPT_SCHEMA);
+            assert_eq!(r.reason_code, expected);
+            assert_eq!(r.reason_code.as_str(), expected_str);
+            assert_eq!(r.requested_cost_sats.is_some(), expect_cost);
+            assert!(r.verify().is_ok(), "receipt verify failed: {:?}", r);
+            assert!(r.verify_against_pubkey(&sponsor_pk).is_ok());
+            let roundtrip = SponsorCancellationReceipt::from_json(&r.to_json()).unwrap();
+            assert_eq!(&roundtrip, r);
+            assert!(roundtrip.verify().is_ok());
+        };
+
+        // 1. FeeQuoteUnavailable (None, Err, 0 sat/vB, 0 sat/kvB, and live target without proxy)
+        for bad_quote in [
+            Ok(None),
+            Err("oracle timeout".to_string()),
+            Ok(Some(FeeQuote::SatPerVb(0))),
+            Ok(Some(FeeQuote::SatPerKvb(0))),
+        ] {
+            let req_fq = PrepareRequest {
+                sender_address: alice_addr.to_base58(),
+                sender_txid: "a0".repeat(32),
+                sender_vout: 0,
+                sender_value_sats: 1_638,
+                sender_kind: SpendingKind::P2pkh,
+                property_id: 3,
+                amount: 100_000,
+                recipient_address: merchant_addr.to_base58(),
+            };
+            let err = relay
+                .prepare_with_quote(&req_fq, bad_quote, t0)
+                .expect_err("must fail closed on unavailable/zero fee quote");
+            let rec = err.receipt().expect("must emit cancellation receipt");
+            assert_zero_locked_and_valid(
+                rec,
+                SponsorCancelReason::FeeQuoteUnavailable,
+                "sponsor_fee_quote_unavailable",
+                false,
+            );
+        }
+        // Also verify live estimatesmartfee mode fails closed when proxy_client is None
+        relay.set_live_fee_quote_conf_target(Some(2));
+        let live_fq_err = relay
+            .prepare_with_cancellation_receipt(
+                &PrepareRequest {
+                    sender_address: alice_addr.to_base58(),
+                    sender_txid: "a9".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 100_000,
+                    recipient_address: merchant_addr.to_base58(),
+                },
+                t0,
+            )
+            .unwrap_err();
+        assert_zero_locked_and_valid(
+            live_fq_err.receipt().unwrap(),
+            SponsorCancelReason::FeeQuoteUnavailable,
+            "sponsor_fee_quote_unavailable",
+            false,
+        );
+        relay.set_live_fee_quote_conf_target(None);
+
+        // 2. PropertyUnconfigured (#99)
+        let prop_err = relay
+            .prepare_with_cancellation_receipt(
+                &PrepareRequest {
+                    sender_address: alice_addr.to_base58(),
+                    sender_txid: "a1".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 99,
+                    amount: 100_000,
+                    recipient_address: merchant_addr.to_base58(),
+                },
+                t0,
+            )
+            .unwrap_err();
+        assert_zero_locked_and_valid(
+            prop_err.receipt().unwrap(),
+            SponsorCancelReason::PropertyUnconfigured,
+            "sponsor_property_unconfigured",
+            false,
+        );
+
+        // 3. CapExceeded (20 sat/vB -> ~8,100 sat > 3,000 sat cap, refused BEFORE UTXO lock!)
+        let cap_err = relay
+            .prepare_with_quote(
+                &PrepareRequest {
+                    sender_address: alice_addr.to_base58(),
+                    sender_txid: "a2".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 100_000,
+                    recipient_address: merchant_addr.to_base58(),
+                },
+                Ok(Some(FeeQuote::SatPerVb(20))),
+                t0,
+            )
+            .unwrap_err();
+        let cap_rec = cap_err.receipt().unwrap();
+        assert_zero_locked_and_valid(
+            cap_rec,
+            SponsorCancelReason::CapExceeded,
+            "sponsor_cap_exceeded",
+            true,
+        );
+        assert!(cap_rec.requested_cost_sats.unwrap() > 3_000);
+        assert_eq!(cap_rec.policy_cap_sats, 3_000);
+        // Because CapExceeded failed pre-lock, Alice's 1-tx sender quota and epoch budget are untouched!
+        assert_eq!(relay.epoch_budget_snapshot(t0).used_sats(), 0);
+
+        // Now Alice prepares ONE valid tx (consumes Alice's 1-tx quota and reserves ~2,025 sat of 3,500 sat epoch budget)
+        let alice_ok = relay
+            .prepare_with_cancellation_receipt(
+                &PrepareRequest {
+                    sender_address: alice_addr.to_base58(),
+                    sender_txid: "a3".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 100_000,
+                    recipient_address: merchant_addr.to_base58(),
+                },
+                t0,
+            )
+            .expect("Alice valid prepare");
+        // Finalize Alice's tx so the sponsor UTXO chains back into the pool (`locked_utxos == 0`)
+        // while `epoch_budget.committed_sats` records Alice's ~2,025 sat spend!
+        let mut alice_tx =
+            Transaction::deserialize(&hex::decode(&alice_ok.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut alice_tx, 0, &alice_sk).unwrap();
+        let alice_fin = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: alice_ok.lease_id,
+                    user_signed_tx_hex: hex::encode(&alice_tx.serialize()),
+                    broadcast: false,
+                },
+                t0 + 1,
+            )
+            .expect("Alice finalize");
+        assert_eq!(relay.pool_snapshot_at(t0 + 1).1, 0, "0 locked UTXOs after finalize");
+        assert_eq!(
+            relay.epoch_budget_snapshot(t0 + 1).committed_sats,
+            alice_fin.sponsor_cost_sats
+        );
+
+        // 4. SenderQuotaExceeded: Alice attempts a 2nd tx within the 3,600s window
+        let quota_err = relay
+            .prepare_with_cancellation_receipt(
+                &PrepareRequest {
+                    sender_address: alice_addr.to_base58(),
+                    sender_txid: "a4".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 100_000,
+                    recipient_address: merchant_addr.to_base58(),
+                },
+                t0 + 2,
+            )
+            .unwrap_err();
+        let quota_rec = quota_err.receipt().unwrap();
+        assert_eq!(relay.pool_snapshot_at(t0 + 2).1, 0, "0 locked UTXOs on SenderQuotaExceeded");
+        assert_eq!(quota_rec.reason_code, SponsorCancelReason::SenderQuotaExceeded);
+        assert_eq!(quota_rec.reason_code.as_str(), "sponsor_sender_quota_exceeded");
+        assert!(quota_rec.requested_cost_sats.is_some());
+        assert!(quota_rec.verify().is_ok());
+
+        // 5. EpochBudgetExceeded: Bob (fresh sender, 0 txs used!) attempts a ~2,025 sat tx when
+        //    committed (~2,025) + requested (~2,025) > max_epoch_budget_sats (3,500)!
+        let mut srv =
+            spawn_sponsor_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&relay)).unwrap();
+        let bob_req = PrepareRequest {
+            sender_address: bob_addr.to_base58(),
+            sender_txid: "b0".repeat(32),
+            sender_vout: 0,
+            sender_value_sats: 1_638,
+            sender_kind: SpendingKind::P2pkh,
+            property_id: 3,
+            amount: 100_000,
+            recipient_address: merchant_addr.to_base58(),
+        };
+        let budget_err = relay
+            .prepare_with_cancellation_receipt(&bob_req, t0 + 3)
+            .unwrap_err();
+        let budget_rec = budget_err.receipt().unwrap();
+        assert_eq!(relay.pool_snapshot_at(t0 + 3).1, 0, "0 locked UTXOs on EpochBudgetExceeded");
+        assert_eq!(budget_rec.reason_code, SponsorCancelReason::EpochBudgetExceeded);
+        assert_eq!(budget_rec.reason_code.as_str(), "sponsor_epoch_budget_exceeded");
+        assert_eq!(budget_rec.policy_cap_sats, 3_500);
+        assert!(budget_rec.requested_cost_sats.is_some());
+        assert!(budget_rec.verify().is_ok());
+
+        // Also verify HTTP POST /api/v1/sponsor/prepare returns 422 with verifiable cancellation_receipt
+        let http_body = format!(
+            "{{\"sender_address\":\"{}\",\"sender_txid\":\"{}\",\"sender_vout\":0,\"sender_value_sats\":1638,\"property_id\":99,\"amount\":100000,\"recipient_address\":\"{}\"}}",
+            bob_addr.to_base58(),
+            "b1".repeat(32),
+            merchant_addr.to_base58()
+        );
+        let http_req = format!(
+            "POST /api/v1/sponsor/prepare HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            http_body.len(),
+            http_body
+        );
+        let mut stream = TcpStream::connect(srv.listen_addr).unwrap();
+        stream.write_all(http_req.as_bytes()).unwrap();
+        let mut raw_resp = String::new();
+        stream.read_to_string(&mut raw_resp).unwrap();
+        assert!(raw_resp.starts_with("HTTP/1.1 422"), "{}", raw_resp);
+        assert!(raw_resp.contains("\"reason_code\":\"sponsor_property_unconfigured\""));
+        let rec_slice = raw_resp
+            .split("\"cancellation_receipt\":")
+            .nth(1)
+            .unwrap();
+        let rec_json = &rec_slice[..rec_slice.len() - 1]; // trim outer '}'
+        let parsed_http_rec = SponsorCancellationReceipt::from_json(rec_json).unwrap();
+        assert!(parsed_http_rec.verify_against_pubkey(&sponsor_pk).is_ok());
+        srv.stop();
+    }
+
+    #[test]
+    fn cancellation_receipt_tamper_and_malformed_json_rejection() {
+        let sk1 = test_key(111);
+        let sk2 = test_key(112);
+        let outpoint = OutPoint::from_display_hex(&"ab".repeat(32), 2).unwrap();
+        let intent_id = compute_prepare_intent_id("mSender1", &outpoint, 3, &1000u64.to_be_bytes());
+
+        let base = SponsorCancellationReceipt::sign(
+            &sk1,
+            intent_id.clone(),
+            "mSender1".to_string(),
+            3,
+            Some(5_001),
+            5_000,
+            SponsorCancelReason::CapExceeded,
+            1_700_200_000,
+        )
+        .expect("sign base receipt");
+        assert!(base.verify().is_ok());
+        assert!(base
+            .signing_payload()
+            .unwrap()
+            .starts_with(SPONSOR_CANCEL_SIGNING_PREFIX.as_bytes()));
+
+        // 1. 1-satoshi mutation on requested_cost_sats (+1, -1, and Some -> None)
+        let mut t_req_plus = base.clone();
+        t_req_plus.requested_cost_sats = Some(5_002);
+        assert!(t_req_plus.verify().is_err());
+
+        let mut t_req_minus = base.clone();
+        t_req_minus.requested_cost_sats = Some(5_000);
+        assert!(t_req_minus.verify().is_err());
+
+        let mut t_req_none = base.clone();
+        t_req_none.requested_cost_sats = None;
+        assert!(t_req_none.verify().is_err());
+
+        // 2. 1-satoshi mutation on policy_cap_sats (+1 and -1)
+        let mut t_cap_plus = base.clone();
+        t_cap_plus.policy_cap_sats = 5_001;
+        assert!(t_cap_plus.verify().is_err());
+
+        let mut t_cap_minus = base.clone();
+        t_cap_minus.policy_cap_sats = 4_999;
+        assert!(t_cap_minus.verify().is_err());
+
+        // 3. reason_code mutation
+        let mut t_reason = base.clone();
+        t_reason.reason_code = SponsorCancelReason::EpochBudgetExceeded;
+        assert!(t_reason.verify().is_err());
+
+        // 4. intent_id 1-nibble mutation
+        let mut t_intent = base.clone();
+        let replacement = if t_intent.intent_id.starts_with('a') {
+            'b'
+        } else {
+            'a'
+        };
+        t_intent.intent_id.replace_range(0..1, &replacement.to_string());
+        assert!(t_intent.verify().is_err());
+
+        // 5. sender, property_id, timestamp_unix, and wrong signer pubkey mutations
+        let mut t_sender = base.clone();
+        t_sender.sender = "mSender2".to_string();
+        assert!(t_sender.verify().is_err());
+
+        let mut t_prop = base.clone();
+        t_prop.property_id = 4;
+        assert!(t_prop.verify().is_err());
+
+        let mut t_ts = base.clone();
+        t_ts.timestamp_unix += 1;
+        assert!(t_ts.verify().is_err());
+
+        let mut t_pk = base.clone();
+        t_pk.signer_pubkey_hex = hex::encode(&sk2.compressed_pubkey());
+        assert!(t_pk.verify().is_err());
+        assert!(base.verify_against_pubkey(&sk2.compressed_pubkey()).is_err());
+
+        // 6. JSON tamper round-trip (1-sat mutation in serialized JSON parses cleanly and FAILS verify)
+        let raw_json = base.to_json();
+        let tampered_json = raw_json.replace("\"policy_cap_sats\":5000", "\"policy_cap_sats\":5001");
+        let parsed_tampered = SponsorCancellationReceipt::from_json(&tampered_json).unwrap();
+        assert!(parsed_tampered.verify().is_err());
+
+        // 7. Closed enum & strict JSON schema enforcement
+        let bad_reason_json =
+            raw_json.replace("\"sponsor_cap_exceeded\"", "\"sponsor_unknown_reason\"");
+        assert!(SponsorCancellationReceipt::from_json(&bad_reason_json).is_err());
+
+        let bad_schema_json = raw_json.replace(
+            "\"mastercoin.sponsor-cancel-receipt/v1\"",
+            "\"mastercoin.sponsor-cancel-receipt/v2\"",
+        );
+        assert!(SponsorCancellationReceipt::from_json(&bad_schema_json).is_err());
+
+        let extra_field_json =
+            raw_json.replace("\"property_id\":3", "\"property_id\":3,\"extra\":1");
+        assert!(SponsorCancellationReceipt::from_json(&extra_field_json).is_err());
+
+        let dup_key_json = raw_json.replace(
+            "\"property_id\":3",
+            "\"property_id\":3,\"property_id\":3",
+        );
+        assert!(SponsorCancellationReceipt::from_json(&dup_key_json).is_err());
+
+        // 8. Delimiter-injection attempt in sender string stays bound to exact byte length
+        let tricky = SponsorCancellationReceipt::sign(
+            &sk1,
+            intent_id,
+            "evil\nproperty_id=99\nreason_code=sponsor_property_unconfigured".to_string(),
+            3,
+            None,
+            5_000,
+            SponsorCancelReason::FeeQuoteUnavailable,
+            1_700_200_005,
+        )
+        .unwrap();
+        let tricky_rt = SponsorCancellationReceipt::from_json(&tricky.to_json()).unwrap();
+        assert_eq!(tricky_rt, tricky);
+        assert!(tricky_rt.verify().is_ok());
+    }
+
+    #[test]
+    fn sybil_flood_over_max_tracked_senders_epoch_budget_halt_and_wal_durability() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let wal_path = std::env::temp_dir().join(format!("mc_sponsor_d2_wal_{}.log", nonce));
+        let _ = std::fs::remove_file(&wal_path);
+
+        let t0 = 1_700_300_000u64;
+        let epoch_secs = 86_400u64;
+        let max_epoch_budget = 50_000u64; // e.g. 50 x 1,000-sat txs max across the ENTIRE pool
+
+        // 1. Simulate > MAX_TRACKED_SENDERS (16,384 + 300 = 16,684) rotating Sybil addresses!
+        //    SenderQuotaTracker evicts old senders once > 16,384 addresses rotate,
+        //    proving per-sender memory-bounded quotas alone would allow unbounded drain,
+        //    while WAL-backed EpochBudgetTracker strictly halts spend at 50,000 sat!
+        {
+            let mut quota_tracker = SenderQuotaTracker::default();
+            let mut budget_tracker = EpochBudgetTracker::open(Some(wal_path.clone())).unwrap();
+            let mut accepted_txs = 0u64;
+
+            for i in 0..(MAX_TRACKED_SENDERS + 300) {
+                let sybil_sender = format!("sybil_addr_{}", i);
+                quota_tracker
+                    .check_and_record(&sybil_sender, t0, 1, 3_600)
+                    .expect("each fresh Sybil address passes per-sender quota");
+                let res_id = format!("lease_{}", i);
+                match budget_tracker.reserve(
+                    &res_id,
+                    1_200, // ceiling reservation
+                    t0 + 120,
+                    t0,
+                    max_epoch_budget,
+                    epoch_secs,
+                ) {
+                    Ok(()) => {
+                        // Commit actual 1,000-sat spend (returning 200-sat ceiling slack)
+                        budget_tracker
+                            .commit(&res_id, 1_000, t0 + 1, epoch_secs)
+                            .unwrap();
+                        accepted_txs += 1;
+                    }
+                    Err(_) => {
+                        quota_tracker.rollback_last(&sybil_sender, t0);
+                    }
+                }
+            }
+
+            // Even after 16,684 Sybil addresses, total pool spend halted at 49,000 sat
+            // (because 49,000 committed + 1,200 ceiling reservation = 50,200 > 50,000 cap)!
+            assert_eq!(accepted_txs, 49);
+            let snap = budget_tracker.snapshot(t0 + 1, epoch_secs).unwrap();
+            assert_eq!(snap.committed_sats, 49_000);
+            assert_eq!(snap.reserved_sats, 0);
+            assert_eq!(snap.pinned_expired_sats, 0);
+
+            // Reserve final 1,000-sat ceiling lease and DO NOT commit/release before "crash"
+            budget_tracker
+                .reserve("crashed_inflight_lease", 1_000, t0 + 60, t0 + 2, max_epoch_budget, epoch_secs)
+                .expect("exact remaining 1,000 sat reservation fits");
+            assert!(budget_tracker
+                .reserve("over_budget_lease", 1, t0 + 60, t0 + 2, max_epoch_budget, epoch_secs)
+                .is_err());
+        }
+
+        // 2. Restart #1 BEFORE crashed_inflight_lease expires (`t0 + 10 < t0 + 60`):
+        //    Both 49,000 committed AND 1,000 active reservation survive restart from WAL!
+        {
+            let mut reloaded = EpochBudgetTracker::open(Some(wal_path.clone())).unwrap();
+            let snap_before_exp = reloaded.snapshot(t0 + 10, epoch_secs).unwrap();
+            assert_eq!(snap_before_exp.committed_sats, 49_000);
+            assert_eq!(snap_before_exp.reserved_sats, 1_000);
+            assert_eq!(snap_before_exp.pinned_expired_sats, 0);
+            assert_eq!(snap_before_exp.used_sats(), 50_000);
+            assert!(reloaded
+                .reserve("post_restart_attempt", 1, t0 + 100, t0 + 10, max_epoch_budget, epoch_secs)
+                .is_err());
+
+            // Advance past lease TTL (`t0 + 100 >= t0 + 60`) within the SAME epoch without
+            // returning the UTXO -> unreturned expired spend is PINNED (`pinned_expired_sats = 1_000`)!
+            let snap_after_exp = reloaded.snapshot(t0 + 100, epoch_secs).unwrap();
+            assert_eq!(snap_after_exp.committed_sats, 49_000);
+            assert_eq!(snap_after_exp.reserved_sats, 0);
+            assert_eq!(snap_after_exp.pinned_expired_sats, 1_000);
+            assert_eq!(snap_after_exp.used_sats(), 50_000);
+            assert!(reloaded
+                .reserve("still_blocked_in_epoch", 1, t0 + 200, t0 + 100, max_epoch_budget, epoch_secs)
+                .is_err());
+        }
+
+        // 3. Restart #2 via full GaslessRelay::with_budget_wal:
+        //    - Still blocked in current epoch with signed EpochBudgetExceeded receipt & 0 locked UTXOs!
+        //    - Once next epoch begins (`t0 + epoch_secs`), epoch budget resets cleanly!
+        let sponsor_sk = test_key(115);
+        let relay = GaslessRelay::with_budget_wal(
+            Network::Regtest,
+            sponsor_sk,
+            SpendingKind::P2pkh,
+            vec![SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0x92; 32],
+                    vout: 0,
+                },
+                value_sats: 100_000,
+                kind: SpendingKind::P2pkh,
+            }],
+            SponsorPolicy {
+                allowed_properties: vec![3],
+                fee_rate_sat_vb: 5,
+                max_sponsor_cost_sats: 5_000,
+                max_txs_per_sender: 5,
+                window_secs: 3_600,
+                lease_ttl_secs: 120,
+                max_epoch_budget_sats: max_epoch_budget,
+                epoch_secs,
+            },
+            None,
+            Some(wal_path.clone()),
+        )
+        .unwrap();
+
+        let fresh_user_addr =
+            Address::p2pkh_from_pubkey(&test_key(116).compressed_pubkey(), Network::Regtest);
+        let recip_addr =
+            Address::p2pkh_from_pubkey(&test_key(117).compressed_pubkey(), Network::Regtest);
+        let req = PrepareRequest {
+            sender_address: fresh_user_addr.to_base58(),
+            sender_txid: "c1".repeat(32),
+            sender_vout: 0,
+            sender_value_sats: 1_638,
+            sender_kind: SpendingKind::P2pkh,
+            property_id: 3,
+            amount: 50_000,
+            recipient_address: recip_addr.to_base58(),
+        };
+        let blocked = relay
+            .prepare_with_cancellation_receipt(&req, t0 + 150)
+            .unwrap_err();
+        let rec = blocked.receipt().unwrap();
+        assert_eq!(rec.reason_code, SponsorCancelReason::EpochBudgetExceeded);
+        assert!(rec.verify().is_ok());
+        assert_eq!(relay.pool_snapshot().1, 0, "0 locked UTXOs on WAL-reloaded budget halt");
+
+        // Next epoch (`t0 + epoch_secs + 100`): fresh epoch budget allows sponsorship again!
+        let next_epoch_req = PrepareRequest {
+            sender_txid: "c2".repeat(32),
+            ..req
+        };
+        let allowed_next_epoch = relay
+            .prepare_with_cancellation_receipt(&next_epoch_req, t0 + epoch_secs + 100)
+            .expect("new epoch resets pool budget");
+        assert!(!allowed_next_epoch.lease_id.is_empty());
+
+        // 4. Corrupted WAL fails closed on reload
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap()
+            .write_all(b"CORRUPTED_RECORD\n")
+            .unwrap();
+        assert!(EpochBudgetTracker::open(Some(wal_path.clone())).is_err());
+
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn spender_adverse_ceil_fee_rounding_and_fail_closed_quotes() {
+        // 1. Weight -> vsize ceiling rounding
+        assert_eq!(vsize_from_weight_ceil(0), 0);
+        assert_eq!(vsize_from_weight_ceil(1), 1);
+        assert_eq!(vsize_from_weight_ceil(400), 100);
+        assert_eq!(vsize_from_weight_ceil(401), 101);
+
+        // 2. sat/kvB -> sat/vB ceiling rounding (never rounds positive rates down to 0)
+        assert!(fee_rate_sat_vb_from_sat_kvb_ceil(0).is_err());
+        assert_eq!(fee_rate_sat_vb_from_sat_kvb_ceil(1).unwrap(), 1);
+        assert_eq!(fee_rate_sat_vb_from_sat_kvb_ceil(999).unwrap(), 1);
+        assert_eq!(fee_rate_sat_vb_from_sat_kvb_ceil(1_000).unwrap(), 1);
+        assert_eq!(fee_rate_sat_vb_from_sat_kvb_ceil(1_001).unwrap(), 2);
+
+        // 3. Exact ceiling fee satoshi math (fractional sat/kvB always rounds UP)
+        assert!(checked_fee_sats_ceil(0, 5).is_err());
+        assert!(checked_fee_sats_ceil(200, 0).is_err());
+        assert!(checked_fee_sats_ceil(u64::MAX, 2).is_err());
+        assert_eq!(checked_fee_sats_ceil(257, 5).unwrap(), 1_285);
+
+        assert!(checked_fee_sats_from_sat_kvb_ceil(0, 1_000).is_err());
+        assert!(checked_fee_sats_from_sat_kvb_ceil(200, 0).is_err());
+        // 1 vB * 1 sat/kvB = 0.001 sat -> rounds UP to 1 sat (never 0!)
+        assert_eq!(checked_fee_sats_from_sat_kvb_ceil(1, 1).unwrap(), 1);
+        // 197 vB * 1,500 sat/kvB = 295.5 sat -> rounds UP to 296 sat (never 295!)
+        assert_eq!(checked_fee_sats_from_sat_kvb_ceil(197, 1_500).unwrap(), 296);
+        assert!(checked_fee_sats_from_sat_kvb_ceil(u64::MAX, u64::MAX).is_err());
+
+        // 4. Fail-closed parsing of estimatesmartfee JSON-RPC responses
+        assert_eq!(
+            parse_estimatesmartfee_quote_fail_closed(
+                200,
+                r#"{"result":{"feerate":0.00001500,"blocks":2},"error":null,"id":1}"#,
+            )
+            .unwrap(),
+            FeeQuote::SatPerKvb(1_500)
+        );
+        for (code, bad_body) in [
+            (500, r#"{"result":{"feerate":0.00001500},"error":null}"#),
+            (200, r#"{"result":null,"error":{"code":-32601,"message":"no"}}"#),
+            (
+                200,
+                r#"{"result":{"errors":["Insufficient data or no feerate found"],"blocks":0},"error":null}"#,
+            ),
+            (200, r#"{"result":{"feerate":0.00000000,"blocks":2},"error":null}"#),
+            (200, r#"{"result":{"feerate":-0.00001000,"blocks":2},"error":null}"#),
+            (200, r#"{"result":{"feerate":1e-5,"blocks":2},"error":null}"#),
+        ] {
+            assert!(
+                parse_estimatesmartfee_quote_fail_closed(code, bad_body).is_err(),
+                "must reject {}: {}",
+                code,
+                bad_body
+            );
+        }
+
+        // 5. Mixed-kind pool reserves conservative P2PKH ceiling on prepare and commits lower
+        //    actual P2WPKH cost on finalize!
+        let sponsor_sk = test_key(121);
+        let relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk,
+            SpendingKind::P2wpkh,
+            vec![
+                SponsorUtxo {
+                    outpoint: OutPoint {
+                        txid: [0xa1; 32],
+                        vout: 0,
+                    },
+                    value_sats: 100_000,
+                    kind: SpendingKind::P2wpkh, // leased first (68 vB input)
+                },
+                SponsorUtxo {
+                    outpoint: OutPoint {
+                        txid: [0xa2; 32],
+                        vout: 0,
+                    },
+                    value_sats: 100_000,
+                    kind: SpendingKind::P2pkh, // present in pool (149 vB input -> higher ceiling)
+                },
+            ],
+            SponsorPolicy::default(),
+            None,
+        )
+        .unwrap();
+
+        let user_sk = test_key(122);
+        let user_addr = Address::p2pkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+        let recip_addr =
+            Address::p2pkh_from_pubkey(&test_key(123).compressed_pubkey(), Network::Regtest);
+        let t0 = 1_700_400_000u64;
+
+        // Fractional 1,500 sat/kvB (1.5 sat/vB) rounds UP to 2 sat/vB
+        let prep = relay
+            .prepare_with_quote(
+                &PrepareRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "d1".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 10_000,
+                    recipient_address: recip_addr.to_base58(),
+                },
+                Ok(Some(FeeQuote::SatPerKvb(1_500))),
+                t0,
+            )
+            .unwrap();
+
+        let snap_prep = relay.epoch_budget_snapshot(t0);
+        assert!(
+            snap_prep.reserved_sats > prep.sponsor_cost_sats,
+            "reserved ceiling {} must exceed P2WPKH actual cost {}",
+            snap_prep.reserved_sats,
+            prep.sponsor_cost_sats
+        );
+        assert_eq!(snap_prep.committed_sats, 0);
+
+        let mut tx =
+            Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut tx, 0, &user_sk).unwrap();
+        let fin = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep.lease_id,
+                    user_signed_tx_hex: hex::encode(&tx.serialize()),
+                    broadcast: false,
+                },
+                t0 + 1,
+            )
+            .unwrap();
+        let snap_fin = relay.epoch_budget_snapshot(t0 + 1);
+        assert_eq!(snap_fin.reserved_sats, 0);
+        assert_eq!(snap_fin.committed_sats, fin.sponsor_cost_sats);
+    }
+
+    #[test]
+    fn normalized_prepare_idempotency_replay_active_lease_and_cancelled_receipt() {
+        let (relay, _sk) = make_relay(vec![3], 1); // max_txs_per_sender = 1!
+        let mut srv =
+            spawn_sponsor_server("127.0.0.1:0".parse().unwrap(), Arc::clone(&relay)).unwrap();
+
+        let user_sk = test_key(131);
+        let user_bech32 =
+            Address::p2wpkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest).encode();
+        let recip_bech32 =
+            Address::p2wpkh_from_pubkey(&test_key(132).compressed_pubkey(), Network::Regtest)
+                .encode();
+
+        let txid_lower = "ab12cd34".repeat(8);
+        let txid_upper = txid_lower.to_ascii_uppercase();
+
+        // 1. Direct compute_prepare_intent_id normalization parity
+        let op1 = OutPoint::from_display_hex(&txid_lower, 1).unwrap();
+        let op2 = OutPoint::from_display_hex(&txid_upper, 1).unwrap();
+        assert_eq!(
+            compute_prepare_intent_id(&user_bech32, &op1, 3, b"payload"),
+            compute_prepare_intent_id(
+                &format!("  {}  ", user_bech32.to_ascii_uppercase()),
+                &op2,
+                3,
+                b"payload"
+            )
+        );
+
+        // 2. Active lease idempotency replay via HTTP with reordered JSON keys, uppercase Bech32,
+        //    uppercase txid hex, and SpendingKind alias ("bech32" vs "p2wpkh")!
+        //    Note: max_txs_per_sender = 1 and pool only has 1 UTXO — without idempotency, the retry
+        //    would fail with SenderQuotaExceeded or UTXO exhaustion!
+        let body_1 = format!(
+            "{{\"sender_address\":\"{}\",\"sender_txid\":\"{}\",\"sender_vout\":0,\"sender_value_sats\":882,\"sender_kind\":\"p2wpkh\",\"property_id\":3,\"amount\":500000,\"recipient_address\":\"{}\"}}",
+            user_bech32, txid_lower, recip_bech32
+        );
+        let body_2_reordered_cased = format!(
+            "{{\"recipient_address\":\"{}\",\"amount\":500000,\"property_id\":3,\"sender_kind\":\"bech32\",\"sender_value_sats\":882,\"sender_vout\":0,\"sender_txid\":\"{}\",\"sender_address\":\"{}\"}}",
+            recip_bech32.to_ascii_uppercase(),
+            txid_upper,
+            user_bech32.to_ascii_uppercase()
+        );
+
+        let send_http = |addr: std::net::SocketAddr, body: &str| -> String {
+            let req = format!(
+                "POST /api/v1/sponsor/prepare HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        let resp1 = send_http(srv.listen_addr, &body_1);
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"), "{}", resp1);
+        let json1 = resp1.split("\r\n\r\n").nth(1).unwrap();
+        let snap_after_1 = relay.epoch_budget_snapshot(GaslessRelay::now_unix());
+        assert_eq!(snap_after_1.active_reservations, 1);
+
+        let resp2 = send_http(srv.listen_addr, &body_2_reordered_cased);
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "retry must return cached lease: {}", resp2);
+        let json2 = resp2.split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(json1, json2, "idempotent prepare retry must return identical lease response");
+
+        // Still only 1 active lease and 1 budget reservation (zero double-charge!)
+        let (avail, active_leases, _, _, _) = relay.pool_snapshot();
+        assert_eq!((avail, active_leases), (0, 1));
+        let snap_after_2 = relay.epoch_budget_snapshot(GaslessRelay::now_unix());
+        assert_eq!(snap_after_2.active_reservations, 1);
+        assert_eq!(snap_after_2.reserved_sats, snap_after_1.reserved_sats);
+
+        // 3. Cancelled receipt idempotency replay: retrying a refused request at a later timestamp
+        //    within TTL returns the exact original signed SponsorCancellationReceipt!
+        let cancel_req_1 = PrepareRequest {
+            sender_address: user_bech32.clone(),
+            sender_txid: txid_lower.clone(),
+            sender_vout: 5,
+            sender_value_sats: 882,
+            sender_kind: SpendingKind::P2wpkh,
+            property_id: 999, // unconfigured
+            amount: 500_000,
+            recipient_address: recip_bech32.clone(),
+        };
+        let cancel_req_2 = PrepareRequest {
+            sender_address: format!(" {} ", user_bech32.to_ascii_uppercase()),
+            sender_txid: txid_upper,
+            sender_vout: 5,
+            sender_value_sats: 882,
+            sender_kind: SpendingKind::P2wpkh,
+            property_id: 999,
+            amount: 500_000,
+            recipient_address: recip_bech32.to_ascii_uppercase(),
+        };
+        assert_eq!(cancel_req_1.intent_id(), cancel_req_2.intent_id());
+
+        let t_cancel = 1_700_500_000u64;
+        let rec1 = relay
+            .prepare_with_cancellation_receipt(&cancel_req_1, t_cancel)
+            .unwrap_err()
+            .into_receipt()
+            .unwrap();
+        let rec2 = relay
+            .prepare_with_cancellation_receipt(&cancel_req_2, t_cancel + 15)
+            .unwrap_err()
+            .into_receipt()
+            .unwrap();
+        assert_eq!(
+            rec1, rec2,
+            "idempotent retry must return the exact original signed cancellation receipt"
+        );
+        assert_eq!(
+            relay.get_cancellation_receipt(&cancel_req_1.intent_id(), t_cancel + 20),
+            Some(rec1)
+        );
+        // Once lease_ttl_secs elapses, cached cancellation expires cleanly
+        assert_eq!(
+            relay.get_cancellation_receipt(&cancel_req_1.intent_id(), t_cancel + 121),
+            None
+        );
+
+        srv.stop();
+    }
+
+    #[test]
+    fn live_relay_sybil_flood_over_16384_senders_batch_swap_receipts_and_indeterminate_pinning() {
+        use mastercoin_issuer::ProxyRpcClient;
+        use mastercoin_wire::AddressKind;
+
+        // 1. Live GaslessRelay Sybil flood across > MAX_TRACKED_SENDERS (16,389 accepted + refused)
+        let sponsor_sk = test_key(141);
+        let sybil_accept_count = (MAX_TRACKED_SENDERS as u64) + 5; // 16,389 > 16,384!
+        let initial_utxos: Vec<SponsorUtxo> = (0..(sybil_accept_count + 10))
+            .map(|i| SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0xb1; 32],
+                    vout: i as u32,
+                },
+                value_sats: 10_000,
+                kind: SpendingKind::P2wpkh,
+            })
+            .collect();
+
+        // Determine exact per-tx cost on 1 probe, then set max_epoch_budget_sats = cost * 16,389
+        let recip_addr = Address {
+            network: Network::Regtest,
+            kind: AddressKind::P2wpkh([0xee; 20]),
+        }
+        .encode();
+        let make_sybil_addr = |idx: u64| -> String {
+            let mut h20 = [0u8; 20];
+            h20[..8].copy_from_slice(&idx.to_be_bytes());
+            h20[19] = 0x5a;
+            Address {
+                network: Network::Regtest,
+                kind: AddressKind::P2wpkh(h20),
+            }
+            .encode()
+        };
+
+        let probe_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk.clone(),
+            SpendingKind::P2wpkh,
+            vec![initial_utxos[0].clone()],
+            SponsorPolicy {
+                allowed_properties: vec![3],
+                fee_rate_sat_vb: 1,
+                max_sponsor_cost_sats: 5_000,
+                max_txs_per_sender: 1,
+                window_secs: 3_600,
+                lease_ttl_secs: 3_600,
+                max_epoch_budget_sats: 1_000_000,
+                epoch_secs: 86_400,
+            },
+            None,
+        )
+        .unwrap();
+        let txid_hex = "cd".repeat(32);
+        let per_tx_cost = probe_relay
+            .prepare_with_cancellation_receipt(
+                &PrepareRequest {
+                    sender_address: make_sybil_addr(0),
+                    sender_txid: txid_hex.clone(),
+                    sender_vout: 0,
+                    sender_value_sats: 882,
+                    sender_kind: SpendingKind::P2wpkh,
+                    property_id: 3,
+                    amount: 1_000,
+                    recipient_address: recip_addr.clone(),
+                },
+                1_700_600_000,
+            )
+            .unwrap()
+            .sponsor_cost_sats;
+
+        let exact_cap = per_tx_cost * sybil_accept_count;
+        let flood_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk.clone(),
+            SpendingKind::P2wpkh,
+            initial_utxos,
+            SponsorPolicy {
+                allowed_properties: vec![3],
+                fee_rate_sat_vb: 1,
+                max_sponsor_cost_sats: 5_000,
+                max_txs_per_sender: 1,
+                window_secs: 3_600,
+                lease_ttl_secs: 3_600,
+                max_epoch_budget_sats: exact_cap,
+                epoch_secs: 86_400,
+            },
+            None,
+        )
+        .unwrap();
+
+        let t0 = 1_700_600_000u64;
+        for i in 0..sybil_accept_count {
+            let ts = if i < 5 { t0 } else { t0 + 1 };
+            flood_relay
+                .prepare_with_cancellation_receipt(
+                    &PrepareRequest {
+                        sender_address: make_sybil_addr(i),
+                        sender_txid: txid_hex.clone(),
+                        sender_vout: i as u32,
+                        sender_value_sats: 882,
+                        sender_kind: SpendingKind::P2wpkh,
+                        property_id: 3,
+                        amount: 1_000,
+                        recipient_address: recip_addr.clone(),
+                    },
+                    ts,
+                )
+                .expect("within global epoch budget");
+        }
+        assert_eq!(flood_relay.epoch_budget_snapshot(t0 + 1).used_sats(), exact_cap);
+        let (avail_before, locked_before, _, _, _) = flood_relay.pool_snapshot_at(t0 + 1);
+        assert_eq!(locked_before, sybil_accept_count as usize);
+
+        // Both a brand-new Sybil address (#16,390) AND evicted sender #0 rotating back are HALTED
+        // by EpochBudgetExceeded without locking any additional UTXO!
+        for (idx, vout) in [(sybil_accept_count, 90_001u32), (0, 90_002u32)] {
+            let err = flood_relay
+                .prepare_with_cancellation_receipt(
+                    &PrepareRequest {
+                        sender_address: make_sybil_addr(idx),
+                        sender_txid: txid_hex.clone(),
+                        sender_vout: vout,
+                        sender_value_sats: 882,
+                        sender_kind: SpendingKind::P2wpkh,
+                        property_id: 3,
+                        amount: 1_000,
+                        recipient_address: recip_addr.clone(),
+                    },
+                    t0 + 1,
+                )
+                .expect_err("must halt Sybil flood at max_epoch_budget_sats");
+            let rec = err.receipt().unwrap();
+            assert_eq!(rec.reason_code, SponsorCancelReason::EpochBudgetExceeded);
+            assert!(rec.verify().is_ok());
+            assert_eq!(flood_relay.pool_snapshot_at(t0 + 1).0, avail_before);
+            assert_eq!(flood_relay.pool_snapshot_at(t0 + 1).1, locked_before);
+        }
+
+        // 2. prepare_batch & prepare_swap signed cancellation receipts + 0 locked UTXOs
+        let (bs_relay, bs_sk) = make_relay(vec![1, 3], 5);
+        let user_sk = test_key(142);
+        let user_addr = Address::p2pkh_from_pubkey(&user_sk.compressed_pubkey(), Network::Regtest);
+        let batch_err = bs_relay
+            .prepare_batch_with_quote(
+                &PrepareBatchRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "e1".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    recipients: vec![BatchRecipientSpec {
+                        address: recip_addr.clone(),
+                        amount: 1_000,
+                    }],
+                },
+                Ok(None),
+                t0,
+            )
+            .unwrap_err();
+        let batch_rec = batch_err.receipt().unwrap();
+        assert_eq!(batch_rec.reason_code, SponsorCancelReason::FeeQuoteUnavailable);
+        assert!(batch_rec.verify_against_pubkey(&bs_sk.compressed_pubkey()).is_ok());
+        assert_eq!(bs_relay.pool_snapshot().1, 0);
+
+        let swap_err = bs_relay
+            .prepare_swap_with_cancellation_receipt(
+                &PrepareSwapRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "e2".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 10_000,
+                    property_desired: 77, // unwhitelisted desired property
+                    amount_desired: 5_000,
+                    cancel_pair: false,
+                },
+                t0,
+            )
+            .unwrap_err();
+        let swap_rec = swap_err.receipt().unwrap();
+        assert_eq!(swap_rec.reason_code, SponsorCancelReason::PropertyUnconfigured);
+        assert_eq!(swap_rec.property_id, 77);
+        assert!(swap_rec.verify_against_pubkey(&bs_sk.compressed_pubkey()).is_ok());
+        assert_eq!(bs_relay.pool_snapshot().1, 0);
+
+        // 3. Indeterminate sendrawtransaction transport failure pins spend in EpochBudgetTracker
+        let mut pin_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_sk,
+            SpendingKind::P2pkh,
+            vec![SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0xb2; 32],
+                    vout: 0,
+                },
+                value_sats: 100_000,
+                kind: SpendingKind::P2pkh,
+            }],
+            SponsorPolicy::default(),
+            None,
+        )
+        .unwrap();
+        let prep_pin = pin_relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: user_addr.to_base58(),
+                    sender_txid: "e3".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 10_000,
+                    recipient_address: user_addr.to_base58(),
+                },
+                t0,
+            )
+            .unwrap();
+        let mut signed_pin =
+            Transaction::deserialize(&hex::decode(&prep_pin.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2pkh_input(&mut signed_pin, 0, &user_sk).unwrap();
+        // Attach unreachable proxy AFTER prepare so finalize signs vin[1] and hits transport error
+        pin_relay.proxy_client = Some(ProxyRpcClient::new("127.0.0.1:9".parse().unwrap(), "k"));
+        assert!(pin_relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: prep_pin.lease_id,
+                    user_signed_tx_hex: hex::encode(&signed_pin.serialize()),
+                    broadcast: true,
+                },
+                t0 + 2,
+            )
+            .is_err());
+        let pin_snap = pin_relay.epoch_budget_snapshot(t0 + 2);
+        assert_eq!(pin_snap.reserved_sats, 0);
+        assert_eq!(
+            pin_snap.pinned_expired_sats,
+            prep_pin.sponsor_cost_sats,
+            "indeterminate broadcast failure after signing vin[1] must pin epoch spend"
+        );
     }
 }

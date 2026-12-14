@@ -11,15 +11,22 @@
 //! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`) and counterparty-signed
 //!   `TradeReceipt` (§1.7 / issue #70)
 
+pub mod dispute;
 pub mod dlc;
 pub mod flow;
 pub mod multisig;
 pub mod privacy;
+pub mod receipt_merkle;
 pub mod reputation;
 pub mod wot;
 pub mod wot_mirror;
 pub mod wot_store;
 
+pub use dispute::{
+    compute_dispute_payout_split, DisputeError, DisputeFreezeEvent, DisputeOutcome,
+    DisputePayoutSplit, DisputeResolution, HeldEscrowCoordinator, HeldEscrowState,
+    SignedDisputeReceipt, DISPUTE_RECEIPT_DOMAIN, MAX_DISPUTE_EVIDENCE_HASHES,
+};
 pub use dlc::{
     build_single_party_refund_tx, build_split_payout_cets, build_winner_take_all_cet,
     extract_equivocated_oracle_key, finalize_dlc_input_regular,
@@ -44,6 +51,16 @@ pub use privacy::{
     derive_trade_tweak, encrypt_commerce_memo, private_receipt_commitment, random_envelope_nonce,
     random_trade_nonce, EscrowRole, PrivateCommerceEnvelope, PrivateEscrowSession,
     MAX_COMMERCE_MEMO_BYTES,
+};
+pub use receipt_merkle::{
+    compute_journal_chain_hash, export_selective_receipt_proof, leaf_hash, leaf_hash_bytes,
+    node_hash, receipt_merkle_split, sign_and_export_selective_receipt_proof,
+    verify_inclusion_path, verify_offline_receipt_proof, witness_pubkey_fingerprint,
+    DisclosedJournalEntry, JournalEntry, JournalPostingInput, MerkleHashInput,
+    OrderedTrustManifest, ReceiptMerkleTree, ReceiptProofError, SelectiveReceiptProof,
+    SettlementJournal, SignedSettlementReceipt, SignedWitnessCheckpoint, TrustManifest,
+    WitnessCheckpointScheme, WitnessKeyGeneration, GENESIS_CHAIN_HASH, LEAF_CHAIN_HASH_LABEL,
+    MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
 pub use reputation::{AgentCard, ReceiptOutcome, TradeReceipt};
 pub use wot::{
