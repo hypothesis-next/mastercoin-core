@@ -1,38 +1,17 @@
-<!--
-*** Please remove the following help text before submitting: ***
+<!-- Read CONTRIBUTING.md before submitting. Target `main` and sign off commits with `git commit -s` (DCO). -->
 
-Pull requests without a rationale and clear improvement may be closed
-immediately.
+### Summary & Motivation
+<!-- What does this PR change, and why? -->
 
-<!--
-Please provide clear motivation for your patch and explain how it improves
-Omni Core user experience or Omni Core developer experience
-significantly:
+**Related issue:** <!-- e.g. Fixes #123 or Refs #38 -->
 
-* Any test improvements or new tests that improve coverage are always welcome.
-* All other changes should have accompanying unit tests (see `src/test/`) or
-  functional tests (see `test/`). Contributors should note which tests cover
-  modified code. If no tests exist for a region of modified code, new tests
-  should accompany the change.
-* Bug fixes are most welcome when they come with steps to reproduce or an
-  explanation of the potential issue as well as reasoning for the way the bug
-  was fixed.
-* Features are welcome, but might be rejected due to design or scope issues.
-  If a feature is based on a lot of dependencies, contributors should first
-  consider building the system outside of Omni Core, if possible.
-* Refactoring changes are only accepted if they are required for a feature or
-  bug fix or otherwise improve developer experience significantly. For example,
-  most "code style" refactoring changes require a thorough explanation why they
-  are useful, what downsides they have and why they *significantly* improve
-  developer experience or avoid serious programming bugs. Note that code style
-  is often a subjective matter. Unless they are explicitly mentioned to be
-  preferred in the [developer notes](/doc/developer-notes.md), stylistic code
-  changes are usually rejected.
--->
+### Scope & Merge Class
+- [ ] **Non-consensus (`rust/`, `contrib/mastercoin/`, `doc/`, or tests only)** — zero L1 consensus impact
+- [ ] **Core / C++ / CI (`src/`, `rules.{h,cpp}`, build or `.github/workflows/`)** — requires explicit maintainer review
 
-<!--
-Omni Core has a thorough review process and even the most trivial change
-needs to pass a lot of eyes and requires non-zero or even substantial time
-effort to review. There is a huge lack of active reviewers on the project, so
-patches often sit for a long time.
--->
+### Consensus & Activation Checklist *(if touching `src/omnicore/`)*
+- [ ] Preserves 100% Omni Core `v0.12.0.1` mainnet consensus behavior on existing heights
+- [ ] Any new consensus rule is gated behind `NEVER_ACTIVATED_BLOCK` (`INT_MAX`) on mainnet, and `FEATURE-GATES.md` passes `python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`
+
+### Verification & Test Counts
+<!-- Paste the exact commands run and pass/skip counts on this PR's head SHA (e.g. `cargo test --release --manifest-path rust/Cargo.toml`, `make check`, `test_runner.py`). -->

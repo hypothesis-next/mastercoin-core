@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Mastercoin v2 Spec RFC & Protocol Discussions
+    url: https://github.com/mastercoin-MSC/mastercoin-core/discussions
+    about: Critique MASTERCOIN-SPEC.md, ask architecture or newcomer questions, and discuss protocol ideas.
+  - name: Private Security Vulnerability Report (SECURITY.md)
+    url: https://github.com/mastercoin-MSC/mastercoin-core/blob/main/SECURITY.md
+    about: Do NOT report security vulnerabilities in public issues. Use private reporting or PGP email per SECURITY.md.

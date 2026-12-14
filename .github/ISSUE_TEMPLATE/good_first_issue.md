@@ -1,22 +1,23 @@
 ---
 name: Good first issue
-about: '(Regular devs only): Suggest a new good first issue'
+about: Propose or scope a well-defined starter task for new contributors
 title: ''
-labels: ''
+labels: good first issue
 assignees: ''
-
 ---
 
-<!-- Needs the label "good first issue" assigned manually before or after opening -->
+**Summary & motivation**
+<!-- Clear, self-contained explanation of the gap or improvement and why it helps. -->
 
-<!-- A good first issue is an uncontroversial issue, that has a relatively unique and obvious solution -->
+**Files involved**
+<!-- Exact file paths in the repository (e.g. `rust/crates/mastercoin-proxy/src/allowlist.rs`). -->
 
-<!-- Motivate the issue and explain the solution briefly -->
+**Acceptance criteria**
+- [ ] <!-- Concrete change 1 -->
+- [ ] <!-- Unit / functional tests added and passing -->
 
-#### Useful skills:
+**Useful skills & verification command**
+<!-- e.g. Basic `std`-only Rust (`cargo test --release --manifest-path rust/Cargo.toml`) or C++17 / Python functional testing. -->
 
-<!-- (For example, “C++11 std::thread”, “Qt5 GUI and async GUI design” or “basic understanding of Bitcoin mining and the Bitcoin Core RPC interface”.) -->
-
-#### Want to work on this issue?
-
-For guidance on contributing, please read [CONTRIBUTING.md](https://github.com/bitcoin/bitcoin/blob/master/CONTRIBUTING.md) before opening your pull request.
+**Want to pick this up?**
+Read [CONTRIBUTING.md](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md), comment below so others know you are working on it, and open your pull request against `main` with DCO sign-off (`git commit -s`).

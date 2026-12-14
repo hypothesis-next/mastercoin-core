@@ -3,20 +3,13 @@
   Mastercoin Core
 </h1>
 
-Mastercoin Core is the maintained fork of
+Mastercoin Core is the maintained forward implementation of
 [Omni Core](https://github.com/OmniLayer/omnicore), the reference client for the
-Omni Layer protocol on Bitcoin. Mastercoin is the protocol's original name,
-from 2013. The desktop wallet is called Mastercoin-Qt.
-
-Mastercoin invented tokens on Bitcoin — and the world's largest stablecoin
-began life as one of its properties. This fork is the protocol's forward
-implementation: the same chain, the same assets and the same consensus rules
-as Omni, with the future turned back on. Upstream maintains what was built;
-Mastercoin is building what was only promised — privacy by default,
-cross-chain atomic swaps (starting with Monero), and the commerce features the
-2013 whitepaper specified and nobody shipped. The destination is the one Tether
-proved from this protocol and then vacated: stablecoins that settle on Bitcoin —
-private and self-custodial this time, instead of surveilled and freezable.
+Mastercoin / Omni Layer protocol on Bitcoin (`GENESIS_BLOCK = 249498`, 2013).
+It runs on the same Bitcoin chain, preserves the same property IDs, and targets
+100% mainnet L1 consensus compatibility with Omni Core `v0.12.0.1` — paired with
+a modern, private-by-default, post-quantum, zero-dependency (`std`-only) Rust
+L2 and commerce stack.
 
 > "The original vision was to take Bitcoin and build on top of it. People
 > who I know who do computer science would recognize the analogy of building
@@ -25,308 +18,225 @@ private and self-custodial this time, instead of surveilled and freezable.
 > and on top of that, we run HTTP."
 > — J.R. Willett, inventor of Mastercoin
 
-That was the HTTP era — everything in the clear. And now, the natural
-progression is HTTPS: the same layer, the same assets, the same chain
-underneath — private by default.
+That was the HTTP era — every transfer on L1 in the clear. Mastercoin v2 is the
+HTTPS progression: touch Bitcoin L1 for sovereign issuance and settlement, and
+move everyday private circulation, atomic swaps, and bilateral commerce to L2.
 
-This fork was `voantony/omnicore` until 11 Dec 2026; the old URL redirects here.
+> **Experimental software:** `main` is an active integration branch (Bitcoin
+> Core 24.1 base; Stage 0 full mainnet replay against `v0.12.0.1` is in
+> progress and not yet completed to chain tip). Use on mainnet at your own risk.
 
-User-facing binaries are provided directly as **`mastercoin-qt`**
-(**Mastercoin-Qt**, `Mastercoin-Qt.app` on macOS, `mastercoin-qt.exe` on
-Windows), **`mastercoind`**, and **`mastercoin-cli`**. For drop-in backward
-compatibility with existing Omni wallets, scripts, CI, and upstream merges,
-the legacy technical aliases (`omnicored`, `omnicore-qt`, `omnicore-cli`),
-`omni_*` RPC commands, and `"omni"` transaction marker remain supported
-alongside them.
+---
 
-### Mastercoin Core vs. Legacy Omni Core
+## Protocol Specification (Mastercoin v2)
 
-| Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`main`) |
-| --- | --- | --- |
-| **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` in progress) |
-| **Mainnet L1 consensus** | Omni `v0.12.0.1` | 100% compatible with Omni `v0.12.0.1` (new L1 activations stay parked at `NEVER_ACTIVATED_BLOCK` until explicitly activated) |
-| **Desktop GUI (`mastercoin-qt`)** | Classic Bitcoin/Omni tabs only (`omnicore-qt`) | **Mastercoin-Qt** (`mastercoin-qt`, alias `omnicore-qt`): adds **Quantum (QSB)** (`Alt+0`), **Shielded** (`Alt+8`), **Commerce** (`Alt+9`), and **0-Download Light Mode** (`-light`), `MCW1` encrypted backup/restore, QSB address/tx inspection, and zero-JSON address copy/paste |
-| **Quantum-Safe Bitcoin (QSB)** | Not supported | Built-in QSB Config A support on regtest/testnet/signet: `qs1`/`qst1`/`qsrt1` addresses, JSON-free `qsb1`/`qsbt1`/`qsbrt1` payment codes, durable AES-256-CBC encrypted `wallet.dat` persistence, public-only GPU grind export + crash-proof Colab/CLI checkpoint resume |
-| **Privacy Layer** | None (all L1 transfers in the clear) | Hybrid Post-Quantum Shielded Layer (`ML-KEM-768 + X25519 + 64-bit Bulletproofs + Triptych`), Monero-style `msc1...` PQ subaddresses, Tor/SOCKS5 2-of-3 operator quorum, and `MSC1` L1 checkpoint anchors |
-| **Commerce & Tooling (`rust/`)** | None | `std`-only Rust workspace (zero external `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot BIP-340/341/350), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-swap` (pair-agnostic `SwapLeg` atomic swaps: XMR flagship + BTC/UTXO, EVM, and Ed25519 chains), `mastercoin-mcp`, and `mastercoin-desktop` |
+Start with the canonical specification and architecture suite:
 
-This is experimental software. Use it on mainnet at your own risk.
+- **[Mastercoin v2 Protocol Specification (`doc/mastercoin/MASTERCOIN-SPEC.md`)](doc/mastercoin/MASTERCOIN-SPEC.md)** — L1 / L2 / Dual layer placement matrix, `MSC` (`#1`) zero-tax monetary & bond sinks, canonical feature-gate and transaction-type registries, 10/10 completion matrix for the 2013 whitepaper, and the modern post-whitepaper stack.
+- **[Documentation Index (`doc/mastercoin/README.md`)](doc/mastercoin/README.md)** — Subsystem specs for pegged currencies, savings & rate-limited wallets, DAC voting, L2 DLC conditional contracts, hybrid-PQ shielded privacy, Quantum-Safe Bitcoin (`QSB`), atomic swaps, and BitVM bridges.
+- **[Revival Roadmap (`doc/mastercoin/REVIVAL-ROADMAP.md`)](doc/mastercoin/REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 plan and merge/activation gates.
+- **[Feature Gate Inventory (`doc/mastercoin/FEATURE-GATES.md`)](doc/mastercoin/FEATURE-GATES.md)** & **[Whitepaper Audit (`doc/mastercoin/WHITEPAPER-AUDIT.md`)](doc/mastercoin/WHITEPAPER-AUDIT.md)** — Machine-checked disposition of all 33 `rules.{h,cpp}` activation gates and source-level audit of *The Second Bitcoin Whitepaper*.
 
-## The revival
+### Mastercoin Core vs. Legacy Omni Core (`v0.12.0.1`)
 
-Mastercoin is being revived. The goal is the one from 2013: finish what the
-original whitepaper promised, on the protocol that has been running on
-Bitcoin ever since — and make it cheaper and more private by default than
-it has ever been.
+| Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`main`) | Current Maturity |
+| --- | --- | --- | --- |
+| **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` CMake port in progress) | **Built & CI-tested** on `main` |
+| **Mainnet L1 consensus** | Omni `v0.12.0.1` (12 unactivated features left at block `999999`, ~Apr 2027 — [OmniCore #1330](https://github.com/OmniLayer/omnicore/issues/1330)) | Targets 100% `v0.12.0.1` consensus compatibility; `999999` placeholders replaced with `NEVER_ACTIVATED_BLOCK`; `FEATURE_BETTING` & `FEATURE_FEES` retired; `SendToMany` overflow/crash fixes ([#1340](https://github.com/OmniLayer/omnicore/pull/1340), [#1341](https://github.com/OmniLayer/omnicore/pull/1341)) | **Built** (Stage 0 mainnet replay to tip in progress) |
+| **Desktop & Light Mode** | Classic `omnicore-qt` (full sync required) | **`mastercoin-qt`** (`Mastercoin-Qt`, alias `omnicore-qt`) + **`mastercoin-desktop`**: Quantum (`Alt+0`), Shielded (`Alt+8`), Commerce (`Alt+9`), **`-light` 0-Download Light Mode**, `MCW1` encrypted backups | **Built & GUI-CI tested** |
+| **Quantum-Safe Bitcoin (QSB)** | Not supported | Hash-based `QSB_BLOCK` / `QSB_ID_V2_BLOCK` spend authorization (`qs1`/`qst1`/`qsrt1`, `qsb1` payment codes, encrypted `wallet.dat` persistence, 2-helper Class C spends, public-only GPU grind export) | **Built, gated** (`NEVER_ACTIVATED_BLOCK` on mainnet; audit [#118](https://github.com/mastercoin-MSC/mastercoin-core/issues/118) & Signet [#65](https://github.com/mastercoin-MSC/mastercoin-core/issues/65) open) |
+| **Hybrid-PQ Privacy Layer** | None (all transfers public on L1) | `mastercoin-shielded`: `ML-KEM-768 + X25519` note envelopes, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed compliance disclosure, 2-of-3 Tor quorum, `"MSC1"` L1 anchors | **Built on `main`** (awaiting external crypto audit & multi-operator testnet pilot) |
+| **Cross-Chain Atomic Swaps** | None | `mastercoin-swap`: pair-agnostic `SwapLeg` engine, BIP-340 Schnorr adaptors, hardened 128-round `secp256k1 ↔ ed25519` DLEQ proofs for `BTC/MSC ↔ XMR` | **Built** (live Signet ↔ Stagenet execution tracked in [#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30) / PR [#232](https://github.com/mastercoin-MSC/mastercoin-core/pull/232)) |
+| **Commerce, DLCs, Voting & Indexer (`rust/`)** | None | 11 `std`-only Rust crates (zero `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow` (2-of-3 escrow, WoT & Mode A1 L2 DLCs), `mastercoin-sponsor` (gasless PSBT + MetaDEx), `mastercoin-issuer`, `mastercoin-mcp` | **Built & regtest-E2E verified** |
+| **Whitepaper L1 Extensions** | Unimplemented stubs | Bonded pegged currencies ([`PEG-DESIGN.md`](doc/mastercoin/PEG-DESIGN.md), [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38)), guardian-reversible savings ([`REVERSIBLE-SENDS.md`](doc/mastercoin/design/REVERSIBLE-SENDS.md)), rate-limited addresses ([`RATE-LIMITED-ADDRESSES.md`](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md)), Tier 2 binding DAC execution ([`DAC-VOTING-DESIGN.md`](doc/mastercoin/DAC-VOTING-DESIGN.md)) | **Specified / Draft** (Pegged C++ staged in Draft PR [#79](https://github.com/mastercoin-MSC/mastercoin-core/pull/79); all gated at `NEVER_ACTIVATED_BLOCK`) |
 
-- **Canonical Protocol Specification:** [doc/mastercoin/MASTERCOIN-SPEC.md](doc/mastercoin/MASTERCOIN-SPEC.md) (full L1/L2/Dual architecture, `MSC` `#1` economic model, canonical feature-gate & transaction-type registries, 10/10 whitepaper matrix, and the modern post-whitepaper stack; full subsystem index in [doc/mastercoin/README.md](doc/mastercoin/README.md)).
-- **Sequenced Roadmap:** [doc/mastercoin/REVIVAL-ROADMAP.md](doc/mastercoin/REVIVAL-ROADMAP.md).
+User-facing binaries build as **`mastercoin-qt`** (`Mastercoin-Qt.app` on macOS,
+`mastercoin-qt.exe` on Windows), **`mastercoind`**, and **`mastercoin-cli`**.
+Legacy aliases (`omnicore-qt`, `omnicored`, `omnicore-cli`), `omni_*` JSON-RPC
+methods, and the `"omni"` Class C marker remain intact for drop-in
+compatibility. *(This repository was `voantony/omnicore` until 11 Dec 2026.)*
 
-In outline:
-
-- **A credible base.** Reproducible (Guix) releases of this tree, a full
-  mainnet replay proving consensus compatibility with `v0.12.0.1`, a port
-  to Bitcoin Core 32.1 (`port/core-v32.1`), and a standalone `std`-only
-  Rust L1 indexer (`mastercoin-indexer`) to retire the C++ Bitcoin Core
-  fork tax.
-- **No dead activations.** Every activation gate is formally inventoried in
-  [doc/mastercoin/FEATURE-GATES.md](doc/mastercoin/FEATURE-GATES.md);
-  features that will never ship on L1 (`FEATURE_BETTING`, `FEATURE_FEES`)
-  are permanently retired instead of left behind placeholder heights.
-- **Zero-friction onboarding & commerce.** 0-Download Light Mode
-  (`mastercoin-qt -light` & `mastercoin-desktop`) backed by a hardened
-  RPC firewall (`mastercoin-proxy`), an offline Class C/Taproot signer
-  (`mastercoin-tx`), and 2-phase gasless PSBT fee sponsorship + 128-bit
-  MetaDEx swaps (`mastercoin-sponsor`). See
-  [doc/mastercoin/OMNILAB-EVAL.md](doc/mastercoin/OMNILAB-EVAL.md) and
-  [doc/mastercoin/COMMERCE-PRIMITIVES.md](doc/mastercoin/COMMERCE-PRIMITIVES.md).
-- **The 2013 whitepaper, 10/10 accounted for.** All ten capabilities
-  audited in [doc/mastercoin/WHITEPAPER-AUDIT.md](doc/mastercoin/WHITEPAPER-AUDIT.md)
-  are now live on mainnet, built in `rust/`, or specified to wire-format
-  precision: L1 issuance, crowdsales, and MetaDEx/DEx (live); non-custodial
-  2-of-3 e-commerce escrow & Private Web-of-Trust (`mastercoin-escrow`,
-  built); protocol-level bonded pegged currencies
-  ([doc/mastercoin/PEG-DESIGN.md](doc/mastercoin/PEG-DESIGN.md), #38);
-  guardian-reversible savings & rate-limited addresses
-  ([doc/mastercoin/design/REVERSIBLE-SENDS.md](doc/mastercoin/design/REVERSIBLE-SENDS.md),
-  [doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md));
-  L2 adaptor-signature DLC conditional contracts superseding L1 Type 40
-  ([doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md](doc/mastercoin/L2-CONDITIONAL-CONTRACTS.md));
-  and DAC / shareholder voting
-  ([doc/mastercoin/DAC-VOTING-DESIGN.md](doc/mastercoin/DAC-VOTING-DESIGN.md)).
-- **Beyond the whitepaper: post-quantum, private, cross-chain.** Hybrid
-  post-quantum shielded transfers (`ML-KEM-768 + X25519`, Triptych rings,
-  64-bit Bulletproofs, `msc1...` PQ subaddresses, and programmable
-  time-boxed compliance disclosure in `mastercoin-shielded`), Quantum-Safe
-  Bitcoin (`QSB`) L1 spend authorization, BitVM `1-of-N` bridge
-  verification ([doc/mastercoin/BITVM-BRIDGE.md](doc/mastercoin/BITVM-BRIDGE.md)),
-  and pair-agnostic cross-chain atomic swaps (`mastercoin-swap`,
-  [#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30)) —
-  targeting `BTC/MSC ↔ XMR` first via `secp256k1 ↔ ed25519` cross-curve
-  DLEQ adaptor signatures and extensible via `SwapLeg` across Bitcoin/UTXO,
-  EVM, and Ed25519 chains with zero custodial bridges.
-
-### Call for contributors
-
-This is an open effort and help is wanted — C++ (the Core 32.1 port,
-wallet and fee work), `std`-only Rust (`rust/crates/`), QA (replay
-verification, regtest scenarios, fuzzing, test coverage), design (the
-privacy, peg, and swap layers), and documentation. See
-[CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow. You do not need
-permission to start:
-
-- Open an issue on this repository, or comment on an existing one, and
-  say what you are picking up.
-- Pull requests go against `main` (feature work on its own branch
-  first). Sign off your commits (`git commit -s`, DCO).
-- Consensus changes are never merged casually: they need tests, review,
-  and a stated activation story.
-
-If you ran a Mastercoin or Omni node, issued a token, or built on the
-protocol in the last decade, your experience is specifically valuable —
-come back and help finish it.
-
-## Status
-
-The default branch, `main` (formerly `maintained`), is based on upstream
-`develop` (`9352212e8`), an integration tree on Bitcoin Core 24.1. It is not a
-tagged release. On mainnet it is meant to follow the same consensus rules as the
-latest upstream release, `v0.12.0.1`. That is a goal, not a proven result:
-the Stage 0 mainnet replay that would prove it is still in progress
-(the Mac replay completed its `-reindex` and is in network catch-up,
-having passed block 651,728 of 979,904 headers as of 12 Dec 2026), so
-consensus compatibility with `v0.12.0.1` remains unproven.
-
-What changed here on top of upstream `develop`:
-
-- `0b0eeba6a` omnicore: keep witness address types disabled on mainnet (plus a test)
-- `e80206aff` `<cstdint>` includes so the tree builds with GCC 15
-- `f4147fec3` Linux CI also runs on pushes to `main`
-- `b3f96767b` README-FORK and the fork banner
-- The fixes from the upstream PRs filed from this fork
-  [#1323](https://github.com/OmniLayer/omnicore/pull/1323),
-  [#1324](https://github.com/OmniLayer/omnicore/pull/1324),
-  [#1325](https://github.com/OmniLayer/omnicore/pull/1325),
-  [#1326](https://github.com/OmniLayer/omnicore/pull/1326),
-  [#1327](https://github.com/OmniLayer/omnicore/pull/1327),
-  [#1328](https://github.com/OmniLayer/omnicore/pull/1328) and
-  [#1329](https://github.com/OmniLayer/omnicore/pull/1329), plus a docs page on
-  reducing transaction fees. All seven PRs are still open upstream.
-- Five more fixes were also opened upstream on 11 Dec 2026 -
-  [#1335](https://github.com/OmniLayer/omnicore/pull/1335) (empty fee cache),
-  [#1336](https://github.com/OmniLayer/omnicore/pull/1336) (NFT DB range
-  overlap), [#1337](https://github.com/OmniLayer/omnicore/pull/1337) (the
-  reducing-fees docs), [#1338](https://github.com/OmniLayer/omnicore/pull/1338)
-  (minimum relay fee for reference outputs) and
-  [#1339](https://github.com/OmniLayer/omnicore/pull/1339) (refusing sends
-  with inactive address types) - and are merged here. All twelve upstream
-  PRs above were verified still open on 11 Dec 2026.
-- The 11 Dec 2026 upstream-issue fixes merged into `maintained` (verified
-  in the `maintained` git log): the empty fee-cache return (upstream issue
-  #1334) and the NFT DB range-overlap fix (#1333); fixes for upstream
-  issues #201, #1051, #19 (oversized DEx/STM amounts behind
-  `FEATURE_AMOUNTBOUNDS`), #665, #618 and #833 (specific invalid reasons),
-  #244, #951, #927 and #841 (block-hash addressing for
-  `omni_listblocktransactions`, batch `omni_gettransactions`), #1277
-  (initial OMNI crowdsale in `omni_getcrowdsale`), #165 and #264 (Omni RPC
-  outcome logging under `-debug=rpc`); the authority-rotation change
-  (height-gated activation, deactivation and alert authorization behind
-  `AUTHORITY_ROTATION_BLOCK`); the #906 funded-send fix (pre-selected coins
-  only, signed with the wallet's own signing path); the 999,999 activation
-  sentinel replacement (upstream PR
-  [#1331](https://github.com/OmniLayer/omnicore/pull/1331), also still open
-  upstream); and the send-to-many Class C size-check fix (PR #28 in this
-  repo). New RPC and REST surface landed the same day, including
-  `omni_getactivemarkets`, `omni_getaddresstxhistory` and Omni endpoints
-  under REST.
-- The privacy work in `contrib/mastercoin/`: milestones M1-M8 (PRs #12-#32
-  in this repo), from the shielded-layer proof of concept through M4.1
-  wiring, M5 blinded DEX relay, M6 smart properties, M7 unified proxy
-  stack, and M8 BTC/XMR adaptor-swap cryptography, the Rust XMR swap port
-  and the Bitcoin L1 lock script.
-- A GitHub Sponsors funding file (`.github/FUNDING.yml`, PR #37 in this
-  repo).
-- The 12–13 Dec 2026 `main` upgrades: user-facing **Mastercoin Core**
-  targets (`mastercoin-qt`, `mastercoind`, `mastercoin-cli` alongside
-  backward-compatible `omnicore*` aliases); **Mastercoin-Qt** UI adding
-  **Quantum (QSB)** (`Alt+0`), **Shielded** (`Alt+8`), **Commerce**
-  (`Alt+9`), and **0-Download Light Mode** (`-light`); Quantum-Safe
-  Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK` parked at `NEVER_ACTIVATED_BLOCK`
-  on mainnet) with `qs1`/`qsb1` addressing, encrypted `wallet.dat`
-  persistence, 2-helper Class C spends, and public-only multi-GPU fleet
-  grinding; the 11-crate zero-dependency (`std`-only) Rust workspace under
-  `rust/crates/` (`msc1...` PQ unified subaddresses, `MCW1` encrypted
-  backups & `mscseed1...` recovery codes, Private Web-of-Trust `wot.rs`,
-  gasless PSBT fee sponsorship, live 128-bit MetaDEx swaps, and `MSC` `#1`
-  operator bond verification); cross-platform release packaging
-  (`.github/workflows/release.yml`); and the canonical v2 specification
-  ([doc/mastercoin/MASTERCOIN-SPEC.md](doc/mastercoin/MASTERCOIN-SPEC.md)),
-  machine-checked 33-gate inventory
-  ([doc/mastercoin/FEATURE-GATES.md](doc/mastercoin/FEATURE-GATES.md)), and
-  10/10 whitepaper design suite
-  ([doc/mastercoin/WHITEPAPER-AUDIT.md](doc/mastercoin/WHITEPAPER-AUDIT.md)).
-
-Proven in CI and local verification:
-
-- **13 Dec 2026 (`main`):** GitHub Actions suites pass across **Linux CI**
-  (`make check` + all 26 `omni_*.py` functional tests), **Mastercoin-Qt
-  GUI CI** (Qt5 offscreen test suite), **Shielded Layer CI** (Rust
-  prover/verifier + Python M1–M8 & `contrib/mastercoin/tools` suites),
-  **[Rust Crates CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49160154602)**
-  (`cargo test --release` across `ubuntu-latest` and `windows-latest`), and
-  **[Release Builds](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49066948938)**
-  (`build-linux-x86_64`, `build-macos-arm64`, and `build-windows-x86_64`
-  MinGW/NSIS bundles).
-- **11 Dec 2026 (at `19d903c0f`, the then-current `maintained` head):**
-  [Linux CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006582),
-  [Shielded Layer CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006578),
-  and [Mastercoin-Qt GUI CI](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/48930006593)
-  concluded success.
-- **Earlier (11 Dec 2026, at `b3f96767b`):** local headless builds without BDB
-  passed on GCC 13.4, 14.4 and 15.3: 758 of 758 unit tests (one,
-  `script_assets_test`, is skipped unless `DIR_UNIT_TEST_DATA` is set),
-  and 13 of the then-14 Omni functional tests, with `omni_freedexspec.py`
-  skipped because it needs the legacy BDB wallet (the tree now carries 26
-  `omni_*.py` functional tests; see Testing).
-
-Not proven yet:
-
-- **Stage 0 mainnet replay** comparing `main` with `v0.12.0.1`. The replay
-  is under way on the Mac (`-reindex` complete; in network catch-up, having
-  passed block 651,728 of 979,904 headers as of 12 Dec 2026), but until it
-  reaches tip, mainnet consensus compatibility with `v0.12.0.1` is not
-  confirmed.
-- **Independent second-builder Guix attestation**
-  ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211))
-  and the **first tagged public release** (tag-driven packaging is wired in
-  `.github/workflows/release.yml`, awaiting Stage 0 replay completion).
+---
 
 ## Building
 
-### C++ L1 node & Mastercoin-Qt
+### 1. `std`-only Rust workspace (`rust/`) — fastest start
 
-Dependencies and platform notes are in [doc/build-unix.md](doc/build-unix.md)
-(desktop & Light Mode guide in
-[doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md](doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md)).
-On Ubuntu or Debian, CI installs:
+The 11-crate Rust workspace (`mastercoin-wire`, `mastercoin-tx`,
+`mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`,
+`mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`,
+`mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`) has **zero external
+`crates.io` dependencies** and builds offline with only `rustc` and `cargo`:
 
-    sudo apt-get install build-essential libtool autotools-dev automake pkg-config \
-      bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev
+```sh
+cargo build --release --manifest-path rust/Cargo.toml
+```
 
-The headless build CI runs (with BDB):
+### 2. C++ L1 node (`mastercoind`) & `Mastercoin-Qt`
 
-    ./autogen.sh
-    ./configure --without-gui --disable-bench --with-incompatible-bdb
-    make -j"$(nproc)"
+Full platform notes live in [doc/build-unix.md](doc/build-unix.md) and
+[doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md](doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md).
+On Ubuntu / Debian:
 
-Without BDB, using the SQLite wallet:
+```sh
+sudo apt-get install build-essential libtool autotools-dev automake pkg-config \
+  bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev
+```
 
-    ./autogen.sh
-    ./configure --without-gui --disable-bench --without-bdb --with-sqlite=yes --disable-zmq
-    make -j4
+Headless daemon (with BDB, matching Linux CI):
 
-With the **Mastercoin-Qt** desktop GUI (`src/qt/mastercoin-qt`, launchable
-with `-light` for 0-download Light Mode):
+```sh
+./autogen.sh
+./configure --without-gui --disable-bench --with-incompatible-bdb
+make -j"$(nproc)"
+```
 
-    sudo apt-get install qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev
-    ./autogen.sh
-    ./configure --disable-bench --with-incompatible-bdb --with-gui=qt5
-    make -j"$(nproc)"
+Headless daemon (SQLite wallet only, without BDB):
 
-### `std`-only Rust workspace (`rust/`)
+```sh
+./autogen.sh
+./configure --without-gui --disable-bench --without-bdb --with-sqlite=yes --disable-zmq
+make -j"$(nproc)"
+```
 
-Requires only a standard `rustc` / `cargo` toolchain (zero external
-`crates.io` dependencies — works offline):
+With the **Mastercoin-Qt** desktop GUI (`src/qt/mastercoin-qt`, launchable with
+`-light` for 0-Download Light Mode):
 
-    cargo build --release --manifest-path rust/Cargo.toml
+```sh
+sudo apt-get install qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev
+./autogen.sh
+./configure --disable-bench --with-incompatible-bdb --with-gui=qt5
+make -j"$(nproc)"
+```
+
+---
 
 ## Testing
 
-### C++ unit & functional suites
+### Rust workspace, Shielded PoC & live regtest E2E
 
-    make check
-    python3 test/functional/test_runner.py \
-      omni_activemarkets.py omni_addresstxhistory.py omni_blocktxbatch.py \
-      omni_calculate_fee.py omni_clientexpiry.py omni_deactivation.py \
-      omni_delegation.py omni_dexversionsspec.py omni_feecache.py \
-      omni_freedexspec.py omni_freeze.py omni_funded_send.py \
-      omni_getcoin_txindex.py omni_metadexphase3.py omni_metadexprices.py \
-      omni_nonfungibletokens.py omni_qsb_address.py omni_qsb_roundtrip.py \
-      omni_referenceamount.py omni_reorg.py omni_rest.py \
-      omni_rpclogging.py omni_safeaddress.py omni_sendtomany_limit.py \
-      omni_signet.py omni_stov1.py
+```sh
+# 1. All 11 std-only Rust crates (--release runs pure-Rust big-int crypto in ~2s):
+cargo test --release --manifest-path rust/Cargo.toml
 
-`omni_freedexspec.py` is skipped when the build has no BDB.
+# 2. Shielded PoC (build the Rust poc-rs binary BEFORE running the Python suite):
+cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+python3 -m unittest discover -s contrib/mastercoin/poc -t . -p 'test_*.py'
+cargo test --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
-### Rust workspace, shielded PoC & live non-custodial regtest E2E
+# 3. Full-stack live regtest E2E (~10s; requires built omnicored + release Rust bins):
+cargo build --release --manifest-path rust/Cargo.toml \
+  --bin mastercoin-proxy --bin mastercoin-tx \
+  --bin mastercoin-issuer --bin mastercoin-sponsor --bin mastercoin-indexer
+python3 contrib/mastercoin/tools/regtest_rust_e2e.py
+```
 
-    # 1. All 11 std-only Rust crates (--release keeps pure-Rust big-int crypto under ~2s):
-    cargo test --release --manifest-path rust/Cargo.toml
+### C++ unit & Omni functional suites
 
-    # 2. Shielded PoC (build poc-rs binary before running Python suite):
-    cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
-    python3 -m unittest discover -s contrib/mastercoin/poc -t . -p 'test_*.py'
-    cargo test --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+```sh
+make -j"$(nproc)" check
+python3 test/functional/test_runner.py \
+  omni_activemarkets.py omni_addresstxhistory.py omni_blocktxbatch.py \
+  omni_calculate_fee.py omni_clientexpiry.py omni_deactivation.py \
+  omni_delegation.py omni_dexversionsspec.py omni_feecache.py \
+  omni_freedexspec.py omni_freeze.py omni_funded_send.py \
+  omni_getcoin_txindex.py omni_metadexphase3.py omni_metadexprices.py \
+  omni_nonfungibletokens.py omni_qsb_address.py omni_qsb_roundtrip.py \
+  omni_referenceamount.py omni_reorg.py omni_rest.py \
+  omni_rpclogging.py omni_safeaddress.py omni_sendtomany_limit.py \
+  omni_signet.py omni_stov1.py
+```
 
-    # 3. Full-stack live regtest E2E (omnicored + proxy + issuer + tx + gasless sponsor + MetaDEx + indexer):
-    cargo build --release --manifest-path rust/Cargo.toml \
-      --bin mastercoin-proxy --bin mastercoin-tx \
-      --bin mastercoin-issuer --bin mastercoin-sponsor --bin mastercoin-indexer
-    python3 contrib/mastercoin/tools/regtest_rust_e2e.py
+*(Note: `omni_freedexspec.py` skips automatically when compiled without BDB.
+For C++ parser libFuzzer harnesses, see [doc/mastercoin/fuzzing-omni.md](doc/mastercoin/fuzzing-omni.md).)*
+
+---
+
+## Contributing & Spec Review
+
+Outside contributors and protocol reviewers are actively wanted across
+**`std`-only Rust** (`rust/crates/`), **C++** (L1 consensus review, wallet/fee
+improvements, Core 32.1 CMake port), **cryptography & security review**
+(`mastercoin-shielded`, `mastercoin-swap`, `PEG-DESIGN.md`, `QSB`, BitVM),
+**QA / fuzzing / Guix verification**, and **documentation**.
+
+Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. You do not need
+permission to start:
+
+1. **Review or critique the v2 spec:** Post feedback in
+   **[GitHub Discussions](https://github.com/mastercoin-MSC/mastercoin-core/discussions)**
+   or on open design threads — pegged currencies
+   ([#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38)), BitVM
+   watcher economics ([#59](https://github.com/mastercoin-MSC/mastercoin-core/issues/59)),
+   atomic swaps ([#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30)),
+   QSB security audit ([#118](https://github.com/mastercoin-MSC/mastercoin-core/issues/118)),
+   and product direction ([#70](https://github.com/mastercoin-MSC/mastercoin-core/issues/70)).
+2. **Pick up a starter or open task:** Browse issues labeled
+   [`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue)
+   (or verify reproducible builds in
+   [#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) and
+   leave a quick comment noting what you are working on.
+3. **Open a pull request against `main`:** Sign off commits with DCO
+   (`git commit -s` — no CLA) and include your test counts. PRs confined to
+   `rust/`, `contrib/mastercoin/`, tests, or docs move on a fast lane once CI
+   and independent QA pass; consensus and `src/` changes start with a design
+   issue and ship parked at `NEVER_ACTIVATED_BLOCK`.
+
+If you ran a Mastercoin or Omni node, issued a property, or contributed to
+`OmniLayer/omnicore` over the past decade, your operational experience is
+especially welcome — see [#92](https://github.com/mastercoin-MSC/mastercoin-core/issues/92).
+
+---
+
+## Status & Verification
+
+`main` builds on upstream Omni Core `develop` (`9352212e8`, Bitcoin Core 24.1)
+plus upstream bug-fix PRs filed from this fork
+([#1323](https://github.com/OmniLayer/omnicore/pull/1323)–[#1329](https://github.com/OmniLayer/omnicore/pull/1329),
+[#1331](https://github.com/OmniLayer/omnicore/pull/1331)–[#1332](https://github.com/OmniLayer/omnicore/pull/1332),
+[#1335](https://github.com/OmniLayer/omnicore/pull/1335)–[#1341](https://github.com/OmniLayer/omnicore/pull/1341)),
+including fixes for the block-`999999` (~April 2027) mainnet placeholder hazard
+([#1330](https://github.com/OmniLayer/omnicore/issues/1330)), `SendToMany`
+amount validation/overflow and Class C size bounds
+([#1340](https://github.com/OmniLayer/omnicore/pull/1340),
+[#1341](https://github.com/OmniLayer/omnicore/pull/1341)), NFT range overlap
+([#1333](https://github.com/OmniLayer/omnicore/issues/1333)), empty fee-cache
+distribution ([#1334](https://github.com/OmniLayer/omnicore/issues/1334)), GCC
+13–15 compatibility, height-gated steward authority rotation
+(`AUTHORITY_ROTATION_BLOCK`), and the 11-crate `rust/` + `contrib/mastercoin/`
+v2 stack.
+
+**Verified in CI on `main` (December 2026):**
+
+- **Linux CI:** `make check` + all 26 `omni_*.py` functional tests.
+- **Mastercoin-Qt GUI CI:** Qt5 offscreen GUI suite.
+- **Rust Crates CI:** `cargo test --release` across `ubuntu-latest` and `windows-latest`.
+- **Shielded Layer CI:** `contrib/mastercoin/poc-rs` + Python M1–M8 and `contrib/mastercoin/tools` suites.
+- **Cross-Platform Release Packaging:** Linux `x86_64`, macOS `arm64`, and Windows `x86_64` build bundles (`.github/workflows/release.yml`), plus primary multi-target Guix hashes (`doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS`).
+
+**Not proven yet (pre-release gates):**
+
+- **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1`
+  (`-reindex` complete; network catch-up passed block 651,728 of 979,904
+  headers as of 12 Dec 2026 — consensus parity to chain tip is not confirmed
+  until catch-up finishes).
+- **Independent second-builder Guix attestation**
+  ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before
+  tagging the first public release.
+
+---
 
 ## Branches
 
-- `main` (default): the maintained Core 24.1 + Omni `v0.12.0.1` line described above.
-- `maintained`: legacy transition pointer to `main` (being retired; open new PRs against `main`).
+- `main` (default): maintained Bitcoin Core 24.1 + Omni `v0.12.0.1`-compatible L1 + Rust v2 stack. Open all pull requests here.
+- `maintained`: legacy branch name being retired in favor of `main`.
 - `port/core-v32.1`: Bitcoin Core 32.1 CMake port line (Stage 1 CMake baseline landed at `de927bbe`).
 
 ## Security
 
-Report security issues privately to antonyvo [at] mastercoin.org. Do not open a
-public issue for them. See [SECURITY.md](SECURITY.md).
-
-For fork problems that are not security issues (branches, CI, docs), open an
-issue [here](https://github.com/mastercoin-MSC/mastercoin-core/issues).
+Report security vulnerabilities privately to `antonyvo [at] mastercoin.org` (PGP
+fingerprint and public key in [SECURITY.md](SECURITY.md)) or via GitHub private
+vulnerability reporting. Do not open public issues for security vulnerabilities.
 
 ## Support development
 

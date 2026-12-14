@@ -1,151 +1,213 @@
 Contributing to Mastercoin Core
 ===============================
 
-Thank you for helping build this. Mastercoin Core is the forward
-implementation of the Omni protocol (Mastercoin) on Bitcoin: the same chain,
-the same assets, and the same consensus rules as Omni Core, maintained and
-developed again. This document describes how work actually happens here. It
-is adapted from the Bitcoin Core and Omni Core contributing guides, shortened
-to what a contributor to this repository needs.
+Thank you for helping build Mastercoin Core — the maintained forward
+implementation of the Mastercoin / Omni Layer protocol on Bitcoin: the same
+chain, the same property IDs, and Omni Core `v0.12.0.1` mainnet consensus
+rules, paired with a zero-dependency (`std`-only) Rust L2 privacy, swap, and
+commerce stack.
 
-The short version: pull requests target the `main` branch, consensus
-work starts as a design discussion, every commit carries a DCO sign-off, and
-the maintainer's word on direction, activation, and merges is final.
+The short version
+-----------------
 
-Which branch?
--------------
+1. **Read the architecture first:** [`doc/mastercoin/MASTERCOIN-SPEC.md`](doc/mastercoin/MASTERCOIN-SPEC.md)
+   defines what belongs on L1, L2, or both; [`doc/mastercoin/FEATURE-GATES.md`](doc/mastercoin/FEATURE-GATES.md)
+   lists every L1 activation gate.
+2. **Target `main`:** Open all pull requests against `main` (`maintained` was
+   the legacy branch name and is retired for new PRs).
+3. **Design first for consensus:** Any change touching L1 consensus, the
+   transaction parser, or activation parameters starts as a GitHub Issue or
+   Discussion before code is written, and ships parked at
+   `NEVER_ACTIVATED_BLOCK` on mainnet.
+4. **Sign off commits (DCO, no CLA):** Use `git commit -s`
+   (https://developercertificate.org/).
+5. **Show your test evidence:** Include exact unit/functional/cargo test counts
+   in your PR description.
 
-`main` is the default and integration branch. It runs Bitcoin Core 24.1 with
-Omni Core v0.12.0.1 consensus rules, and it must stay consensus-compatible
-with that release line. Open pull requests against `main` (`maintained` was
-the legacy name of this branch and is no longer a development target).
+Where to start & codebase layout
+--------------------------------
 
-Builds and releases ship user-facing **`mastercoin-qt`**, **`mastercoind`**,
-and **`mastercoin-cli`** binaries/aliases alongside the backward-compatible
-`omnicore-qt`, `omnicored`, and `omnicore-cli` technical names. RPC commands
-stay `omni_*` and the L1 transaction marker stays `"omni"` for consensus and
-ecosystem compatibility. The user-facing name is **Mastercoin**.
+You do **not** need to build the full C++ daemon if you are working purely on
+the Rust workspace, tooling, or documentation:
 
-Design first for consensus work
--------------------------------
+- **`rust/crates/` (`std`-only Rust workspace — fastest newcomer entry):**
+  11 crates with **zero external `crates.io` dependencies** (`mastercoin-wire`,
+  `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`,
+  `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`,
+  `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`,
+  `mastercoin-mcp`). Builds and tests offline in seconds with standard `cargo`.
+- **`contrib/mastercoin/`:** Hybrid-PQ shielded proof-of-concept (`poc/`,
+  `poc-rs/`), QSB GPU grinders (`qsb/`), Web UI assets (`ui/`), and
+  verification tools (`tools/regtest_rust_e2e.py`,
+  `tools/feature_gate_inventory.py`, `tools/gen_omni_fuzz_corpus.py`).
+- **`src/omnicore/` & `src/qt/`:** C++ L1 protocol engine (`mastercoind`),
+  **Mastercoin-Qt** desktop wallet (`mastercoin-qt`), unit tests
+  (`src/omnicore/test/`), and libFuzzer harnesses (`src/test/fuzz/omni_*.cpp`).
+- **`doc/mastercoin/`:** Canonical protocol specifications and audits (indexed
+  in [`doc/mastercoin/README.md`](doc/mastercoin/README.md)).
 
-Anything that touches consensus, the transaction parser, or activation
-parameters starts as a GitHub issue describing the design, and gets
-maintainer answers before code is written. This is not a formality: the
-worked example is issue #41, where a proposed consensus feature (QSB spend
-authorization) was discussed, answered, and only then implemented as a
-sequence of pull requests, each reviewed on its own head.
+Look for issues labeled
+[`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue)
+or [`help wanted`](https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted)
+if you want a well-scoped starting task.
 
-Small fixes, tests, and documentation may go straight to a pull request. If
-you are unsure whether your change counts as consensus work, open the issue
-and ask — asking is cheap, and a rejected consensus PR is not.
+Building
+--------
 
-Activation discipline
----------------------
+### Track A: Rust workspace only (`rust/` & `contrib/mastercoin/poc-rs/`)
 
-New consensus features ship behind feature gates in
-`src/omnicore/rules.h` and `src/omnicore/rules.cpp`, following the existing
-`FEATURE_*` / `*_BLOCK` pattern. Mainnet activation heights stay at
-`NEVER_ACTIVATED_BLOCK` until a separate, explicit maintainer activation
-decision sets them. Testnet and regtest gating may differ per feature; if
-yours does, state the gating for every network in the pull request.
+Requires only a standard `rustc` / `cargo` toolchain:
 
-Consensus compatibility is verified by replaying mainnet history. If your
-pull request claims compatibility, say how you checked: which suites, at
-which heights, against which baseline.
+```sh
+cargo build --release --manifest-path rust/Cargo.toml
+cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+```
 
-Sign-off (DCO)
---------------
+### Track B: C++ L1 daemon (`mastercoind`) & `Mastercoin-Qt`
 
-All contributions require a Developer Certificate of Origin sign-off:
+See [`doc/build-unix.md`](doc/build-unix.md) (Linux) or
+[`doc/build-osx.md`](doc/build-osx.md) (macOS) for full platform details. On
+Ubuntu / Debian:
 
-    git commit -s
+```sh
+sudo apt-get install build-essential libtool autotools-dev automake pkg-config \
+  bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev
 
-There is no CLA. By signing off you certify the DCO text at
-https://developercertificate.org/.
+./autogen.sh
+# Headless with BDB (matches Linux CI):
+./configure --without-gui --disable-bench --with-incompatible-bdb
+# Or headless SQLite-only without BDB:
+# ./configure --without-gui --disable-bench --without-bdb --with-sqlite=yes --disable-zmq
+make -j"$(nproc)"
+```
+
+Add `--with-gui=qt5` (after installing `qtbase5-dev qttools5-dev
+qttools5-dev-tools libqrencode-dev`) to build `src/qt/mastercoin-qt`.
+
+*(Note: Builds provide `mastercoin-qt`, `mastercoind`, and `mastercoin-cli`
+alongside legacy `omnicore*` aliases. JSON-RPC method names stay `omni_*` and
+the L1 Class C marker stays `"omni"` for ecosystem compatibility.)*
 
 Testing
 -------
 
-A pull request must build, and the unit and functional suites must pass on
-its head. Report suite counts in the pull request body. When failures exist,
-state whether they are identical on the unmodified `main` baseline —
-the baseline note in PR #52 is the pattern to follow. "Zero new failures
-versus baseline" is an acceptable result when the baseline itself is not
-clean; an unexamined failure is not.
+Every pull request must build cleanly and pass the suites covering the modified
+area. Report exact pass/skip counts in your pull request body. If a baseline
+failure exists on unmodified `main`, note that explicitly ("zero new failures
+versus `main` baseline at `<sha>`").
 
-For the Rust workspace under `rust/` and proof-of-concept / tooling code under
-`contrib/mastercoin/`:
+### Rust & `contrib/mastercoin/` suites
 
-- Run the Rust workspace suite from the repository root with
-  `cargo test --release --manifest-path rust/Cargo.toml` (`--release` is
-  recommended because the workspace's `std`-only pure-Rust cryptography runs in
-  a couple of seconds optimized versus roughly two minutes unoptimized).
-- The Python PoC suite needs the Rust PoC binary built first. On a clean
-  machine, run
-  `cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml`
-  before `python3 -m pytest contrib/mastercoin/poc/`, or 13 tests fail
-  environmentally because the `mastercoin-shielded` binary is missing. Those 13
-  failures are a build-order issue, not regressions.
-- Once `src/omnicored` and the release Rust CLI binaries are built,
-  `python3 contrib/mastercoin/tools/regtest_rust_e2e.py` exercises the live
-  end-to-end regtest stack (`omnicored`, `mastercoin-proxy`,
-  `mastercoin-issuer`, `mastercoin-tx`, `mastercoin-sponsor`, and MetaDEx) in
-  around ten seconds with zero external Python packages.
+```sh
+# 1. Workspace unit & integration tests (always pass --release; pure-Rust
+#    big-int crypto runs in ~2s optimized vs ~2m unoptimized):
+cargo test --release --manifest-path rust/Cargo.toml
 
-Review
-------
+# 2. Shielded PoC suites (build poc-rs BEFORE running Python tests, or 13
+#    Python tests fail environmentally due to missing mastercoin-shielded bin):
+cargo build --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
+python3 -m unittest discover -s contrib/mastercoin/poc -t . -p 'test_*.py'
+python3 -m unittest discover -s contrib/mastercoin/tools/tests -t . -p 'test_*.py'
+cargo test --release --manifest-path contrib/mastercoin/poc-rs/Cargo.toml
 
-Peer review is how this codebase stays trustworthy. Expect review comments
-on consensus-adjacent code to be thorough, and expect to be asked for tests
-that fail before your change and pass after it for anything that fixes a
-bug. Keep commits focused, write commit messages that explain why, and do
-not fold unrelated changes into a pull request.
+# 3. Full-stack live regtest E2E (~10s, stdlib Python; requires built omnicored):
+cargo build --release --manifest-path rust/Cargo.toml \
+  --bin mastercoin-proxy --bin mastercoin-tx \
+  --bin mastercoin-issuer --bin mastercoin-sponsor --bin mastercoin-indexer
+python3 contrib/mastercoin/tools/regtest_rust_e2e.py
+```
 
-Coordination comments ("claiming this", "reviewing this head") on issues
-and pull requests are informational — they help contributors avoid
-duplicating work, but they do not reserve work and do not block anyone.
+### C++ unit, functional & gate-inventory suites
 
-Security
---------
+```sh
+# Full unit suite:
+make -j"$(nproc)" check
 
-Never report a vulnerability as a public issue or pull request. Report it
-privately, as described in `SECURITY.md`: GitHub's private vulnerability
-reporting for this repository, or email to antonyvo@mastercoin.org.
-Coordinated disclosure is the norm here; give the maintainer a chance to
-ship a fix before anything is public.
+# Fast incremental Omni C++ unit target:
+make -C src -j"$(nproc)" test/test_omnicore
+src/test/test_omnicore --report_level=short
 
-The rust/ and contrib/mastercoin/ fast lane
--------------------------------------------
+# All 26 Omni functional tests:
+python3 test/functional/test_runner.py test/functional/omni_*.py
 
-Non-consensus Rust layers live under `rust/`, and research, proofs of concept,
-specifications, and verification tooling live under `contrib/mastercoin/`. Pull
-requests confined to `rust/`, `contrib/mastercoin/`, documentation, or tests —
-with green CI suites and independent QA verification — follow a faster merge
-path. Anything touching `src/`, consensus, or CI/release configuration always
-requires explicit maintainer review and approval, whatever tree it starts in.
+# Feature-gate registry check (run whenever rules.h, rules.cpp, or FEATURE-GATES.md changes):
+python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md
+```
 
-Credit
-------
+For Clang `libFuzzer` + ASan/UBSan parser fuzzing, follow
+[`doc/mastercoin/fuzzing-omni.md`](doc/mastercoin/fuzzing-omni.md).
 
-Adopted and ported work carries attribution. If your contribution brings in
-design or code from another project, include a credit block naming its
-origin and keep that attribution intact when the code moves. The precedents
-are `doc/mastercoin/QSB-ADOPTION.md` and `doc/mastercoin/DUCTOR-ADOPTION.md`:
-this project names its sources.
+Common protocol & codebase gotchas
+----------------------------------
 
-Communication
--------------
+- **Zero external `crates.io` dependencies in `rust/`:** All crates under
+  `rust/crates/` are strictly `std`-only so offline, sandboxed, and reproducible
+  builds work without third-party crate supply-chain risk.
+- **Class C recipient reference output ordering (`src/omnicore/omnicore.cpp`):**
+  `omnicored` selects the **highest-`vout`** spendable non-`OP_RETURN` output as
+  the Class C token recipient and **explicitly skips `ExodusAddress`**
+  (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P` / `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`).
+  Always place BTC change outputs at a lower `vout` than the intended recipient
+  reference output.
+- **Mirrored shielded modules:** `pq_kem.rs`, `wal.rs`, `keccak.rs`,
+  `triptych.rs`, `shielded_m2.rs`, `shielded_v2.rs`, and `secp256k1.rs` exist
+  in both `contrib/mastercoin/poc-rs/src/` and
+  `rust/crates/mastercoin-shielded/src/`. Keep edits across mirrored files in
+  sync.
 
-GitHub issues and pull requests are the project's record — design
-decisions, review verdicts, and activation decisions happen there, in the
-open, where the next contributor can find them. There is no IRC channel or
-mailing list for this fork; if you arrived here from the upstream documents,
-those channels belong to other projects.
+Pull request flow & review classes
+----------------------------------
 
-Maintainer
-----------
+1. **Coordinate in the open:** Check open issues and pull requests first so you
+   do not collide with in-flight work. Leaving an informational comment on an
+   issue ("Working on #N") helps avoid duplicate effort, though comments do not
+   permanently lock an issue.
+2. **Design first for consensus work:** Anything touching L1 consensus,
+   transaction parsing, or activation heights starts as a design issue or
+   Discussion (like issue #41 for QSB or issue #38 for pegged currencies) and
+   gets maintainer answers before implementation. Small bug fixes, tests,
+   `rust/` improvements, and docs can go straight to a PR.
+3. **Activation discipline:** New L1 consensus features ship behind
+   `FEATURE_*` / `*_BLOCK` gates in `src/omnicore/rules.{h,cpp}` with mainnet
+   set to `NEVER_ACTIVATED_BLOCK` (`INT_MAX`) until a separate, explicit
+   maintainer activation decision. State regtest/testnet/mainnet gating in the
+   PR body.
+4. **Focused commits with DCO sign-off:** Keep each PR scoped to one logical
+   change, explain *why* in commit messages, and sign off every commit with
+   `git commit -s`.
+5. **Two merge paths:**
+   - **Fast lane (`rust/`, `contrib/mastercoin/`, tests, docs):** Non-consensus
+     pull requests with green CI suites and independent adversarial QA follow a
+     faster review and merge path.
+   - **Consensus & core (`src/`, activation rules, `.github/workflows/`,
+     release config):** Always requires thorough peer review plus explicit
+     maintainer review and approval. Bug fixes should include a regression test
+     that fails before the fix and passes after it.
 
-Mastercoin Core is maintained by the mastercoin-MSC maintainers.
-Maintainers of adopted components keep credit for their work; direction,
-activation heights, and merges are the maintainer's call.
+Where to ask
+------------
+
+All project communication happens in the open on GitHub so decisions and
+rationale stay searchable for future contributors (there is no separate IRC,
+Discord, or mailing list for this repository):
+
+- **Protocol review, v2 spec RFC critique, architecture Q&A & newcomer help:**
+  [GitHub Discussions](https://github.com/mastercoin-MSC/mastercoin-core/discussions)
+- **Bug reports, scoped feature proposals & task coordination:**
+  [GitHub Issues](https://github.com/mastercoin-MSC/mastercoin-core/issues)
+- **Security vulnerabilities (NEVER post publicly):** Follow
+  [`SECURITY.md`](SECURITY.md) — use GitHub private vulnerability reporting on
+  this repository or email `antonyvo [at] mastercoin.org` (PGP key in
+  `SECURITY.md`). Coordinated disclosure is standard here.
+
+Attribution & maintainer
+------------------------
+
+Adopted and ported work carries explicit attribution (see
+`doc/mastercoin/QSB-ADOPTION.md` and `doc/mastercoin/DUCTOR-ADOPTION.md` for
+the project convention); preserve source credit blocks when moving or adapting
+external designs or code.
+
+Mastercoin Core is maintained by the `mastercoin-MSC` maintainers. Maintainers
+of adopted components keep credit for their work; overall direction, activation
+heights, and merges are the maintainer's call.
