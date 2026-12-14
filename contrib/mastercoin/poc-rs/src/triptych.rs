@@ -55,15 +55,15 @@ fn msm(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
     acc.to_affine()
 }
 
-/// Constant-time MSM for secret scalar vectors (prover side only): no
+/// Hardened MSM for secret scalar vectors (prover side only): no
 /// zero-skip — the skip in `msm` would leak which secret coefficients are 0 —
-/// and complete branchless `JacPoint::add_ct`.
+/// using branchless `to_jac_ct`, complete `JacPoint::add_ct`, and `to_affine_ct`.
 fn msm_ct(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
     let mut acc = JacPoint::INFINITY;
     for (&s, &p) in scalars.iter().zip(points.iter()) {
-        acc = acc.add_ct(scalar_mul_ct(s, p).to_jac());
+        acc = acc.add_ct(scalar_mul_ct(s, p).to_jac_ct());
     }
-    acc.to_affine()
+    acc.to_affine_ct()
 }
 
 /// Multiply polynomial `poly` (coeffs ascending) by linear factor `(c0 + c1 * X)`.
@@ -349,9 +349,9 @@ pub fn prove_triptych(
         let q_i = point_sub(c_in_blinded, c_i);
         for k in 0..depth {
             // Polynomial coefficients are secret-dependent (they encode the
-            // secret index bits): no zero-skip, CT ladder and complete add_ct.
-            sum_p_k[k] = sum_p_k[k].add_ct(scalar_mul_ct(poly[k], p_i).to_jac());
-            sum_q_k[k] = sum_q_k[k].add_ct(scalar_mul_ct(poly[k], q_i).to_jac());
+            // secret index bits): no zero-skip, CT ladder, to_jac_ct, and add_ct.
+            sum_p_k[k] = sum_p_k[k].add_ct(scalar_mul_ct(poly[k], p_i).to_jac_ct());
+            sum_q_k[k] = sum_q_k[k].add_ct(scalar_mul_ct(poly[k], q_i).to_jac_ct());
         }
     }
 
@@ -365,9 +365,9 @@ pub fn prove_triptych(
     for k in 0..depth {
         rho[k] = random_scalar_from_urandom();
         tau[k] = random_scalar_from_urandom();
-        let xk = point_add_ct(sum_p_k[k].to_affine(), mul_g_ct(rho[k])).to_bytes();
+        let xk = point_add_ct(sum_p_k[k].to_affine_ct(), mul_g_ct(rho[k])).to_bytes();
         let yk = scalar_mul_ct(rho[k], nullifier_j).to_bytes();
-        let wk = point_add_ct(sum_q_k[k].to_affine(), mul_g_ct(tau[k])).to_bytes();
+        let wk = point_add_ct(sum_q_k[k].to_affine_ct(), mul_g_ct(tau[k])).to_bytes();
         x_pts.push(xk);
         y_pts.push(yk);
         w_pts.push(wk);

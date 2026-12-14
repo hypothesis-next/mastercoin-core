@@ -220,7 +220,7 @@ fn cond_add_q(x: i32) -> i32 {
     x + (Q & mask)
 }
 
-/// Division-free constant-time Barrett reduction modulo `Q = 3329` for `x in [0, 25_000_000]`.
+/// Division-free branchless Barrett reduction modulo `Q = 3329` for `x in [0, 25_000_000]`.
 ///
 /// `BARRETT_MUL_Q = floor(2^36 / 3329) = 20_642_678`. For all `x <= 25_000_000`
 /// (above the max `multiply_ntts` sum `2 * 3328^2 = 22_151_168`), `q_est` is
@@ -356,7 +356,7 @@ fn poly_sub(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
-/// Division-free constant-time FIPS 203 `Compress_d(x)` (KyberSlash-immune).
+/// Division-free branchless FIPS 203 `Compress_d(x)` (KyberSlash-hardened).
 ///
 /// Uses `DIV_Q_CEIL_2P36 = ceil(2^36 / 3329) = 20_642_679`. For every `x in 0..3329`
 /// and `d in 1..=11`, `n = (x << d) + 1664 <= 6_817_408` satisfies
@@ -367,6 +367,18 @@ fn compress(x: i32, d: usize) -> i32 {
     let n = ((x as u64) << d) + ((Q as u64) >> 1);
     let q = (n * DIV_Q_CEIL_2P36) >> 36;
     (q as i32) & ((1 << d) - 1)
+}
+
+/// Benchmark hook for `tests/timing_harness.rs` to directly measure the
+/// division-free `barrett_mod_q` + `compress` hot paths on a 256-coeff polynomial.
+#[doc(hidden)]
+pub fn _bench_barrett_compress_poly(coeffs: &[i32; 256]) -> i32 {
+    let mut acc = 0i32;
+    for &c in coeffs {
+        let m = barrett_mod_q((c as u32) * 3303);
+        acc ^= compress(m, 1) ^ compress(m, 4) ^ compress(m, 10);
+    }
+    acc
 }
 
 fn decompress(y: i32, d: usize) -> i32 {

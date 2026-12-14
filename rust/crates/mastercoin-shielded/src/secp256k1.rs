@@ -12,23 +12,33 @@
 //!     branchless at the Rust source level, with `core::hint::black_box` barriers
 //!     on selection masks (`ct_select_u64`) to inhibit LLVM branchification.
 //!   - Complete Jacobian point arithmetic (`JacPoint::add_ct`, `JacPoint::double_ct`,
-//!     `point_add_ct`) eliminates infinity / doubling / inverse branches.
+//!     `JacPoint::to_affine_ct`, `AffinePoint::to_jac_ct`, `point_add_ct`)
+//!     eliminates infinity / doubling / inverse branches, including `z == 0`.
 //!   - Secret-bearing prover scalar multiplications (`mul_g_ct`, `mul_h_ct`,
-//!     `scalar_mul_ct`) and range-proof bit paths (`bulletproofs.rs`, `shielded.rs`)
-//!     run fixed-sequence ladders with branchless selection.
+//!     `scalar_mul_ct`, `pedersen_commit`, `pedersen_commit_asset`) and
+//!     range-proof bit paths (`bulletproofs.rs`, `shielded.rs`) run
+//!     fixed-sequence ladders with branchless selection and `to_affine_ct`.
 //!   - Verifier paths operate on public data only and intentionally remain
 //!     variable-time (`mul_g`, `scalar_mul`, `msm` with zero-skip).
 //!
 //! What REMAINS unverified or variable-time, honestly:
 //!   - Compiled machine code has not yet been formally verified with `ctgrind` /
 //!     per-target disassembly audit; pure-Rust `black_box` barriers and Welch's
-//!     t-test smoke measurements (`tests/timing_harness.rs`) are empirical checks,
-//!     not a formal constant-time proof.
-//!   - `JacPoint::to_affine` checks `z == 0` once at the end of a multiplication.
+//!     t-test measurements (`tests/timing_harness.rs`, run with `--ignored`) are
+//!     empirical checks, not a formal constant-time proof.
+//!   - `Fe::pow` / `Scalar::pow` branch on exponent bits (safe for `inv()` and
+//!     `sqrt()` only because `P - 2`, `N - 2`, and `(P + 1) / 4` are public
+//!     constants; do NOT call with secret exponents).
+//!   - `JacPoint::to_affine` (public verifier path) checks `z == 0` once; secret
+//!     paths use `JacPoint::to_affine_ct` which runs `self.z.inv()` unconditionally.
 //!   - `hash_to_curve` is try-and-increment: its inputs here are public
 //!     (note public keys, generator derivation), but the loop count varies.
 //!   - `random_scalar_from_urandom` reduces 256 CSPRNG bits mod N and retries
-//!     only if 0 (bias < 2^-128).
+//!     only if 0 (probability < 2^-255).
+//!   - `prove_ring_spend` (legacy v1 linear ring, retired in v2/M2 Triptych) and
+//!     `prove_asset_surjection` (`surjection.rs`) traverse the ring starting at
+//!     `(secret_index + 1) % n` and write `responses[secret_index]` last, so
+//!     memory-access order depends on the secret index.
 //!   - The Python PoC (`contrib/mastercoin/poc/crypto.py`) has no constant-time
 //!     guarantees at all (CPython big-ints are inherently variable-time) and is
 //!     retired from live signing paths.
@@ -553,6 +563,20 @@ impl AffinePoint {
         }
     }
 
+    /// Branchless conversion to Jacobian coordinates (avoids branching on `self.infinity`).
+    #[inline]
+    pub fn to_jac_ct(self) -> JacPoint {
+        ct_select_jac(
+            self.infinity as u64,
+            JacPoint::INFINITY,
+            JacPoint {
+                x: self.x,
+                y: self.y,
+                z: Fe::ONE,
+            },
+        )
+    }
+
     pub fn neg(self) -> AffinePoint {
         if self.infinity {
             AffinePoint::INFINITY
@@ -747,29 +771,28 @@ impl JacPoint {
             infinity: false,
         }
     }
+
+    /// Branchless affine conversion: runs `self.z.inv()` unconditionally so
+    /// `z == 0` (e.g., `0 * P` on a secret zero bit/scalar) does not shortcut
+    /// past field inversion.
+    pub fn to_affine_ct(self) -> AffinePoint {
+        let z_is_zero = self.z.ct_is_zero();
+        let z_inv = self.z.inv();
+        let z_inv2 = z_inv.sq();
+        let z_inv3 = z_inv2.mul(z_inv);
+        let x = ct_select_fe(z_is_zero, Fe::ZERO, self.x.mul(z_inv2));
+        let y = ct_select_fe(z_is_zero, Fe::ZERO, self.y.mul(z_inv3));
+        AffinePoint {
+            x,
+            y,
+            infinity: core::hint::black_box(z_is_zero) == 1,
+        }
+    }
 }
 
-/// Constant-time affine point addition via complete branchless `JacPoint::add_ct`.
+/// Hardened branchless affine point addition via complete `JacPoint::add_ct`.
 pub fn point_add_ct(a: AffinePoint, b: AffinePoint) -> AffinePoint {
-    let aj = ct_select_jac(
-        a.infinity as u64,
-        JacPoint::INFINITY,
-        JacPoint {
-            x: a.x,
-            y: a.y,
-            z: Fe::ONE,
-        },
-    );
-    let bj = ct_select_jac(
-        b.infinity as u64,
-        JacPoint::INFINITY,
-        JacPoint {
-            x: b.x,
-            y: b.y,
-            z: Fe::ONE,
-        },
-    );
-    aj.add_ct(bj).to_affine()
+    a.to_jac_ct().add_ct(b.to_jac_ct()).to_affine_ct()
 }
 
 pub fn point_add(a: AffinePoint, b: AffinePoint) -> AffinePoint {
@@ -953,7 +976,7 @@ fn ct_select_jac(choice: u64, a: JacPoint, b: JacPoint) -> JacPoint {
     }
 }
 
-/// Constant-time fixed-256-bit basepoint multiplication (branchless field + Jacobian ops).
+/// Hardened fixed-256-bit basepoint multiplication (branchless field + Jacobian ops).
 pub fn mul_g_ct(k: Scalar) -> AffinePoint {
     let tbl = g_table();
     let mut res = JacPoint::INFINITY;
@@ -965,13 +988,13 @@ pub fn mul_g_ct(k: Scalar) -> AffinePoint {
             res = ct_select_jac(b, added, res);
         }
     }
-    res.to_affine()
+    res.to_affine_ct()
 }
 
-/// Constant-time fixed-256-bit variable-base scalar multiplication (branchless field + Jacobian ops).
+/// Hardened fixed-256-bit variable-base scalar multiplication (branchless field + Jacobian ops).
 pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
     let mut acc = JacPoint::INFINITY;
-    let mut cur = p.to_jac();
+    let mut cur = p.to_jac_ct();
     for &limb in k.0.iter() {
         for bit in 0..64 {
             let b = (limb >> bit) & 1;
@@ -980,16 +1003,16 @@ pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
             cur = cur.double_ct();
         }
     }
-    acc.to_affine()
+    acc.to_affine_ct()
 }
 
-/// Constant-time multiplication by the Pedersen generator H (`scalar_mul_ct` ladder).
+/// Hardened multiplication by the Pedersen generator H (`scalar_mul_ct` ladder).
 pub fn mul_h_ct(k: Scalar) -> AffinePoint {
     scalar_mul_ct(k, generator_h())
 }
 
 pub fn pedersen_commit(value: u64, blinding: Scalar) -> AffinePoint {
-    point_add(mul_h_ct(Scalar::from_u64(value)), mul_g_ct(blinding))
+    point_add_ct(mul_h_ct(Scalar::from_u64(value)), mul_g_ct(blinding))
 }
 
 /// Nothing-up-my-sleeve Confidential Asset generator for an Omni property ID.
@@ -1000,7 +1023,7 @@ pub fn asset_generator(asset_id: u32) -> AffinePoint {
 /// Asset-bound Pedersen commitment: C = value * H_{asset_id} + blinding * G.
 pub fn pedersen_commit_asset(value: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
     let h_a = asset_generator(asset_id);
-    point_add(scalar_mul_ct(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
+    point_add_ct(scalar_mul_ct(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
 }
 
 pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {

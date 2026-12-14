@@ -49,15 +49,15 @@ fn msm(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
     acc.to_affine()
 }
 
-/// Constant-time MSM for secret scalar vectors (prover side only): no
-/// zero-skip, every term goes through the fixed-ladder `scalar_mul_ct` and
-/// complete branchless `JacPoint::add_ct`.
+/// Hardened MSM for secret scalar vectors (prover side only): no
+/// zero-skip, every term goes through the fixed-ladder `scalar_mul_ct`,
+/// branchless `to_jac_ct`, complete `JacPoint::add_ct`, and `to_affine_ct`.
 fn msm_ct(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
     let mut acc = JacPoint::INFINITY;
     for (&s, &p) in scalars.iter().zip(points.iter()) {
-        acc = acc.add_ct(scalar_mul_ct(s, p).to_jac());
+        acc = acc.add_ct(scalar_mul_ct(s, p).to_jac_ct());
     }
-    acc.to_affine()
+    acc.to_affine_ct()
 }
 
 #[derive(Clone, Debug)]

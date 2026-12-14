@@ -11,7 +11,8 @@ use crate::bulletproofs::{
 use crate::secp256k1::{
     compute_nullifier, ct_select_scalar, generator_h, hash_point_for_nullifier, hash_scalar,
     mul_g, mul_g_ct, mul_h, pedersen_commit, point_add, point_add_ct, point_sub,
-    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, JacPoint, Scalar,
+    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, zeroize_u64s, AffinePoint, JacPoint,
+    Scalar,
 };
 use crate::sha256::Sha256;
 use std::collections::BTreeSet;
@@ -329,11 +330,64 @@ impl ShieldedTransfer {
 // ---------------------------------------------------------------------------
 // Proving & Verification
 // ---------------------------------------------------------------------------
+/// Branchless per-bit OR-proof step for `prove_range`: evaluates both `b_i == 0`
+/// and `b_i == 1` candidates unconditionally with CT ladders / `point_add_ct` and
+/// selects `(c0, s0, s1)` via `ct_select_scalar(b_i, ...)`.
+#[allow(clippy::too_many_arguments)]
+fn prove_range_bit_ct(
+    b_i: u64,
+    r_i: Scalar,
+    c_i: AffinePoint,
+    c_i_bytes: &[u8; 33],
+    c_i_minus_h: AffinePoint,
+    idx_bytes: &[u8; 2],
+    context: &[u8],
+    mut k0: Scalar,
+    s1_0: Scalar,
+    mut k1: Scalar,
+    s0_1: Scalar,
+) -> (Scalar, Scalar, Scalar) {
+    let a0_0 = mul_g_ct(k0);
+    let c1_0 = hash_scalar(
+        b"Mastercoin:RangeBit0:v1",
+        &[context, idx_bytes, c_i_bytes, &a0_0.to_bytes()],
+    );
+    let a1_0 = point_add_ct(mul_g_ct(s1_0), scalar_mul_ct(c1_0, c_i_minus_h));
+    let c0_0 = hash_scalar(
+        b"Mastercoin:RangeBit1:v1",
+        &[context, idx_bytes, c_i_bytes, &a1_0.to_bytes()],
+    );
+    let mut s0_0 = k0.sub(c0_0.mul(r_i));
+
+    let a1_1 = mul_g_ct(k1);
+    let c0_1 = hash_scalar(
+        b"Mastercoin:RangeBit1:v1",
+        &[context, idx_bytes, c_i_bytes, &a1_1.to_bytes()],
+    );
+    let a0_1 = point_add_ct(mul_g_ct(s0_1), scalar_mul_ct(c0_1, c_i));
+    let c1_1 = hash_scalar(
+        b"Mastercoin:RangeBit0:v1",
+        &[context, idx_bytes, c_i_bytes, &a0_1.to_bytes()],
+    );
+    let mut s1_1 = k1.sub(c1_1.mul(r_i));
+
+    let c0 = ct_select_scalar(b_i, c0_1, c0_0);
+    let s0 = ct_select_scalar(b_i, s0_1, s0_0);
+    let s1 = ct_select_scalar(b_i, s1_1, s1_0);
+
+    zeroize_u64s(&mut k0.0);
+    zeroize_u64s(&mut k1.0);
+    zeroize_u64s(&mut s0_0.0);
+    zeroize_u64s(&mut s1_1.0);
+    (c0, s0, s1)
+}
+
 pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<RangeProof, String> {
     if value >= (1u64 << RANGE_BITS) {
         return Err(format!("value {} out of range [0, 2^{})", value, RANGE_BITS));
     }
     let h_pt = generator_h();
+    let neg_h_pt = h_pt.neg();
     let mut r_bits = Vec::with_capacity(RANGE_BITS);
     let mut weighted_sum = Scalar::ZERO;
     for i in 0..(RANGE_BITS - 1) {
@@ -351,43 +405,26 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
         let b_i = (value >> i) & 1;
         let c_i = pedersen_commit(b_i, r_i);
         let c_i_bytes = c_i.to_bytes();
-        let c_i_minus_h = point_sub(c_i, h_pt);
+        let c_i_minus_h = point_add_ct(c_i, neg_h_pt);
         let idx_bytes = (i as u16).to_be_bytes();
 
-        // Branchless OR-proof: compute both the b_i == 0 and b_i == 1 candidates
-        // unconditionally using CT ladders / complete additions, then select via
-        // ct_select_scalar so control flow does not depend on secret value bits.
         let k0 = random_scalar_from_urandom();
         let s1_0 = random_scalar_from_urandom();
-        let a0_0 = mul_g_ct(k0);
-        let c1_0 = hash_scalar(
-            b"Mastercoin:RangeBit0:v1",
-            &[context, &idx_bytes, &c_i_bytes, &a0_0.to_bytes()],
-        );
-        let a1_0 = point_add_ct(mul_g_ct(s1_0), scalar_mul_ct(c1_0, c_i_minus_h));
-        let c0_0 = hash_scalar(
-            b"Mastercoin:RangeBit1:v1",
-            &[context, &idx_bytes, &c_i_bytes, &a1_0.to_bytes()],
-        );
-        let s0_0 = k0.sub(c0_0.mul(r_i));
-
         let k1 = random_scalar_from_urandom();
         let s0_1 = random_scalar_from_urandom();
-        let a1_1 = mul_g_ct(k1);
-        let c0_1 = hash_scalar(
-            b"Mastercoin:RangeBit1:v1",
-            &[context, &idx_bytes, &c_i_bytes, &a1_1.to_bytes()],
+        let (c0, s0, s1) = prove_range_bit_ct(
+            b_i,
+            r_i,
+            c_i,
+            &c_i_bytes,
+            c_i_minus_h,
+            &idx_bytes,
+            context,
+            k0,
+            s1_0,
+            k1,
+            s0_1,
         );
-        let a0_1 = point_add_ct(mul_g_ct(s0_1), scalar_mul_ct(c0_1, c_i));
-        let c1_1 = hash_scalar(
-            b"Mastercoin:RangeBit0:v1",
-            &[context, &idx_bytes, &c_i_bytes, &a0_1.to_bytes()],
-        );
-        let s1_1 = k1.sub(c1_1.mul(r_i));
-
-        let c0 = ct_select_scalar(b_i, c0_1, c0_0);
-        let s0 = ct_select_scalar(b_i, s0_1, s0_0);
-        let s1 = ct_select_scalar(b_i, s1_1, s1_0);
 
         bits.push(BitProof {
             c_bit: c_i_bytes,
@@ -395,6 +432,9 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
             s0,
             s1,
         });
+    }
+    for r in &mut r_bits {
+        zeroize_u64s(&mut r.0);
     }
     Ok(RangeProof { bits })
 }
@@ -967,4 +1007,128 @@ pub fn build_bench_transfer_v2(
     tx.balance_proof = prove_schnorr(dr, &msg);
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
     (ring, tx, prove_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prove_range_bit0_and_bit1_branchless_transcript_identical() {
+        let h_pt = generator_h();
+        let r_i = Scalar::from_u64(0x1234_5678_9abc_def0);
+        let k0 = Scalar::from_u64(0x0fed_cba9_8765_4321);
+        let s1_0 = Scalar::from_u64(0x1111_2222_3333_4444);
+        let k1 = Scalar::from_u64(0x5555_6666_7777_8888);
+        let s0_1 = Scalar::from_u64(0x9999_aaaa_bbbb_cccc);
+        let ctx = b"range-bit-transcript-parity-v1";
+
+        for idx in [0u16, 1, 19, 39] {
+            let idx_bytes = idx.to_be_bytes();
+            for b_i in [0u64, 1u64] {
+                let c_i = pedersen_commit(b_i, r_i);
+                let c_i_bytes = c_i.to_bytes();
+                let c_i_minus_h = point_sub(c_i, h_pt);
+
+                let (c0, s0, s1) = prove_range_bit_ct(
+                    b_i,
+                    r_i,
+                    c_i,
+                    &c_i_bytes,
+                    c_i_minus_h,
+                    &idx_bytes,
+                    ctx,
+                    k0,
+                    s1_0,
+                    k1,
+                    s0_1,
+                );
+
+                // Legacy branching reference formula (must match byte-for-byte):
+                let (ref_c0, ref_s0, ref_s1) = if b_i == 0 {
+                    let a0 = mul_g(k0);
+                    let c1 = hash_scalar(
+                        b"Mastercoin:RangeBit0:v1",
+                        &[ctx, &idx_bytes, &c_i_bytes, &a0.to_bytes()],
+                    );
+                    let a1 = point_add(mul_g(s1_0), scalar_mul(c1, c_i_minus_h));
+                    let c0 = hash_scalar(
+                        b"Mastercoin:RangeBit1:v1",
+                        &[ctx, &idx_bytes, &c_i_bytes, &a1.to_bytes()],
+                    );
+                    let s0 = k0.sub(c0.mul(r_i));
+                    (c0, s0, s1_0)
+                } else {
+                    let a1 = mul_g(k1);
+                    let c0 = hash_scalar(
+                        b"Mastercoin:RangeBit1:v1",
+                        &[ctx, &idx_bytes, &c_i_bytes, &a1.to_bytes()],
+                    );
+                    let a0 = point_add(mul_g(s0_1), scalar_mul(c0, c_i));
+                    let c1 = hash_scalar(
+                        b"Mastercoin:RangeBit0:v1",
+                        &[ctx, &idx_bytes, &c_i_bytes, &a0.to_bytes()],
+                    );
+                    let s1 = k1.sub(c1.mul(r_i));
+                    (c0, s0_1, s1)
+                };
+
+                assert_eq!(c0.to_be_bytes(), ref_c0.to_be_bytes(), "c0 mismatch for b_i={b_i}, idx={idx}");
+                assert_eq!(s0.to_be_bytes(), ref_s0.to_be_bytes(), "s0 mismatch for b_i={b_i}, idx={idx}");
+                assert_eq!(s1.to_be_bytes(), ref_s1.to_be_bytes(), "s1 mismatch for b_i={b_i}, idx={idx}");
+
+                // Directly check the verifier ring equations for this bit.
+                let a0_v = point_add(mul_g(s0), scalar_mul(c0, c_i));
+                let c1_v = hash_scalar(
+                    b"Mastercoin:RangeBit0:v1",
+                    &[ctx, &idx_bytes, &c_i_bytes, &a0_v.to_bytes()],
+                );
+                let a1_v = point_add(mul_g(s1), scalar_mul(c1_v, c_i_minus_h));
+                let c0_check = hash_scalar(
+                    b"Mastercoin:RangeBit1:v1",
+                    &[ctx, &idx_bytes, &c_i_bytes, &a1_v.to_bytes()],
+                );
+                assert_eq!(c0_check, c0, "bit verifier failed for b_i={b_i}, idx={idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_prove_range_verify_and_wire_format_for_bit0_and_bit1_values() {
+        let ctx = b"range-wire-format-v1";
+        let expected_wire_len = 2 + RANGE_BITS * (33 + 32 + 32 + 32);
+        assert_eq!(expected_wire_len, 5162);
+
+        let test_values = [
+            0u64,                        // all bit-0
+            1u64,                        // LSB bit-1, rest bit-0
+            1u64 << (RANGE_BITS - 1),    // MSB bit-1, rest bit-0
+            0x55_5555_5555u64,           // alternating 0/1 bits
+            0xAA_AAAA_AAAAu64,           // alternating 1/0 bits
+            (1u64 << RANGE_BITS) - 1,    // all bit-1
+        ];
+        for (k, &val) in test_values.iter().enumerate() {
+            let blinding = Scalar::from_u64(0xCAFE_BABE_0001 + (k as u64) * 97);
+            let commit = pedersen_commit(val, blinding);
+            let proof = prove_range(val, blinding, ctx).expect("prove_range failed");
+            assert_eq!(proof.bits.len(), RANGE_BITS);
+            assert!(
+                verify_range(commit, &proof, ctx),
+                "verify_range failed for val=0x{val:x}"
+            );
+
+            // Wire/transcript format unchanged: 2-byte big-endian bit count + 40 * 129-byte BitProofs.
+            let wire = proof.serialize();
+            assert_eq!(wire.len(), expected_wire_len);
+            assert_eq!(&wire[0..2], &(RANGE_BITS as u16).to_be_bytes());
+            let decoded = RangeProof::deserialize(&wire).expect("deserialize failed");
+            assert_eq!(decoded.serialize(), wire);
+            assert!(verify_range(commit, &decoded, ctx));
+
+            // Wrong context or wrong commitment must reject.
+            assert!(!verify_range(commit, &decoded, b"wrong-ctx"));
+            let wrong_commit = pedersen_commit(val ^ 1, blinding);
+            assert!(!verify_range(wrong_commit, &decoded, ctx));
+        }
+    }
 }
