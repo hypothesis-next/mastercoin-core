@@ -6,12 +6,17 @@
 //! differential parity verification against `omnicored`.
 
 pub mod parse;
+pub mod pq_recovery;
 pub mod rpc;
 pub mod server;
 pub mod state;
 pub mod voting;
 
 pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
+pub use pq_recovery::{
+    mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
+    VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
+};
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
@@ -1346,17 +1351,25 @@ mod tests {
         assert!(!r7[0].valid && r7[1].valid);
         assert!(idx.state.pegs[&5].pending_withdraw.is_none());
 
-        // Verify MSCSNAP3 binary snapshot roundtrip preserves NFT ranges, Pegs, crowdsale tallies, and state_hash
-        let snap2 = idx.state.to_snapshot_bytes();
-        assert_eq!(&snap2[..8], b"MSCSNAP3");
-        let restored = OmniState::from_snapshot_bytes(&snap2).expect("restore MSCSNAP2");
+        // Verify MSCSNAP4 binary snapshot roundtrip preserves NFT ranges, Pegs, crowdsale tallies, MCQR state, and state_hash
+        let snap4 = idx.state.to_snapshot_bytes();
+        assert_eq!(&snap4[..8], b"MSCSNAP4");
+        let restored = OmniState::from_snapshot_bytes(&snap4).expect("restore MSCSNAP4");
         assert_eq!(restored, idx.state);
         assert_eq!(restored.state_hash(), idx.state.state_hash());
 
-        // Verify MSCSNAP1 backwards compatibility (empty state with v1 magic + valid SHA-256)
-        let empty_v2 = OmniState::new(Network::Regtest).to_snapshot_bytes();
-        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0) and 32B checksum
-        let mut v1_body = empty_v2[..empty_v2.len() - 40].to_vec();
+        // Verify MSCSNAP3 and MSCSNAP1 backwards compatibility (empty state with v3/v1 magic + valid SHA-256)
+        let empty_v4 = OmniState::new(Network::Regtest).to_snapshot_bytes();
+        // Strip the 8-byte v4 trailing section (4B pq min_indexed_height=0 + 4B pq addrs len=0) and 32B checksum
+        let mut v3_body = empty_v4[..empty_v4.len() - 40].to_vec();
+        v3_body[7] = b'3';
+        let v3_digest = mastercoin_wire::hash::sha256(&v3_body);
+        v3_body.extend_from_slice(&v3_digest);
+        let restored_v3 = OmniState::from_snapshot_bytes(&v3_body).expect("restore MSCSNAP3");
+        assert_eq!(restored_v3, OmniState::new(Network::Regtest));
+
+        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0), 8-byte v4 section, and 32B checksum
+        let mut v1_body = empty_v4[..empty_v4.len() - 48].to_vec();
         v1_body[7] = b'1';
         let v1_digest = mastercoin_wire::hash::sha256(&v1_body);
         v1_body.extend_from_slice(&v1_digest);
