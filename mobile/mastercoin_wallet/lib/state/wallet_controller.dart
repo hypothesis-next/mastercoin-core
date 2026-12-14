@@ -49,12 +49,14 @@ class WalletController extends ChangeNotifier {
     String socks5Proxy = '',
   }) async {
     lastError = null;
+    int? openedHandle;
     try {
       final created = ffi.createWallet(
         passphrase: passphrase,
         poolAddr: poolAddr,
         socks5Proxy: socks5Proxy,
       );
+      openedHandle = created.session.handle;
       await storage.saveEncryptedMcwBase64(created.mcwBase64);
       hasSavedVault = true;
       session = created.session;
@@ -64,6 +66,11 @@ class WalletController extends ChangeNotifier {
       notifyListeners();
       return created;
     } catch (e) {
+      if (openedHandle != null) {
+        try {
+          ffi.lockWallet(openedHandle);
+        } catch (_) {}
+      }
       lastError = e.toString();
       notifyListeners();
       return null;
@@ -107,16 +114,17 @@ class WalletController extends ChangeNotifier {
     String socks5Proxy = '',
   }) async {
     lastError = null;
+    int? openedHandle;
     try {
       final unlocked = ffi.unlockFromRecoveryCode(
         recoveryCode: recoveryCode,
         poolAddr: poolAddr,
         socks5Proxy: socks5Proxy,
       );
+      openedHandle = unlocked.handle;
       final bak = ffi.backupMcw(unlocked.handle, newVaultPassphrase);
       final mcwB64 = (bak['mcw_base64'] as String?) ?? '';
       if (mcwB64.isEmpty) {
-        ffi.lockWallet(unlocked.handle);
         throw const MastercoinFfiException('Failed to seal restored vault');
       }
       await storage.saveEncryptedMcwBase64(mcwB64);
@@ -128,6 +136,11 @@ class WalletController extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
+      if (openedHandle != null) {
+        try {
+          ffi.lockWallet(openedHandle);
+        } catch (_) {}
+      }
       lastError = e.toString();
       notifyListeners();
       return false;
@@ -141,6 +154,7 @@ class WalletController extends ChangeNotifier {
     String socks5Proxy = '',
   }) async {
     lastError = null;
+    int? openedHandle;
     try {
       final unlocked = ffi.unlockFromMcw(
         mcwBase64: mcwBase64.trim(),
@@ -148,6 +162,7 @@ class WalletController extends ChangeNotifier {
         poolAddr: poolAddr,
         socks5Proxy: socks5Proxy,
       );
+      openedHandle = unlocked.handle;
       await storage.saveEncryptedMcwBase64(mcwBase64.trim());
       hasSavedVault = true;
       session = unlocked;
@@ -157,6 +172,11 @@ class WalletController extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
+      if (openedHandle != null) {
+        try {
+          ffi.lockWallet(openedHandle);
+        } catch (_) {}
+      }
       lastError = e.toString();
       notifyListeners();
       return false;

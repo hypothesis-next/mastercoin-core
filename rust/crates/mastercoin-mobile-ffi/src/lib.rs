@@ -254,6 +254,19 @@ fn validate_host_port(addr: &str, label: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn is_onion_host_port(addr: &str) -> bool {
+    let Some((host, _)) = addr.trim().rsplit_once(':') else {
+        return false;
+    };
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    clean.ends_with(".onion")
+}
+
 fn balances_json(w: &ShieldedWallet) -> String {
     let bals = w.balances();
     let entries: Vec<String> = bals
@@ -292,7 +305,7 @@ pub fn wallet_create_impl(params_json: &str) -> Result<String, String> {
         Some(s) => Some(validate_host_port(&s, "socks5_proxy")?),
         None => None,
     };
-    if pool_addr.to_ascii_lowercase().contains(".onion:") && socks5_opt.is_none() {
+    if is_onion_host_port(&pool_addr) && socks5_opt.is_none() {
         return Err("refusing .onion pool_addr without socks5_proxy (fail-closed RFC 7686)".into());
     }
 
@@ -363,7 +376,9 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&raw);
         zeroize_bytes(&mut raw);
-        (SecretBytes::new(arr), None)
+        let secret = SecretBytes::new(arr);
+        zeroize_bytes(&mut arr);
+        (secret, None)
     };
 
     let pool_raw = json_str(params_json, "pool_addr")
@@ -375,7 +390,7 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
         Some(s) => Some(validate_host_port(&s, "socks5_proxy")?),
         None => None,
     };
-    if pool_addr.to_ascii_lowercase().contains(".onion:") && socks5_opt.is_none() {
+    if is_onion_host_port(&pool_addr) && socks5_opt.is_none() {
         return Err("refusing .onion pool_addr without socks5_proxy (fail-closed RFC 7686)".into());
     }
 
@@ -803,7 +818,9 @@ pub fn audit_qsb_bundle_impl(params_json: &str) -> Result<String, String> {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("\"contains_preimages\":true") || lower.contains("\"contains_preimages\": true")
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    if json_bool(&lower, "contains_preimages") == Some(true)
+        || compact.contains("\"contains_preimages\":true")
     {
         return Err("SECURITY BLOCK: bundle declares contains_preimages=true! Never send secrets to a GPU.".into());
     }
@@ -915,9 +932,8 @@ pub extern "C" fn mastercoin_mobile_free_string(ptr: *mut c_char) {
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `ptr` was created by `CString::into_raw()` in this library.
-        unsafe {
-            let _ = CString::from_raw(ptr);
-        }
+        let mut bytes = unsafe { CString::from_raw(ptr) }.into_bytes_with_nul();
+        zeroize_bytes(&mut bytes);
     }));
 }
 
@@ -1248,5 +1264,15 @@ mod tests {
 
         let leaky_bundle = r#"{"bundle_json":"{\"funding_txid\":\"aa\",\"dest_address\":\"tb1q\",\"pin_sig\":\"30\",\"sig_r1\":\"30\",\"sig_r2\":\"30\",\"hors_preimages\":[\"deadbeef\"]}","provider":"colab"}"#;
         assert!(audit_qsb_bundle_impl(leaky_bundle).is_err());
+
+        // Whitespace-padded contains_preimages : true must still be blocked
+        let spaced_preimages = r#"{"bundle_json":"{\"funding_txid\":\"aa\",\"dest_address\":\"tb1q\",\"pin_sig\":\"30\",\"sig_r1\":\"30\",\"sig_r2\":\"30\",\"contains_preimages\" : true}","provider":"morpheus"}"#;
+        assert!(audit_qsb_bundle_impl(spaced_preimages).is_err());
+
+        // Trailing-dot .onion. host without socks5_proxy must fail closed
+        assert!(wallet_create_impl(
+            r#"{"passphrase":"strong-mobile-pass","pool_addr":"mastercointest123456.onion.:18700"}"#,
+        )
+        .is_err());
     }
 }
