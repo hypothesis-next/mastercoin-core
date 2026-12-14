@@ -268,10 +268,18 @@ impl MoneroWalletRpcClient {
             .write_all(req.as_bytes())
             .map_err(|e| SwapError::Rpc(format!("write {}: {e}", self.endpoint)))?;
 
+        const MAX_MONERO_RPC_RESP_BYTES: u64 = 32 * 1024 * 1024;
         let mut resp = Vec::new();
         stream
+            .take(MAX_MONERO_RPC_RESP_BYTES + 1)
             .read_to_end(&mut resp)
             .map_err(|e| SwapError::Rpc(format!("read {}: {e}", self.endpoint)))?;
+        if (resp.len() as u64) > MAX_MONERO_RPC_RESP_BYTES {
+            return Err(SwapError::Rpc(format!(
+                "monero-wallet-rpc response from {} exceeded 32 MiB limit",
+                self.endpoint
+            )));
+        }
         let resp_str = String::from_utf8(resp)
             .map_err(|e| SwapError::Rpc(format!("non-utf8 rpc response: {e}")))?;
 
@@ -457,33 +465,90 @@ fn extract_first_array_string(json: &str, key: &str) -> Option<String> {
     Some(inner[..end].to_string())
 }
 
+fn extract_json_array_objects<'a>(json: &'a str, array_key: &str) -> Vec<&'a str> {
+    let mut objects = Vec::new();
+    let needle = format!(r#""{}""#, array_key);
+    let Some(key_pos) = json.find(&needle) else {
+        return objects;
+    };
+    let after_key = &json[key_pos + needle.len()..];
+    let Some(colon_pos) = after_key.find(':') else {
+        return objects;
+    };
+    let after_colon = after_key[colon_pos + 1..].trim_start();
+    if !after_colon.starts_with('[') {
+        return objects;
+    }
+
+    let bytes = after_colon.as_bytes();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut arr_depth = 0usize;
+    let mut obj_depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' if obj_depth == 0 => {
+                arr_depth += 1;
+            }
+            b']' if obj_depth == 0 => {
+                arr_depth = arr_depth.saturating_sub(1);
+                if arr_depth == 0 {
+                    break;
+                }
+            }
+            b'{' if arr_depth == 1 => {
+                if obj_depth == 0 {
+                    obj_start = Some(i);
+                }
+                obj_depth += 1;
+            }
+            b'}' if arr_depth == 1 && obj_depth > 0 => {
+                obj_depth -= 1;
+                if obj_depth == 0 {
+                    if let Some(start) = obj_start.take() {
+                        objects.push(&after_colon[start..=i]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    objects
+}
+
 fn parse_incoming_transfers(json: &str) -> Vec<MoneroIncomingTransfer> {
     let mut out = Vec::new();
-    let mut search = json;
-    while let Some(pos) = search.find(r#""txid""#) {
-        // Slice the surrounding JSON object `{ ... }`
-        let prefix = &search[..pos];
-        let obj_start = prefix.rfind('{').unwrap_or(0);
-        let obj_slice = &search[obj_start..];
-        let obj_end = match obj_slice.find('}') {
-            Some(e) => e + 1,
-            None => break,
-        };
-        let obj = &obj_slice[..obj_end];
-        if let (Some(txid), Some(amount), Some(confs)) = (
-            extract_json_string(obj, "txid"),
-            extract_json_u64(obj, "amount"),
-            extract_json_u64(obj, "confirmations"),
-        ) {
-            let address = extract_json_string(obj, "address").unwrap_or_default();
-            out.push(MoneroIncomingTransfer {
-                txid,
-                amount_piconero: amount,
-                confirmations: confs,
-                address,
-            });
+    for (arr_key, default_zero_confs) in [("in", false), ("pool", true)] {
+        for obj in extract_json_array_objects(json, arr_key) {
+            let confs_opt = extract_json_u64(obj, "confirmations")
+                .or_else(|| if default_zero_confs { Some(0) } else { None });
+            if let (Some(txid), Some(amount), Some(confs)) = (
+                extract_json_string(obj, "txid"),
+                extract_json_u64(obj, "amount"),
+                confs_opt,
+            ) {
+                let address = extract_json_string(obj, "address").unwrap_or_default();
+                out.push(MoneroIncomingTransfer {
+                    txid,
+                    amount_piconero: amount,
+                    confirmations: confs,
+                    address,
+                });
+            }
         }
-        search = &obj_slice[obj_end..];
     }
     out
 }
@@ -514,12 +579,13 @@ pub fn combine_monero_spend_keys(
     local_spend_share_le: Option<&[u8; 32]>,
     adaptor_secret_be: &[u8; 32],
 ) -> Result<[u8; 32], SwapError> {
-    let t_ed = ed_reduce_mod_l(U256::from_be_bytes(adaptor_secret_be));
-    if t_ed.is_zero() {
-        return Err(SwapError::Crypto(
-            "adaptor secret reduces to zero mod Ed25519 L".to_string(),
-        ));
-    }
+    let t_ed = crate::dleq::map_secp_adaptor_secret_to_ed_scalar(adaptor_secret_be).ok_or_else(
+        || {
+            SwapError::Crypto(
+                "adaptor secret is non-canonical or reduces to zero mod Ed25519 L".to_string(),
+            )
+        },
+    )?;
     let combined = match local_spend_share_le {
         Some(share_le) => {
             let x_a = ed_reduce_mod_l(U256::from_le_bytes(share_le));
@@ -788,5 +854,51 @@ mod tests {
             leg.extract_secret_from_claim(&fake_claim),
             Err(SwapError::InvalidState(_))
         ));
+    }
+
+    #[test]
+    fn test_parse_incoming_transfers_real_monero_wallet_rpc_nested_subaddr_index() {
+        let real_rpc_json = r#"{
+            "id": "0",
+            "jsonrpc": "2.0",
+            "result": {
+                "in": [{
+                    "address": "55LTR8KniP4LQGJSPtbYDacR7dz8RBFnsfAKMaMuwUNYX6aQbBcovzDPyrQF9KXF9tVU6Xk3K8no1BywnJX6GvZX8yJsXvt",
+                    "amount": 750000000000,
+                    "confirmations": 12,
+                    "double_spend_seen": false,
+                    "fee": 35120000,
+                    "height": 1524100,
+                    "locked": false,
+                    "note": "swap {note} [test]",
+                    "payment_id": "0000000000000000",
+                    "subaddr_index": {"major": 0, "minor": 0},
+                    "subaddr_indices": [{"major": 0, "minor": 0}],
+                    "suggested_confirmations_threshold": 1,
+                    "timestamp": 1730000000,
+                    "txid": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    "type": "in",
+                    "unlock_time": 0
+                }],
+                "pool": [{
+                    "address": "55LTR8KniP4LQGJSPtbYDacR7dz8RBFnsfAKMaMuwUNYX6aQbBcovzDPyrQF9KXF9tVU6Xk3K8no1BywnJX6GvZX8yJsXvt",
+                    "amount": 1000000000,
+                    "double_spend_seen": false,
+                    "note": "",
+                    "subaddr_index": {"major": 0, "minor": 0},
+                    "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                    "type": "pool"
+                }]
+            }
+        }"#;
+        let parsed = parse_incoming_transfers(real_rpc_json);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].txid, "c".repeat(64));
+        assert_eq!(parsed[0].amount_piconero, 750_000_000_000);
+        assert_eq!(parsed[0].confirmations, 12);
+        assert!(parsed[0].address.starts_with("55LTR8"));
+        assert_eq!(parsed[1].txid, "d".repeat(64));
+        assert_eq!(parsed[1].amount_piconero, 1_000_000_000);
+        assert_eq!(parsed[1].confirmations, 0);
     }
 }

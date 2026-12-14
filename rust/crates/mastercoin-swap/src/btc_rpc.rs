@@ -388,6 +388,96 @@ impl BitcoinRpcClient {
         let resp = self.call_raw("generatetoaddress", &params)?;
         Ok(extract_json_string_array(&resp, "result"))
     }
+
+    /// Query Omni / Mastercoin property balance at `address` via `omni_getbalance`, returning base atomic units
+    /// (8-decimal willets when the returned `"balance"` string contains `'.'`, or integer units for indivisible tokens).
+    pub fn omni_get_balance_atomic(&self, address: &str, property_id: u32) -> Result<u64, SwapError> {
+        let params = format!(r#"["{}",{}]"#, json_escape(address), property_id);
+        let resp = self.call_raw("omni_getbalance", &params)?;
+        let bal_str = extract_json_string(&resp, "balance")
+            .ok_or_else(|| SwapError::Rpc(format!("missing balance in omni_getbalance: {resp}")))?;
+        parse_omni_balance_atomic(&bal_str)
+    }
+
+    /// Send an Omni / Mastercoin property via `omni_send <from> <to> <property_id> <amount_str>`.
+    pub fn omni_send(
+        &self,
+        from_address: &str,
+        to_address: &str,
+        property_id: u32,
+        amount_str: &str,
+    ) -> Result<String, SwapError> {
+        let params = format!(
+            r#"["{}","{}",{},"{}"]"#,
+            json_escape(from_address),
+            json_escape(to_address),
+            property_id,
+            json_escape(amount_str)
+        );
+        let resp = self.call_raw("omni_send", &params)?;
+        extract_json_string(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing txid in omni_send: {resp}")))
+    }
+
+    /// Inspect an Omni / Mastercoin transaction via `omni_gettransaction <txid>`.
+    /// Returns `Ok(Some((valid, property_id, amount_atomic, confirmations)))` when `omnicored`
+    /// returns a structured Omni transaction object, or `Ok(None)` when the endpoint does not
+    /// return an Omni transaction object.
+    pub fn omni_get_transaction_info(
+        &self,
+        txid: &str,
+    ) -> Result<Option<(bool, u32, u64, u64)>, SwapError> {
+        let params = format!(r#"["{}"]"#, json_escape(txid));
+        let Ok(resp) = self.call_raw("omni_gettransaction", &params) else {
+            return Ok(None);
+        };
+        let valid = if resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#) {
+            true
+        } else if resp.contains(r#""valid":false"#) || resp.contains(r#""valid": false"#) {
+            false
+        } else {
+            return Ok(None);
+        };
+        let pid = extract_json_u64(&resp, "propertyid")
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let amount = extract_json_string(&resp, "amount")
+            .and_then(|s| parse_omni_balance_atomic(&s).ok())
+            .unwrap_or(0);
+        let confs = extract_json_u64(&resp, "confirmations").unwrap_or(0);
+        Ok(Some((valid, pid, amount, confs)))
+    }
+}
+
+fn parse_omni_balance_atomic(s: &str) -> Result<u64, SwapError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(SwapError::Rpc(format!("invalid omni balance '{s}'")));
+    }
+    if let Some((whole_s, frac_s)) = trimmed.split_once('.') {
+        if frac_s.len() > 8 || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SwapError::Rpc(format!("invalid omni fractional balance '{s}'")));
+        }
+        let whole: u64 = whole_s
+            .parse()
+            .map_err(|_| SwapError::Rpc(format!("invalid omni whole balance '{s}'")))?;
+        let mut frac_padded = String::with_capacity(8);
+        frac_padded.push_str(frac_s);
+        while frac_padded.len() < 8 {
+            frac_padded.push('0');
+        }
+        let frac: u64 = frac_padded
+            .parse()
+            .map_err(|_| SwapError::Rpc(format!("invalid omni frac '{s}'")))?;
+        whole
+            .checked_mul(100_000_000)
+            .and_then(|v| v.checked_add(frac))
+            .ok_or_else(|| SwapError::Rpc(format!("omni balance overflow '{s}'")))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| SwapError::Rpc(format!("invalid indivisible omni balance '{s}'")))
+    }
 }
 
 /// Escape a string for safe inclusion inside a JSON string literal.

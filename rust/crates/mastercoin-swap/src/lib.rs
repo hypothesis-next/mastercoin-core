@@ -19,8 +19,10 @@ pub mod live;
 pub mod monero_leg;
 pub mod omni_leg;
 pub mod secp340;
+pub mod shielded_leg;
 pub mod swap_leg;
 pub mod taproot_leg;
+pub mod utxo_leg;
 
 #[cfg(test)]
 mod tests {

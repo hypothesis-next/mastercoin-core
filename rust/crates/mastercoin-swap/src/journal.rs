@@ -155,6 +155,25 @@ impl fmt::Debug for SwapJournalSecrets {
     }
 }
 
+/// Optional persisted L1 Mastercoin / Omni property metadata for `L1Omni` swaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OmniJournalMeta {
+    pub property_id: u32,
+    pub property_amount: u64,
+}
+
+/// Optional persisted Shielded Pool lock metadata for `ShieldedPool` swaps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShieldedJournalMeta {
+    pub pool_addr: String,
+    pub expected_pool_id: [u8; 32],
+    pub shielded_swap_id: [u8; 32],
+    pub asset_id: u32,
+    pub shielded_amount: u64,
+    pub refund_epoch: u32,
+    pub taker_msc1_address: String,
+}
+
 /// Complete crash-recoverable swap state record.
 #[derive(Clone, Debug)]
 pub struct SwapJournalRecord {
@@ -192,6 +211,8 @@ pub struct SwapJournalRecord {
     pub xmr_restore_height: Option<u64>,
     pub xmr_claim_dest_address: Option<String>,
     pub xmr_sweep_txid: Option<String>,
+    pub omni_property: Option<OmniJournalMeta>,
+    pub shielded_swap: Option<ShieldedJournalMeta>,
     pub secrets: SwapJournalSecrets,
 }
 
@@ -260,6 +281,19 @@ impl SwapJournalRecord {
         }
         if let Some(v) = &self.xmr_sweep_txid {
             push_kv_str(&mut s, "xmr_sweep_txid", v, true);
+        }
+        if let Some(om) = &self.omni_property {
+            push_kv_u64(&mut s, "omni_property_id", om.property_id as u64, true);
+            push_kv_u64(&mut s, "omni_property_amount", om.property_amount, true);
+        }
+        if let Some(sh) = &self.shielded_swap {
+            push_kv_str(&mut s, "shielded_pool_addr", &sh.pool_addr, true);
+            push_kv_str(&mut s, "shielded_expected_pool_id", &hex::encode(&sh.expected_pool_id), true);
+            push_kv_str(&mut s, "shielded_swap_id", &hex::encode(&sh.shielded_swap_id), true);
+            push_kv_u64(&mut s, "shielded_asset_id", sh.asset_id as u64, true);
+            push_kv_u64(&mut s, "shielded_amount", sh.shielded_amount, true);
+            push_kv_u64(&mut s, "shielded_refund_epoch", sh.refund_epoch as u64, true);
+            push_kv_str(&mut s, "shielded_taker_msc1_address", &sh.taker_msc1_address, true);
         }
         if let Some(v) = &self.secrets.adaptor_secret_be {
             push_kv_str(&mut s, "secret_adaptor_be", &hex::encode(v), true);
@@ -353,6 +387,56 @@ impl SwapJournalRecord {
             None => None,
         };
 
+        let omni_property = match (
+            extract_u64(json, "omni_property_id"),
+            extract_u64(json, "omni_property_amount"),
+        ) {
+            (Some(pid), Some(amt)) => Some(OmniJournalMeta {
+                property_id: u32::try_from(pid)
+                    .map_err(|_| SwapError::InvalidState("omni_property_id overflow".into()))?,
+                property_amount: amt,
+            }),
+            (None, None) => None,
+            _ => {
+                return Err(SwapError::InvalidState(
+                    "partial omni_property fields in journal".into(),
+                ))
+            }
+        };
+
+        let shielded_swap = if let Some(pool_addr) = extract_str(json, "shielded_pool_addr") {
+            let expected_pool_id = parse_req_hex32(json, "shielded_expected_pool_id")?;
+            let shielded_swap_id = parse_req_hex32(json, "shielded_swap_id")?;
+            let asset_id = u32::try_from(
+                extract_u64(json, "shielded_asset_id")
+                    .ok_or_else(|| SwapError::InvalidState("missing shielded_asset_id".into()))?,
+            )
+            .map_err(|_| SwapError::InvalidState("shielded_asset_id overflow".into()))?;
+            let shielded_amount = extract_u64(json, "shielded_amount")
+                .ok_or_else(|| SwapError::InvalidState("missing shielded_amount".into()))?;
+            let refund_epoch = u32::try_from(
+                extract_u64(json, "shielded_refund_epoch").ok_or_else(|| {
+                    SwapError::InvalidState("missing shielded_refund_epoch".into())
+                })?,
+            )
+            .map_err(|_| SwapError::InvalidState("shielded_refund_epoch overflow".into()))?;
+            let taker_msc1_address = extract_str(json, "shielded_taker_msc1_address")
+                .ok_or_else(|| {
+                    SwapError::InvalidState("missing shielded_taker_msc1_address".into())
+                })?;
+            Some(ShieldedJournalMeta {
+                pool_addr,
+                expected_pool_id,
+                shielded_swap_id,
+                asset_id,
+                shielded_amount,
+                refund_epoch,
+                taker_msc1_address,
+            })
+        } else {
+            None
+        };
+
         let secrets = SwapJournalSecrets {
             adaptor_secret_be: parse_opt_hex32(json, "secret_adaptor_be")?,
             btc_internal_sk_be: parse_opt_hex32(json, "secret_btc_internal_sk_be")?,
@@ -410,6 +494,8 @@ impl SwapJournalRecord {
             xmr_restore_height: extract_u64(json, "xmr_restore_height"),
             xmr_claim_dest_address: extract_str(json, "xmr_claim_dest_address"),
             xmr_sweep_txid: extract_str(json, "xmr_sweep_txid"),
+            omni_property,
+            shielded_swap,
             secrets,
         })
     }
@@ -762,6 +848,8 @@ mod tests {
             xmr_restore_height: Some(2_271_341),
             xmr_claim_dest_address: Some("5dest".to_string()),
             xmr_sweep_txid: None,
+            omni_property: None,
+            shielded_swap: None,
             secrets: SwapJournalSecrets {
                 adaptor_secret_be: Some([0x99; 32]),
                 btc_internal_sk_be: Some([0xaa; 32]),

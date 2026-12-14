@@ -33,6 +33,7 @@ pub mod shielded_m2;
 pub mod shielded_v2;
 pub mod subaddress;
 pub mod surjection;
+pub mod swap_lock;
 pub mod timing;
 pub mod triptych;
 pub mod wal;

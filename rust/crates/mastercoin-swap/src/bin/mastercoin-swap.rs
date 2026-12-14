@@ -5,12 +5,16 @@
 
 use std::env;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use std::thread;
 use std::time::Duration;
 
+use mastercoin_shielded::wallet_daemon::{ShieldedRecipient, ShieldedWallet};
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
-use mastercoin_swap::daemon::{MakerConfig, MakerLiveBackend, MakerSwapServer, TakerSwapClient};
+use mastercoin_swap::daemon::{
+    MakerConfig, MakerLiveBackend, MakerSwapServer, SwapAssetMode, TakerSwapClient,
+};
 use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, fill_os_random, generate_adaptor_secret,
     prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
@@ -21,12 +25,13 @@ use mastercoin_swap::monero_leg::{
     encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
 };
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
+use mastercoin_swap::shielded_leg::{execute_2party_shielded_dex_swap, shielded_asset_symbol};
 use mastercoin_swap::taproot_leg::{TaprootLockDescriptor, TaprootNetwork};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
 fn usage() -> &'static str {
-    "mastercoin-swap — Pair-agnostic Atomic Swap CLI (Issue #30 Stage E)\n\n\
+    "mastercoin-swap — Pair-agnostic Atomic Swap CLI (L1 BTC, L1 Omni/MSC, Shielded sBTC/sMSC/sUSDT <-> XMR & Shielded DEX)\n\n\
 USAGE:\n\
   mastercoin-swap keygen [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet] [--context <str>]\n\
       Generate a fresh 192-bit cross-curve adaptor secret (T_secp, T_ed), run and verify a\n\
@@ -34,18 +39,32 @@ USAGE:\n\
   mastercoin-swap derive-taproot --internal-xonly <64hex> --refund-xonly <64hex> --csv-blocks <u32> [--network signet|mainnet|regtest]\n\
       Derive a deterministic BIP-341 P2TR Taproot adaptor-lock address, scriptPubKey, and control block.\n\n\
   mastercoin-swap maker-serve [--bind 127.0.0.1:18800] [--btc-sats 100000] [--xmr-piconero 500000000000]\n\
+                              [--omni-property-id <u32> --omni-amount <u64>]\n\
+                              [--shielded-pool <host:port> --shielded-asset-id <u32> --shielded-amount <u64>\n\
+                               (--shielded-seed-file <path> | --shielded-seed-env <VAR> | --shielded-seed-hex <64hex>)\n\
+                               [--shielded-refund-epochs 4]]\n\
                               [--csv-blocks 144] [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet]\n\
                               [--journal-dir <dir>] [--btc-rpc <host:port>] [--btc-auth <u:p>]\n\
                               [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--xmr-claim-dest <addr>]\n\
                               [--btc-min-confs 1] [--xmr-min-confs 10] [--socks5 <host:port>]\n\
-      Start an interactive Stage D/E Maker coordination daemon with optional atomic journal & live RPC execution.\n\n\
+      Start an interactive Maker coordination daemon for L1 BTC <-> XMR, L1 Omni/MSC <-> XMR, or\n\
+      Shielded Asset (0=sBTC, 1=sMSC, 31=sUSDT, #N=Smart Property) <-> XMR.\n\n\
   mastercoin-swap taker-swap --maker <host:port> [--socks5 <127.0.0.1:9050>] [--journal-dir <dir>]\n\
-      Execute a full Stage D/E Taker negotiation (quote -> 128-round DLEQ -> adaptor preverify -> settle) directly or over Tor.\n\n\
+                             [--shielded-pool <host:port> --expected-pool-id <64hex>\n\
+                              (--shielded-seed-file <path> | --shielded-seed-env <VAR> | --shielded-seed-hex <64hex>)\n\
+                              [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--subaddress-account <u32>]]\n\
+      Auto-detect quote mode (l1_btc | l1_omni | shielded) and execute a full Taker swap directly or over Tor.\n\n\
+  mastercoin-swap shielded-dex-swap --pool <host:port> --maker-asset-id <u32> --maker-amount <u64>\n\
+                                    (--maker-seed-file <path> | --maker-seed-env <VAR> | --maker-seed-hex <64hex>)\n\
+                                    --taker-asset-id <u32> --taker-amount <u64>\n\
+                                    (--taker-seed-file <path> | --taker-seed-env <VAR> | --taker-seed-hex <64hex>)\n\
+                                    [--batched] [--socks5 <host:port>]\n\
+      Execute a non-custodial 2-party in-pool Shielded <-> Shielded atomic swap (e.g. sBTC=0 <-> sMSC=1 / sUSDT=31).\n\n\
   mastercoin-swap resume --journal-dir <dir> --swap-id <64hex> --btc-rpc <host:port> [--btc-auth <u:p>]\n\
                          [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--socks5 <host:port>]\n\
-      Resume a persisted swap after crash/restart (extract adaptor secret from confirmed Taproot claim & sweep XMR).\n\n\
+      Resume a persisted swap after crash/restart (extract adaptor secret & sweep XMR across L1 BTC, L1 Omni, or Shielded).\n\n\
   mastercoin-swap refund --journal-dir <dir> --swap-id <64hex> --btc-rpc <host:port> [--btc-auth <u:p>] [--socks5 <host:port>]\n\
-      Execute the BIP-68 CSV Tapscript timeout refund for a persisted swap once refund_blocks confirmations have elapsed.\n\n\
+      Execute timeout refund (BIP-68 CSV Tapscript or Shielded Pool epoch refund) for a persisted swap.\n\n\
   mastercoin-swap list-swaps --journal-dir <dir>\n\
       List all persisted swaps and their phases from a crash-safe swap journal directory.\n\n\
   mastercoin-swap btc-status --rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
@@ -58,6 +77,56 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == name)
         .map(|w| w[1].clone())
+}
+
+fn cli_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn scrub_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+fn load_seed_from_flags(
+    args: &[String],
+    file_flag: &str,
+    env_flag: &str,
+    hex_flag: &str,
+    role_desc: &str,
+) -> Result<[u8; 32], String> {
+    let mut raw_hex = if let Some(path) = flag_value(args, file_flag) {
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("read {file_flag} '{path}': {e}"))?
+    } else if let Some(var_name) = flag_value(args, env_flag) {
+        env::var(&var_name)
+            .map_err(|e| format!("read env var '{var_name}' ({env_flag}): {e}"))?
+    } else if let Some(h) = flag_value(args, hex_flag) {
+        h
+    } else {
+        return Err(format!(
+            "missing persistent wallet seed for {role_desc} (provide {file_flag} <path>, {env_flag} <VAR>, or {hex_flag} <64hex>)"
+        ));
+    };
+    let res = parse_hex32(raw_hex.trim(), role_desc);
+    unsafe {
+        scrub_bytes(raw_hex.as_bytes_mut());
+    }
+    res
 }
 
 fn parse_btc_net(s: Option<&str>) -> TaprootNetwork {
@@ -130,11 +199,11 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "{{\n  \"dleq_verified\": true,\n  \"dleq_rounds\": {},\n  \"context\": \"{}\",\n  \"t_secp_compressed\": \"{}\",\n  \"t_ed_compressed\": \"{}\",\n  \"btc_p2tr_address\": \"{}\",\n  \"xmr_lock_address\": \"{}\"\n}}",
                 proof.rounds,
-                ctx,
+                cli_json_escape(&ctx),
                 hex::encode(&t_secp),
                 hex::encode(&t_ed),
-                desc.address,
-                xmr_addr
+                cli_json_escape(&desc.address),
+                cli_json_escape(&xmr_addr)
             );
             Ok(())
         }
@@ -156,7 +225,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
             println!(
                 "{{\n  \"address\": \"{}\",\n  \"output_xonly\": \"{}\",\n  \"script_pubkey\": \"{}\",\n  \"control_block\": \"{}\",\n  \"merkle_root\": \"{}\"\n}}",
-                desc.address,
+                cli_json_escape(&desc.address),
                 hex::encode(&desc.output_xonly),
                 hex::encode(&desc.script_pubkey),
                 hex::encode(&desc.control_block),
@@ -192,7 +261,10 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let height = client.get_height().map_err(|e| e.to_string())?;
             let addr = client.get_address().map_err(|e| e.to_string())?;
-            println!("{{\"xmr_height\": {height}, \"xmr_address\": \"{addr}\"}}");
+            println!(
+                "{{\"xmr_height\": {height}, \"xmr_address\": \"{}\"}}",
+                cli_json_escape(&addr)
+            );
             Ok(())
         }
         "maker-serve" => {
@@ -227,11 +299,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let view_sk_le = view_sk_scalar.to_le_bytes();
             let xmr_view_pk = ed_point_to_bytes(ed_mul_g_ct(view_sk_scalar));
             for buf in [&mut seed1, &mut seed2, &mut seed3] {
-                for b in buf.iter_mut() {
-                    unsafe { core::ptr::write_volatile(b, 0) };
-                }
+                scrub_bytes(buf);
             }
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 
             let journal_dir = flag_value(rest, "--journal-dir");
             let btc_rpc_ep = flag_value(rest, "--btc-rpc");
@@ -247,6 +316,73 @@ fn run(args: &[String]) -> Result<(), String> {
                 None => 10,
             };
 
+            let omni_pid_opt: Option<u32> = match flag_value(rest, "--omni-property-id") {
+                Some(s) => Some(s.parse().map_err(|_| "invalid --omni-property-id integer")?),
+                None => None,
+            };
+            let omni_amt_opt: Option<u64> = match flag_value(rest, "--omni-amount") {
+                Some(s) => Some(s.parse().map_err(|_| "invalid --omni-amount integer")?),
+                None => None,
+            };
+            let shielded_pool_opt = flag_value(rest, "--shielded-pool");
+
+            let (asset_mode, maker_shielded_wallet) = if let Some(pool_addr) = shielded_pool_opt {
+                if omni_pid_opt.is_some() || omni_amt_opt.is_some() {
+                    return Err("cannot combine --shielded-pool with --omni-property-id".into());
+                }
+                if xmr_rpc_ep.is_none() {
+                    return Err(
+                        "shielded maker-serve requires --xmr-rpc <host:port> so Maker verifies confirmed XMR funding before locking shielded funds"
+                            .into(),
+                    );
+                }
+                let asset_id: u32 = flag_value(rest, "--shielded-asset-id")
+                    .ok_or("missing --shielded-asset-id <u32> (0=sBTC, 1=sMSC, 31=sUSDT, ...)")?
+                    .parse()
+                    .map_err(|_| "invalid --shielded-asset-id integer")?;
+                let shielded_amount: u64 = flag_value(rest, "--shielded-amount")
+                    .ok_or("missing --shielded-amount <u64>")?
+                    .parse()
+                    .map_err(|_| "invalid --shielded-amount integer")?;
+                let refund_epoch_delta: u32 = match flag_value(rest, "--shielded-refund-epochs") {
+                    Some(s) => s.parse().map_err(|_| "invalid --shielded-refund-epochs integer")?,
+                    None => 4,
+                };
+                let mut w_seed = load_seed_from_flags(
+                    rest,
+                    "--shielded-seed-file",
+                    "--shielded-seed-env",
+                    "--shielded-seed-hex",
+                    "shielded maker wallet",
+                )?;
+                let mut wallet = ShieldedWallet::from_seed(&w_seed, pool_addr.clone());
+                scrub_bytes(&mut w_seed);
+                if let Some(ref px) = socks5 {
+                    wallet = wallet.with_socks5_proxy(px.clone());
+                }
+                (
+                    SwapAssetMode::ShieldedPool {
+                        pool_addr,
+                        asset_id,
+                        shielded_amount,
+                        refund_epoch_delta,
+                    },
+                    Some(Arc::new(Mutex::new(wallet))),
+                )
+            } else if let Some(property_id) = omni_pid_opt {
+                let property_amount = omni_amt_opt
+                    .ok_or("missing --omni-amount <u64> when --omni-property-id is set")?;
+                (
+                    SwapAssetMode::L1Omni {
+                        property_id,
+                        property_amount,
+                    },
+                    None,
+                )
+            } else {
+                (SwapAssetMode::L1Btc, None)
+            };
+
             let cfg = MakerConfig {
                 internal_sk,
                 refund_xonly,
@@ -259,7 +395,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 context,
             };
 
-            let server = if journal_dir.is_some() || btc_rpc_ep.is_some() || xmr_rpc_ep.is_some() {
+            let live_opt = if journal_dir.is_some() || btc_rpc_ep.is_some() || xmr_rpc_ep.is_some() {
                 let journal = match journal_dir {
                     Some(dir) => Some(SwapJournal::open(&dir).map_err(|e| e.to_string())?),
                     None => None,
@@ -288,7 +424,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                     c
                 });
-                let live = MakerLiveBackend {
+                Some(MakerLiveBackend {
                     journal,
                     btc_rpc,
                     xmr_rpc,
@@ -298,15 +434,23 @@ fn run(args: &[String]) -> Result<(), String> {
                     btc_min_confs,
                     xmr_min_confs,
                     btc_fee_sats: 500,
-                };
-                MakerSwapServer::start_with_live(&bind, cfg, live).map_err(|e| e.to_string())?
+                })
             } else {
                 refund_sk.zeroize();
-                MakerSwapServer::start(&bind, cfg).map_err(|e| e.to_string())?
+                None
             };
+
+            let server = MakerSwapServer::start_with_mode(
+                &bind,
+                cfg,
+                asset_mode,
+                live_opt,
+                maker_shielded_wallet,
+            )
+            .map_err(|e| e.to_string())?;
             println!(
                 "{{\"status\":\"listening\",\"bind\":\"{}\",\"protocol_fee_msc\":0}}",
-                server.bind_addr
+                cli_json_escape(&server.bind_addr)
             );
             loop {
                 thread::sleep(Duration::from_secs(60));
@@ -314,25 +458,170 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "taker-swap" => {
             let maker = flag_value(rest, "--maker").ok_or("missing --maker <host:port>")?;
+            let socks5 = flag_value(rest, "--socks5");
             let mut client = TakerSwapClient::new(maker);
-            if let Some(proxy) = flag_value(rest, "--socks5") {
-                client = client.with_socks5_proxy(proxy);
+            if let Some(ref proxy) = socks5 {
+                client = client.with_socks5_proxy(proxy.clone());
             }
+            let preview_quote = client.fetch_quote().map_err(|e| e.to_string())?;
+            if let SwapAssetMode::ShieldedPool { .. } = preview_quote.asset_mode {
+                // Fail closed unless Taker explicitly pins their trusted `--shielded-pool` + `--expected-pool-id`
+                // AND supplies a persistent wallet seed (never generating an unsaved ephemeral seed!).
+                let trusted_pool_addr = flag_value(rest, "--shielded-pool").ok_or(
+                    "shielded taker-swap requires --shielded-pool <host:port> (never trusting Maker-supplied pool URLs)",
+                )?;
+                let expected_pool_hex = flag_value(rest, "--expected-pool-id").ok_or(
+                    "shielded taker-swap requires --expected-pool-id <64hex> to prevent fake-pool substitution",
+                )?;
+                let expected_pool_id = parse_hex32(&expected_pool_hex, "--expected-pool-id")?;
+                let mut w_seed = load_seed_from_flags(
+                    rest,
+                    "--shielded-seed-file",
+                    "--shielded-seed-env",
+                    "--shielded-seed-hex",
+                    "shielded taker wallet (persistent seed required so claimed funds are never burned)",
+                )?;
+                let sub_acct: Option<u32> = match flag_value(rest, "--subaddress-account") {
+                    Some(s) => Some(s.parse().map_err(|_| "invalid --subaddress-account integer")?),
+                    None => None,
+                };
+                let mut wallet = ShieldedWallet::from_seed(&w_seed, trusted_pool_addr);
+                scrub_bytes(&mut w_seed);
+                if let Some(ref px) = socks5 {
+                    wallet = wallet.with_socks5_proxy(px.clone());
+                }
+                let taker_xmr_rpc = flag_value(rest, "--xmr-rpc").map(|ep| {
+                    let mut c = MoneroWalletRpcClient::new(ep);
+                    if let Some(auth) = flag_value(rest, "--xmr-auth") {
+                        if let Some((u, p)) = auth.split_once(':') {
+                            c = c.with_basic_auth(u, p);
+                        }
+                    }
+                    if let Some(ref px) = socks5 {
+                        c = c.with_socks5_proxy(px.clone());
+                    }
+                    c
+                });
+                let (quote, proposal, lock_resp, settlement) = client
+                    .execute_shielded_negotiation(
+                        Arc::new(Mutex::new(wallet)),
+                        expected_pool_id,
+                        taker_xmr_rpc.as_ref(),
+                        sub_acct,
+                    )
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "{{\n  \"asset_mode\": \"shielded\",\n  \"status\": \"{}\",\n  \"proposal_id\": \"{}\",\n  \"swap_id\": \"{}\",\n  \"shielded_pool_addr\": \"{}\",\n  \"expected_pool_id\": \"{}\",\n  \"shielded_asset_id\": {},\n  \"shielded_asset_symbol\": \"{}\",\n  \"shielded_amount\": {},\n  \"refund_epoch\": {},\n  \"xmr_lock_address\": \"{}\",\n  \"xmr_amount_piconero\": {},\n  \"cross_curve_secret_verified\": {}\n}}",
+                    cli_json_escape(&settlement.status),
+                    hex::encode(&proposal.proposal_id),
+                    hex::encode(&lock_resp.shielded_swap_id),
+                    cli_json_escape(&proposal.shielded_pool_addr),
+                    hex::encode(&lock_resp.expected_pool_id),
+                    proposal.shielded_asset_id,
+                    shielded_asset_symbol(proposal.shielded_asset_id),
+                    proposal.shielded_amount,
+                    lock_resp.refund_epoch,
+                    cli_json_escape(&proposal.xmr_lock_address),
+                    quote.xmr_amount_piconero,
+                    settlement.cross_curve_secret_verified
+                );
+                return Ok(());
+            }
+
             let mut sh_seed = [0u8; 32];
             fill_os_random(&mut sh_seed);
             let sighash = sha256(&sh_seed);
+            scrub_bytes(&mut sh_seed);
             let (quote, proposal, settlement) = client
                 .execute_full_negotiation(sighash)
                 .map_err(|e| e.to_string())?;
+            let mode_extra = match quote.asset_mode {
+                SwapAssetMode::L1Omni {
+                    property_id,
+                    property_amount,
+                } => format!(
+                    "  \"asset_mode\": \"l1_omni\",\n  \"omni_property_id\": {property_id},\n  \"omni_property_amount\": {property_amount},\n"
+                ),
+                _ => "  \"asset_mode\": \"l1_btc\",\n".to_string(),
+            };
             println!(
-                "{{\n  \"status\": \"{}\",\n  \"swap_id\": \"{}\",\n  \"btc_p2tr_address\": \"{}\",\n  \"xmr_lock_address\": \"{}\",\n  \"btc_amount_sats\": {},\n  \"xmr_amount_piconero\": {},\n  \"cross_curve_secret_verified\": {}\n}}",
-                settlement.status,
+                "{{\n{mode_extra}  \"status\": \"{}\",\n  \"swap_id\": \"{}\",\n  \"btc_p2tr_address\": \"{}\",\n  \"xmr_lock_address\": \"{}\",\n  \"btc_amount_sats\": {},\n  \"xmr_amount_piconero\": {},\n  \"cross_curve_secret_verified\": {}\n}}",
+                cli_json_escape(&settlement.status),
                 hex::encode(&proposal.swap_id),
-                proposal.btc_p2tr_address,
-                proposal.xmr_lock_address,
+                cli_json_escape(&proposal.btc_p2tr_address),
+                cli_json_escape(&proposal.xmr_lock_address),
                 quote.btc_amount_sats,
                 quote.xmr_amount_piconero,
                 settlement.cross_curve_secret_verified
+            );
+            Ok(())
+        }
+        "shielded-dex-swap" => {
+            let pool = flag_value(rest, "--pool").ok_or("missing --pool <host:port>")?;
+            let maker_asset_id: u32 = flag_value(rest, "--maker-asset-id")
+                .ok_or("missing --maker-asset-id <u32>")?
+                .parse()
+                .map_err(|_| "invalid --maker-asset-id integer")?;
+            let maker_amount: u64 = flag_value(rest, "--maker-amount")
+                .ok_or("missing --maker-amount <u64>")?
+                .parse()
+                .map_err(|_| "invalid --maker-amount integer")?;
+            let taker_asset_id: u32 = flag_value(rest, "--taker-asset-id")
+                .ok_or("missing --taker-asset-id <u32>")?
+                .parse()
+                .map_err(|_| "invalid --taker-asset-id integer")?;
+            let taker_amount: u64 = flag_value(rest, "--taker-amount")
+                .ok_or("missing --taker-amount <u64>")?
+                .parse()
+                .map_err(|_| "invalid --taker-amount integer")?;
+            let batched = rest.iter().any(|a| a == "--batched");
+            let socks5 = flag_value(rest, "--socks5");
+
+            let mut m_seed = load_seed_from_flags(
+                rest,
+                "--maker-seed-file",
+                "--maker-seed-env",
+                "--maker-seed-hex",
+                "DEX maker wallet",
+            )?;
+            let mut t_seed = load_seed_from_flags(
+                rest,
+                "--taker-seed-file",
+                "--taker-seed-env",
+                "--taker-seed-hex",
+                "DEX taker wallet",
+            )?;
+            let mut maker_w = ShieldedWallet::from_seed(&m_seed, pool.clone());
+            let mut taker_w = ShieldedWallet::from_seed(&t_seed, pool);
+            scrub_bytes(&mut m_seed);
+            scrub_bytes(&mut t_seed);
+            if let Some(ref px) = socks5 {
+                maker_w = maker_w.with_socks5_proxy(px.clone());
+                taker_w = taker_w.with_socks5_proxy(px.clone());
+            }
+
+            let (_, maker_sub) = maker_w.next_receiving_subaddress(0)?;
+            let (_, taker_sub) = taker_w.next_receiving_subaddress(0)?;
+            let digest = execute_2party_shielded_dex_swap(
+                &mut maker_w,
+                &ShieldedRecipient::Subaddress(maker_sub),
+                maker_asset_id,
+                maker_amount,
+                &mut taker_w,
+                &ShieldedRecipient::Subaddress(taker_sub),
+                taker_asset_id,
+                taker_amount,
+                batched,
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{{\n  \"ok\": true,\n  \"tx_digest\": \"{}\",\n  \"maker_sent_asset\": \"{}\",\n  \"maker_sent_amount\": {},\n  \"taker_sent_asset\": \"{}\",\n  \"taker_sent_amount\": {},\n  \"batched\": {}\n}}",
+                hex::encode(&digest),
+                shielded_asset_symbol(maker_asset_id),
+                maker_amount,
+                shielded_asset_symbol(taker_asset_id),
+                taker_amount,
+                batched
             );
             Ok(())
         }
@@ -344,7 +633,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .ok_or("missing --swap-id <64hex>")?;
             let swap_id = parse_hex32(&swap_id_hex, "--swap-id")?;
             let btc_ep = flag_value(rest, "--btc-rpc")
-                .ok_or("missing --btc-rpc <host:port>")?;
+                .unwrap_or_else(|| "127.0.0.1:8332".to_string());
             let socks5 = flag_value(rest, "--socks5");
 
             let mut btc_rpc = BitcoinRpcClient::new(btc_ep);
@@ -385,9 +674,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 "{{\n  \"swap_id\": \"{}\",\n  \"phase\": \"{}\",\n  \"btc_claim_txid\": {},\n  \"btc_refund_txid\": {},\n  \"xmr_sweep_txid\": {}\n}}",
                 hex::encode(&updated.swap_id),
                 updated.phase.as_str(),
-                updated.btc_claim_txid.as_deref().map(|s| format!("\"{s}\"")).unwrap_or_else(|| "null".to_string()),
-                updated.btc_refund_txid.as_deref().map(|s| format!("\"{s}\"")).unwrap_or_else(|| "null".to_string()),
-                updated.xmr_sweep_txid.as_deref().map(|s| format!("\"{s}\"")).unwrap_or_else(|| "null".to_string()),
+                updated.btc_claim_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
+                updated.btc_refund_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
+                updated.xmr_sweep_txid.as_deref().map(|s| format!("\"{}\"", cli_json_escape(s))).unwrap_or_else(|| "null".to_string()),
             );
             Ok(())
         }
@@ -404,8 +693,8 @@ fn run(args: &[String]) -> Result<(), String> {
                     hex::encode(&r.swap_id),
                     r.role.as_str(),
                     r.phase.as_str(),
-                    r.btc_p2tr_address,
-                    r.xmr_lock_address,
+                    cli_json_escape(&r.btc_p2tr_address),
+                    cli_json_escape(&r.xmr_lock_address),
                     comma
                 );
             }
