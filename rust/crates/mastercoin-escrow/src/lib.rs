@@ -78,10 +78,11 @@ pub use wot_mirror::{
     MAX_MIRROR_REVOCATIONS_PER_SIGNER, MAX_TRACKED_MIRRORS,
 };
 pub use wot_pq::{
-    verify_pubkey_controls_bond_address, BondCapacityLedger, BondDelegationProof,
-    BondRevocationProof, PostAlgebraicMode, PqIdentityBinding, PqWotAttestation, PqWotOverlay,
-    FULL_BOND_SHARE_BPS, MAX_BOND_DELEGATIONS, MAX_DELEGATIONS_PER_BOND_ADDR, MAX_PQ_ATTESTATIONS,
-    MAX_PQ_IDENTITY_BINDINGS,
+    parse_pq_wot_artifact_json, verify_pubkey_controls_bond_address, BondCapacityLedger,
+    BondDelegationProof, BondRevocationProof, PostAlgebraicMode, PqIdentityBinding, PqWotArtifact,
+    PqWotAttestation, PqWotOverlay, FULL_BOND_SHARE_BPS, MAX_BOND_DELEGATIONS,
+    MAX_DELEGATIONS_PER_BOND_ADDR, MAX_PQ_ARTIFACT_JSON_BYTES, MAX_PQ_ATTESTATIONS,
+    MAX_PQ_IDENTITY_BINDINGS, MAX_PQ_SIG_HEX_LEN,
 };
 pub use wot_store::{
     export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,
