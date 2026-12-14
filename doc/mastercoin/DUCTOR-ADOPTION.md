@@ -20,7 +20,8 @@ Mastercoin's L1 consensus governance and L2 `std`-only Rust stack, and what
 > Mechanisms adopted from Ductor (github.com/ductor-io/ductor) by Alex Gibson (realtydev), Ductor project, adopted into mastercoin-core with attribution. Source PRs: ductor-io/ductor #186, #187, #188, #189.
 
 Extended upstream reference baseline (verified 2026-12-13 against
-`ductor-io/ductor` @ `b5cdf80bec13779d08800bd40c530614c7959c41`):
+`ductor-io/ductor` @ `b5cdf80bec13779d08800bd40c530614c7959c41`;
+re-checked 2026-12-14):
 
 - **Core adopted PR set (Alex Gibson / `realtydev`):**
   `ductor-io/ductor#186` (approval role snapshots & pre-key tenant scope check),
@@ -39,6 +40,13 @@ Extended upstream reference baseline (verified 2026-12-13 against
   settlement disputes), `#210` (bounded S3 Object Lock WORM ledger witness),
   and `#211` (selective-disclosure receipt proofs via RFC 9162 §2.1 ordered
   Merkle trees).
+- **Post-baseline upstream check (2026-12-14):** upstream PRs `#212`
+  (developer-workflow cleanup — stale installer/quickstart scripts and
+  hidden module templates removed, generated references fixed, tests
+  consolidated; runtime and database schema unchanged) and `#213`
+  (maintenance — Go 1.27 lint pin, Redis subscriber shutdown) were
+  reviewed; neither introduces a new adoptable mechanism family, so the
+  adopted set above is unchanged.
 - **Upstream architecture & operator references:** `CONTEXT.md`,
   `docs/architecture/README.md` (`ADR 001`–`ADR 008`), and
   `docs/operators/clearing-surfaces.md`.
@@ -131,6 +139,17 @@ flowchart TD
 | **5** | Held-settlement dispute freeze & prorated partial-refund receipts | `#173`, `#209` | [`dispute.rs`](../../rust/crates/mastercoin-escrow/src/dispute.rs), [`flow.rs`](../../rust/crates/mastercoin-escrow/src/flow.rs), [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.3 | **Built & enforced (`D-5`)** (`HeldEscrowCoordinator` active-dispute hold freeze, checked `u128` floor-prorated `agent_fee_amount` splits & `SignedDisputeReceipt`) |
 | **6** | Offline settlement receipt verification & rotatable witness trust manifests | `#199`, `#205`, `#210` | [`receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs), [`receipt.rs`](../../rust/crates/mastercoin-sponsor/src/receipt.rs), [BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md) | **Built & enforced (`D-2`, `D-5`)** (`verify_offline_receipt_proof`, `OrderedTrustManifest` supporting `v1` genesis & rotated `v2` witness generations) |
 | **7** | RFC 9162 §2.1 ordered Merkle selective-disclosure receipt proofs | `#211` | [`receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs), `rust/crates/mastercoin-shielded`, [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) | **Built & enforced (`D-5`)** (RFC 9162 §2.1 `0x00`/`0x01` domain-separated non-padded Merkle trees & full-history-gated `export_selective_receipt_proof`) |
+
+**Follow-on work since this document landed (2026-12-14):** PR #283
+(merged 2026-12-14) — hardened HMAC-SHA256 sponsor change-key ratchet &
+`StrictAtRest` quantum hygiene in `mastercoin-sponsor` (rows 2/6 sponsor
+receipt & policy family). PR #284 — hash-only shielded v3 reference wire
+primitives (`mastercoin-wire::shielded_v3`), adjacent to row 7's
+selective-disclosure line; independent-QA REQUEST CHANGES (documentation
+scoping) closed by a doc fix applied by Muse at the maintainer's
+direction, re-QA PASS on head `bf51cd2a59`; awaiting maintainer merge.
+PR #285 — the full swap use-case suite, in row 5's escrow-settlement
+family; open, under Muse red-team QA.
 
 ---
 
@@ -507,9 +526,9 @@ and shipped binaries via `tools/operator-config-inventory/main.go` (`#189`):
    Applied directly to `src/omnicore/rules.h` and `src/omnicore/rules.cpp`,
    where silent drift between code and documentation carries consensus-split
    risk. Detailed in **Part 2** below.
-2. **Phase 2 (Next target) — Daemon `-omni*` flags & Rust service config/secret
-   inventory (`contrib/mastercoin/tools/operator_config_inventory.py`):**
-   Extend the exact `#189` two-axis classification (`restart_required` +
+2. **Phase 2 (Built & enforced on `main`) — Daemon `-omni*` flags & Rust service config/secret
+   inventory (`contrib/mastercoin/tools/operator_config_inventory.py` -> [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md)):**
+   Extends the exact `#189` two-axis classification (`restart_required` +
    `sensitivity: secret | public`) across:
    - **C++ Omni operator flags (`src/omnicore/`):** `-omni*` CLI /
      `mastercoin.conf` options, explicitly isolating consensus-authority
@@ -524,6 +543,10 @@ and shipped binaries via `tools/operator-config-inventory/main.go` (`#189`):
      `rpc_pass`, `proxy_api_key`, `shielded_token_hex`, and private key paths
      as `sensitivity: "secret"` and cross-checking that every secret field name
      is covered by `mastercoin-mcp`'s `FORBIDDEN_SECRET_SUBSTRINGS` guard.
+   The generated inventory covers the 13 C++ `-omni*` flags and 68 Rust
+   service/MCP config fields with `secret`/`public` classification and 100%
+   MCP redaction parity, drift-gated in CI (`D-0`, `D-4`; see the status
+   matrix, row 4).
 
 ---
 
