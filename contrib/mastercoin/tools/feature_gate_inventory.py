@@ -17,7 +17,20 @@ Usage:
     feature_gate_inventory.py --markdown                   # FEATURE-GATES.md
     feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md
                                                            # exit 1 on drift
+    feature_gate_inventory.py --check-spec doc/mastercoin/MASTERCOIN-SPEC.md
+                                                           # exit 1 on spec drift
 Stdlib only.
+
+The --check-spec mode reads the §3.1 "Consensus Feature Gate Registry" table and
+checks it against the same parsed inventory: every FEATURE_* constant in rules.h
+must have a row whose id and mainnet height agree (NEVER means
+NEVER_ACTIVATED_BLOCK, otherwise the exact block number), a row that names a gate
+parameter in parentheses must name the gate ActivateFeature() actually flips, and
+the parameter-only rows (WITNESS_*/QSB_*/AUTHORITY_ROTATION_BLOCK) must exist in
+the constructors at the stated height. SPECIFIED rows (22..25) are allowed to
+have no implementation yet. Gates that are neither feature-backed nor listed in
+§3.1 are reported as one coverage note, not as drift: §3.1 is a feature-gate
+registry, not a full protocol-height table.
 """
 import argparse
 import json
@@ -351,6 +364,206 @@ def _disposition_cell(d):
     return status
 
 
+# ---------------------------------------------------------------------------
+# MASTERCOIN-SPEC.md §3.1 cross-check
+# ---------------------------------------------------------------------------
+SPEC_HEADING = "### 3.1"
+
+
+def _backticked(cell):
+    return re.findall(r"`([^`]+)`", cell)
+
+
+def parse_spec_registry(spec_text, heading=SPEC_HEADING):
+    """Rows of the §3.1 "Consensus Feature Gate Registry" table.
+
+    Every identifier, height and id in that table is backticked, so a row is
+    read from its backticked tokens: the FEATURE_* identifier (if any), the gate
+    parameters named beside it, the mainnet height and the disposition. Rows the
+    parser cannot read confidently are returned under "unparsed" instead of being
+    guessed. Returns {rows, by_feature, by_param, by_id, unparsed, duplicates, location}.
+    """
+    out = {"rows": [], "by_feature": {}, "by_param": {}, "by_id": {}, "unparsed": [],
+           "duplicates": [], "location": None}
+    lines = _lines(spec_text)
+    start = None
+    for i, line in enumerate(lines):
+        if line.strip().startswith(heading):
+            start = i
+            break
+    if start is None:
+        out["unparsed"].append({"item": heading, "line": None,
+                                "reason": "section heading not found"})
+        return out
+    out["location"] = f"MASTERCOIN-SPEC.md:{start + 1}"
+    for i in range(start + 1, len(lines)):
+        line = lines[i]
+        if re.match(r"^#{1,3}\s", line):
+            break
+        if not line.strip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 4 or all(set(c) <= set("-: ") for c in cells):
+            continue  # separator row
+        tokens = _backticked(cells[1])
+        if not tokens:
+            continue  # header row
+        feature = next((t for t in tokens if t.startswith("FEATURE_")), None)
+        params = [t for t in tokens if t != feature]
+        heights = _backticked(cells[2])
+        height = None
+        if heights and heights[0] == "NEVER":
+            height = "NEVER"
+        elif heights and re.fullmatch(r"\d+", heights[0]):
+            height = int(heights[0])
+        status = cells[3].replace("*", "").strip().upper()
+        if status.startswith("BUILT"):
+            status = "BUILT"
+        ids = re.findall(r"`(\d+)`", cells[0])
+        if height is None or (feature is None and not params):
+            out["unparsed"].append({
+                "item": cells[1], "line": i + 1,
+                "reason": "row did not yield an identifier and a NEVER-or-integer mainnet height"})
+            continue
+        row = {"id": int(ids[0]) if ids else None, "feature": feature,
+               "parameters": params, "mainnet": height, "status": status,
+               "line": i + 1}
+        out["rows"].append(row)
+        if feature:
+            if feature in out["by_feature"]:
+                out["duplicates"].append({"kind": "feature", "value": feature,
+                                          "line": i + 1,
+                                          "first_line": out["by_feature"][feature]["line"]})
+            else:
+                out["by_feature"][feature] = row
+        for param in params:
+            if param in out["by_param"]:
+                out["duplicates"].append({"kind": "parameter", "value": param,
+                                          "line": i + 1,
+                                          "first_line": out["by_param"][param]["line"]})
+            else:
+                out["by_param"][param] = row
+        if row["id"] is not None:
+            if row["id"] in out["by_id"]:
+                out["duplicates"].append({"kind": "id", "value": row["id"], "line": i + 1,
+                                          "first_line": out["by_id"][row["id"]]["line"]})
+            else:
+                out["by_id"][row["id"]] = row
+    return out
+
+
+def _mainnet_height(gate):
+    """NEVER, an int block height, or None when rules.cpp did not parse."""
+    h = gate["heights"]["mainnet"]
+    if h is None:
+        return None
+    return "NEVER" if h["never"] else h["value"]
+
+
+def cross_check_spec(inventory, registry, features):
+    """Compare a parsed inventory with the parsed §3.1 table.
+
+    Returns findings as {"severity", "code", "message", "location"}: severity
+    "error" is spec/consensus drift (a non-zero exit), "note" is coverage §3.1
+    does not claim. Checks: every FEATURE_* constant has a row with the same id
+    and mainnet height; a row naming a gate parameter names the gate
+    ActivateFeature() flips for that feature; parameter-only rows exist in code
+    at the stated height; a row for an unimplemented feature is allowed only
+    when it is SPECIFIED.
+    """
+    findings = []
+    spec_name = "MASTERCOIN-SPEC.md"
+    if not registry.get("rows"):
+        return [{"severity": "error", "code": "section-missing",
+                 "message": "no readable rows under the §3.1 heading",
+                 "location": registry.get("location") or spec_name}]
+
+    gates = {g["parameter"]: g for g in inventory["gates"]}
+    gate_of_feature = {g["feature"]["constant"]: g["parameter"]
+                       for g in inventory["gates"] if g["feature"]}
+
+    def at(line):
+        return f"{spec_name}:{line}"
+
+    def add(severity, code, message, location):
+        findings.append({"severity": severity, "code": code,
+                         "message": message, "location": location})
+
+    def check_height(label, expected, row, where):
+        if expected is not None and row["mainnet"] != expected:
+            add("error", "height-mismatch",
+                f"{label}: §3.1 says {row['mainnet']} on mainnet, the constructors say {expected}",
+                where)
+
+    for const in sorted(features):
+        feat = features[const]
+        row = registry["by_feature"].get(const)
+        if row is None:
+            add("error", "feature-missing",
+                f"{const} (id {feat['id']}) is implemented in rules.h but has no §3.1 row",
+                feat["location"])
+            continue
+        if row["id"] != feat["id"]:
+            add("error", "feature-id-mismatch",
+                f"{const}: §3.1 row id {row['id']} is not the rules.h id {feat['id']}",
+                at(row["line"]))
+        param = gate_of_feature.get(const)
+        if param is None:
+            # Feature not wired into ActivateFeature() (e.g. a newly declared id);
+            # still hold the row's own height claims against the constructors.
+            for named in row["parameters"]:
+                if named in gates:
+                    check_height(named, _mainnet_height(gates[named]), row, at(row["line"]))
+            continue
+        if row["parameters"] and set(row["parameters"]) != {param}:
+            add("error", "parameter-mismatch",
+                f"{const}: §3.1 names {', '.join(row['parameters'])}, "
+                f"ActivateFeature() flips {param}",
+                at(row["line"]))
+        check_height(const, _mainnet_height(gates[param]), row, at(row["line"]))
+
+    for row in registry["rows"]:
+        if row["feature"] and row["feature"] not in features:
+            if row["status"] != "SPECIFIED":
+                add("error", "feature-unknown",
+                    f"{row['feature']} has no constant in rules.h and is marked "
+                    f"{row['status']}, not SPECIFIED",
+                    at(row["line"]))
+            elif row["mainnet"] != "NEVER":
+                add("error", "specified-not-never",
+                    f"{row['feature']} is SPECIFIED and has no constant in rules.h, so its "
+                    f"mainnet height must be NEVER, not {row['mainnet']}",
+                    at(row["line"]))
+        if row["feature"]:
+            continue
+        for param in row["parameters"]:
+            gate = gates.get(param)
+            if gate is None:
+                add("error", "gate-missing",
+                    f"{param} is named in §3.1 but rules.h declares no such gate",
+                    at(row["line"]))
+                continue
+            check_height(param, _mainnet_height(gate), row, at(row["line"]))
+
+    unlisted = sorted(g["parameter"] for g in inventory["gates"]
+                      if g["feature"] is None and g["parameter"] not in registry["by_param"])
+    if unlisted:
+        add("note", "gates-unlisted",
+            f"{len(unlisted)} of {inventory['gate_count']} consensus gates are not feature gates "
+            f"and have no §3.1 row: {', '.join(unlisted)}",
+            registry.get("location") or spec_name)
+    for dup in registry.get("duplicates", []):
+        add("error", f"duplicate-{dup['kind']}",
+            f"§3.1 lists {dup['kind']} {dup['value']} more than once "
+            f"(lines {dup['first_line']} and {dup['line']})",
+            at(dup["line"]))
+    if registry["unparsed"]:
+        for row in registry["unparsed"]:
+            where = at(row["line"]) if row["line"] else spec_name
+            add("error", "row-unparsed", f"§3.1 row skipped: {row['reason']}", where)
+    return findings
+
+
 def render_markdown(inv):
     out = []
     out.append("# Mastercoin feature gates — generated inventory")
@@ -414,11 +627,30 @@ def render_markdown(inv):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[3]))
-    ap.add_argument("--markdown", action="store_true")
-    ap.add_argument("--check", metavar="PATH",
-                    help="compare generated markdown against PATH; exit 1 on drift")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--markdown", action="store_true")
+    mode.add_argument("--check", metavar="PATH",
+                      help="compare generated markdown against PATH; exit 1 on drift")
+    mode.add_argument("--check-spec", metavar="PATH",
+                      help="cross-check the §3.1 feature-gate table in PATH; exit 1 on drift")
     args = ap.parse_args(argv)
     inv = build_inventory(args.repo_root)
+    if args.check_spec:
+        try:
+            spec_text = Path(args.check_spec).read_text(encoding="utf-8")
+        except OSError as e:
+            print(f"check-spec: cannot read {args.check_spec}: {e}", file=sys.stderr)
+            return 2
+        header = (Path(args.repo_root) / "src/omnicore/rules.h").read_text(encoding="utf-8")
+        registry = parse_spec_registry(spec_text)
+        findings = cross_check_spec(inv, registry, parse_feature_constants(header))
+        errors = [f for f in findings if f["severity"] == "error"]
+        for f in findings:
+            line = f"check-spec: {f['severity'].upper()} {f['code']}: {f['message']} ({f['location']})"
+            print(line, file=sys.stderr if f["severity"] == "error" else sys.stdout)
+        print(f"check-spec: {args.check_spec} — {len(errors)} error(s), "
+              f"{len(findings) - len(errors)} note(s)")
+        return 1 if errors else 0
     if args.check:
         generated = render_markdown(inv)
         try:
