@@ -8,8 +8,9 @@
 //! while upgrading from 40-bit to full 64-bit range, still with zero trusted setup).
 
 use crate::secp256k1::{
-    generator_h, hash_scalar, hash_to_curve, mul_g, mul_g_ct, point_add,
-    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, JacPoint, Scalar,
+    ct_select_scalar, generator_h, hash_scalar, hash_to_curve, mul_g, mul_g_ct, point_add,
+    point_add_ct, random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, JacPoint,
+    Scalar,
 };
 use std::sync::OnceLock;
 
@@ -49,12 +50,12 @@ fn msm(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
 }
 
 /// Constant-time MSM for secret scalar vectors (prover side only): no
-/// zero-skip, every term goes through the fixed-ladder `scalar_mul_ct`.
-/// Infinity points contribute an infinity term, matching `msm`'s result.
+/// zero-skip, every term goes through the fixed-ladder `scalar_mul_ct` and
+/// complete branchless `JacPoint::add_ct`.
 fn msm_ct(scalars: &[Scalar], points: &[AffinePoint]) -> AffinePoint {
     let mut acc = JacPoint::INFINITY;
     for (&s, &p) in scalars.iter().zip(points.iter()) {
-        acc = acc.add(scalar_mul_ct(s, p).to_jac());
+        acc = acc.add_ct(scalar_mul_ct(s, p).to_jac());
     }
     acc.to_affine()
 }
@@ -160,22 +161,18 @@ pub fn prove_bulletproof_64_with_base(
     context: &[u8],
 ) -> BulletproofRangeProof {
     let (g_vec_arr, h_vec_arr) = bp_generators();
-    let v_commit = point_add(scalar_mul_ct(Scalar::from_u64(value), h_val), mul_g_ct(gamma));
+    let v_commit = point_add_ct(scalar_mul_ct(Scalar::from_u64(value), h_val), mul_g_ct(gamma));
     let v_bytes = v_commit.to_bytes();
     let h_val_bytes = h_val.to_bytes();
 
-    // 1. Bit decomposition a_L, a_R = a_L - 1
+    // 1. Branchless bit decomposition a_L, a_R = a_L - 1
     let mut a_l = [Scalar::ZERO; BP_BITS];
     let mut a_r = [Scalar::ZERO; BP_BITS];
     let neg_one = Scalar::ZERO.sub(Scalar::ONE);
     for i in 0..BP_BITS {
-        if ((value >> i) & 1) == 1 {
-            a_l[i] = Scalar::ONE;
-            a_r[i] = Scalar::ZERO;
-        } else {
-            a_l[i] = Scalar::ZERO;
-            a_r[i] = neg_one;
-        }
+        let bit = (value >> i) & 1;
+        a_l[i] = ct_select_scalar(bit, Scalar::ONE, Scalar::ZERO);
+        a_r[i] = ct_select_scalar(bit, Scalar::ZERO, neg_one);
     }
 
     let alpha = random_scalar_from_urandom();
@@ -189,13 +186,13 @@ pub fn prove_bulletproof_64_with_base(
 
     // a_L/a_R/s_L/s_R are secret vectors (value bits and blindings): the
     // commitments to them are computed with the constant-time MSM.
-    let a_pt = point_add(
+    let a_pt = point_add_ct(
         mul_g_ct(alpha),
-        point_add(msm_ct(&a_l, g_vec_arr), msm_ct(&a_r, h_vec_arr)),
+        point_add_ct(msm_ct(&a_l, g_vec_arr), msm_ct(&a_r, h_vec_arr)),
     );
-    let s_pt = point_add(
+    let s_pt = point_add_ct(
         mul_g_ct(rho),
-        point_add(msm_ct(&s_l, g_vec_arr), msm_ct(&s_r, h_vec_arr)),
+        point_add_ct(msm_ct(&s_l, g_vec_arr), msm_ct(&s_r, h_vec_arr)),
     );
     let a_bytes = a_pt.to_bytes();
     let s_bytes = s_pt.to_bytes();
@@ -241,8 +238,8 @@ pub fn prove_bulletproof_64_with_base(
 
     let tau1 = random_scalar_from_urandom();
     let tau2 = random_scalar_from_urandom();
-    let t1_pt = point_add(scalar_mul_ct(t1, h_val), mul_g_ct(tau1));
-    let t2_pt = point_add(scalar_mul_ct(t2, h_val), mul_g_ct(tau2));
+    let t1_pt = point_add_ct(scalar_mul_ct(t1, h_val), mul_g_ct(tau1));
+    let t2_pt = point_add_ct(scalar_mul_ct(t2, h_val), mul_g_ct(tau2));
     let t1_bytes = t1_pt.to_bytes();
     let t2_bytes = t2_pt.to_bytes();
 
@@ -313,12 +310,12 @@ pub fn prove_bulletproof_64_with_base(
 
         // IPA vectors are secret until the final round reveals a/b: CT MSMs
         // and CT cross-term multiplications (c_l/c_r are secret inner products).
-        let l_pt = point_add(
-            point_add(msm_ct(a_lo, g_hi), msm_ct(b_hi, h_lo)),
+        let l_pt = point_add_ct(
+            point_add_ct(msm_ct(a_lo, g_hi), msm_ct(b_hi, h_lo)),
             scalar_mul_ct(c_l, u_pt),
         );
-        let r_pt = point_add(
-            point_add(msm_ct(a_hi, g_lo), msm_ct(b_lo, h_hi)),
+        let r_pt = point_add_ct(
+            point_add_ct(msm_ct(a_hi, g_lo), msm_ct(b_lo, h_hi)),
             scalar_mul_ct(c_r, u_pt),
         );
         l_pts[round] = l_pt.to_bytes();

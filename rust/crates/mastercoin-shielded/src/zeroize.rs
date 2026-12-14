@@ -41,7 +41,7 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Fixed-size secret byte buffer that scrubs itself with volatile writes on `Drop`
