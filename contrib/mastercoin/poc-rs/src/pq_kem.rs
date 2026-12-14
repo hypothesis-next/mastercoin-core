@@ -1008,4 +1008,118 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_ntt_and_barrett_extremal_boundary_polynomials() {
+        // Exact schoolbook polynomial multiplication in R_q = Z_q[X] / (X^256 + 1)
+        // using i64 arithmetic (zero Barrett/NTT shortcuts) as differential oracle.
+        fn schoolbook_mul_rq(f: &Poly, g: &Poly) -> Poly {
+            let mut acc = [0i64; N];
+            for i in 0..N {
+                let fi = f[i] as i64;
+                if fi == 0 {
+                    continue;
+                }
+                for j in 0..N {
+                    let prod = fi * (g[j] as i64);
+                    if i + j < N {
+                        acc[i + j] += prod;
+                    } else {
+                        acc[i + j - N] -= prod;
+                    }
+                }
+            }
+            let mut out = [0i32; N];
+            for i in 0..N {
+                out[i] = acc[i].rem_euclid(Q as i64) as i32;
+            }
+            out
+        }
+
+        let mut alt_0_qm1 = [0i32; N];
+        let mut alt_qm1_0 = [0i32; N];
+        let mut half_q = [0i32; N];
+        let mut impulse_0 = [0i32; N];
+        let mut impulse_255 = [0i32; N];
+        let mut biased_rand = [0i32; N];
+        impulse_0[0] = Q - 1;
+        impulse_255[N - 1] = Q - 1;
+        let boundary_vals = [0i32, 1, 2, (Q - 1) / 2, (Q + 1) / 2, Q - 2, Q - 1];
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        for i in 0..N {
+            alt_0_qm1[i] = if i % 2 == 0 { 0 } else { Q - 1 };
+            alt_qm1_0[i] = if i % 2 == 0 { Q - 1 } else { 0 };
+            half_q[i] = if i % 2 == 0 { 1664 } else { 1665 };
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let r = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            biased_rand[i] = if (r & 0x7) < 6 {
+                boundary_vals[(r >> 3) as usize % boundary_vals.len()]
+            } else {
+                ((r >> 8) as i32).rem_euclid(Q)
+            };
+        }
+
+        let polys: [(&str, Poly); 9] = [
+            ("all_zero", [0i32; N]),
+            ("all_one", [1i32; N]),
+            ("all_q_minus_1", [Q - 1; N]),
+            ("all_q_minus_2", [Q - 2; N]),
+            ("alt_0_qm1", alt_0_qm1),
+            ("alt_qm1_0", alt_qm1_0),
+            ("half_q_1664_1665", half_q),
+            ("impulse_0_qm1", impulse_0),
+            ("impulse_255_qm1", impulse_255),
+        ];
+
+        // 1. NTT -> inv_ntt exact roundtrip + canonical range [0, Q - 1] on every extremal poly
+        for (name, f) in &polys {
+            let f_hat = ntt(f);
+            assert!(
+                f_hat.iter().all(|&c| (0..Q).contains(&c)),
+                "ntt({name}) produced out-of-range coeff"
+            );
+            let rt = inv_ntt(&f_hat);
+            assert_eq!(&rt, f, "inv_ntt(ntt({name})) roundtrip mismatch");
+        }
+        assert_eq!(inv_ntt(&ntt(&biased_rand)), biased_rand);
+
+        // 2. Full pairwise R_q multiplication parity against exact i64 schoolbook oracle
+        for (na, a) in &polys {
+            let a_hat = ntt(a);
+            for (nb, b) in &polys {
+                let b_hat = ntt(b);
+                let prod_ntt = inv_ntt(&multiply_ntts(&a_hat, &b_hat));
+                let prod_ref = schoolbook_mul_rq(a, b);
+                assert_eq!(
+                    prod_ntt, prod_ref,
+                    "NTT multiply mismatch vs schoolbook for ({na}, {nb})"
+                );
+            }
+            let prod_b = inv_ntt(&multiply_ntts(&a_hat, &ntt(&biased_rand)));
+            assert_eq!(prod_b, schoolbook_mul_rq(a, &biased_rand));
+        }
+
+        // 3. Direct worst-case NTT-domain multiply_ntts([q-1; 256], [q-1; 256]):
+        //    drives a0*b0 + a1b1*gamma near the maximum 2 * (Q-1)^2 = 22_151_168.
+        let max_hat = [Q - 1; N];
+        let direct = multiply_ntts(&max_hat, &max_hat);
+        let gam = gammas();
+        for i in 0..128 {
+            let a0 = (Q - 1) as i64;
+            let g = gam[i] as i64;
+            let exp0 = (a0 * a0 + ((a0 * a0) % (Q as i64)) * g).rem_euclid(Q as i64) as i32;
+            let exp1 = (2 * a0 * a0).rem_euclid(Q as i64) as i32;
+            assert_eq!(direct[2 * i], exp0, "direct max multiply_ntts even idx {i}");
+            assert_eq!(direct[2 * i + 1], exp1, "direct max multiply_ntts odd idx {i}");
+        }
+
+        // 4. Extremal poly_add / poly_sub boundaries
+        let z = [0i32; N];
+        let m = [Q - 1; N];
+        assert_eq!(poly_add(&m, &m), [Q - 2; N]);
+        assert_eq!(poly_sub(&z, &m), [1i32; N]);
+        assert_eq!(poly_sub(&m, &m), z);
+    }
 }
