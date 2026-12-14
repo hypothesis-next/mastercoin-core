@@ -381,9 +381,10 @@ def parse_spec_registry(spec_text, heading=SPEC_HEADING):
     read from its backticked tokens: the FEATURE_* identifier (if any), the gate
     parameters named beside it, the mainnet height and the disposition. Rows the
     parser cannot read confidently are returned under "unparsed" instead of being
-    guessed. Returns {rows, by_feature, by_param, unparsed, location}.
+    guessed. Returns {rows, by_feature, by_param, by_id, unparsed, duplicates, location}.
     """
-    out = {"rows": [], "by_feature": {}, "by_param": {}, "unparsed": [], "location": None}
+    out = {"rows": [], "by_feature": {}, "by_param": {}, "by_id": {}, "unparsed": [],
+           "duplicates": [], "location": None}
     lines = _lines(spec_text)
     start = None
     for i, line in enumerate(lines):
@@ -397,7 +398,7 @@ def parse_spec_registry(spec_text, heading=SPEC_HEADING):
     out["location"] = f"MASTERCOIN-SPEC.md:{start + 1}"
     for i in range(start + 1, len(lines)):
         line = lines[i]
-        if line.startswith("### "):
+        if re.match(r"^#{1,3}\s", line):
             break
         if not line.strip().startswith("|"):
             continue
@@ -429,9 +430,25 @@ def parse_spec_registry(spec_text, heading=SPEC_HEADING):
                "line": i + 1}
         out["rows"].append(row)
         if feature:
-            out["by_feature"][feature] = row
+            if feature in out["by_feature"]:
+                out["duplicates"].append({"kind": "feature", "value": feature,
+                                          "line": i + 1,
+                                          "first_line": out["by_feature"][feature]["line"]})
+            else:
+                out["by_feature"][feature] = row
         for param in params:
-            out["by_param"][param] = row
+            if param in out["by_param"]:
+                out["duplicates"].append({"kind": "parameter", "value": param,
+                                          "line": i + 1,
+                                          "first_line": out["by_param"][param]["line"]})
+            else:
+                out["by_param"][param] = row
+        if row["id"] is not None:
+            if row["id"] in out["by_id"]:
+                out["duplicates"].append({"kind": "id", "value": row["id"], "line": i + 1,
+                                          "first_line": out["by_id"][row["id"]]["line"]})
+            else:
+                out["by_id"][row["id"]] = row
     return out
 
 
@@ -498,7 +515,7 @@ def cross_check_spec(inventory, registry, features):
                 if named in gates:
                     check_height(named, _mainnet_height(gates[named]), row, at(row["line"]))
             continue
-        if row["parameters"] and param not in row["parameters"]:
+        if row["parameters"] and set(row["parameters"]) != {param}:
             add("error", "parameter-mismatch",
                 f"{const}: §3.1 names {', '.join(row['parameters'])}, "
                 f"ActivateFeature() flips {param}",
@@ -511,6 +528,11 @@ def cross_check_spec(inventory, registry, features):
                 add("error", "feature-unknown",
                     f"{row['feature']} has no constant in rules.h and is marked "
                     f"{row['status']}, not SPECIFIED",
+                    at(row["line"]))
+            elif row["mainnet"] != "NEVER":
+                add("error", "specified-not-never",
+                    f"{row['feature']} is SPECIFIED and has no constant in rules.h, so its "
+                    f"mainnet height must be NEVER, not {row['mainnet']}",
                     at(row["line"]))
         if row["feature"]:
             continue
@@ -530,10 +552,15 @@ def cross_check_spec(inventory, registry, features):
             f"{len(unlisted)} of {inventory['gate_count']} consensus gates are not feature gates "
             f"and have no §3.1 row: {', '.join(unlisted)}",
             registry.get("location") or spec_name)
+    for dup in registry.get("duplicates", []):
+        add("error", f"duplicate-{dup['kind']}",
+            f"§3.1 lists {dup['kind']} {dup['value']} more than once "
+            f"(lines {dup['first_line']} and {dup['line']})",
+            at(dup["line"]))
     if registry["unparsed"]:
         for row in registry["unparsed"]:
             where = at(row["line"]) if row["line"] else spec_name
-            add("note", "row-unparsed", f"§3.1 row skipped: {row['reason']}", where)
+            add("error", "row-unparsed", f"§3.1 row skipped: {row['reason']}", where)
     return findings
 
 
@@ -600,11 +627,12 @@ def render_markdown(inv):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[3]))
-    ap.add_argument("--markdown", action="store_true")
-    ap.add_argument("--check", metavar="PATH",
-                    help="compare generated markdown against PATH; exit 1 on drift")
-    ap.add_argument("--check-spec", metavar="PATH",
-                    help="cross-check the §3.1 feature-gate table in PATH; exit 1 on drift")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--markdown", action="store_true")
+    mode.add_argument("--check", metavar="PATH",
+                      help="compare generated markdown against PATH; exit 1 on drift")
+    mode.add_argument("--check-spec", metavar="PATH",
+                      help="cross-check the §3.1 feature-gate table in PATH; exit 1 on drift")
     args = ap.parse_args(argv)
     inv = build_inventory(args.repo_root)
     if args.check_spec:
