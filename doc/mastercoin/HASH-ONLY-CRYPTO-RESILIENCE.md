@@ -57,7 +57,7 @@ To ensure Mastercoin has an in-tree, zero-dependency (`std`-only) signature and 
    - Secret seeds are zeroized with volatile writes + `SeqCst` compiler fence on `Drop` and carry a fail-closed one-time-use latch (`WotsPlusSecretKey::sign_once`).
 2. **Many-Time `HashMerkleKeypair` (XMSS-style binary Merkle tree, height `h in 1..=10`, up to `1,024` signatures per 32-byte root):**
    - Compresses `2^h` deterministic `WOTS+-SHA256` public keys into a single **32-byte `root`** (`Mastercoin:HashMerkle:Node:v1`), tracking a monotonic `next_leaf` cursor so no one-time leaf is ever reused.
-   - Signature size: `4 (leaf_idx) + 32 (pub_seed) + 2,144 (WOTS+) + 32 * h (auth_path)` bytes (`2,308` bytes at `h = 4`; `2,500` bytes at `h = 10`), verifiable in ~0.2 ms in pure Rust using only `SHA-256`.
+   - Signature size: `1 (height) + 4 (leaf_idx) + 32 (pub_seed) + 2,144 (WOTS+) + 32 * h (auth_path)` bytes (`2,309` bytes at `h = 4`; `2,501` bytes at `h = 10`), verifiable in ~0.2 ms in pure Rust using only `SHA-256`.
 
 ### 3.3 L1 Quantum-Emergency Recovery Binding (`MCQR` v1 over Type 200 `AnyData`)
 
@@ -77,7 +77,7 @@ Offset  Size  Field         Description
 - **Binding & Rotation Semantics:** An `MCQR` v1 transaction binds its authenticated L1 sender (`vin[0]`) to `pq_root` as of its confirmation block height `H_bind`. If an address rotates its `MCQR` binding while classical ECDSA is still healthy, the latest confirmed binding strictly prior to an emergency cutoff height `H_cutoff` governs.
 - **Emergency Circuit-Breaker Protocol (if Tier-2/3 Fast ECC Break Strikes Bitcoin L1):**
   1. **Snapshot & Bridge Freeze:** Maintainers and issuers freeze L1-exposed federated reserve addresses (`Type 185` on managed properties) and pin a pre-break Bitcoin block height `H_cutoff` (before mempool ECDSA hijacks began).
-  2. **Hash-Only Ownership Proof:** Any holder whose address recorded an `MCQR` commitment at `H_bind <= H_cutoff` (or holds a `qs1...` QSB balance) signs a deterministic claim digest `SHA256("Mastercoin:MCQR:Claim:v1" || network || sender_addr || H_cutoff || new_pq_dest)` using their `HashMerkle` / QSB secret key — proving ownership of their `tally.cpp` balance with **zero reliance on ECC, RSA, or lattices**.
+  2. **Hash-Only Ownership Proof:** Any holder whose address recorded an `MCQR` commitment at `H_bind <= H_cutoff` (or holds a `qs1...` QSB balance) signs the deterministic length-prefixed claim digest `SHA256("Mastercoin:MCQR:Claim:v1" || len16_be(network) || network || len16_be(sender_addr) || sender_addr || H_cutoff_u32_be || len16_be(new_pq_dest) || new_pq_dest)` (with `network in {"mainnet", "testnet", "signet", "regtest"}`) using their `HashMerkle` / QSB secret key — proving ownership of their `tally.cpp` balance with **zero reliance on ECC, RSA, or lattices**.
 
 ---
 
@@ -85,7 +85,7 @@ Offset  Size  Field         Description
 
 ### 4.1 PSK-Mixed Hybrid Envelopes (Tier-3 HNDL Protection)
 
-`mastercoin-wire::pq_hash::derive_psk_hybrid_key` defines the canonical three-way key combiner:
+`mastercoin-wire::pq_hash::derive_psk_hybrid_key` defines the canonical three-way key combiner (with each secret/context slice bounded to `<= 65,536` bytes):
 
 ```text
 PRK = HMAC-SHA256(key = "Mastercoin:PSK-Hybrid-KDF:v1",
@@ -104,6 +104,6 @@ OKM = HMAC-SHA256(key = PRK, msg = "expand\x01")
 
 To eliminate the Tier-2/Tier-3 Pedersen discrete-log forgery vector (`log_G(H_asset)`), the reserved `shielded v3` upgrade target ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §4.2) is pinned strictly to **hash-only assumptions** (dropping lattice `ML-DSA`):
 
-1. **Hash-Only Value & Asset Commitments:** Replace `C = v*H_asset + r*G` with `C = SHA256("Mastercoin:NoteCommit:v3" || asset_id || amount_u64_be || blinding_32)` (`mastercoin-wire::pq_hash::hash_commit_256`), achieving collision-resistant computational binding against quantum adversaries alongside 256-bit hiding entropy.
+1. **Hash-Only Value & Asset Commitments:** Replace `C = v*H_asset + r*G` with `C = SHA256("Mastercoin:NoteCommit:v3" || asset_id_u32_be || amount_u64_be || blinding_32)` (`mastercoin-wire::pq_hash::hash_commit_256`), achieving collision-resistant computational binding against quantum adversaries alongside 256-bit hiding entropy.
 2. **Hash-Only Spend Authorization:** Stateless `SLH-DSA-SHA2-128s` (NIST FIPS 205 SPHINCS+) or `HashMerkle` (`WOTS+-SHA256`) note spend keys — zero lattice or elliptic-curve assumptions.
 3. **Hash-Only Zero-Knowledge Conservation:** Transparent hash-based STARK proofs (FRI over `SHA-256`/`SHA-3` Merkle commitments) proving Merkle membership, nullifier uniqueness, and 64-bit multi-asset sum conservation with zero trusted setup and zero discrete-log assumptions.

@@ -14,6 +14,7 @@ use mastercoin_tx::{
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::pq_hash::{
     verify_hash_merkle_signature, HashMerkleKeypair, HashMerkleSignature, McqrBinding, McqrScheme,
+    ZeroizingSeed,
 };
 use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script, p2tr_script_pubkey};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
@@ -52,8 +53,8 @@ Usage:
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-vote --proposal-id <64hex> --choice <0..16> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
-  mastercoin-tx pq-keygen --seed-hex <64hex> [--height <1..10>]
-  mastercoin-tx pq-sign --seed-hex <64hex> [--height <1..10>] --leaf <idx> --msg-hash <64hex>
+  mastercoin-tx pq-keygen (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>]
+  mastercoin-tx pq-sign (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --msg-hash <64hex>
   mastercoin-tx pq-verify --root <64hex> --msg-hash <64hex> --sig <hex>
   mastercoin-tx build-pq-recovery-bind --pq-root <64hex> [--scheme <wots-merkle|slh-dsa|qsb-sha256>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx audit-quantum --tx <raw_tx_hex>
@@ -1527,14 +1528,6 @@ fn cmd_build_proposal(args: &[String], is_create: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn zeroize_cli_seed(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 fn parse_mcqr_scheme_flag(s: &str) -> Result<McqrScheme, String> {
     match s.to_ascii_lowercase().as_str() {
         "wots-merkle" | "hash-merkle" | "1" => Ok(McqrScheme::HashMerkleWotsSha256),
@@ -1548,15 +1541,38 @@ fn parse_mcqr_scheme_flag(s: &str) -> Result<McqrScheme, String> {
 }
 
 fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
-    let mut seed: Option<[u8; 32]> = None;
+    let mut seed: Option<ZeroizingSeed> = None;
+    let mut saw_seed_flag = false;
     let mut height: u8 = 6;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--seed-file" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-file")?;
+                if s.starts_with("--") {
+                    return Err("missing --seed-file path".to_string());
+                }
+                seed = Some(
+                    ZeroizingSeed::from_file(std::path::Path::new(s))
+                        .map_err(|e| format!("invalid --seed-file: {}", e))?,
+                );
+            }
             "--seed-hex" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
                 i += 1;
                 let s = args.get(i).ok_or("missing --seed-hex")?;
-                seed = Some(parse_32_byte_hex_flag(s, "--seed-hex")?);
+                seed = Some(
+                    ZeroizingSeed::from_hex_str(s)
+                        .map_err(|e| format!("invalid --seed-hex: {}", e))?,
+                );
             }
             "--height" => {
                 i += 1;
@@ -1570,10 +1586,9 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let mut seed_bytes = seed.ok_or("--seed-hex is required")?;
-    let kp_res = HashMerkleKeypair::from_seed(seed_bytes, height);
-    zeroize_cli_seed(&mut seed_bytes);
-    let kp = kp_res.map_err(|e| e.to_string())?;
+    let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
+    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
+    drop(seed);
     let binding = McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp.root())
         .map_err(|e| e.to_string())?;
     let payload_hex = hex::encode(&binding.to_omni_payload().map_err(|e| e.to_string())?.encode());
@@ -1589,17 +1604,40 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
-    let mut seed: Option<[u8; 32]> = None;
+    let mut seed: Option<ZeroizingSeed> = None;
+    let mut saw_seed_flag = false;
     let mut height: u8 = 6;
     let mut leaf: Option<u32> = None;
     let mut msg_hash: Option<[u8; 32]> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--seed-file" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-file")?;
+                if s.starts_with("--") {
+                    return Err("missing --seed-file path".to_string());
+                }
+                seed = Some(
+                    ZeroizingSeed::from_file(std::path::Path::new(s))
+                        .map_err(|e| format!("invalid --seed-file: {}", e))?,
+                );
+            }
             "--seed-hex" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
                 i += 1;
                 let s = args.get(i).ok_or("missing --seed-hex")?;
-                seed = Some(parse_32_byte_hex_flag(s, "--seed-hex")?);
+                seed = Some(
+                    ZeroizingSeed::from_hex_str(s)
+                        .map_err(|e| format!("invalid --seed-hex: {}", e))?,
+                );
             }
             "--height" => {
                 i += 1;
@@ -1627,12 +1665,11 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let mut seed_bytes = seed.ok_or("--seed-hex is required")?;
+    let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
     let leaf_idx = leaf.ok_or("--leaf is required")?;
     let mh = msg_hash.ok_or("--msg-hash is required")?;
-    let kp_res = HashMerkleKeypair::from_seed(seed_bytes, height);
-    zeroize_cli_seed(&mut seed_bytes);
-    let kp = kp_res.map_err(|e| e.to_string())?;
+    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
+    drop(seed);
     let sig = kp.sign_at_leaf(leaf_idx, &mh).map_err(|e| e.to_string())?;
     let sig_bytes = sig.to_bytes();
     println!(
@@ -2040,7 +2077,7 @@ mod tests {
         let seed_hex = "55".repeat(32);
         let msg_hex = "aa".repeat(32);
 
-        // 1. pq-keygen + pq-sign + pq-verify roundtrip and negative checks
+        // 1. pq-keygen + pq-sign + pq-verify roundtrip (both --seed-hex and --seed-file)
         cmd_pq_keygen(&[
             "--seed-hex".into(),
             seed_hex.clone(),
@@ -2048,6 +2085,37 @@ mod tests {
             "2".into(),
         ])
         .unwrap();
+
+        let seed_file = std::env::temp_dir().join(format!("mc_tx_cli_seed_{}.key", std::process::id()));
+        std::fs::write(&seed_file, [0x55u8; 32]).unwrap();
+        let seed_file_str = seed_file.to_string_lossy().into_owned();
+        cmd_pq_keygen(&[
+            "--seed-file".into(),
+            seed_file_str.clone(),
+            "--height".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        cmd_pq_sign(&[
+            "--seed-file".into(),
+            seed_file_str.clone(),
+            "--height".into(),
+            "2".into(),
+            "--leaf".into(),
+            "1".into(),
+            "--msg-hash".into(),
+            msg_hex.clone(),
+        ])
+        .unwrap();
+        // Passing both --seed-file and --seed-hex MUST fail closed
+        assert!(cmd_pq_keygen(&[
+            "--seed-file".into(),
+            seed_file_str,
+            "--seed-hex".into(),
+            seed_hex,
+        ])
+        .is_err());
+        let _ = std::fs::remove_file(&seed_file);
 
         let kp = HashMerkleKeypair::from_seed([0x55; 32], 2).unwrap();
         let root_hex = hex::encode(&kp.root());
@@ -2074,7 +2142,20 @@ mod tests {
         ])
         .is_err());
 
-        // 2. build-pq-recovery-bind rejects reused sender change, succeeds with fresh change
+        // 2. build-pq-recovery-bind rejects reused sender change AND unsigned UTXOs, succeeds with fresh change
+        let unsigned_utxo_spec = format!("{}:0:80000:p2wpkh", "33".repeat(32));
+        assert!(cmd_build_pq_recovery_bind(&[
+            "--pq-root".into(),
+            root_hex.clone(),
+            "--utxo".into(),
+            unsigned_utxo_spec,
+            "--change".into(),
+            fresh_change_addr.clone(),
+            "--rate".into(),
+            "4".into(),
+        ])
+        .is_err());
+
         assert!(cmd_build_pq_recovery_bind(&[
             "--pq-root".into(),
             root_hex.clone(),

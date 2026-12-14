@@ -61,12 +61,99 @@ const DOMAIN_PSK_HYBRID_KDF: &[u8] = b"Mastercoin:PSK-Hybrid-KDF:v1";
 const DOMAIN_MCQR_CLAIM: &[u8] = b"Mastercoin:MCQR:Claim:v1";
 
 #[inline(never)]
-fn zeroize_bytes(buf: &mut [u8]) {
+pub fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Non-`Copy` RAII 32-byte secret seed wrapper that volatile-zeroizes its buffer on [`Drop`],
+/// preventing accidental stack copies or early-return secret residue.
+pub struct ZeroizingSeed([u8; 32]);
+
+impl Drop for ZeroizingSeed {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+impl fmt::Debug for ZeroizingSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizingSeed([redacted])")
+    }
+}
+
+impl ZeroizingSeed {
+    /// Wrap a non-zero 32-byte secret seed, zeroizing the caller's mutable source buffer in place.
+    pub fn from_mut_array(src: &mut [u8; 32]) -> Result<Self, WireError> {
+        if ct_eq_32(src, &[0u8; 32]) {
+            zeroize_bytes(src);
+            return Err(WireError::InvalidPayload(
+                "secret seed must not be all-zero".into(),
+            ));
+        }
+        let mut inner = [0u8; 32];
+        inner.copy_from_slice(src);
+        zeroize_bytes(src);
+        Ok(Self(inner))
+    }
+
+    /// Decode a 64-character hex string into a [`ZeroizingSeed`], scrubbing temporary decode bytes
+    /// on both success and failure paths.
+    pub fn from_hex_str(hex_str: &str) -> Result<Self, WireError> {
+        let trimmed = hex_str.trim();
+        if trimmed.len() != 64 {
+            return Err(WireError::InvalidPayload(
+                "expected 64 hex chars (32 bytes)".into(),
+            ));
+        }
+        let mut decoded = crate::hex::decode(trimmed)?;
+        if decoded.len() != 32 {
+            zeroize_bytes(&mut decoded);
+            return Err(WireError::InvalidPayload(
+                "expected 32-byte seed".into(),
+            ));
+        }
+        let mut tmp = [0u8; 32];
+        tmp.copy_from_slice(&decoded);
+        zeroize_bytes(&mut decoded);
+        Self::from_mut_array(&mut tmp)
+    }
+
+    /// Load a 32-byte secret seed from disk (accepting either raw 32 bytes or a 64-character
+    /// ASCII hex string with optional trailing whitespace), scrubbing the file buffer on all paths.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, WireError> {
+        let mut raw = std::fs::read(path).map_err(|e| {
+            WireError::InvalidPayload(format!("failed to read seed file '{}': {}", path.display(), e))
+        })?;
+        // Reject oversized files before inspecting contents
+        if raw.len() > 256 {
+            zeroize_bytes(&mut raw);
+            return Err(WireError::InvalidPayload(
+                "seed file exceeds 256 bytes (expected 32 raw bytes or 64 hex chars)".into(),
+            ));
+        }
+        if raw.len() == 32 {
+            let mut tmp = [0u8; 32];
+            tmp.copy_from_slice(&raw);
+            zeroize_bytes(&mut raw);
+            return Self::from_mut_array(&mut tmp);
+        }
+        let res = match std::str::from_utf8(&raw) {
+            Ok(s) => Self::from_hex_str(s),
+            Err(_) => Err(WireError::InvalidPayload(
+                "seed file must contain either 32 raw bytes or 64 ASCII hex characters".into(),
+            )),
+        };
+        zeroize_bytes(&mut raw);
+        res
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// Constant-time 32-byte equality comparison.
@@ -166,6 +253,23 @@ fn compress_wots_pk_ends(pub_seed: &[u8; 32], leaf_index: u32, ends: &[[u8; 32];
     h.finalize()
 }
 
+fn compute_wots_pk_digest(sk_seed: &[u8; 32], pub_seed: &[u8; 32], leaf_index: u32) -> [u8; 32] {
+    let mut ends = [[0u8; 32]; WOTS_LEN];
+    for (i, end) in ends.iter_mut().enumerate() {
+        let mut sk_i = derive_wots_chain_sk(sk_seed, pub_seed, leaf_index, i as u8);
+        *end = wots_chain(
+            &sk_i,
+            0,
+            (WOTS_W - 1) as u8,
+            pub_seed,
+            leaf_index,
+            i as u8,
+        );
+        zeroize_bytes(&mut sk_i);
+    }
+    compress_wots_pk_ends(pub_seed, leaf_index, &ends)
+}
+
 /// Compact `WOTS+-SHA256` one-time public key (`pub_seed` + compressed 32-byte `pk_digest`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WotsPlusPublicKey {
@@ -211,12 +315,14 @@ impl WotsPlusSignature {
     }
 }
 
-/// One-time `WOTS+-SHA256` secret key with volatile zeroization on [`Drop`] and a fail-closed
-/// one-time-use latch so callers cannot accidentally sign two distinct digests.
+/// One-time `WOTS+-SHA256` secret key with volatile zeroization on [`Drop`], an eagerly cached
+/// `pk_digest` (safe to read even after [`WotsPlusSecretKey::sign_once`] scrubs `sk_seed`), and a
+/// fail-closed one-time-use latch so callers cannot accidentally sign two distinct digests.
 pub struct WotsPlusSecretKey {
     sk_seed: [u8; 32],
     pub_seed: [u8; 32],
     leaf_index: u32,
+    pk_digest: [u8; 32],
     used: bool,
 }
 
@@ -231,6 +337,7 @@ impl fmt::Debug for WotsPlusSecretKey {
         f.debug_struct("WotsPlusSecretKey")
             .field("sk_seed", &"[redacted]")
             .field("leaf_index", &self.leaf_index)
+            .field("pk_digest", &self.pk_digest)
             .field("used", &self.used)
             .finish()
     }
@@ -238,41 +345,29 @@ impl fmt::Debug for WotsPlusSecretKey {
 
 impl WotsPlusSecretKey {
     /// Construct a deterministic `WOTS+-SHA256` one-time key from a non-zero 32-byte `sk_seed`,
-    /// 32-byte `pub_seed`, and `leaf_index`.
+    /// 32-byte `pub_seed`, and `leaf_index`, precomputing `pk_digest` eagerly.
     pub fn from_seeds(sk_seed: [u8; 32], pub_seed: [u8; 32], leaf_index: u32) -> Result<Self, WireError> {
         if ct_eq_32(&sk_seed, &[0u8; 32]) {
             return Err(WireError::InvalidPayload(
                 "WOTS+ sk_seed must not be all-zero".into(),
             ));
         }
+        let pk_digest = compute_wots_pk_digest(&sk_seed, &pub_seed, leaf_index);
         Ok(Self {
             sk_seed,
             pub_seed,
             leaf_index,
+            pk_digest,
             used: false,
         })
     }
 
-    /// Derive the corresponding compact `WotsPlusPublicKey`.
+    /// Return the cached compact `WotsPlusPublicKey` (remains identical before and after [`Self::sign_once`]).
     pub fn public_key(&self) -> WotsPlusPublicKey {
-        let mut ends = [[0u8; 32]; WOTS_LEN];
-        for (i, end) in ends.iter_mut().enumerate() {
-            let mut sk_i = derive_wots_chain_sk(&self.sk_seed, &self.pub_seed, self.leaf_index, i as u8);
-            *end = wots_chain(
-                &sk_i,
-                0,
-                (WOTS_W - 1) as u8,
-                &self.pub_seed,
-                self.leaf_index,
-                i as u8,
-            );
-            zeroize_bytes(&mut sk_i);
-        }
-        let pk_digest = compress_wots_pk_ends(&self.pub_seed, self.leaf_index, &ends);
         WotsPlusPublicKey {
             pub_seed: self.pub_seed,
             leaf_index: self.leaf_index,
-            pk_digest,
+            pk_digest: self.pk_digest,
         }
     }
 
@@ -453,15 +548,22 @@ impl fmt::Debug for HashMerkleKeypair {
 }
 
 impl HashMerkleKeypair {
+    /// Deterministically derive a `2^height`-leaf `WOTS+-SHA256` Merkle tree from a [`ZeroizingSeed`].
+    pub fn from_zeroizing_seed(seed: &ZeroizingSeed, height: u8) -> Result<Self, WireError> {
+        Self::from_seed(*seed.as_bytes(), height)
+    }
+
     /// Deterministically derive a `2^height`-leaf `WOTS+-SHA256` Merkle tree from a non-zero
-    /// 32-byte `master_seed`.
-    pub fn from_seed(master_seed: [u8; 32], height: u8) -> Result<Self, WireError> {
+    /// 32-byte `master_seed`, scrubbing temporary `leaf_sk` buffers and early-error `master_seed`.
+    pub fn from_seed(mut master_seed: [u8; 32], height: u8) -> Result<Self, WireError> {
         if ct_eq_32(&master_seed, &[0u8; 32]) {
+            zeroize_bytes(&mut master_seed);
             return Err(WireError::InvalidPayload(
                 "HashMerkle master_seed must not be all-zero".into(),
             ));
         }
         if !(MIN_HASH_MERKLE_HEIGHT..=MAX_HASH_MERKLE_HEIGHT).contains(&height) {
+            zeroize_bytes(&mut master_seed);
             return Err(WireError::InvalidPayload(format!(
                 "HashMerkle height {} out of range {}..={}",
                 height, MIN_HASH_MERKLE_HEIGHT, MAX_HASH_MERKLE_HEIGHT
@@ -472,8 +574,16 @@ impl HashMerkleKeypair {
         let mut leaves = Vec::with_capacity(num_leaves);
         for idx in 0..num_leaves {
             let leaf_u32 = idx as u32;
-            let leaf_sk = derive_merkle_leaf_sk(&master_seed, leaf_u32);
-            let wots_sk = WotsPlusSecretKey::from_seeds(leaf_sk, pub_seed, leaf_u32)?;
+            let mut leaf_sk = derive_merkle_leaf_sk(&master_seed, leaf_u32);
+            let wots_res = WotsPlusSecretKey::from_seeds(leaf_sk, pub_seed, leaf_u32);
+            zeroize_bytes(&mut leaf_sk);
+            let wots_sk = match wots_res {
+                Ok(k) => k,
+                Err(e) => {
+                    zeroize_bytes(&mut master_seed);
+                    return Err(e);
+                }
+            };
             leaves.push(wots_sk.public_key().pk_digest);
         }
 
@@ -633,6 +743,10 @@ pub fn verify_hash_commit_256(
     ct_eq_32(commitment, &expected)
 }
 
+/// Maximum allowed byte length per input slice (`classical_ss`, `pq_kem_ss`, `context`) in
+/// [`derive_psk_hybrid_key`] (`65,536` bytes), preventing unbounded allocation or `u32` truncation.
+pub const MAX_PSK_HYBRID_INPUT_LEN: usize = 65_536;
+
 /// Three-way `HMAC-SHA256` hybrid envelope key combiner (`HASH-ONLY-CRYPTO-RESILIENCE.md` §4.1).
 ///
 /// Combines classical KEM shared secret (`X25519`), post-quantum KEM shared secret (`ML-KEM-768`),
@@ -648,6 +762,15 @@ pub fn derive_psk_hybrid_key(
         return Err(WireError::InvalidPayload(
             "derive_psk_hybrid_key requires at least one non-empty secret input".into(),
         ));
+    }
+    if classical_ss.len() > MAX_PSK_HYBRID_INPUT_LEN
+        || pq_kem_ss.len() > MAX_PSK_HYBRID_INPUT_LEN
+        || context.len() > MAX_PSK_HYBRID_INPUT_LEN
+    {
+        return Err(WireError::InvalidPayload(format!(
+            "derive_psk_hybrid_key input exceeds {} bytes",
+            MAX_PSK_HYBRID_INPUT_LEN
+        )));
     }
     if let Some(k) = psk {
         if ct_eq_32(k, &[0u8; 32]) {
@@ -786,13 +909,27 @@ impl McqrBinding {
 }
 
 /// Compute the deterministic 32-byte emergency claim digest signed by a holder's pure-hash
-/// `HashMerkle` / `SLH-DSA` / `QSB` key (`HASH-ONLY-CRYPTO-RESILIENCE.md` §3.3).
-pub fn mcqr_claim_digest(
-    network: Network,
+/// `HashMerkle` / `SLH-DSA` / `QSB` key (`HASH-ONLY-CRYPTO-RESILIENCE.md` §3.3), taking an
+/// explicit canonical network tag (`"mainnet" | "testnet" | "signet" | "regtest"` — preserving
+/// Signet vs Testnet domain separation).
+pub fn mcqr_claim_digest_with_network_tag(
+    network_tag_str: &str,
     sender_address: &str,
     cutoff_height: u32,
     new_pq_destination: &str,
 ) -> Result<[u8; 32], WireError> {
+    let net = match network_tag_str.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => "mainnet",
+        "testnet" | "test" => "testnet",
+        "signet" => "signet",
+        "regtest" => "regtest",
+        other => {
+            return Err(WireError::InvalidPayload(format!(
+                "unknown MCQR network tag '{}' (expected mainnet, testnet, signet, or regtest)",
+                other
+            )))
+        }
+    };
     let sender = sender_address.trim();
     let dest = new_pq_destination.trim();
     if sender.is_empty() || sender.len() > 128 {
@@ -805,7 +942,6 @@ pub fn mcqr_claim_digest(
             "new_pq_destination length out of range 1..=256".into(),
         ));
     }
-    let net = network_tag(network);
     let mut h = Sha256::new();
     h.update(DOMAIN_MCQR_CLAIM);
     h.update(&(net.len() as u16).to_be_bytes());
@@ -816,6 +952,23 @@ pub fn mcqr_claim_digest(
     h.update(&(dest.len() as u16).to_be_bytes());
     h.update(dest.as_bytes());
     Ok(h.finalize())
+}
+
+/// Compute the deterministic 32-byte emergency claim digest for an [`Address`] [`Network`] enum.
+/// For Signet claims (where addresses share `tb1`/`m`/`n`/`2` prefixes with Testnet), prefer
+/// [`mcqr_claim_digest_with_network_tag`] with `"signet"`.
+pub fn mcqr_claim_digest(
+    network: Network,
+    sender_address: &str,
+    cutoff_height: u32,
+    new_pq_destination: &str,
+) -> Result<[u8; 32], WireError> {
+    mcqr_claim_digest_with_network_tag(
+        network_tag(network),
+        sender_address,
+        cutoff_height,
+        new_pq_destination,
+    )
 }
 
 #[cfg(test)]
@@ -836,6 +989,9 @@ mod tests {
         assert!(format!("{:?}", sk).contains("[redacted]"));
         let pk = sk.public_key();
         let sig = sk.sign_once(&msg).unwrap();
+        // Regression test (QA Finding 1): calling public_key() AFTER sign_once() zeroizes sk_seed
+        // MUST still return the exact pre-sign public key rather than a zero-seed key!
+        assert_eq!(sk.public_key(), pk);
         assert!(pk.verify(&msg, &sig));
 
         // Second sign_once call on the same one-time WOTS+ key MUST fail closed!
@@ -861,6 +1017,39 @@ mod tests {
     }
 
     #[test]
+    fn test_zeroizing_seed_from_hex_and_file_formats() {
+        let mut raw_arr = [0x42u8; 32];
+        let zs = ZeroizingSeed::from_mut_array(&mut raw_arr).unwrap();
+        // Source buffer was scrubbed in place
+        assert_eq!(raw_arr, [0u8; 32]);
+        assert!(format!("{:?}", zs).contains("[redacted]"));
+
+        let mut zero_arr = [0u8; 32];
+        assert!(ZeroizingSeed::from_mut_array(&mut zero_arr).is_err());
+        assert!(ZeroizingSeed::from_hex_str(&"00".repeat(32)).is_err());
+        assert!(ZeroizingSeed::from_hex_str("deadbeef").is_err());
+
+        let zs_hex = ZeroizingSeed::from_hex_str(&format!("  {} \n", "42".repeat(32))).unwrap();
+        assert_eq!(zs_hex.as_bytes(), &[0x42u8; 32]);
+
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let raw_path = tmp_dir.join(format!("mc_pq_seed_raw_{}.bin", pid));
+        let hex_path = tmp_dir.join(format!("mc_pq_seed_hex_{}.txt", pid));
+        std::fs::write(&raw_path, [0x77u8; 32]).unwrap();
+        std::fs::write(&hex_path, format!("{}\n", "77".repeat(32))).unwrap();
+
+        let from_raw = ZeroizingSeed::from_file(&raw_path).unwrap();
+        let from_hex = ZeroizingSeed::from_file(&hex_path).unwrap();
+        let _ = std::fs::remove_file(&raw_path);
+        let _ = std::fs::remove_file(&hex_path);
+
+        let kp1 = HashMerkleKeypair::from_zeroizing_seed(&from_raw, 2).unwrap();
+        let kp2 = HashMerkleKeypair::from_zeroizing_seed(&from_hex, 2).unwrap();
+        assert_eq!(kp1.root(), kp2.root());
+    }
+
+    #[test]
     fn test_hash_merkle_many_time_signatures_and_exhaustion() {
         let seed = sha256(b"merkle-master-seed");
         assert!(HashMerkleKeypair::from_seed([0u8; 32], 2).is_err());
@@ -878,8 +1067,9 @@ mod tests {
             assert_eq!(sig.leaf_index, i as u32);
             assert!(verify_hash_merkle_signature(&root, &m, &sig));
 
-            // Wire serialization roundtrip + negative checks
+            // Wire serialization roundtrip + exact spec byte size check
             let bytes = sig.to_bytes();
+            assert_eq!(bytes.len(), 1 + 4 + 32 + WOTS_SIG_BYTES + 2 * 32);
             let decoded = HashMerkleSignature::from_bytes(&bytes).unwrap();
             assert!(verify_hash_merkle_signature(&root, &m, &decoded));
 
@@ -916,9 +1106,13 @@ mod tests {
         assert_ne!(k_no_psk, k_with_psk);
         assert_ne!(k_with_psk, k_diff_ctx);
 
-        // Reject all-empty inputs and all-zero PSK
+        // Reject all-empty inputs, all-zero PSK, and oversized slices (> 65_536 bytes)
         assert!(derive_psk_hybrid_key(&[], &[], None, b"ctx").is_err());
         assert!(derive_psk_hybrid_key(&x25519_ss, &mlkem_ss, Some(&[0u8; 32]), b"ctx").is_err());
+        let oversized = vec![0xaa; MAX_PSK_HYBRID_INPUT_LEN + 1];
+        assert!(derive_psk_hybrid_key(&oversized, &mlkem_ss, None, b"ctx").is_err());
+        assert!(derive_psk_hybrid_key(&x25519_ss, &oversized, None, b"ctx").is_err());
+        assert!(derive_psk_hybrid_key(&x25519_ss, &mlkem_ss, None, &oversized).is_err());
     }
 
     #[test]
@@ -954,7 +1148,7 @@ mod tests {
         trailing.push(0x00);
         assert!(McqrBinding::try_decode_anydata(&trailing).is_err());
 
-        // Claim digest domain separation
+        // Claim digest domain separation (including Signet vs Testnet!)
         let d1 = mcqr_claim_digest(
             Network::Mainnet,
             "1BitcoinEaterAddressDontSendf59kuE",
@@ -969,6 +1163,15 @@ mod tests {
             "qs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3p7x3v",
         )
         .unwrap();
+        let d_signet = mcqr_claim_digest_with_network_tag(
+            "signet",
+            "1BitcoinEaterAddressDontSendf59kuE",
+            950_000,
+            "qs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3p7x3v",
+        )
+        .unwrap();
         assert_ne!(d1, d2);
+        assert_ne!(d2, d_signet);
+        assert!(mcqr_claim_digest_with_network_tag("bogusnet", "1A", 1, "qs1a").is_err());
     }
 }
