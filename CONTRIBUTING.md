@@ -154,11 +154,13 @@ Common protocol & codebase gotchas
   (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P` / `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`).
   Always place BTC change outputs at a lower `vout` than the intended recipient
   reference output.
-- **Mirrored shielded modules:** `pq_kem.rs`, `wal.rs`, `keccak.rs`,
-  `triptych.rs`, `shielded_m2.rs`, `shielded_v2.rs`, and `secp256k1.rs` exist
-  in both `contrib/mastercoin/poc-rs/src/` and
-  `rust/crates/mastercoin-shielded/src/`. Keep edits across mirrored files in
-  sync.
+- **Mirrored shielded modules:** `bulletproofs.rs`, `keccak.rs`, `merkle.rs`,
+  `pq_kem.rs`, `secp256k1.rs`, `sha256.rs`, `shielded.rs`, `shielded_m2.rs`,
+  `shielded_v2.rs`, `surjection.rs`, `triptych.rs`, and `wal.rs` exist in both
+  `contrib/mastercoin/poc-rs/src/` and `rust/crates/mastercoin-shielded/src/`.
+  Keep edits across mirrored files in sync; run
+  `python3 contrib/mastercoin/tools/check_shielded_mirror.py` to check (the
+  shielded CI runs it via `contrib/mastercoin/tools/tests/`).
 
 Pull request flow & review classes
 ----------------------------------
