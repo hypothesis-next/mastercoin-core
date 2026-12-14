@@ -2654,6 +2654,17 @@ fn describe_payload(payload: &OmniPayload) -> (u16, u16, &'static str, Option<u3
         OmniPayload::DeactivateFeature { .. } => (0, 65533, "Feature Deactivation", None, None),
         OmniPayload::ActivateFeature { .. } => (0, 65534, "Feature Activation", None, None),
         OmniPayload::OmniCoreAlert { .. } => (0, 65535, "Omni Core Alert", None, None),
+        // Savings / rate-limit types (#241): decoded for display only; `apply_tx_inner`
+        // still rejects them ("not yet indexed") until the features are implemented.
+        // Names follow `src/omnicore/tx.cpp` `strTransactionType`; Type 14 has no C++
+        // name yet, so it uses the one in `RATE-LIMITED-ADDRESSES.md` §3.
+        OmniPayload::SimpleSendReversible { property_id, amount, .. } => (1, 0, "Simple Send", Some(*property_id), Some(*amount)),
+        OmniPayload::SavingsMark { .. } => (0, 10, "Savings", None, None),
+        OmniPayload::SavingsClawbackSend { .. }
+        | OmniPayload::SavingsCompromisedSweep { .. }
+        | OmniPayload::SavingsEarlyFinalize { .. } => (0, 11, "Savings COMPROMISED", None, None),
+        OmniPayload::RateLimitMark { property_id, .. } => (0, 12, "Rate-Limiting", Some(*property_id), None),
+        OmniPayload::RateLimitRemove { property_id } => (0, 14, "Remove Rate-Limiting", Some(*property_id), None),
         OmniPayload::Unknown { version, tx_type, .. } => (*version, *tx_type, "Unknown", None, None),
     }
 }
