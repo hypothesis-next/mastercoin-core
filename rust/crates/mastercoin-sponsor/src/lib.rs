@@ -12,6 +12,7 @@
 pub mod dex;
 pub mod policy;
 pub mod pool;
+pub mod ratchet;
 pub mod receipt;
 pub mod relay;
 pub mod server;
@@ -23,6 +24,11 @@ pub use policy::{
     SponsorPolicy, DEFAULT_EPOCH_SECS, DEFAULT_MAX_EPOCH_BUDGET_SATS, MAX_TRACKED_SENDERS,
 };
 pub use pool::{SponsorLease, SponsorPool, SponsorUtxo};
+pub use ratchet::{
+    derive_sponsor_ratchet_address, derive_sponsor_ratchet_key, derive_sponsor_receipt_key,
+    MAX_DERIVE_RATCHET_COUNT, SPONSOR_RATCHET_KEY_DOMAIN, SPONSOR_RATCHET_RECEIPT_DOMAIN,
+    SPONSOR_RATCHET_SEED_DOMAIN,
+};
 pub use receipt::{
     canonicalize_sender_str, compute_prepare_intent_id, SponsorCancelReason,
     SponsorCancellationReceipt, SPONSOR_CANCEL_RECEIPT_SCHEMA, SPONSOR_CANCEL_SIGNING_PREFIX,
@@ -2499,5 +2505,301 @@ mod tests {
             prep_pin.sponsor_cost_sats,
             "indeterminate broadcast failure after signing vin[1] must pin epoch spend"
         );
+    }
+
+    #[test]
+    fn quantum_safe_hygiene_hardened_ratchet_chaining_and_adversarial_rejections() {
+        use mastercoin_tx::quantum_hygiene::audit_tx_quantum_exposure;
+        use mastercoin_tx::sighash::sign_p2wpkh_input;
+
+        let sponsor_root_sk = test_key(91);
+        let policy = SponsorPolicy {
+            allowed_properties: vec![3],
+            fee_rate_sat_vb: 5,
+            max_sponsor_cost_sats: 5_000,
+            max_txs_per_sender: 10,
+            window_secs: 3_600,
+            lease_ttl_secs: 120,
+            ..SponsorPolicy::default()
+        };
+
+        // Pre-populated unratcheted step-0 UTXO must block enable_quantum_hygiene,
+        // and add_ratcheted_sponsor_utxo(..., None) must fail closed under StrictAtRest!
+        let unratcheted_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_root_sk.clone(),
+            SpendingKind::P2wpkh,
+            vec![SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0x77; 32],
+                    vout: 0,
+                },
+                value_sats: 50_000,
+                kind: SpendingKind::P2wpkh,
+            }],
+            policy.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(unratcheted_relay.enable_quantum_hygiene(0).is_err());
+
+        // Start pool at hardened ratchet step 1 so root_sponsor_sk's pubkey is NEVER revealed on-chain!
+        let relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_root_sk.clone(),
+            SpendingKind::P2wpkh,
+            Vec::new(),
+            policy,
+            None,
+        )
+        .unwrap();
+        relay.enable_quantum_hygiene(0).expect("enable StrictAtRest");
+        assert!(relay
+            .add_ratcheted_sponsor_utxo(
+                SponsorUtxo {
+                    outpoint: OutPoint {
+                        txid: [0x87; 32],
+                        vout: 0,
+                    },
+                    value_sats: 90_000,
+                    kind: SpendingKind::P2wpkh,
+                },
+                None,
+            )
+            .is_err());
+        relay
+            .add_ratcheted_sponsor_utxo(
+                SponsorUtxo {
+                    outpoint: OutPoint {
+                        txid: [0x88; 32],
+                        vout: 0,
+                    },
+                    value_sats: 90_000,
+                    kind: SpendingKind::P2wpkh,
+                },
+                Some(1),
+            )
+            .expect("add step-1 UTXO");
+        // Importing step 1 must automatically advance next_ratchet_step to 1 so change starts at step 2!
+        assert_eq!(relay.current_ratchet_step(), 1);
+
+        let merchant_sk = test_key(44);
+        let merchant_addr =
+            Address::p2wpkh_from_pubkey(&merchant_sk.compressed_pubkey(), Network::Regtest);
+
+        // 0. Off-chain HTTP 422 / policy cancellation receipts MUST sign with hardened
+        //    `derive_sponsor_receipt_key` (never leaking step-0 `sponsor_root_sk` raw pubkey!).
+        let cancel_err = relay
+            .prepare_with_cancellation_receipt(
+                &PrepareRequest {
+                    sender_address: merchant_addr.encode(),
+                    sender_txid: "10".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 930,
+                    sender_kind: SpendingKind::P2wpkh,
+                    property_id: 999_999,
+                    amount: 10_000,
+                    recipient_address: merchant_addr.encode(),
+                },
+                1_700_099_999,
+            )
+            .unwrap_err();
+        match cancel_err {
+            PrepareError::Cancelled { receipt, .. } => {
+                receipt.verify().expect("valid cancellation receipt");
+                let root_pk_hex = hex::encode(&sponsor_root_sk.compressed_pubkey());
+                let expected_receipt_pk_hex =
+                    hex::encode(&relay.cancellation_signer_pubkey().unwrap());
+                assert_ne!(
+                    receipt.signer_pubkey_hex, root_pk_hex,
+                    "cancellation receipt leaked raw step-0 root sponsor pubkey!"
+                );
+                assert_eq!(receipt.signer_pubkey_hex, expected_receipt_pk_hex);
+            }
+            other => panic!("expected PrepareError::Cancelled, got {other:?}"),
+        }
+
+        // 1. Negative: P2TR recipient, P2TR sender, sender==recipient, cross-format P2PKH->P2WPKH self-send,
+        //    and MetaDEx prepare_swap MUST all fail closed without advancing ratchet step!
+        let u_sk = test_key(12);
+        let u_p2pkh = Address::p2pkh_from_pubkey(&u_sk.compressed_pubkey(), Network::Regtest);
+        let u_p2wpkh = Address::p2wpkh_from_pubkey(&u_sk.compressed_pubkey(), Network::Regtest);
+        let u_p2sh_wpkh =
+            Address::p2sh_p2wpkh_from_pubkey(&u_sk.compressed_pubkey(), Network::Regtest);
+        let u_p2tr = Address::p2tr_from_xonly(&u_sk.taproot_output_xonly(), Network::Regtest);
+
+        assert!(relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: u_p2pkh.encode(),
+                    sender_txid: "11".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 10_000,
+                    recipient_address: u_p2tr.encode(),
+                },
+                1_700_100_000,
+            )
+            .is_err());
+        assert!(relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: u_p2tr.encode(),
+                    sender_txid: "12".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2tr,
+                    property_id: 3,
+                    amount: 10_000,
+                    recipient_address: merchant_addr.encode(),
+                },
+                1_700_100_001,
+            )
+            .is_err());
+        // Cross-format P2PKH -> P2WPKH self-transfer rejected in Phase 1 (prepare)
+        assert!(relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: u_p2pkh.encode(),
+                    sender_txid: "13".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_id: 3,
+                    amount: 10_000,
+                    recipient_address: u_p2wpkh.encode(),
+                },
+                1_700_100_002,
+            )
+            .is_err());
+        // MetaDEx swap rejected under StrictAtRest
+        assert!(relay
+            .prepare_swap(
+                &PrepareSwapRequest {
+                    sender_address: u_p2pkh.encode(),
+                    sender_txid: "14".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_638,
+                    sender_kind: SpendingKind::P2pkh,
+                    property_for_sale: 3,
+                    amount_for_sale: 10_000,
+                    property_desired: 3,
+                    amount_desired: 10_000,
+                    cancel_pair: false,
+                },
+                1_700_100_003,
+            )
+            .is_err());
+        assert_eq!(
+            relay.current_ratchet_step(),
+            1,
+            "failed prepares must consume 0 ratchet steps"
+        );
+
+        // 2. Sneaky cross-format P2SH-P2WPKH -> P2PKH self-transfer (HASH160(redeemScript) hides pubkey
+        //    during prepare, but finalize catches revealed witness SEC1 pubkey BEFORE broadcast!)
+        let sneaky_prep = relay
+            .prepare(
+                &PrepareRequest {
+                    sender_address: u_p2sh_wpkh.encode(),
+                    sender_txid: "15".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 1_620,
+                    sender_kind: SpendingKind::P2shP2wpkh,
+                    property_id: 3,
+                    amount: 10_000,
+                    recipient_address: u_p2pkh.encode(),
+                },
+                1_700_100_005,
+            )
+            .expect("prepare succeeds before redeemScript reveal");
+        let mut sneaky_tx =
+            Transaction::deserialize(&hex::decode(&sneaky_prep.unsigned_tx_hex).unwrap()).unwrap();
+        sign_p2sh_p2wpkh_input(&mut sneaky_tx, 0, 1_620, &u_sk).unwrap();
+        let sneaky_err = relay
+            .finalize(
+                &FinalizeRequest {
+                    lease_id: sneaky_prep.lease_id,
+                    user_signed_tx_hex: hex::encode(&sneaky_tx.serialize()),
+                    broadcast: false,
+                },
+                1_700_100_006,
+            )
+            .unwrap_err();
+        assert!(
+            sneaky_err.contains("Tier-1 at-rest audit"),
+            "got: {sneaky_err}"
+        );
+
+        // 3. 3-hop back-to-back mempool chaining across hardened ratchet steps (step 1 -> 3 -> 4 -> 5;
+        //    note step 2 was consumed by sneaky_prep and never reused!):
+        //    Every finalized transaction MUST pass `audit_tx_quantum_exposure` (`tier1_at_rest_clean == true`),
+        //    use a distinct brand-new sponsor change address, and never expose `sponsor_root_sk`!
+        let root_pk = sponsor_root_sk.compressed_pubkey();
+        let mut seen_change_spks = std::collections::HashSet::new();
+        for hop in 0u8..3 {
+            let member_sk = test_key(50 + hop);
+            let member_addr =
+                Address::p2wpkh_from_pubkey(&member_sk.compressed_pubkey(), Network::Regtest);
+            let prep = relay
+                .prepare(
+                    &PrepareRequest {
+                        sender_address: member_addr.encode(),
+                        sender_txid: format!("{:02x}", 0xa0 + hop).repeat(32),
+                        sender_vout: 0,
+                        sender_value_sats: 930,
+                        sender_kind: SpendingKind::P2wpkh,
+                        property_id: 3,
+                        amount: 50_000,
+                        recipient_address: merchant_addr.encode(),
+                    },
+                    1_700_100_020 + (hop as u64) * 5,
+                )
+                .expect("ratcheted prepare");
+            let mut tx =
+                Transaction::deserialize(&hex::decode(&prep.unsigned_tx_hex).unwrap()).unwrap();
+            sign_p2wpkh_input(&mut tx, 0, 930, &member_sk).unwrap();
+            let fin = relay
+                .finalize(
+                    &FinalizeRequest {
+                        lease_id: prep.lease_id,
+                        user_signed_tx_hex: hex::encode(&tx.serialize()),
+                        broadcast: false,
+                    },
+                    1_700_100_021 + (hop as u64) * 5,
+                )
+                .expect("ratcheted finalize");
+            let final_tx =
+                Transaction::deserialize(&hex::decode(&fin.raw_tx_hex).unwrap()).unwrap();
+            let audit = audit_tx_quantum_exposure(&final_tx);
+            assert!(
+                audit.tier1_at_rest_clean,
+                "hop {hop} failed quantum hygiene audit: {audit:?}"
+            );
+            // Root sponsor key must NEVER appear in vin[1] witness!
+            assert!(
+                !final_tx.inputs[1].witness.iter().any(|w| w.as_slice() == root_pk),
+                "root sponsor pubkey leaked into vin[1] witness on hop {hop}"
+            );
+            let chg_vout = fin.chained_change_vout.expect("chained change vout") as usize;
+            let expected_step = 3 + (hop as u64);
+            let expected_chg_addr = derive_sponsor_ratchet_address(
+                &sponsor_root_sk,
+                Network::Regtest,
+                SpendingKind::P2wpkh,
+                expected_step,
+            )
+            .unwrap();
+            assert_eq!(
+                final_tx.outputs[chg_vout].script_pubkey,
+                expected_chg_addr.script_pubkey()
+            );
+            assert!(
+                seen_change_spks.insert(final_tx.outputs[chg_vout].script_pubkey.clone()),
+                "sponsor change scriptPubKey reused on hop {hop}"
+            );
+        }
     }
 }
