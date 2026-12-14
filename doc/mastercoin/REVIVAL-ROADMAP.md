@@ -94,13 +94,18 @@ MSC's fixed supply (~619k units, concentrated among 2013–2015 early
 holders) is the non-dilution guarantee behind the first sink and a
 curated anti-Sybil bootstrap for the third: early operators either
 acquire MSC OTC from existing holders or are co-bonded / underwritten
-by an existing holder who locks MSC alongside a signed `AgentCard`
-vouch (`MASTERCOIN-SPEC.md` §2, `COMMERCE-PRIMITIVES.md` §1.5). Three
+by an existing holder who locks MSC at a dedicated (or explicitly
+share-capped) `bond_address` with a cryptographic bond-key delegation
+signature and a signed `WotAttestation` (`AttestationKind::Vouch`)
+endorsing the operator's `AgentCard` / `IdentityCard`
+(`MASTERCOIN-SPEC.md` §2, `COMMERCE-PRIMITIVES.md` §1.5). Three
 limits remain explicit: (a) because MSC is a fungible bearer asset once
 transferred, supply scarcity is a bootstrap filter, not an ongoing Web
 of Trust — persistent reputation comes from the explicit cryptographic
 WoT; (b) bond protection is bounded by realistic clearing liquidity and
-conservative bond caps (current L1 has no consensus slashing); and
+conservative bond caps (current L1 has no consensus slashing, and
+self-asserted `bond_address` claims without a bond-key signature are
+never credited); and
 (c) OG underwriting is strictly an opt-in market signal, never a
 permissioned gate. The status is stated plainly: the
 first and third sinks switch on with the peg feature and the Phase 4
