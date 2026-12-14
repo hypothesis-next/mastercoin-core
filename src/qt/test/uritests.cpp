@@ -318,6 +318,23 @@ void URITests::uriTests()
     const QString legacyJson = QStringLiteral("{\"spend_pk\":\"%1\",\"x25519_pk\":\"%2\",\"mlkem768_ek\":\"%3\"}")
                                    .arg(spendHex, x25519Hex, mlkemHex);
     QVERIFY(ShieldedDialog::decodeRecipientAddress(legacyJson, decSpend, decX, decKem, uErr));
+
+    // Network-scoped HRPs: Signet/Testnet (tmsc1...) and Regtest (rmsc1...) + cross-network rejection
+    QString signetAddr, regtestAddr;
+    QVERIFY(ShieldedDialog::encodeUnifiedAddress(spendHex, x25519Hex, mlkemHex, signetAddr, uErr, QStringLiteral("tmsc")));
+    QVERIFY(signetAddr.startsWith(QStringLiteral("tmsc1")));
+    QVERIFY(ShieldedDialog::decodeRecipientAddress(signetAddr, decSpend, decX, decKem, uErr, QStringLiteral("tmsc")));
+    QVERIFY(decSpend == spendHex);
+    // Mainnet decoder must reject tmsc1... and Signet decoder must reject msc1...
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(signetAddr, decSpend, decX, decKem, uErr, QStringLiteral("msc")));
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(unifiedAddr, decSpend, decX, decKem, uErr, QStringLiteral("tmsc")));
+    // Stripping leading 't' from tmsc1... must fail checksum on mainnet (HRP-bound domain)
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(signetAddr.mid(1), decSpend, decX, decKem, uErr, QStringLiteral("msc")));
+
+    QVERIFY(ShieldedDialog::encodeUnifiedAddress(spendHex, x25519Hex, mlkemHex, regtestAddr, uErr, QStringLiteral("rmsc")));
+    QVERIFY(regtestAddr.startsWith(QStringLiteral("rmsc1")));
+    QVERIFY(ShieldedDialog::decodeRecipientAddress(regtestAddr, decSpend, decX, decKem, uErr, QStringLiteral("rmsc")));
+    QVERIFY(!ShieldedDialog::decodeRecipientAddress(regtestAddr, decSpend, decX, decKem, uErr, QStringLiteral("tmsc")));
     QVERIFY(decSpend == spendHex);
 
     // Negative cases: checksum corruption, mixed case, bad prefix, truncation, invalid spend_pk prefix, all-zero x25519

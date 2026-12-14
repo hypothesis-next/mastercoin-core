@@ -8,7 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::secp256k1::fill_os_random;
-use mastercoin_shielded::subaddress::{ShieldedSubaddress, SubaddressIndex, SubaddressWallet};
+use mastercoin_shielded::subaddress::{
+    ShieldedNetwork, ShieldedSubaddress, SubaddressIndex, SubaddressWallet,
+};
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
@@ -20,11 +22,12 @@ fn usage() -> &'static str {
     "mastercoin-shielded-wallet — Rust Localhost Shielded Wallet Daemon & Subaddress CLI\n\n\
 USAGE:\n\
   mastercoin-shielded-wallet --bind <127.0.0.1:port> --pool <host:port> --token-hex <64hex>\n\
+                             [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                              [--wallet-file <path> [--passphrase <str> | env MASTERCOIN_SHIELDED_PASSPHRASE]]\n\
                              [--socks5 <127.0.0.1:9050>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
-                             [--account <u32>] [--index <u32>]\n\
-  mastercoin-shielded-wallet subaddress-verify --address <msc1...>\n\
+                             [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
+  mastercoin-shielded-wallet subaddress-verify --address <msc1...|tmsc1...|rmsc1...> [--network <mainnet|signet|testnet|regtest>]\n\
   mastercoin-shielded-wallet --help\n"
 }
 
@@ -79,6 +82,7 @@ impl Drop for ZeroizingBuf {
 fn cmd_subaddress(args: &[String]) -> Result<(), String> {
     let mut account: Option<u32> = None;
     let mut index: Option<u32> = None;
+    let mut network: Option<ShieldedNetwork> = None;
     let mut seed_hex: Option<ZeroizingBuf> = None;
     let mut wallet_file: Option<String> = None;
     let mut passphrase: Option<ZeroizingBuf> = None;
@@ -130,6 +134,16 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value for --passphrase".to_string())?;
                 passphrase = Some(ZeroizingBuf::from_str(v));
             }
+            "--network" => {
+                if network.is_some() {
+                    return Err("duplicate --network flag".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --network".to_string())?;
+                network = Some(ShieldedNetwork::parse(v)?);
+            }
             other => return Err(format!("unknown flag '{other}' for subaddress")),
         }
         i += 1;
@@ -167,9 +181,11 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let encoded = sub.encode_unified()?;
+    let net = network.unwrap_or(ShieldedNetwork::Mainnet);
+    let encoded = sub.encode_unified_for_network(net)?;
     println!(
-        "{{\"version\":2,\"account\":{},\"index\":{},\"address\":\"{}\",\"spend_pk\":\"{}\",\"view_pk\":\"{}\"}}",
+        "{{\"version\":2,\"network\":\"{}\",\"account\":{},\"index\":{},\"address\":\"{}\",\"spend_pk\":\"{}\",\"view_pk\":\"{}\"}}",
+        net.as_str(),
         idx.major,
         idx.minor,
         encoded,
@@ -181,6 +197,7 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
 
 fn cmd_subaddress_verify(args: &[String]) -> Result<(), String> {
     let mut address: Option<String> = None;
+    let mut expected_net: Option<ShieldedNetwork> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -194,14 +211,31 @@ fn cmd_subaddress_verify(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value for --address".to_string())?;
                 address = Some(v.clone());
             }
+            "--network" => {
+                if expected_net.is_some() {
+                    return Err("duplicate --network flag".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --network".to_string())?;
+                expected_net = Some(ShieldedNetwork::parse(v)?);
+            }
             other => return Err(format!("unknown flag '{other}' for subaddress-verify")),
         }
         i += 1;
     }
-    let raw = address.ok_or_else(|| "subaddress-verify requires --address <msc1...>".to_string())?;
-    let decoded = ShieldedSubaddress::decode_unified(&raw)?;
+    let raw = address.ok_or_else(|| "subaddress-verify requires --address <msc1...|tmsc1...|rmsc1...>".to_string())?;
+    let (net, decoded) = match expected_net {
+        Some(expected) => {
+            let d = ShieldedSubaddress::decode_unified_for_network(&raw, expected)?;
+            (expected, d)
+        }
+        None => ShieldedSubaddress::decode_unified_any(&raw)?,
+    };
     println!(
-        "{{\"valid\":true,\"version\":2,\"spend_pk\":\"{}\",\"view_pk\":\"{}\",\"mlkem768_ek_bytes\":{}}}",
+        "{{\"valid\":true,\"version\":2,\"network\":\"{}\",\"spend_pk\":\"{}\",\"view_pk\":\"{}\",\"mlkem768_ek_bytes\":{}}}",
+        net.as_str(),
         hex::encode(&decoded.spend_pk),
         hex::encode(&decoded.view_pk),
         decoded.mlkem768_ek.len(),
@@ -336,6 +370,21 @@ fn main() -> ExitCode {
         wallet = wallet.with_socks5_proxy(socks5);
     }
 
+    let net_raw = flag_val(&args, "--network")
+        .or_else(|| env::var("MASTERCOIN_NETWORK").ok())
+        .filter(|s| !s.trim().is_empty());
+    let network = match net_raw {
+        Some(raw) => match ShieldedNetwork::parse(&raw) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => ShieldedNetwork::Mainnet,
+    };
+    wallet = wallet.with_network(network);
+
     let addr = wallet.address();
     let server = match ShieldedWalletServer::start(&bind, wallet, auth_token) {
         Ok(s) => s,
@@ -345,7 +394,9 @@ fn main() -> ExitCode {
         }
     };
     println!(
-        "{{\"status\":\"listening\",\"bind\":\"{}\",\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\"}}",
+        "{{\"status\":\"listening\",\"network\":\"{}\",\"address_prefix\":\"{}\",\"bind\":\"{}\",\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\"}}",
+        network.as_str(),
+        network.prefix(),
         server.bind_addr,
         hex::encode(&addr.spend_pk),
         hex::encode(&addr.x25519_pk)

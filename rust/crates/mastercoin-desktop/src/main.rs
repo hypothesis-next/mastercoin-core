@@ -15,6 +15,7 @@ fn usage() {
          \n\
          Options:\n\
            --listen <127.0.0.1:port>         Desktop UI bind address (default: 127.0.0.1:8080)\n\
+           --network <mainnet|signet|testnet|regtest>  Active network for shielded HRP (default: mainnet; msc1/tmsc1/rmsc1)\n\
            --proxy-addr <127.0.0.1:port>     Local mastercoin-proxy / omnicored RPC (default: 127.0.0.1:8338)\n\
            --proxy-key <key>                 Optional X-API-Key for mastercoin-proxy\n\
            --shielded-addr <127.0.0.1:port>  Local mastercoin-shielded-wallet (default: 127.0.0.1:18710)\n\
@@ -59,6 +60,16 @@ fn open_browser(url: &str) {
 
 fn main() {
     let mut cfg = DesktopConfig::default();
+    if let Ok(raw_net) = std::env::var("MASTERCOIN_NETWORK") {
+        if !raw_net.trim().is_empty() {
+            cfg.network = mastercoin_desktop::normalize_desktop_network(&raw_net)
+                .unwrap_or_else(|e| {
+                    eprintln!("invalid MASTERCOIN_NETWORK: {}", e);
+                    std::process::exit(2);
+                })
+                .to_string();
+        }
+    }
     cfg.qsb_rpc_user = std::env::var("MASTERCOIN_RPC_USER").ok();
     cfg.qsb_rpc_pass = std::env::var("MASTERCOIN_RPC_PASS").ok();
     cfg.shielded_wallet_file = std::env::var("MASTERCOIN_SHIELDED_WALLET_FILE")
@@ -116,6 +127,18 @@ fn main() {
                     eprintln!("invalid --listen '{}': {}", v, e);
                     std::process::exit(2);
                 });
+            }
+            "--network" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --network");
+                    std::process::exit(2);
+                });
+                cfg.network = mastercoin_desktop::normalize_desktop_network(&v)
+                    .unwrap_or_else(|e| {
+                        eprintln!("{}", e);
+                        std::process::exit(2);
+                    })
+                    .to_string();
             }
             "--proxy-addr" => {
                 let v = args.next().unwrap_or_else(|| {
