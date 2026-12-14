@@ -14,9 +14,10 @@
 //!   (`1,048,576`-note) append-only binary Merkle tree with strict leaf/empty/level domain
 //!   separation and a `640`-byte $O(\text{depth})$ incremental frontier.
 //! - **[`ShieldedV3Bundle`]**: cross-network-replay-protected (`network_id`), pure-`SHA-256`
-//!   `HashMerkleSignature`-authorized transfer bundle enforcing Merkle inclusion, nullifier
-//!   uniqueness, WOTS+ one-time `(owner_pq_root, leaf_index)` uniqueness, and `i64::MAX`-bounded
-//!   value conservation.
+//!   `HashMerkleSignature`-authorized transfer bundle enforcing Merkle inclusion, intra-bundle
+//!   nullifier uniqueness, intra-bundle WOTS+ `(owner_pq_root, leaf_index)` uniqueness, and
+//!   `i64::MAX`-bounded value conservation. Cross-bundle guarantees are settlement-layer duties,
+//!   not bundle-local ones: see [`ShieldedV3Bundle::verify_public_authorization`].
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -721,9 +722,18 @@ impl ShieldedV3Bundle {
         Ok(sha256(&preimage))
     }
 
-    /// Verify all public pure-`SHA-256` invariants on `self` (structure, global nullifier
+    /// Verify the public pure-`SHA-256` invariants on `self` (structure, spent-set nullifier
     /// non-membership, depth-20 Merkle inclusion against `anchor_root`, and `WOTS+-SHA256`
     /// `HashMerkleSignature` spend authorization on every input).
+    ///
+    /// Scope limit — this is NOT a settlement gate on its own. It does not check nullifier
+    /// derivation: a fabricated nullifier passes here, and the same note could then be spent
+    /// again under its true nullifier. Nullifier derivation is checked only by
+    /// [`Self::verify_with_openings`] (and, in production, by the future STARK relation).
+    /// Likewise, WOTS+ `(owner_pq_root, leaf_index)` uniqueness is enforced only within this
+    /// bundle; cross-bundle leaf reuse is prevented by wallet `sign_next` state and must be
+    /// tracked at settlement by recording used `(owner_pq_root, leaf_index)` pairs.
+    /// Settlement must therefore never rely on this function alone.
     pub fn verify_public_authorization(
         &self,
         spent_nullifiers: &BTreeSet<[u8; 32]>,

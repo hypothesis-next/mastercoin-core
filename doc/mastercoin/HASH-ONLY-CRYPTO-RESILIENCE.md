@@ -130,7 +130,11 @@ OKM = HMAC-SHA256(key = PRK, msg = "expand\x01")
 
 ### 4.2 Pinning `shielded v3` Strictly to Hash-Only Soundness
 
-> **Reference wire layer (Wave 5):** `rust/crates/mastercoin-wire/src/shielded_v3.rs` implements the hash-only primitives — HMAC-SHA256 nullifiers (`derive_nullifier_v3`, PRF seed domain-separated from WOTS+ keys), SHA-256 note-commitment Merkle frontier / sparse tree / 676-byte membership proofs, and `ShieldedV3Bundle` with network-bound sighash, `HashMerkle` (WOTS+) input authorization, conservation, double-spend and leaf-reuse rejection. It is wire/reference only: no activation, no `mastercoin-shielded` or consensus changes; STARK value proofs remain future work.
+> **Reference wire layer (Wave 5):** `rust/crates/mastercoin-wire/src/shielded_v3.rs` implements the hash-only primitives — HMAC-SHA256 nullifiers (`derive_nullifier_v3`, PRF seed domain-separated from WOTS+ keys), SHA-256 note-commitment Merkle frontier / sparse tree / 676-byte membership proofs, and `ShieldedV3Bundle` with network-bound sighash, `HashMerkle` (WOTS+) input authorization, conservation, and intra-bundle nullifier / WOTS+ leaf-reuse rejection. Scope: the public
+  verifier (`verify_public_authorization`) does not check nullifier derivation and must
+  never gate settlement alone — that check lives in `verify_with_openings` / the future
+  STARK relation — and cross-bundle WOTS+ leaf reuse is a settlement-layer tracking duty
+  (used `(owner_pq_root, leaf_index)` pairs), not a bundle-local guarantee. It is wire/reference only: no activation, no `mastercoin-shielded` or consensus changes; STARK value proofs remain future work.
 
 To eliminate the Tier-2/Tier-3 Pedersen discrete-log forgery vector (`log_G(H_asset)`), the reserved `shielded v3` upgrade target ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §4.2) is pinned strictly to **hash-only assumptions** (dropping lattice `ML-DSA`):
 
