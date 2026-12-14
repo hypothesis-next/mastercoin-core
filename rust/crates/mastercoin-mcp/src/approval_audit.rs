@@ -110,14 +110,14 @@ fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-/// Validates `actor_id` and `actor_roles` (`<= 16` non-empty role strings) and
-/// returns a defensive owned snapshot of `actor_roles`.
+/// Validates `actor_id` and `actor_roles` (`1..=16` unique non-empty trimmed role strings)
+/// and returns a defensive owned snapshot of `actor_roles`.
 pub fn validate_actor_principal(
     actor_id: &str,
     actor_roles: &[String],
 ) -> Result<Vec<String>, String> {
-    if actor_id.trim().is_empty() {
-        return Err("actor_id must not be empty".to_string());
+    if actor_id.trim().is_empty() || actor_id != actor_id.trim() {
+        return Err("actor_id must be a non-empty trimmed string".to_string());
     }
     if actor_id.len() > MAX_ACTOR_ID_LEN || has_control_chars(actor_id) {
         return Err(format!(
@@ -125,23 +125,29 @@ pub fn validate_actor_principal(
             MAX_ACTOR_ID_LEN
         ));
     }
-    if actor_roles.len() > MAX_ACTOR_ROLES {
+    if actor_roles.is_empty() || actor_roles.len() > MAX_ACTOR_ROLES {
         return Err(format!(
-            "actor_roles count {} exceeds maximum of {} roles",
+            "actor_roles count {} must be in 1..={} roles",
             actor_roles.len(),
             MAX_ACTOR_ROLES
         ));
     }
     let mut snapshot = Vec::with_capacity(actor_roles.len());
     for (idx, role) in actor_roles.iter().enumerate() {
-        if role.trim().is_empty() {
-            return Err(format!("actor_roles[{}] must not be empty", idx));
+        if role.trim().is_empty() || role != role.trim() {
+            return Err(format!(
+                "actor_roles[{}] must be a non-empty trimmed string",
+                idx
+            ));
         }
         if role.len() > MAX_ROLE_LEN || has_control_chars(role) {
             return Err(format!(
                 "actor_roles[{}] must be <= {} printable characters without control bytes",
                 idx, MAX_ROLE_LEN
             ));
+        }
+        if snapshot.contains(role) {
+            return Err(format!("actor_roles contains duplicate role '{}'", role));
         }
         snapshot.push(role.clone());
     }
@@ -257,6 +263,12 @@ pub fn append_audit_entry_jsonl(path: &Path, entry: &ApprovalAuditEntry) -> Resu
     let mut file = opts
         .open(path)
         .map_err(|e| format!("open approval audit log '{}': {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 approval audit log '{}': {}", path.display(), e))?;
+    }
     let line = entry.to_jsonl_line();
     file.write_all(line.as_bytes())
         .and_then(|()| file.flush())

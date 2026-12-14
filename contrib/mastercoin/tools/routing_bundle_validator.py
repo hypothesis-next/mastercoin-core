@@ -123,10 +123,10 @@ MAX_CEL_TOKENS = 512
 MAX_CEL_DEPTH = 64
 MAX_ATTR_PATH_SEGMENTS = 16
 
-_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
-_FLOAT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)\.[0-9]+(?:[eE][+-]?[0-9]+)?$")
-_KEY_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)\Z")
+_FLOAT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)\.[0-9]+(?:[eE][+-]?[0-9]+)?\Z")
+_KEY_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
 
 
 # ---------------------------------------------------------------------------

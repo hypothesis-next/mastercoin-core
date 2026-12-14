@@ -66,9 +66,9 @@ ALLOWED_APPROVAL_KEYS = frozenset({
     "decision",
 })
 
-_HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _ISO8601_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?$"
+    r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?\Z"
 )
 
 
@@ -90,7 +90,7 @@ def _has_control_chars(text):
 
 def validate_iso8601_timestamp(raw, field_name="approved_at_utc"):
     """Validate an ISO-8601 date-time string across Python 3 stdlib versions."""
-    if not isinstance(raw, str) or not raw:
+    if not isinstance(raw, str) or not raw or _has_control_chars(raw):
         raise ManifestValidationError(f"{field_name} must be a non-empty ISO-8601 string")
     m = _ISO8601_RE.match(raw)
     if not m:
@@ -114,7 +114,7 @@ def validate_iso8601_timestamp(raw, field_name="approved_at_utc"):
 
 
 def validate_actor_roles(roles, context="actor_roles"):
-    """Enforce Ductor #201 1D role-snapshot bounds: 1..=16 unique non-empty strings."""
+    """Enforce Ductor #201 1D role-snapshot bounds: 1..=16 unique non-empty trimmed strings."""
     if not isinstance(roles, list):
         raise ManifestValidationError(f"{context} must be a 1D JSON array (list)")
     for idx, item in enumerate(roles):
@@ -126,9 +126,14 @@ def validate_actor_roles(roles, context="actor_roles"):
             raise ManifestValidationError(
                 f"{context}[{idx}] must be a string, got {type(item).__name__}"
             )
-        if not item.strip() or len(item) > MAX_ROLE_LEN or _has_control_chars(item):
+        if (
+            not item.strip()
+            or item != item.strip()
+            or len(item) > MAX_ROLE_LEN
+            or _has_control_chars(item)
+        ):
             raise ManifestValidationError(
-                f"{context}[{idx}] must be a non-empty string <= {MAX_ROLE_LEN} chars without control characters"
+                f"{context}[{idx}] must be a non-empty trimmed string <= {MAX_ROLE_LEN} chars without control characters"
             )
     if len(roles) < 1 or len(roles) > MAX_ACTOR_ROLES:
         raise ManifestValidationError(
@@ -241,11 +246,12 @@ def validate_manifest_schema(manifest):
         if (
             not isinstance(actor_id, str)
             or not actor_id.strip()
+            or actor_id != actor_id.strip()
             or len(actor_id) > MAX_ACTOR_ID_LEN
             or _has_control_chars(actor_id)
         ):
             raise ManifestValidationError(
-                f"{ctx}.actor_id must be a non-empty string <= {MAX_ACTOR_ID_LEN} chars"
+                f"{ctx}.actor_id must be a non-empty trimmed string <= {MAX_ACTOR_ID_LEN} chars"
             )
 
         validate_actor_roles(rec["actor_roles"], context=f"{ctx}.actor_roles")

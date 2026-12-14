@@ -380,6 +380,37 @@ bool DeactivateFeature(uint16_t featureId, int transactionBlock) {}
             self.assertNotEqual(rc_bad, 0)
             self.assertIn("RETIRED", err_buf2.getvalue())
 
+    def test_trailing_newline_and_whitespace_padding_sybil_bypasses_refused(self):
+        state, cb = self._make_counter_callback()
+
+        # 1. Trailing '\n' on ZERO_SHA256, valid SHA-256, and ISO-8601 timestamp must all fail with 0 calls.
+        for bad_mut in (
+            lambda m: m.update({"stage0_replay_sha256": ("0" * 64) + "\n"}),
+            lambda m: m.update({"stage0_replay_sha256": ("a" * 64) + "\n"}),
+            lambda m: m["approvals"][0].update({"approved_at_utc": "2026-12-14T01:30:00Z\n"}),
+            lambda m: m["approvals"][0].update({"actor_roles": ["steward", " steward "]}),
+            lambda m: m["approvals"][0].update({"actor_id": "steward-alice "}),
+        ):
+            m = _valid_stm_manifest()
+            bad_mut(m)
+            with self.assertRaises(aam.ManifestValidationError):
+                aam.authorize_and_execute_signing(m, "mainnet", REPO_ROOT, cb)
+            self.assertEqual(state["calls"], 0)
+
+        # 2. Whitespace-padded single co-signer attempting to satisfy required_quorum=3 must fail with 0 calls.
+        sybil = _valid_stm_manifest()
+        base_rec = dict(sybil["approvals"][0])
+        sybil["approvals"] = [
+            dict(base_rec, actor_id="steward-alice"),
+            dict(base_rec, actor_id="steward-alice "),
+            dict(base_rec, actor_id=" steward-alice"),
+        ]
+        with self.assertRaises(aam.ManifestValidationError):
+            aam.authorize_and_execute_signing(
+                sybil, "mainnet", REPO_ROOT, cb, required_quorum=3
+            )
+        self.assertEqual(state["calls"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

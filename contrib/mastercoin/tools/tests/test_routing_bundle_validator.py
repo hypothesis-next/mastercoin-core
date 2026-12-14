@@ -768,6 +768,18 @@ rules:
         with self.assertRaisesRegex(rbv.BundleValidationError, r"'weight'"):
             rbv.validate_bundle(huge_weight)
 
+        # JSON trailing '\n' in handle / recipient id / pool name must be rejected (no self-QA bypass)
+        for mutate_nl in (
+            lambda b: b.update({"bundle_id": "bad-slug\n"}),
+            lambda b: b["pools"][0].update({"name": "p1\n"}),
+            lambda b: b["recipients"][0].update({"id": "agent-alpha\n"}),
+            lambda b: b["recipients"][0].update({"name": "agent-alpha\n"}),
+        ):
+            nl_raw = rbv.parse_raw_bundle(MINIMAL_VALID_YAML)
+            mutate_nl(nl_raw)
+            with self.assertRaises(rbv.BundleValidationError):
+                rbv.validate_bundle(rbv.parse_literal_json(json.dumps(nl_raw)))
+
 
 if __name__ == "__main__":
     unittest.main()

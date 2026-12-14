@@ -2733,11 +2733,15 @@ mod tests {
         let too_many_roles: Vec<String> = (0..17).map(|i| format!("role-{}", i)).collect();
         let bad_configs: Vec<(String, Vec<String>)> = vec![
             ("op".to_string(), too_many_roles),
+            ("op".to_string(), vec![]),
             ("op".to_string(), vec!["".to_string()]),
             ("op".to_string(), vec!["operator".to_string(), "   ".to_string()]),
+            ("op".to_string(), vec![" operator ".to_string()]),
+            ("op".to_string(), vec!["operator".to_string(), "operator".to_string()]),
             ("op".to_string(), vec!["op\ninjected".to_string()]),
             ("".to_string(), vec!["operator".to_string()]),
             ("   ".to_string(), vec!["operator".to_string()]),
+            (" op ".to_string(), vec!["operator".to_string()]),
         ];
 
         for (bad_id, bad_roles) in bad_configs {

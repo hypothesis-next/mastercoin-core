@@ -2193,10 +2193,10 @@ mod tests {
                 ckpt.merkle_root,
             )
             .unwrap();
-        assert!(resolution
+        resolution
             .receipt
             .verify_against_terms(&terms, &funding_op)
-            .unwrap());
+            .unwrap();
 
         let selective_proof = sign_and_export_selective_receipt_proof(
             &journal,

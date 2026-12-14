@@ -282,8 +282,8 @@ impl SignedDisputeReceipt {
         sha256(&buf)
     }
 
-    /// Verify structural invariants and the arbiter's DER ECDSA signature.
-    pub fn verify(&self) -> Result<bool, DisputeError> {
+    /// Verify structural invariants and the arbiter's DER ECDSA signature (fails closed with `Err`).
+    pub fn verify(&self) -> Result<(), DisputeError> {
         if self.version != 1 {
             return Err(DisputeError::InvalidReceipt(format!(
                 "unsupported dispute receipt version {}",
@@ -344,8 +344,14 @@ impl SignedDisputeReceipt {
         }
         validate_compressed_pubkey(&self.arbiter_pubkey)
             .map_err(DisputeError::InvalidReceipt)?;
-        verify_ecdsa_der(&self.arbiter_pubkey, &self.signing_digest(), &self.signature)
-            .map_err(DisputeError::InvalidReceipt)
+        let sig_ok = verify_ecdsa_der(&self.arbiter_pubkey, &self.signing_digest(), &self.signature)
+            .map_err(DisputeError::InvalidReceipt)?;
+        if !sig_ok {
+            return Err(DisputeError::InvalidReceipt(
+                "ECDSA signature verification failed".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Verify receipt signature, outpoint binding, arbiter authorization, and exact `u128`
@@ -354,7 +360,7 @@ impl SignedDisputeReceipt {
         &self,
         terms: &EscrowTerms,
         expected_outpoint: &OutPoint,
-    ) -> Result<bool, DisputeError> {
+    ) -> Result<(), DisputeError> {
         if &self.funding_outpoint != expected_outpoint {
             return Err(DisputeError::InvalidReceipt(
                 "funding_outpoint mismatch".to_string(),
@@ -889,7 +895,7 @@ mod tests {
             max_amt
         );
         assert_eq!(res.settlement_legs.len(), 3);
-        assert!(res.receipt.verify_against_terms(&terms, &op).unwrap());
+        res.receipt.verify_against_terms(&terms, &op).unwrap();
 
         // Verify all 3 emitted SettlementLegs build and co-sign cleanly via flow.rs!
         let escrow_script = terms.validate_and_script().unwrap();
@@ -1040,10 +1046,11 @@ mod tests {
         );
         assert_eq!(coord.record_warranty_reversal(120_000_000).unwrap(), 0);
 
-        // Tampering with SignedDisputeReceipt invalidates verification.
+        // Tampering with SignedDisputeReceipt invalidates verification (fails closed with Err).
         let mut tampered = res.receipt.clone();
         tampered.journal_checkpoint_root[0] ^= 0x01;
-        assert!(!tampered.verify().unwrap());
+        assert!(tampered.verify().is_err());
+        assert!(tampered.verify_against_terms(&terms, &op).is_err());
     }
 
     #[test]
