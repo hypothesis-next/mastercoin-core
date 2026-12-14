@@ -17,9 +17,11 @@
 //          order and caches the SHA-256 midstate up to dummy offset a6, skipping
 //          ~70-95% of script_code hashing in the inner (a7, a8) loop.
 //   2. 8-bit precomputed affine table for k*G (max 31 mixed additions, 0 doublings).
-//   3. Dual-recid recovery: computes Z = (-z * r^-1)*G once and checks BOTH
-//      recid=0 (Z + P0) and recid=1 (Z - P0) — 2x hit rate for ~1x EC work.
-//   4. Montgomery batch modular inversion (1 fe_inv per 128 pubkeys).
+//   3. 8-way EC pubkey recovery: computes Z = (-z * r^-1)*G once and checks
+//      recid=0..3 (Z +/- P0 at x=r, plus Z +/- P2 at x=r+N when dual-on-curve)
+//      across BOTH 33-byte compressed and 65-byte uncompressed key_nonce
+//      encodings — up to 8 puzzle tries per k*G (~4x throughput).
+//   4. Montgomery batch modular inversion (1 fe_inv per 128 points / 256 hashes).
 //   5. 3-byte early-exit DER header filter (0x30 0x1d 0x02 / 0x30 0x11 0x02)
 //      before strict BIP 66 low-S DER validation.
 //   6. Spendable-only Pinning search: qsb_sequence in [0x80000000, 0xFFFFFFFE]
@@ -621,6 +623,7 @@ __device__ __constant__ uint32_t SHA256_K[64] = {
 };
 #endif
 
+#ifndef __CUDA_ARCH__
 static constexpr uint32_t SHA256_K_HOST[64] = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
     0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
@@ -631,6 +634,7 @@ static constexpr uint32_t SHA256_K_HOST[64] = {
     0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
     0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
 };
+#endif
 
 HDI uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
 HDI uint32_t rotl32(uint32_t x, uint32_t n) { return (x << n) | (x >> (32 - n)); }
@@ -767,6 +771,25 @@ HDI void sha256_33(const uint8_t in[33], uint8_t out[32]) {
     }
 }
 
+HDI void sha256_65(const uint8_t in[65], uint8_t out[32]) {
+    uint32_t s[8];
+    sha256_init(s);
+    sha256_compress(s, in);
+    uint8_t blk[64];
+    blk[0] = in[64];
+    blk[1] = 0x80;
+    for (int i = 2; i < 62; ++i) blk[i] = 0;
+    blk[62] = 0x02; // 520 bits = 0x0208
+    blk[63] = 0x08;
+    sha256_compress(s, blk);
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4 + 0] = static_cast<uint8_t>(s[i] >> 24);
+        out[i * 4 + 1] = static_cast<uint8_t>(s[i] >> 16);
+        out[i * 4 + 2] = static_cast<uint8_t>(s[i] >> 8);
+        out[i * 4 + 3] = static_cast<uint8_t>(s[i]);
+    }
+}
+
 #ifdef __CUDACC__
 __device__ __constant__ uint8_t RMD_RL[80] = {
     0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
@@ -798,6 +821,7 @@ __device__ __constant__ uint8_t RMD_SR[80] = {
 };
 #endif
 
+#ifndef __CUDA_ARCH__
 static constexpr uint8_t RMD_RL_HOST[80] = {
     0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
     7,4,13,1,10,6,15,3,12,0,9,5,2,14,11,8,
@@ -826,17 +850,12 @@ static constexpr uint8_t RMD_SR_HOST[80] = {
     15,5,8,11,14,14,6,14,6,9,12,9,12,5,15,8,
     8,5,12,9,12,5,14,6,8,13,6,5,15,13,11,11
 };
+#endif
 
-// RIPEMD-160 of 33-byte compressed pubkey (single 64-byte block) for Config Ar support
-HD void ripemd160_33(const uint8_t in[33], uint8_t out[20]) {
-    uint8_t blk[64];
-    for (int i = 0; i < 33; ++i) blk[i] = in[i];
-    blk[33] = 0x80;
-    for (int i = 34; i < 56; ++i) blk[i] = 0;
-    // 264 bits little-endian
-    blk[56] = 0x08; blk[57] = 0x01;
-    for (int i = 58; i < 64; ++i) blk[i] = 0;
-
+HD void ripemd160_compress(
+    uint32_t& h0, uint32_t& h1, uint32_t& h2, uint32_t& h3, uint32_t& h4,
+    const uint8_t blk[64])
+{
     uint32_t x[16];
     for (int i = 0; i < 16; ++i) {
         x[i] = static_cast<uint32_t>(blk[i * 4 + 0]) |
@@ -845,7 +864,6 @@ HD void ripemd160_33(const uint8_t in[33], uint8_t out[20]) {
                (static_cast<uint32_t>(blk[i * 4 + 3]) << 24);
     }
 
-    uint32_t h0 = 0x67452301U, h1 = 0xefcdab89U, h2 = 0x98badcfeU, h3 = 0x10325476U, h4 = 0xc3d2e1f0U;
     uint32_t al = h0, bl = h1, cl = h2, dl = h3, el = h4;
     uint32_t ar = h0, br = h1, cr = h2, dr = h3, er = h4;
 
@@ -885,6 +903,43 @@ HD void ripemd160_33(const uint8_t in[33], uint8_t out[20]) {
     h3 = h4 + al + br;
     h4 = h0 + bl + cr;
     h0 = t;
+}
+
+// RIPEMD-160 of 33-byte compressed pubkey (single 64-byte block) for Config Ar support
+HD void ripemd160_33(const uint8_t in[33], uint8_t out[20]) {
+    uint8_t blk[64];
+    for (int i = 0; i < 33; ++i) blk[i] = in[i];
+    blk[33] = 0x80;
+    for (int i = 34; i < 56; ++i) blk[i] = 0;
+    // 264 bits little-endian
+    blk[56] = 0x08; blk[57] = 0x01;
+    for (int i = 58; i < 64; ++i) blk[i] = 0;
+
+    uint32_t h0 = 0x67452301U, h1 = 0xefcdab89U, h2 = 0x98badcfeU, h3 = 0x10325476U, h4 = 0xc3d2e1f0U;
+    ripemd160_compress(h0, h1, h2, h3, h4, blk);
+
+    uint32_t hs[5] = {h0, h1, h2, h3, h4};
+    for (int i = 0; i < 5; ++i) {
+        out[i * 4 + 0] = static_cast<uint8_t>(hs[i]);
+        out[i * 4 + 1] = static_cast<uint8_t>(hs[i] >> 8);
+        out[i * 4 + 2] = static_cast<uint8_t>(hs[i] >> 16);
+        out[i * 4 + 3] = static_cast<uint8_t>(hs[i] >> 24);
+    }
+}
+
+// RIPEMD-160 of 65-byte uncompressed pubkey (two 64-byte blocks) for Config Ar 8-way support
+HD void ripemd160_65(const uint8_t in[65], uint8_t out[20]) {
+    uint32_t h0 = 0x67452301U, h1 = 0xefcdab89U, h2 = 0x98badcfeU, h3 = 0x10325476U, h4 = 0xc3d2e1f0U;
+    ripemd160_compress(h0, h1, h2, h3, h4, in);
+
+    uint8_t blk[64];
+    blk[0] = in[64];
+    blk[1] = 0x80;
+    for (int i = 2; i < 56; ++i) blk[i] = 0;
+    // 520 bits (0x0208) little-endian
+    blk[56] = 0x08; blk[57] = 0x02;
+    for (int i = 58; i < 64; ++i) blk[i] = 0;
+    ripemd160_compress(h0, h1, h2, h3, h4, blk);
 
     uint32_t hs[5] = {h0, h1, h2, h3, h4};
     for (int i = 0; i < 5; ++i) {
@@ -959,41 +1014,52 @@ HDI bool is_valid_der_low_s_puzzle(const uint8_t* sig, int len, int test_prefix_
 }
 
 // ---------------------------------------------------------------------------
-// Batched Dual-Recid EC Pubkey Recovery + Puzzle Check (Montgomery Batch Inv)
+// Batched 8-Way EC Pubkey Recovery + Puzzle Check (Montgomery Batch Inv)
 // ---------------------------------------------------------------------------
 
-static constexpr int EC_BATCH = 64; // 64 candidates = 128 pubkeys per fe_inv!
+static constexpr int EC_BATCH = 32; // up to 4 * 32 = 128 EC points (256 puzzle hashes) per fe_inv!
+static constexpr int MAX_PTS_PER_BATCH = 4 * EC_BATCH;
 
 struct HitResult {
     int found;
     uint32_t seq;
     uint32_t locktime;
     int recid;
+    int pubkey_len;
     int indices[9];
-    uint8_t pubkey[33];
+    uint8_t pubkey[65];
     uint8_t hash[32];
 };
 
 // Given up to `count` (<= EC_BATCH) 32-byte sighashes `z_be[i]` and metadata,
-// computes Z_i = (-z_i * r^-1)*G once, checks BOTH recid=0 (Z_i+P0) & recid=1 (Z_i-P0)
-// via Montgomery batch inversion, and returns the index (0..count-1) + recid on hit.
+// computes Z_i = (-z_i * r^-1)*G once, checks recid=0..1 (Z_i +/- P0) and
+// (when has_p2 is true) recid=2..3 (Z_i +/- P2 at x = r + N) across compressed
+// 33-byte and (when allow_uncompressed is true) uncompressed 65-byte key_nonce
+// encodings via a single Montgomery batch inversion.
 HDI bool eval_sighash_batch(
     const uint8_t z_be[][32],
     int count,
     const Fe& neg_r_inv,
     const PtAff& p0,
     const PtAff& p1,
+    bool has_p2,
+    const PtAff& p2,
+    const PtAff& p3,
+    bool allow_uncompressed,
     const PtAff* g_table,
     bool use_ripemd160,
     int test_prefix_bytes,
     int& hit_idx_out,
     int& hit_recid_out,
-    uint8_t hit_pk_out[33],
+    int& hit_pk_len_out,
+    uint8_t hit_pk_out[65],
     uint8_t hit_hash_out[32])
 {
-    PtJac pts[2 * EC_BATCH];
-    Fe z_arr[2 * EC_BATCH];
-    Fe pref[2 * EC_BATCH];
+    if (count <= 0 || count > EC_BATCH) return false;
+
+    PtJac pts[MAX_PTS_PER_BATCH];
+    Fe pref[MAX_PTS_PER_BATCH];
+    const int pts_per_cand = has_p2 ? 4 : 2;
 
     for (int i = 0; i < count; ++i) {
         Fe z_fe, k;
@@ -1001,32 +1067,37 @@ HDI bool eval_sighash_batch(
         sc_mul_mod_n(k, z_fe, neg_r_inv);
         PtJac Z;
         pt_mul_g_table(Z, k, g_table);
-        pt_add_mixed(pts[2 * i + 0], Z, p0);
-        pt_add_mixed(pts[2 * i + 1], Z, p1);
-    }
-
-    int total = 2 * count;
-    for (int m = 0; m < total; ++m) {
-        if (pts[m].inf || fe_is_zero(pts[m].z)) {
-            fe_set_one(z_arr[m]);
-        } else {
-            z_arr[m] = pts[m].z;
+        int base_m = pts_per_cand * i;
+        pt_add_mixed(pts[base_m + 0], Z, p0);
+        pt_add_mixed(pts[base_m + 1], Z, p1);
+        if (has_p2) {
+            pt_add_mixed(pts[base_m + 2], Z, p2);
+            pt_add_mixed(pts[base_m + 3], Z, p3);
         }
     }
 
-    pref[0] = z_arr[0];
+    int total = pts_per_cand * count;
+    for (int m = 0; m < total; ++m) {
+        if (pts[m].inf || fe_is_zero(pts[m].z)) {
+            pts[m].inf = true;
+            fe_set_one(pts[m].z);
+        }
+    }
+
+    pref[0] = pts[0].z;
     for (int m = 1; m < total; ++m) {
-        fe_mul(pref[m], pref[m - 1], z_arr[m]);
+        fe_mul(pref[m], pref[m - 1], pts[m].z);
     }
 
     Fe inv;
     fe_inv(inv, pref[total - 1]);
 
+    const int ph_len = use_ripemd160 ? 20 : 32;
     for (int m = total - 1; m >= 0; --m) {
         Fe zinv;
         if (m > 0) {
             fe_mul(zinv, inv, pref[m - 1]);
-            fe_mul(inv, inv, z_arr[m]);
+            fe_mul(inv, inv, pts[m].z);
         } else {
             zinv = inv;
         }
@@ -1038,24 +1109,47 @@ HDI bool eval_sighash_batch(
         fe_mul(ax, pts[m].x, z2);
         fe_mul(ay, pts[m].y, z3);
 
-        uint8_t pk[33];
-        pk[0] = (ay.d[0] & 1ULL) ? 0x03 : 0x02;
-        fe_to_be32(pk + 1, ax);
+        uint8_t pk33[33];
+        pk33[0] = (ay.d[0] & 1ULL) ? 0x03 : 0x02;
+        fe_to_be32(pk33 + 1, ax);
 
         uint8_t ph[32] = {0};
-        int ph_len = use_ripemd160 ? 20 : 32;
         if (use_ripemd160) {
-            ripemd160_33(pk, ph);
+            ripemd160_33(pk33, ph);
         } else {
-            sha256_33(pk, ph);
+            sha256_33(pk33, ph);
         }
 
         if (is_valid_der_low_s_puzzle(ph, ph_len, test_prefix_bytes)) {
-            hit_idx_out = m >> 1;
-            hit_recid_out = m & 1;
-            for (int j = 0; j < 33; ++j) hit_pk_out[j] = pk[j];
+            hit_idx_out = has_p2 ? (m >> 2) : (m >> 1);
+            hit_recid_out = has_p2 ? (m & 3) : (m & 1);
+            hit_pk_len_out = 33;
+            for (int j = 0; j < 33; ++j) hit_pk_out[j] = pk33[j];
             for (int j = 0; j < 32; ++j) hit_hash_out[j] = ph[j];
             return true;
+        }
+
+        if (allow_uncompressed) {
+            uint8_t pk65[65];
+            pk65[0] = 0x04;
+            for (int j = 0; j < 32; ++j) pk65[1 + j] = pk33[1 + j];
+            fe_to_be32(pk65 + 33, ay);
+
+            uint8_t ph65[32] = {0};
+            if (use_ripemd160) {
+                ripemd160_65(pk65, ph65);
+            } else {
+                sha256_65(pk65, ph65);
+            }
+
+            if (is_valid_der_low_s_puzzle(ph65, ph_len, test_prefix_bytes)) {
+                hit_idx_out = has_p2 ? (m >> 2) : (m >> 1);
+                hit_recid_out = has_p2 ? (m & 3) : (m & 1);
+                hit_pk_len_out = 65;
+                for (int j = 0; j < 65; ++j) hit_pk_out[j] = pk65[j];
+                for (int j = 0; j < 32; ++j) hit_hash_out[j] = ph65[j];
+                return true;
+            }
         }
     }
     return false;
@@ -1076,6 +1170,10 @@ struct PinningParams {
     Fe neg_r_inv;
     PtAff p0;
     PtAff p1;
+    bool has_p2;
+    PtAff p2;
+    PtAff p3;
+    bool allow_uncompressed;
     bool use_ripemd160;
     int test_prefix_bytes;
 };
@@ -1120,16 +1218,19 @@ __global__ void pinning_cuda_kernel(
             uint32_t lt = params.lt_start + static_cast<uint32_t>(base + i);
             compute_pinning_sighash(params, lt, z_be[i]);
         }
-        int hidx = -1, hrec = -1;
-        uint8_t hpk[33], hhash[32];
+        int hidx = -1, hrec = -1, hpk_len = 33;
+        uint8_t hpk[65], hhash[32];
         if (eval_sighash_batch(
-                z_be, cnt, params.neg_r_inv, params.p0, params.p1, g_table,
-                params.use_ripemd160, params.test_prefix_bytes, hidx, hrec, hpk, hhash)) {
+                z_be, cnt, params.neg_r_inv, params.p0, params.p1,
+                params.has_p2, params.p2, params.p3, params.allow_uncompressed,
+                g_table, params.use_ripemd160, params.test_prefix_bytes,
+                hidx, hrec, hpk_len, hpk, hhash)) {
             if (atomicCAS(&hit_out->found, 0, 1) == 0) {
                 hit_out->seq = params.qsb_sequence;
                 hit_out->locktime = params.lt_start + static_cast<uint32_t>(base + hidx);
                 hit_out->recid = hrec;
-                for (int j = 0; j < 33; ++j) hit_out->pubkey[j] = hpk[j];
+                hit_out->pubkey_len = hpk_len;
+                for (int j = 0; j < hpk_len; ++j) hit_out->pubkey[j] = hpk[j];
                 for (int j = 0; j < 32; ++j) hit_out->hash[j] = hhash[j];
             }
             return;
@@ -1155,6 +1256,10 @@ struct RoundTailParams {
     Fe neg_r_inv;
     PtAff p0;
     PtAff p1;
+    bool has_p2;
+    PtAff p2;
+    PtAff p3;
+    bool allow_uncompressed;
     bool use_ripemd160;
     int test_prefix_bytes;
 };
@@ -1231,17 +1336,20 @@ __global__ void round_cuda_kernel(
             unrank_pair(static_cast<uint32_t>(base + i), params.num_candidates, p_j1[i], p_j2[i]);
             compute_round_pair_sighash(params, tail_buf, rel_off, rel_len, p_j1[i], p_j2[i], z_be[i]);
         }
-        int hidx = -1, hrec = -1;
-        uint8_t hpk[33], hhash[32];
+        int hidx = -1, hrec = -1, hpk_len = 33;
+        uint8_t hpk[65], hhash[32];
         if (eval_sighash_batch(
-                z_be, cnt, params.neg_r_inv, params.p0, params.p1, g_table,
-                params.use_ripemd160, params.test_prefix_bytes, hidx, hrec, hpk, hhash)) {
+                z_be, cnt, params.neg_r_inv, params.p0, params.p1,
+                params.has_p2, params.p2, params.p3, params.allow_uncompressed,
+                g_table, params.use_ripemd160, params.test_prefix_bytes,
+                hidx, hrec, hpk_len, hpk, hhash)) {
             if (atomicCAS(&hit_out->found, 0, 1) == 0) {
                 hit_out->recid = hrec;
+                hit_out->pubkey_len = hpk_len;
                 for (int k = 0; k < 7; ++k) hit_out->indices[k] = params.outer_sorted[k];
                 hit_out->indices[7] = static_cast<int>(params.base_a6_plus_1 + p_j1[hidx]);
                 hit_out->indices[8] = static_cast<int>(params.base_a6_plus_1 + p_j2[hidx]);
-                for (int j = 0; j < 33; ++j) hit_out->pubkey[j] = hpk[j];
+                for (int j = 0; j < hpk_len; ++j) hit_out->pubkey[j] = hpk[j];
                 for (int j = 0; j < 32; ++j) hit_out->hash[j] = hhash[j];
             }
             return;
@@ -1254,9 +1362,15 @@ __global__ void round_cuda_kernel(
 // Host Utilities: Hex, Job File Parser, Combinadic Unranking
 // ---------------------------------------------------------------------------
 
+static constexpr size_t MAX_JOB_HEX_BYTES = 16U * 1024U * 1024U;
+
 static std::vector<uint8_t> hex_to_bytes(const std::string& s) {
     if (s.size() % 2 != 0) {
         std::fprintf(stderr, "ERROR: odd-length hex string\n");
+        std::exit(2);
+    }
+    if ((s.size() / 2) > MAX_JOB_HEX_BYTES) {
+        std::fprintf(stderr, "ERROR: hex field exceeds %zu-byte limit\n", MAX_JOB_HEX_BYTES);
         std::exit(2);
     }
     std::vector<uint8_t> out(s.size() / 2);
@@ -1300,10 +1414,14 @@ static Fe hex32_to_fe(const std::string& hex) {
 
 struct JobFile {
     std::string stage;          // "pinning", "round1", "round2"
-    std::string hash_mode;      // "sha256" or "ripemd160"
-    Fe neg_r_inv;
-    PtAff p0;
-    PtAff p1;
+    std::string hash_mode{"sha256"}; // "sha256" or "ripemd160"
+    Fe neg_r_inv{};
+    PtAff p0{};
+    PtAff p1{};
+    bool has_p2{false};
+    PtAff p2{};
+    PtAff p3{};
+    bool allow_uncompressed{false};
 
     // Pinning layout: pre_seq || u32_le(seq) || post_seq_pre_lt || u32_le(lt) || 01000000
     std::vector<uint8_t> pre_seq;
@@ -1318,13 +1436,35 @@ struct JobFile {
     std::vector<int> dummy_orig_idx;   // maps sorted index -> original index in bundle
 };
 
+static bool pt_aff_is_on_curve(const PtAff& pt) {
+    if (fe_ge_p(pt.x) || fe_ge_p(pt.y)) return false;
+    Fe x2, x3, rhs, y2, seven;
+    fe_set_zero(seven);
+    seven.d[0] = 7ULL;
+    fe_sqr(x2, pt.x);
+    fe_mul(x3, x2, pt.x);
+    fe_add(rhs, x3, seven);
+    fe_sqr(y2, pt.y);
+    return (y2.d[0] == rhs.d[0] && y2.d[1] == rhs.d[1] &&
+            y2.d[2] == rhs.d[2] && y2.d[3] == rhs.d[3]);
+}
+
 static JobFile load_job_file(const std::string& path) {
     std::ifstream f(path);
     if (!f) {
         std::fprintf(stderr, "ERROR: cannot open job file '%s'\n", path.c_str());
         std::exit(2);
     }
+    auto parse_bool01 = [](const char* key, const std::string& val) -> bool {
+        if (val == "1" || val == "true") return true;
+        if (val == "0" || val == "false") return false;
+        std::fprintf(stderr, "ERROR: invalid boolean for %s: '%s'\n", key, val.c_str());
+        std::exit(2);
+    };
+
     JobFile job;
+    bool got_neg_r_inv = false, got_p0_x = false, got_p0_y = false;
+    bool got_p2_x = false, got_p2_y = false;
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty() || line[0] == '#') continue;
@@ -1336,9 +1476,13 @@ static JobFile load_job_file(const std::string& path) {
 
         if (k == "stage") job.stage = v;
         else if (k == "hash_mode") job.hash_mode = v;
-        else if (k == "neg_r_inv_hex") job.neg_r_inv = hex32_to_fe(v);
-        else if (k == "p0_x_hex") job.p0.x = hex32_to_fe(v);
-        else if (k == "p0_y_hex") job.p0.y = hex32_to_fe(v);
+        else if (k == "neg_r_inv_hex") { job.neg_r_inv = hex32_to_fe(v); got_neg_r_inv = true; }
+        else if (k == "p0_x_hex") { job.p0.x = hex32_to_fe(v); got_p0_x = true; }
+        else if (k == "p0_y_hex") { job.p0.y = hex32_to_fe(v); got_p0_y = true; }
+        else if (k == "has_p2") job.has_p2 = parse_bool01("has_p2", v);
+        else if (k == "p2_x_hex") { job.p2.x = hex32_to_fe(v); got_p2_x = true; }
+        else if (k == "p2_y_hex") { job.p2.y = hex32_to_fe(v); got_p2_y = true; }
+        else if (k == "allow_uncompressed") job.allow_uncompressed = parse_bool01("allow_uncompressed", v);
         else if (k == "pre_seq_hex") job.pre_seq = hex_to_bytes(v);
         else if (k == "post_seq_pre_lt_hex") job.post_seq_pre_lt = hex_to_bytes(v);
         else if (k == "round_header_hex") job.round_header = hex_to_bytes(v);
@@ -1346,19 +1490,70 @@ static JobFile load_job_file(const std::string& path) {
         else if (k == "round_suffix_hex") job.round_suffix = hex_to_bytes(v);
         else if (k == "dummy") {
             // format: offset,len,orig_idx
-            uint32_t off = 0, len = 0;
-            int orig = 0;
-            if (std::sscanf(v.c_str(), "%u,%u,%d", &off, &len, &orig) != 3) {
+            long long off_ll = -1, len_ll = -1, orig_ll = -1;
+            char extra = '\0';
+            if (std::sscanf(v.c_str(), "%lld,%lld,%lld%c", &off_ll, &len_ll, &orig_ll, &extra) != 3 ||
+                off_ll < 0 || len_ll <= 0 || orig_ll < 0 ||
+                off_ll > 0x7FFFFFFFLL || len_ll > 0x7FFFFFFFLL || orig_ll > 0x7FFFFFFFLL) {
                 std::fprintf(stderr, "ERROR: malformed dummy line '%s'\n", v.c_str());
                 std::exit(2);
             }
-            job.dummy_off.push_back(off);
-            job.dummy_len.push_back(len);
-            job.dummy_orig_idx.push_back(orig);
+            job.dummy_off.push_back(static_cast<uint32_t>(off_ll));
+            job.dummy_len.push_back(static_cast<uint32_t>(len_ll));
+            job.dummy_orig_idx.push_back(static_cast<int>(orig_ll));
         }
+    }
+    if (job.stage != "pinning" && job.stage != "round1" && job.stage != "round2") {
+        std::fprintf(stderr, "ERROR: invalid or missing job stage '%s'\n", job.stage.c_str());
+        std::exit(2);
+    }
+    if (job.hash_mode != "sha256" && job.hash_mode != "ripemd160") {
+        std::fprintf(stderr, "ERROR: unsupported hash_mode '%s'\n", job.hash_mode.c_str());
+        std::exit(2);
+    }
+    if (!got_neg_r_inv || !got_p0_x || !got_p0_y || !pt_aff_is_on_curve(job.p0)) {
+        std::fprintf(stderr, "ERROR: job file missing or invalid secp256k1 p0 / neg_r_inv\n");
+        std::exit(2);
     }
     job.p1.x = job.p0.x;
     fe_neg(job.p1.y, job.p0.y);
+
+    if (job.has_p2) {
+        if (!got_p2_x || !got_p2_y || !pt_aff_is_on_curve(job.p2)) {
+            std::fprintf(stderr, "ERROR: has_p2=1 requires valid on-curve p2_x_hex and p2_y_hex\n");
+            std::exit(2);
+        }
+        job.p3.x = job.p2.x;
+        fe_neg(job.p3.y, job.p2.y);
+    }
+
+    if (job.stage == "pinning") {
+        if (!job.dummy_off.empty()) {
+            std::fprintf(stderr, "ERROR: dummy entries are not valid in pinning stage\n");
+            std::exit(2);
+        }
+    } else {
+        if (job.dummy_off.size() < 9 || job.dummy_off.size() > 256) {
+            std::fprintf(stderr, "ERROR: round stage requires 9..256 dummy entries (got %zu)\n",
+                         job.dummy_off.size());
+            std::exit(2);
+        }
+        for (size_t i = 0; i < job.dummy_off.size(); ++i) {
+            uint64_t end_i = static_cast<uint64_t>(job.dummy_off[i]) + static_cast<uint64_t>(job.dummy_len[i]);
+            if (end_i > job.round_sc_base.size() ||
+                (i > 0 && job.dummy_off[i] < job.dummy_off[i - 1] + job.dummy_len[i - 1])) {
+                std::fprintf(stderr, "ERROR: out-of-bounds or overlapping dummy offset at index %zu\n", i);
+                std::exit(2);
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (job.dummy_orig_idx[j] == job.dummy_orig_idx[i]) {
+                    std::fprintf(stderr, "ERROR: duplicate dummy orig_idx %d at index %zu\n",
+                                 job.dummy_orig_idx[i], i);
+                    std::exit(2);
+                }
+            }
+        }
+    }
     return job;
 }
 
@@ -1447,16 +1642,54 @@ static void prepare_round_tail(
     params.neg_r_inv = job.neg_r_inv;
     params.p0 = job.p0;
     params.p1 = job.p1;
+    params.has_p2 = job.has_p2;
+    params.p2 = job.p2;
+    params.p3 = job.p3;
+    params.allow_uncompressed = job.allow_uncompressed;
     params.use_ripemd160 = (job.hash_mode == "ripemd160");
 }
 
 // ---------------------------------------------------------------------------
 // Parity Evaluation Mode (--eval-pinning / --eval-round)
-// Prints exact sighash, recid0/recid1 compressed pubkeys, puzzle hashes & DER check
-// so Python tests can verify 100% bit-for-bit parity against qsb_signet_grind.py!
+// Prints exact sighash, recid0..3 compressed & uncompressed pubkeys, puzzle
+// hashes & DER check so Python tests can verify 100% bit-for-bit parity!
 // ---------------------------------------------------------------------------
 
+static void emit_eval_point(const char* label, const PtJac& q, bool rip) {
+    if (q.inf || fe_is_zero(q.z)) return;
+    Fe zi, z2, z3, ax, ay;
+    fe_inv(zi, q.z); fe_sqr(z2, zi); fe_mul(z3, z2, zi);
+    fe_mul(ax, q.x, z2); fe_mul(ay, q.y, z3);
+
+    uint8_t pk33[33];
+    pk33[0] = (ay.d[0] & 1ULL) ? 0x03 : 0x02;
+    fe_to_be32(pk33 + 1, ax);
+    uint8_t ph33[32] = {0};
+    if (rip) ripemd160_33(pk33, ph33); else sha256_33(pk33, ph33);
+    bool valid33 = is_valid_der_low_s_puzzle(ph33, rip ? 20 : 32, 0);
+    std::printf("%s_pubkey=%s\n%s_hash=%s\n%s_der_valid=%d\n",
+                label, bytes_to_hex(pk33, 33).c_str(),
+                label, bytes_to_hex(ph33, rip ? 20 : 32).c_str(),
+                label, valid33 ? 1 : 0);
+
+    uint8_t pk65[65];
+    pk65[0] = 0x04;
+    std::memcpy(pk65 + 1, pk33 + 1, 32);
+    fe_to_be32(pk65 + 33, ay);
+    uint8_t ph65[32] = {0};
+    if (rip) ripemd160_65(pk65, ph65); else sha256_65(pk65, ph65);
+    bool valid65 = is_valid_der_low_s_puzzle(ph65, rip ? 20 : 32, 0);
+    std::printf("%s_uncomp_pubkey=%s\n%s_uncomp_hash=%s\n%s_uncomp_der_valid=%d\n",
+                label, bytes_to_hex(pk65, 65).c_str(),
+                label, bytes_to_hex(ph65, rip ? 20 : 32).c_str(),
+                label, valid65 ? 1 : 0);
+}
+
 static int run_eval_pinning(const JobFile& job, uint32_t seq, uint32_t lt, const std::vector<PtAff>& g_table) {
+    if (job.stage != "pinning") {
+        std::fprintf(stderr, "ERROR: --eval-pinning requires stage=pinning job (got '%s')\n", job.stage.c_str());
+        return 2;
+    }
     Sha256Ctx ctx;
     sha256_ctx_init(ctx);
     sha256_ctx_update(ctx, job.pre_seq.data(), static_cast<uint32_t>(job.pre_seq.size()));
@@ -1484,30 +1717,27 @@ static int run_eval_pinning(const JobFile& job, uint32_t seq, uint32_t lt, const
     pt_add_mixed(q0, Z, job.p0);
     pt_add_mixed(q1, Z, job.p1);
 
-    auto emit_pt = [&](const char* label, const PtJac& q) {
-        Fe zi, z2, z3, ax, ay;
-        fe_inv(zi, q.z); fe_sqr(z2, zi); fe_mul(z3, z2, zi);
-        fe_mul(ax, q.x, z2); fe_mul(ay, q.y, z3);
-        uint8_t pk[33];
-        pk[0] = (ay.d[0] & 1ULL) ? 0x03 : 0x02;
-        fe_to_be32(pk + 1, ax);
-        uint8_t ph[32] = {0};
-        bool rip = (job.hash_mode == "ripemd160");
-        if (rip) ripemd160_33(pk, ph); else sha256_33(pk, ph);
-        bool valid = is_valid_der_low_s_puzzle(ph, rip ? 20 : 32, 0);
-        std::printf("%s_pubkey=%s\n%s_hash=%s\n%s_der_valid=%d\n",
-                    label, bytes_to_hex(pk, 33).c_str(),
-                    label, bytes_to_hex(ph, rip ? 20 : 32).c_str(),
-                    label, valid ? 1 : 0);
-    };
-
-    std::printf("sighash=%s\n", bytes_to_hex(sh, 32).c_str());
-    emit_pt("recid0", q0);
-    emit_pt("recid1", q1);
+    bool rip = (job.hash_mode == "ripemd160");
+    std::printf("sighash=%s\nhas_p2=%d\nallow_uncompressed=%d\n",
+                bytes_to_hex(sh, 32).c_str(), job.has_p2 ? 1 : 0, job.allow_uncompressed ? 1 : 0);
+    emit_eval_point("recid0", q0, rip);
+    emit_eval_point("recid1", q1, rip);
+    if (job.has_p2) {
+        PtJac q2, q3;
+        pt_add_mixed(q2, Z, job.p2);
+        pt_add_mixed(q3, Z, job.p3);
+        emit_eval_point("recid2", q2, rip);
+        emit_eval_point("recid3", q3, rip);
+    }
     return 0;
 }
 
 static int run_eval_round(const JobFile& job, const std::vector<int>& orig_indices, const std::vector<PtAff>& g_table) {
+    if (job.stage != "round1" && job.stage != "round2") {
+        std::fprintf(stderr, "ERROR: --eval-round requires stage=round1 or round2 job (got '%s')\n",
+                     job.stage.c_str());
+        return 2;
+    }
     // Map original indices -> sorted indices
     std::vector<int> sorted;
     for (int oi : orig_indices) {
@@ -1525,6 +1755,12 @@ static int run_eval_round(const JobFile& job, const std::vector<int>& orig_indic
     if (sorted.size() != 9) {
         std::fprintf(stderr, "ERROR: --eval-round requires 9 indices\n");
         return 2;
+    }
+    for (size_t i = 1; i < sorted.size(); ++i) {
+        if (sorted[i] == sorted[i - 1]) {
+            std::fprintf(stderr, "ERROR: --eval-round requires 9 distinct indices\n");
+            return 2;
+        }
     }
 
     int outer[7];
@@ -1547,26 +1783,18 @@ static int run_eval_round(const JobFile& job, const std::vector<int>& orig_indic
     pt_add_mixed(q0, Z, job.p0);
     pt_add_mixed(q1, Z, job.p1);
 
-    auto emit_pt = [&](const char* label, const PtJac& q) {
-        Fe zi, z2, z3, ax, ay;
-        fe_inv(zi, q.z); fe_sqr(z2, zi); fe_mul(z3, z2, zi);
-        fe_mul(ax, q.x, z2); fe_mul(ay, q.y, z3);
-        uint8_t pk[33];
-        pk[0] = (ay.d[0] & 1ULL) ? 0x03 : 0x02;
-        fe_to_be32(pk + 1, ax);
-        uint8_t ph[32] = {0};
-        bool rip = (job.hash_mode == "ripemd160");
-        if (rip) ripemd160_33(pk, ph); else sha256_33(pk, ph);
-        bool valid = is_valid_der_low_s_puzzle(ph, rip ? 20 : 32, 0);
-        std::printf("%s_pubkey=%s\n%s_hash=%s\n%s_der_valid=%d\n",
-                    label, bytes_to_hex(pk, 33).c_str(),
-                    label, bytes_to_hex(ph, rip ? 20 : 32).c_str(),
-                    label, valid ? 1 : 0);
-    };
-
-    std::printf("sighash=%s\n", bytes_to_hex(sh, 32).c_str());
-    emit_pt("recid0", q0);
-    emit_pt("recid1", q1);
+    bool rip = (job.hash_mode == "ripemd160");
+    std::printf("sighash=%s\nhas_p2=%d\nallow_uncompressed=%d\n",
+                bytes_to_hex(sh, 32).c_str(), job.has_p2 ? 1 : 0, job.allow_uncompressed ? 1 : 0);
+    emit_eval_point("recid0", q0, rip);
+    emit_eval_point("recid1", q1, rip);
+    if (job.has_p2) {
+        PtJac q2, q3;
+        pt_add_mixed(q2, Z, job.p2);
+        pt_add_mixed(q3, Z, job.p3);
+        emit_eval_point("recid2", q2, rip);
+        emit_eval_point("recid3", q3, rip);
+    }
     return 0;
 }
 
@@ -1650,6 +1878,10 @@ static int run_pinning_search(
         params.neg_r_inv = job.neg_r_inv;
         params.p0 = job.p0;
         params.p1 = job.p1;
+        params.has_p2 = job.has_p2;
+        params.p2 = job.p2;
+        params.p3 = job.p3;
+        params.allow_uncompressed = job.allow_uncompressed;
         params.use_ripemd160 = (job.hash_mode == "ripemd160");
         params.test_prefix_bytes = test_prefix_bytes;
 
@@ -1677,18 +1909,21 @@ static int run_pinning_search(
                     for (int i = 0; i < cnt; ++i) {
                         compute_pinning_sighash(params, params.lt_start + static_cast<uint32_t>(base + i), z_be[i]);
                     }
-                    int hidx = -1, hrec = -1;
-                    uint8_t hpk[33], hhash[32];
+                    int hidx = -1, hrec = -1, hpk_len = 33;
+                    uint8_t hpk[65], hhash[32];
                     if (eval_sighash_batch(
-                            z_be, cnt, params.neg_r_inv, params.p0, params.p1, g_table.data(),
-                            params.use_ripemd160, params.test_prefix_bytes, hidx, hrec, hpk, hhash)) {
+                            z_be, cnt, params.neg_r_inv, params.p0, params.p1,
+                            params.has_p2, params.p2, params.p3, params.allow_uncompressed,
+                            g_table.data(), params.use_ripemd160, params.test_prefix_bytes,
+                            hidx, hrec, hpk_len, hpk, hhash)) {
                         std::lock_guard<std::mutex> lk(hit_mu);
                         if (!final_hit.found) {
                             final_hit.found = 1;
                             final_hit.seq = params.qsb_sequence;
                             final_hit.locktime = params.lt_start + static_cast<uint32_t>(base + hidx);
                             final_hit.recid = hrec;
-                            std::memcpy(final_hit.pubkey, hpk, 33);
+                            final_hit.pubkey_len = hpk_len;
+                            std::memcpy(final_hit.pubkey, hpk, static_cast<size_t>(hpk_len));
                             std::memcpy(final_hit.hash, hhash, 32);
                             stop_flag.store(true, std::memory_order_relaxed);
                         }
@@ -1710,9 +1945,10 @@ static int run_pinning_search(
 
     if (final_hit.found) {
         int ph_len = (job.hash_mode == "ripemd160") ? 20 : 32;
+        int pk_len = (final_hit.pubkey_len == 65) ? 65 : 33;
         std::printf("STATUS=HIT stage=pinning sequence=%u locktime=%u recid=%d pubkey=%s hash=%s checked=%" PRIu64 "\n",
                     final_hit.seq, final_hit.locktime, final_hit.recid,
-                    bytes_to_hex(final_hit.pubkey, 33).c_str(),
+                    bytes_to_hex(final_hit.pubkey, static_cast<size_t>(pk_len)).c_str(),
                     bytes_to_hex(final_hit.hash, ph_len).c_str(),
                     total_checked);
     } else {
@@ -1802,17 +2038,20 @@ static int run_round_search(
                 unrank_pair(base + i, params.num_candidates, p_j1[i], p_j2[i]);
                 compute_round_pair_sighash(params, tail_buf.data(), rel_off.data(), rel_len.data(), p_j1[i], p_j2[i], z_be[i]);
             }
-            int hidx = -1, hrec = -1;
-            uint8_t hpk[33], hhash[32];
+            int hidx = -1, hrec = -1, hpk_len = 33;
+            uint8_t hpk[65], hhash[32];
             if (eval_sighash_batch(
-                    z_be, cnt, params.neg_r_inv, params.p0, params.p1, g_table.data(),
-                    params.use_ripemd160, params.test_prefix_bytes, hidx, hrec, hpk, hhash)) {
+                    z_be, cnt, params.neg_r_inv, params.p0, params.p1,
+                    params.has_p2, params.p2, params.p3, params.allow_uncompressed,
+                    g_table.data(), params.use_ripemd160, params.test_prefix_bytes,
+                    hidx, hrec, hpk_len, hpk, hhash)) {
                 final_hit.found = 1;
                 final_hit.recid = hrec;
+                final_hit.pubkey_len = hpk_len;
                 for (int k = 0; k < 7; ++k) final_hit.indices[k] = params.outer_sorted[k];
                 final_hit.indices[7] = static_cast<int>(params.base_a6_plus_1 + p_j1[hidx]);
                 final_hit.indices[8] = static_cast<int>(params.base_a6_plus_1 + p_j2[hidx]);
-                std::memcpy(final_hit.pubkey, hpk, 33);
+                std::memcpy(final_hit.pubkey, hpk, static_cast<size_t>(hpk_len));
                 std::memcpy(final_hit.hash, hhash, 32);
             }
         }
@@ -1834,11 +2073,12 @@ static int run_round_search(
         for (int k = 0; k < 9; ++k) orig[k] = job.dummy_orig_idx[final_hit.indices[k]];
         std::sort(orig, orig + 9);
         int ph_len = (job.hash_mode == "ripemd160") ? 20 : 32;
+        int pk_len = (final_hit.pubkey_len == 65) ? 65 : 33;
         std::printf("STATUS=HIT stage=%s indices=[%d,%d,%d,%d,%d,%d,%d,%d,%d] recid=%d pubkey=%s hash=%s checked=%" PRIu64 "\n",
                     job.stage.c_str(),
                     orig[0], orig[1], orig[2], orig[3], orig[4], orig[5], orig[6], orig[7], orig[8],
                     final_hit.recid,
-                    bytes_to_hex(final_hit.pubkey, 33).c_str(),
+                    bytes_to_hex(final_hit.pubkey, static_cast<size_t>(pk_len)).c_str(),
                     bytes_to_hex(final_hit.hash, ph_len).c_str(),
                     total_checked);
     } else {
@@ -1888,7 +2128,7 @@ int main(int argc, char** argv) {
         } else if (a == "--eval-round") {
             eval_round_csv = need("--eval-round");
         } else if (a == "--selftest") {
-            // Fast arithmetic self-test (field mul/inv + G table)
+            // Fast arithmetic & 65-byte hash self-test (field mul/inv, G table, sha256_65, ripemd160_65)
             std::vector<qsb::PtAff> g_table;
             qsb::build_g_table(g_table);
             qsb::Fe a{{0x123456789ABCDEF0ULL, 0xFEDCBA9876543210ULL, 0x0102030405060708ULL, 0x1122334455667788ULL}};
@@ -1909,6 +2149,29 @@ int main(int argc, char** argv) {
             if (ax.d[3] != 0xC6047F9441ED7D6DULL || ax.d[2] != 0x3045406E95C07CD8ULL ||
                 ax.d[1] != 0x5C778E4B8CEF3CA7ULL || ax.d[0] != 0xABAC09B95C709EE5ULL) {
                 std::fprintf(stderr, "SELFTEST FAIL: 2*G mismatch\n");
+                return 1;
+            }
+            // Verify 2-block sha256_65 matches streaming Sha256Ctx and ripemd160_65("a"*65) matches reference
+            uint8_t msg65[65];
+            for (int j = 0; j < 65; ++j) msg65[j] = static_cast<uint8_t>('a');
+            uint8_t sh_fast[32], sh_ref[32];
+            qsb::sha256_65(msg65, sh_fast);
+            qsb::Sha256Ctx sctx;
+            qsb::sha256_ctx_init(sctx);
+            qsb::sha256_ctx_update(sctx, msg65, 65);
+            qsb::sha256_ctx_final(sctx, sh_ref);
+            if (std::memcmp(sh_fast, sh_ref, 32) != 0) {
+                std::fprintf(stderr, "SELFTEST FAIL: sha256_65 mismatch\n");
+                return 1;
+            }
+            uint8_t rmd65[20];
+            qsb::ripemd160_65(msg65, rmd65);
+            static constexpr uint8_t EXP_RMD65[20] = {
+                0x99U, 0x72U, 0x4bU, 0xb1U, 0x18U, 0x11U, 0xe7U, 0x16U, 0x6aU, 0xf3U,
+                0x8fU, 0x67U, 0x1bU, 0x6aU, 0x08U, 0x2dU, 0x8aU, 0xb4U, 0x96U, 0x0bU
+            };
+            if (std::memcmp(rmd65, EXP_RMD65, 20) != 0) {
+                std::fprintf(stderr, "SELFTEST FAIL: ripemd160_65 mismatch\n");
                 return 1;
             }
             std::printf("SELFTEST PASS (target=%s)\n",
