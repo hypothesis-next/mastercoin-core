@@ -154,5 +154,107 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+SPEC = """\
+# Mastercoin Protocol Specification
+
+### 3.1 Consensus Feature Gate Registry (`FEATURE_*` & Height Gates)
+
+| ID | Identifier / Parameter | Mainnet Height | Disposition | Specification / Source |
+|---|---|---|---|---|
+| `1` | `FEATURE_CLASS_C` (`NULLDATA_BLOCK`) | `395000` | **LIVE** | `rules.h:23` |
+| `99` | `FEATURE_WIDGET` (`MSC_WIDGET_BLOCK`) | `NEVER` | **BUILT (Gated)** | `rules.h:24` |
+| `22` | `FEATURE_PEGGED` (`PEGGED_FEATURE_BLOCK`) | `NEVER` | **SPECIFIED** | `PEG-DESIGN.md` |
+| — | `AUTHORITY_ROTATION_BLOCK` | `NEVER` | **BUILT (Gated)** | `rules.cpp:27` |
+
+### 3.2 Transaction Type Registry (`0..65535`)
+
+| Type(s) | Constant / Name | Status | Layer / Notes |
+|---|---|---|---|
+| `0` | `MSC_TYPE_SIMPLE_SEND` | **LIVE** (`249498`) | `tx.cpp` |
+"""
+
+
+def _inventory(header=HEADER, cpp=CPP):
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "src/omnicore").mkdir(parents=True)
+        (root / "src/omnicore/rules.h").write_text(header)
+        (root / "src/omnicore/rules.cpp").write_text(cpp)
+        return inv.build_inventory(root)
+
+
+class TestSpecRegistry(unittest.TestCase):
+    """§3.1 cross-check, driven by the synthetic rules fixtures above."""
+
+    def _findings(self, spec_text):
+        return inv.cross_check_spec(
+            _inventory(), inv.parse_spec_registry(spec_text),
+            inv.parse_feature_constants(HEADER))
+
+    def _errors(self, spec_text):
+        return [f for f in self._findings(spec_text) if f["severity"] == "error"]
+
+    def test_in_sync_spec_has_no_errors(self):
+        self.assertEqual(self._errors(SPEC), [])
+        # A row for an unimplemented SPECIFIED id is allowed, not a note.
+        self.assertFalse(any(f["code"] == "feature-unknown" for f in self._findings(SPEC)))
+
+    def test_gate_id_mutation_is_detected(self):
+        mutated = SPEC.replace("| `1` | `FEATURE_CLASS_C`", "| `7` | `FEATURE_CLASS_C`")
+        errors = self._errors(mutated)
+        self.assertEqual([f["code"] for f in errors], ["feature-id-mismatch"])
+        self.assertIn("FEATURE_CLASS_C", errors[0]["message"])
+
+    def test_mainnet_height_mutation_is_detected(self):
+        mutated = SPEC.replace("| `395000` | **LIVE**", "| `395001` | **LIVE**")
+        errors = self._errors(mutated)
+        self.assertEqual([f["code"] for f in errors], ["height-mismatch"])
+        self.assertIn("395001", errors[0]["message"])
+        self.assertIn("395000", errors[0]["message"])
+
+    def test_feature_row_removed_is_detected(self):
+        mutated = SPEC.replace(
+            "| `1` | `FEATURE_CLASS_C` (`NULLDATA_BLOCK`) | `395000` | **LIVE** | `rules.h:23` |\n", "")
+        self.assertNotIn("FEATURE_CLASS_C", mutated)
+        self.assertEqual([f["code"] for f in self._errors(mutated)], ["feature-missing"])
+
+    def test_unimplemented_feature_is_allowed_only_when_specified(self):
+        live = SPEC.replace("**SPECIFIED**", "**LIVE**")
+        self.assertEqual([f["code"] for f in self._errors(live)], ["feature-unknown"])
+
+    def test_wrong_parenthesised_parameter_is_detected(self):
+        mutated = SPEC.replace("`FEATURE_CLASS_C` (`NULLDATA_BLOCK`)",
+                               "`FEATURE_CLASS_C` (`MSC_WIDGET_BLOCK`)")
+        errors = self._errors(mutated)
+        self.assertEqual([f["code"] for f in errors], ["parameter-mismatch"])
+        self.assertIn("MSC_WIDGET_BLOCK", errors[0]["message"])
+
+    def test_unknown_gate_parameter_is_detected(self):
+        mutated = SPEC.replace("| — | `AUTHORITY_ROTATION_BLOCK`",
+                               "| — | `AUTHORITY_ROTATION_GATE`")
+        self.assertEqual([f["code"] for f in self._errors(mutated)], ["gate-missing"])
+
+    def test_unreadable_row_is_reported_not_guessed(self):
+        mutated = SPEC.replace("| `NEVER` | **BUILT (Gated)** | `rules.h:24` |",
+                               "| someday | **BUILT (Gated)** | `rules.h:24` |")
+        codes = [f["code"] for f in self._findings(mutated)]
+        self.assertIn("row-unparsed", codes)
+
+    def test_unlisted_gates_are_a_note_not_drift(self):
+        notes = [f for f in self._findings(SPEC) if f["severity"] == "note"]
+        self.assertEqual(notes, [])
+        with_missing_row = SPEC.replace("| — | `AUTHORITY_ROTATION_BLOCK` | `NEVER` | "
+                                        "**BUILT (Gated)** | `rules.cpp:27` |\n", "")
+        codes = [f["code"] for f in self._findings(with_missing_row) if f["severity"] == "note"]
+        self.assertEqual(codes, ["gates-unlisted"])
+
+    def test_live_repo_spec_is_in_sync(self):
+        repo_root = Path(__file__).resolve().parents[4]
+        rc = inv.main(["--repo-root", str(repo_root), "--check-spec",
+                       str(repo_root / "doc/mastercoin/MASTERCOIN-SPEC.md")])
+        self.assertEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
