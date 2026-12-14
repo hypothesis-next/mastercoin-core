@@ -22,7 +22,9 @@ use mastercoin_wire::hex;
 
 use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
-use crate::timing::{OperatorTimingPolicy, ResponsePacer};
+use crate::timing::{
+    ConcurrencyCap, OperatorTimingPolicy, ResponsePacer, DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+};
 use crate::zeroize::{ct_eq_bytes, SecretBytes, SecretScalar};
 
 /// Build the v2 checkpoint signing context matching `PRIVACY-FOUNDATION.md §2.3`.
@@ -131,6 +133,7 @@ pub struct OperatorSignerServer {
     pub operator_id: String,
     pub pubkey_bytes: [u8; 33],
     stop: Arc<AtomicBool>,
+    conn_cap: ConcurrencyCap,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -159,6 +162,8 @@ impl OperatorSignerServer {
         let signer = Arc::new(signer);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let conn_cap = ConcurrencyCap::new(DEFAULT_MAX_CONCURRENT_HTTP_CONNS);
+        let conn_cap_bg = conn_cap.clone();
 
         let handle = thread::spawn(move || {
             let server_origin = Instant::now();
@@ -167,7 +172,19 @@ impl OperatorSignerServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        handle_operator_http(&mut stream, &signer, timing, server_origin);
+                        if let Some(permit) = conn_cap_bg.try_acquire() {
+                            let signer_c = signer.clone();
+                            let _ = thread::Builder::new().spawn(move || {
+                                let _permit = permit;
+                                handle_operator_http(&mut stream, &signer_c, timing, server_origin);
+                            });
+                        } else {
+                            write_http_json(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":"server busy"}"#,
+                            );
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
@@ -182,6 +199,7 @@ impl OperatorSignerServer {
             operator_id,
             pubkey_bytes,
             stop,
+            conn_cap,
             handle: Some(handle),
         })
     }
@@ -191,6 +209,7 @@ impl OperatorSignerServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.conn_cap.wait_until_idle(Duration::from_secs(2));
     }
 }
 

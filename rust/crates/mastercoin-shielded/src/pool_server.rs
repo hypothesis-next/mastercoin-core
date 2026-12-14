@@ -24,7 +24,10 @@ use crate::secp256k1::AffinePoint;
 use crate::sha256::Sha256;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
 use crate::shielded_v2::triptych_depth;
-use crate::timing::{next_grid_tick, PoolTimingPolicy, ResponsePacer};
+use crate::timing::{
+    next_grid_tick, ConcurrencyCap, PoolTimingPolicy, ResponsePacer,
+    DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+};
 use crate::wal::{append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate};
 use crate::zeroize::{ct_eq_bytes, SecretBytes};
 
@@ -338,6 +341,7 @@ pub struct ShieldedPoolServer {
     pub bind_addr: String,
     pub state: Arc<Mutex<ShieldedPoolState>>,
     stop: Arc<AtomicBool>,
+    conn_cap: ConcurrencyCap,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -398,6 +402,8 @@ impl ShieldedPoolServer {
         let coord = Arc::new(coordinator);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let conn_cap = ConcurrencyCap::new(DEFAULT_MAX_CONCURRENT_HTTP_CONNS);
+        let conn_cap_bg = conn_cap.clone();
 
         let handle = thread::spawn(move || {
             let server_origin = Instant::now();
@@ -408,15 +414,32 @@ impl ShieldedPoolServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                        handle_pool_http(
-                            &mut stream,
-                            &bg_state,
-                            &admin_secret,
-                            coord.as_ref().as_ref(),
-                            policy,
-                            timing,
-                            server_origin,
-                        );
+                        if let Some(permit) = conn_cap_bg.try_acquire() {
+                            let st_c = bg_state.clone();
+                            let sec_c = admin_secret.clone();
+                            let coord_c = coord.clone();
+                            let spawn_res = thread::Builder::new().spawn(move || {
+                                let _permit = permit;
+                                handle_pool_http(
+                                    &mut stream,
+                                    &st_c,
+                                    &sec_c,
+                                    coord_c.as_ref().as_ref(),
+                                    policy,
+                                    timing,
+                                    server_origin,
+                                );
+                            });
+                            if spawn_res.is_err() {
+                                // Worker spawn failed; permit already dropped inside failed builder.
+                            }
+                        } else {
+                            write_json(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":"server busy"}"#,
+                            );
+                        }
                     }
                     Err(ref e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
@@ -451,6 +474,7 @@ impl ShieldedPoolServer {
             bind_addr: actual_addr,
             state: shared_state,
             stop,
+            conn_cap,
             handle: Some(handle),
         })
     }
@@ -460,6 +484,7 @@ impl ShieldedPoolServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.conn_cap.wait_until_idle(Duration::from_secs(2));
     }
 }
 

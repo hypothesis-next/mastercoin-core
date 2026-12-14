@@ -306,6 +306,125 @@ fn test_operator_wallet_and_bridge_timing_cli_and_safety_preserved() {
     assert!(b_help_s.contains("--tick-ms"));
 }
 
+#[test]
+fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
+    // 1. Pool: a 250ms padded POST /v2/transfer must NOT stall concurrent GET /v2/status
+    //    or POST /v2/pegin (20ms slot) in the accept loop.
+    let pool_id = sha256(b"hol-pool");
+    let admin_tok = sha256(b"hol-admin");
+    let bad_hex = hex::encode(&sha256(b"hol-wrong"));
+    let st = ShieldedPoolState::new(pool_id, vec![1], 4, None).unwrap();
+    let mut pool = ShieldedPoolServer::start_with_policies(
+        "127.0.0.1:0",
+        st,
+        admin_tok,
+        None,
+        EpochFlushPolicy::default(),
+        PoolTimingPolicy {
+            transfer_pad_ms: 250,
+            admin_pad_ms: 20,
+            tick_ms: 0,
+        },
+    )
+    .unwrap();
+
+    let pool_addr = pool.bind_addr.clone();
+    let slow_pool = thread::spawn(move || {
+        let t0 = Instant::now();
+        let _ = http_request(&pool_addr, "POST", "/v2/transfer", None, Some(r#"{"tx_hex":"00"}"#));
+        t0.elapsed()
+    });
+    thread::sleep(Duration::from_millis(25));
+    let t_status = Instant::now();
+    let status_res = http_request(&pool.bind_addr, "GET", "/v2/status", None, None);
+    let status_elapsed = t_status.elapsed();
+    assert!(status_res.is_ok());
+    assert!(
+        status_elapsed < Duration::from_millis(120),
+        "GET /v2/status suffered HOL blocking behind slow POST /v2/transfer: {status_elapsed:?}"
+    );
+    let t_pegin = Instant::now();
+    let _ = http_request(&pool.bind_addr, "POST", "/v2/pegin", Some(&bad_hex), Some("{}"));
+    let pegin_elapsed = t_pegin.elapsed();
+    assert!(pegin_elapsed >= Duration::from_millis(18));
+    assert!(
+        pegin_elapsed < Duration::from_millis(120),
+        "POST /v2/pegin suffered HOL blocking behind slow POST /v2/transfer: {pegin_elapsed:?}"
+    );
+    let slow_pool_elapsed = slow_pool.join().unwrap();
+    assert!(slow_pool_elapsed >= Duration::from_millis(245));
+    pool.stop();
+
+    // 2. Operator: a 220ms padded POST /sign/checkpoint must NOT stall concurrent GET /health.
+    let sk = Scalar::from_be_bytes_mod_n(&sha256(b"hol-op-sk"));
+    let op_tok = sha256(b"hol-op-tok");
+    let signer = OperatorSigner::new("hol-op", sk, op_tok).unwrap();
+    let mut op = OperatorSignerServer::start_with_timing(
+        "127.0.0.1:0",
+        signer,
+        OperatorTimingPolicy {
+            sign_pad_ms: 220,
+            tick_ms: 0,
+        },
+    )
+    .unwrap();
+    let op_addr = op.bind_addr.clone();
+    let slow_op = thread::spawn(move || {
+        let t0 = Instant::now();
+        let _ = http_request(&op_addr, "POST", "/sign/checkpoint", Some(&bad_hex), Some("{}"));
+        t0.elapsed()
+    });
+    thread::sleep(Duration::from_millis(25));
+    let t_health = Instant::now();
+    let health = http_request(&op.bind_addr, "GET", "/health", None, None).unwrap();
+    let health_elapsed = t_health.elapsed();
+    assert!(health.contains(r#""ok":true"#));
+    assert!(
+        health_elapsed < Duration::from_millis(120),
+        "GET /health suffered HOL blocking behind slow POST /sign/checkpoint: {health_elapsed:?}"
+    );
+    assert!(slow_op.join().unwrap() >= Duration::from_millis(215));
+    op.stop();
+
+    // 3. Wallet: a 250ms padded POST /wallet/send must NOT stall concurrent GET /wallet/balance (20ms).
+    let w_tok = sha256(b"hol-w-tok");
+    let w_tok_hex = hex::encode(&w_tok);
+    let w = ShieldedWallet::from_seed(&sha256(b"hol-w-seed"), "127.0.0.1:18700");
+    let mut w_srv = ShieldedWalletServer::start_with_timing(
+        "127.0.0.1:0",
+        w,
+        w_tok,
+        WalletTimingPolicy {
+            fast_pad_ms: 20,
+            sync_pad_ms: 40,
+            sync_per_note_ms: 0,
+            kdf_pad_ms: 60,
+            send_pad_ms: 250,
+            tick_ms: 0,
+        },
+    )
+    .unwrap();
+    let w_addr = w_srv.bind_addr.clone();
+    let w_tok_c = w_tok_hex.clone();
+    let slow_w = thread::spawn(move || {
+        let t0 = Instant::now();
+        let _ = http_request(&w_addr, "POST", "/wallet/send", Some(&w_tok_c), Some("{}"));
+        t0.elapsed()
+    });
+    thread::sleep(Duration::from_millis(25));
+    let t_bal = Instant::now();
+    let bal = http_request(&w_srv.bind_addr, "GET", "/wallet/balance", Some(&w_tok_hex), None).unwrap();
+    let bal_elapsed = t_bal.elapsed();
+    assert!(bal.contains(r#""balances""#));
+    assert!(bal_elapsed >= Duration::from_millis(18));
+    assert!(
+        bal_elapsed < Duration::from_millis(120),
+        "GET /wallet/balance suffered HOL blocking behind slow POST /wallet/send: {bal_elapsed:?}"
+    );
+    assert!(slow_w.join().unwrap() >= Duration::from_millis(245));
+    w_srv.stop();
+}
+
 // ---------------------------------------------------------------------------
 // #[ignore] Before-vs-After Response-Time Distribution Benchmark (Welch's t)
 // ---------------------------------------------------------------------------

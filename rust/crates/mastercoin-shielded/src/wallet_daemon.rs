@@ -39,7 +39,9 @@ use crate::subaddress::{
     encrypt_subaddress_note_envelope, ShieldedSubaddress, SubaddressIndex, SubaddressViewKey,
     SubaddressWallet, ENV_VERSION_SUBADDR_V3,
 };
-use crate::timing::{ResponsePacer, WalletTimingPolicy};
+use crate::timing::{
+    ConcurrencyCap, ResponsePacer, WalletTimingPolicy, DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+};
 use crate::triptych::compute_triptych_nullifier;
 use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, SecretScalar};
 
@@ -1059,6 +1061,7 @@ pub struct ShieldedWalletServer {
     pub bind_addr: String,
     pub wallet: Arc<Mutex<ShieldedWallet>>,
     stop: Arc<AtomicBool>,
+    conn_cap: ConcurrencyCap,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -1097,6 +1100,8 @@ impl ShieldedWalletServer {
         let token = Arc::new(SecretBytes::new(auth_token));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let conn_cap = ConcurrencyCap::new(DEFAULT_MAX_CONCURRENT_HTTP_CONNS);
+        let conn_cap_bg = conn_cap.clone();
 
         let handle = thread::spawn(move || {
             let server_origin = Instant::now();
@@ -1105,7 +1110,20 @@ impl ShieldedWalletServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                        handle_wallet_http(&mut stream, &bg_wallet, &token, timing, server_origin);
+                        if let Some(permit) = conn_cap_bg.try_acquire() {
+                            let w_c = bg_wallet.clone();
+                            let tok_c = token.clone();
+                            let _ = thread::Builder::new().spawn(move || {
+                                let _permit = permit;
+                                handle_wallet_http(&mut stream, &w_c, &tok_c, timing, server_origin);
+                            });
+                        } else {
+                            write_wallet_json(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":"server busy"}"#,
+                            );
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
@@ -1119,6 +1137,7 @@ impl ShieldedWalletServer {
             bind_addr: actual_addr,
             wallet: shared_wallet,
             stop,
+            conn_cap,
             handle: Some(handle),
         })
     }
@@ -1128,6 +1147,7 @@ impl ShieldedWalletServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.conn_cap.wait_until_idle(Duration::from_secs(2));
     }
 }
 

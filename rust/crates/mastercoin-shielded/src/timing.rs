@@ -8,8 +8,20 @@
 //!
 //! Zero external dependencies (`std::time::Instant` + `std::thread`).
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Default upper bound on concurrent in-flight HTTP handler threads per shielded daemon
+/// (`ShieldedPoolServer`, `OperatorSignerServer`, `ShieldedWalletServer`).
+///
+/// Decoupling per-connection response pacing from the `accept()` loop eliminates
+/// head-of-line blocking (so one client's slot sleep cannot stall another client's
+/// accept latency), while capping active threads prevents thread-exhaustion DoS.
+pub const DEFAULT_MAX_CONCURRENT_HTTP_CONNS: usize = 32;
 
 /// Default minimum response duration (ms) for M2 transfer verification endpoints
 /// (`POST /v2/transfer`, `POST /v2/epoch/submit`) on `ShieldedPoolServer`.
@@ -173,6 +185,70 @@ impl ResponsePacer {
         let finished_at = Instant::now();
         if let Some(deadline) = self.deadline_for_completion(started_at, finished_at, extra_min) {
             sleep_until_deadline(deadline);
+        }
+    }
+}
+
+/// Lock-free RAII concurrency cap for bounded per-connection HTTP handler threads.
+#[derive(Clone, Debug)]
+pub struct ConcurrencyCap {
+    active: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// RAII permit acquired from [`ConcurrencyCap::try_acquire`]; decrements the active
+/// connection count automatically when dropped (including on unwind).
+#[derive(Debug)]
+pub struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ConcurrencyCap {
+    pub fn new(max: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max: max.max(1),
+        }
+    }
+
+    pub fn try_acquire(&self) -> Option<ConnectionPermit> {
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnectionPermit {
+                        active: self.active.clone(),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Wait up to `timeout` for all in-flight connection permits to drain (used during
+    /// graceful daemon `stop()` so handlers finish before callers tear down temp files).
+    pub fn wait_until_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.active_count() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -496,5 +572,22 @@ mod tests {
                 .duration_since(origin),
             Duration::from_millis(400)
         );
+    }
+
+    #[test]
+    fn concurrency_cap_enforces_limit_and_releases_on_drop() {
+        let cap = ConcurrencyCap::new(2);
+        assert_eq!(cap.active_count(), 0);
+        let p1 = cap.try_acquire().expect("slot 1");
+        let p2 = cap.try_acquire().expect("slot 2");
+        assert_eq!(cap.active_count(), 2);
+        assert!(cap.try_acquire().is_none(), "3rd slot must be rejected");
+        drop(p1);
+        assert_eq!(cap.active_count(), 1);
+        let p3 = cap.try_acquire().expect("slot freed after drop");
+        assert_eq!(cap.active_count(), 2);
+        drop(p2);
+        drop(p3);
+        assert_eq!(cap.active_count(), 0);
     }
 }
