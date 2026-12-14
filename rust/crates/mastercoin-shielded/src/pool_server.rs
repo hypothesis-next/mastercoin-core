@@ -24,7 +24,12 @@ use crate::secp256k1::AffinePoint;
 use crate::sha256::Sha256;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
 use crate::shielded_v2::triptych_depth;
-use crate::timing::{next_grid_tick, PoolTimingPolicy, ResponsePacer};
+use crate::timing::{
+    drain_and_shed_overload, next_grid_tick, read_http_request_with_deadline,
+    write_http_json_graceful, ConcurrencyCap, HttpReadOutcome, PoolTimingPolicy, ResponsePacer,
+    WorkerTracker, DEFAULT_HTTP_BODY_READ_TIMEOUT, DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_HTTP_CONNS, DEFAULT_MAX_CONNS_PER_PEER, DEFAULT_MAX_HTTP_INTAKE_CONNS,
+};
 use crate::wal::{
     append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate, MAX_WAL_RECORD_LEN,
 };
@@ -535,6 +540,7 @@ pub struct ShieldedPoolServer {
     pub bind_addr: String,
     pub state: Arc<Mutex<ShieldedPoolState>>,
     stop: Arc<AtomicBool>,
+    workers: Arc<WorkerTracker>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -595,25 +601,52 @@ impl ShieldedPoolServer {
         let coord = Arc::new(coordinator);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let conn_cap = ConcurrencyCap::with_per_peer(
+            DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+            DEFAULT_MAX_CONNS_PER_PEER,
+        );
+        let intake_cap = ConcurrencyCap::new(DEFAULT_MAX_HTTP_INTAKE_CONNS);
+        let workers = Arc::new(WorkerTracker::new());
+        let workers_bg = workers.clone();
 
         let handle = thread::spawn(move || {
             let server_origin = Instant::now();
             let flush_interval = Duration::from_secs(policy.flush_interval_secs);
             let mut next_auto_flush = server_origin + flush_interval;
-            while !stop_bg.load(Ordering::Relaxed) {
+            while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer_addr)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                        handle_pool_http(
-                            &mut stream,
-                            &bg_state,
-                            &admin_secret,
-                            coord.as_ref().as_ref(),
-                            policy,
-                            timing,
-                            server_origin,
-                        );
+                        if let Some(intake_permit) = intake_cap.try_acquire() {
+                            let st_c = bg_state.clone();
+                            let sec_c = admin_secret.clone();
+                            let coord_c = coord.clone();
+                            let cap_c = conn_cap.clone();
+                            let stop_w = stop_bg.clone();
+                            let peer_ip = Some(peer_addr.ip());
+                            let _ = workers_bg.spawn(move || {
+                                let _intake = intake_permit;
+                                handle_pool_http(
+                                    &mut stream,
+                                    peer_ip,
+                                    &st_c,
+                                    &sec_c,
+                                    coord_c.as_ref().as_ref(),
+                                    policy,
+                                    timing,
+                                    server_origin,
+                                    &cap_c,
+                                    &stop_w,
+                                );
+                            });
+                        } else {
+                            drain_and_shed_overload(
+                                &mut stream,
+                                "",
+                                timing.admin_pad_ms,
+                                &stop_bg,
+                            );
+                        }
                     }
                     Err(ref e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
@@ -630,13 +663,15 @@ impl ShieldedPoolServer {
                         // so epoch flushes only occur on scheduled ticks, never triggered on demand
                         // by the arrival instant of the min_batch_size-th transaction.
                         let min_needed = policy.min_batch_size.max(1);
-                        let mut st = bg_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.pending_epoch_txs.len() >= min_needed {
-                            if let Err(e) = st.flush_epoch(coord.as_ref().as_ref()) {
-                                eprintln!("warn: auto-flush epoch failed: {e}");
+                        if let Ok(mut st) = bg_state.lock() {
+                            if st.pending_epoch_txs.len() >= min_needed {
+                                if let Err(e) = st.flush_epoch(coord.as_ref().as_ref()) {
+                                    eprintln!("warn: auto-flush epoch failed: {e}");
+                                }
                             }
+                        } else {
+                            eprintln!("error: pool state lock poisoned; skipping auto-flush");
                         }
-                        drop(st);
                         let after = Instant::now();
                         next_auto_flush = next_grid_tick(server_origin, flush_interval, after);
                     }
@@ -648,15 +683,17 @@ impl ShieldedPoolServer {
             bind_addr: actual_addr,
             state: shared_state,
             stop,
+            workers,
             handle: Some(handle),
         })
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.workers.join_all();
     }
 }
 
@@ -666,59 +703,20 @@ impl Drop for ShieldedPoolServer {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end;
-    loop {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos;
-            break;
-        }
-        if raw.len() > 65_536 {
-            return None;
-        }
-    }
-    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let content_len = headers
-        .lines()
-        .find_map(|l| {
-            let lower = l.to_ascii_lowercase();
-            if lower.starts_with("content-length:") {
-                l.split_once(':')?.1.trim().parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    if content_len > 2 * 1024 * 1024 {
-        return None;
-    }
-    let body_start = header_end + 4;
-    while raw.len() - body_start < content_len {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-    }
-    let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
-        .to_string();
-    Some((headers, body))
+fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
+    write_http_json_graceful(stream, status, "", body);
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+fn write_pool_503(stream: &mut TcpStream) {
+    write_http_json_graceful(
+        stream,
+        "503 Service Unavailable",
+        "Retry-After: 1\r\n",
+        r#"{"error":"server busy"}"#,
     );
-    let _ = stream.write_all(resp.as_bytes());
 }
+
+const POISONED_STATE_JSON: &str = r#"{"error":"internal state lock poisoned"}"#;
 
 fn check_bearer(headers: &str, expected: &SecretBytes<32>) -> bool {
     let presented = headers.lines().find_map(|line| {
@@ -737,16 +735,35 @@ fn check_bearer(headers: &str, expected: &SecretBytes<32>) -> bool {
 
 fn handle_pool_http(
     stream: &mut TcpStream,
+    peer_ip: Option<std::net::IpAddr>,
     state: &Arc<Mutex<ShieldedPoolState>>,
     admin_secret: &SecretBytes<32>,
     coordinator: Option<&QuorumCoordinator>,
     policy: EpochFlushPolicy,
     timing: PoolTimingPolicy,
     server_origin: Instant,
+    conn_cap: &ConcurrencyCap,
+    stop: &AtomicBool,
 ) {
-    let Some((headers, body)) = read_http_request(stream) else {
-        write_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
-        return;
+    let (headers, body) = match read_http_request_with_deadline(
+        stream,
+        DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+        DEFAULT_HTTP_BODY_READ_TIMEOUT,
+        2 * 1024 * 1024,
+    ) {
+        HttpReadOutcome::Ok { headers, body } => (headers, body),
+        HttpReadOutcome::Timeout => {
+            write_json(stream, "408 Request Timeout", r#"{"error":"request read timeout"}"#);
+            return;
+        }
+        HttpReadOutcome::PayloadTooLarge => {
+            write_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+            return;
+        }
+        HttpReadOutcome::MalformedOrEof => {
+            write_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
+            return;
+        }
     };
     let started_at = Instant::now();
     let req_line = headers.lines().next().unwrap_or("");
@@ -754,7 +771,10 @@ fn handle_pool_http(
     let admin_pacer = ResponsePacer::new(server_origin, timing.admin_pad_ms, timing.tick_ms);
 
     if req_line.starts_with("GET /v2/status ") {
-        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(st) = state.lock() else {
+            write_json(stream, "500 Internal Server Error", POISONED_STATE_JSON);
+            return;
+        };
         let assets: Vec<String> = st.allowed_assets.iter().map(|a| a.to_string()).collect();
         let resp = format!(
             r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"response_pad_ms":{},"admin_pad_ms":{},"response_tick_ms":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
@@ -804,7 +824,10 @@ fn handle_pool_http(
             return;
         };
 
-        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(st) = state.lock() else {
+            write_json(stream, "500 Internal Server Error", POISONED_STATE_JSON);
+            return;
+        };
         let total = st.notes.len();
         let start = since.min(total);
         let mut items = Vec::with_capacity(total - start);
@@ -835,7 +858,10 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("GET /v2/checkpoint ") {
-        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(st) = state.lock() else {
+            write_json(stream, "500 Internal Server Error", POISONED_STATE_JSON);
+            return;
+        };
         if let Some(ref cp) = st.latest_checkpoint {
             let opret = encode_checkpoint_opreturn(&cp.pool_id, cp.epoch, &cp.state_root);
             let mut att = Vec::new();
@@ -858,29 +884,49 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("POST /v2/pegin ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
         let (status, resp) = process_pegin(&headers, &body, state, admin_secret);
-        admin_pacer.wait_from(started_at);
+        admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/transfer ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
         let (status, resp) = process_transfer(&body, state, policy);
-        transfer_pacer.wait_from(started_at);
+        transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/epoch/submit ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
         let (status, resp) = process_epoch_submit(&body, state);
-        transfer_pacer.wait_from(started_at);
+        transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/epoch/flush ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
         let (status, resp) = process_epoch_flush(&headers, &body, state, admin_secret, coordinator, policy);
-        admin_pacer.wait_from(started_at);
+        admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(stream, status, &resp);
         return;
     }
@@ -912,7 +958,9 @@ fn process_pegin(
     if c_v.len() != 33 || p_v.len() != 33 {
         return ("400 Bad Request", r#"{"error":"points must be 33 bytes"}"#.to_string());
     }
-    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
     match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
         Ok(idx) => {
             let resp = format!(
@@ -944,19 +992,88 @@ fn process_transfer(
     let Ok(tx_bytes) = hex::decode(&tx_hex) else {
         return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
     };
-    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-    match st.submit_transfer_m2(&tx_bytes) {
-        Ok(digest) => {
-            let resp = format!(
-                r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
-                hex::encode(&digest),
-                st.notes.len(),
-                hex::encode(&st.state_root())
-            );
-            ("200 OK", resp)
+    // Deserialize and verify Triptych/Bulletproofs/Surjection proofs OUTSIDE `state.lock()`
+    // so the shared pool mutex is held for microseconds rather than ~80ms, preventing
+    // concurrent `/v2/status` or `/v2/notes` probes from observing proof-verification lock contention.
+    let tx = match ShieldedTransferM2::deserialize(&tx_bytes) {
+        Ok(t) => t,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+    let (pool_id, allowed_assets, ring_pts) = {
+        let Ok(st) = state.lock() else {
+            return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+        };
+        for (i, inp) in tx.inputs.iter().enumerate() {
+            if inp.ring_indices.len() != st.decoy_ring_size {
+                return (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"error":"input {} decoy ring size {} != pool decoy_ring_size {}"}}"#,
+                        i,
+                        inp.ring_indices.len(),
+                        st.decoy_ring_size
+                    ),
+                );
+            }
+            if st.nullifiers.contains(&inp.nullifier) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                );
+            }
         }
-        Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+        match st.ring_points() {
+            Ok(pts) => (st.pool_id, st.allowed_assets.clone(), pts),
+            Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+        }
+    };
+    if let Err(e) = verify_transfer_m2(&ring_pts, &pool_id, &allowed_assets, &tx) {
+        return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
     }
+    let digest = match tx.digest(&ring_pts) {
+        Ok(d) => d,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+
+    // Re-acquire lock briefly to atomically re-check nullifiers (TOCTOU guard) and commit WAL/state.
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        if st.nullifiers.contains(&inp.nullifier) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+            );
+        }
+    }
+    if let Some(ref path) = st.wal_path {
+        let mut rec = Vec::with_capacity(1 + tx_bytes.len());
+        rec.push(WAL_REC_TRANSFER_M2);
+        rec.extend_from_slice(&tx_bytes);
+        if let Err(e) = append_wal_record(path, &rec) {
+            return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
+        }
+    }
+    for inp in &tx.inputs {
+        st.nullifiers.insert(inp.nullifier);
+    }
+    for out in &tx.outputs {
+        st.note_tree
+            .append(hash_note_leaf(&out.commitment, &out.note_pk));
+        st.notes.push(PoolNoteRecord {
+            commitment: out.commitment,
+            note_pk: out.note_pk,
+            envelope_bytes: out.envelope_bytes.clone(),
+        });
+    }
+    let resp = format!(
+        r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
+        hex::encode(&digest),
+        st.notes.len(),
+        hex::encode(&st.state_root())
+    );
+    ("200 OK", resp)
 }
 
 fn process_epoch_submit(
@@ -969,18 +1086,72 @@ fn process_epoch_submit(
     let Ok(tx_bytes) = hex::decode(&tx_hex) else {
         return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
     };
-    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-    match st.queue_transfer_m2(&tx_bytes) {
-        Ok(digest) => {
-            let resp = format!(
-                r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
-                hex::encode(&digest),
-                st.pending_epoch_txs.len()
-            );
-            ("200 OK", resp)
+    // Verify heavy M2 proofs OUTSIDE `state.lock()`, then re-check nullifiers atomically on commit.
+    let tx = match ShieldedTransferM2::deserialize(&tx_bytes) {
+        Ok(t) => t,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+    let (pool_id, allowed_assets, ring_pts) = {
+        let Ok(st) = state.lock() else {
+            return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+        };
+        for (i, inp) in tx.inputs.iter().enumerate() {
+            if inp.ring_indices.len() != st.decoy_ring_size {
+                return (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"error":"input {} decoy ring size {} != pool decoy_ring_size {}"}}"#,
+                        i,
+                        inp.ring_indices.len(),
+                        st.decoy_ring_size
+                    ),
+                );
+            }
+            if st.nullifiers.contains(&inp.nullifier)
+                || st.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
+                );
+            }
         }
-        Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+        match st.ring_points() {
+            Ok(pts) => (st.pool_id, st.allowed_assets.clone(), pts),
+            Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+        }
+    };
+    if let Err(e) = verify_transfer_m2(&ring_pts, &pool_id, &allowed_assets, &tx) {
+        return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
     }
+    let digest = match tx.digest(&ring_pts) {
+        Ok(d) => d,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        if st.nullifiers.contains(&inp.nullifier)
+            || st.pending_nullifiers.contains(&inp.nullifier)
+        {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
+            );
+        }
+    }
+    for inp in &tx.inputs {
+        st.pending_nullifiers.insert(inp.nullifier);
+    }
+    st.pending_epoch_txs.push(tx_bytes);
+    let resp = format!(
+        r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
+        hex::encode(&digest),
+        st.pending_epoch_txs.len()
+    );
+    ("200 OK", resp)
 }
 
 fn process_epoch_flush(
@@ -995,7 +1166,9 @@ fn process_epoch_flush(
         return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
     }
     let force = extract_json_bool(body, "force").unwrap_or(false);
-    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
     if !force && policy.min_batch_size > 0 && st.pending_epoch_txs.len() < policy.min_batch_size {
         let resp = format!(
             r#"{{"error":"pending batch ({}) below min_batch_size ({})"}}"#,

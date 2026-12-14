@@ -70,12 +70,22 @@ STRICT_ZERO_BRANCH_SUFFIXES = (
     "::secp256k1::JacPoint::to_affine_ct",
     "::secp256k1::point_add_ct",
     "::secp256k1::pedersen_commit_asset",
+    "::zeroize::ct_eq_u64s",
 )
 
 # Fixed-loop CT ladders: (symbol suffix, max_forward_cond_jmps, max_backward_cond_jmps).
 FIXED_LOOP_BRANCH_BOUNDS: Tuple[Tuple[str, int, int], ...] = (
     ("::secp256k1::scalar_mul_ct", 0, 2),
     ("::secp256k1::mul_g_ct", 1, 2),  # <=1 forward OnceLock init + <=2 loop back-edges
+)
+
+# Volatile zeroization routines that must NEVER be dead-store-eliminated by LLVM
+# into a trivial 1-3 instruction no-op stub (`ret`).
+NON_ELIDED_ZEROIZE_SUFFIXES = (
+    "::zeroize::zeroize_bytes",
+    "::zeroize::zeroize_u64s",
+    "::pq_kem::zeroize_bytes_local",
+    "::pq_kem::zeroize_i32s_local",
 )
 
 # Non-inlined entrypoints that MUST always appear in an unstripped release binary.
@@ -330,6 +340,14 @@ def audit_disassembly(
                         f"{audit.name} has {len(audit.backward_cond_jmps)} backward conditional "
                         f"jump(s) (max {max_bwd}): " + "; ".join(audit.backward_cond_jmps[:5])
                     )
+
+        # Rule 4: Volatile zeroization routines must not be elided into empty `ret` stubs
+        for z_suffix in NON_ELIDED_ZEROIZE_SUFFIXES:
+            if _matches_exact_suffix(norm, z_suffix) and audit.insn_count < 5:
+                violations.append(
+                    f"zeroization routine {audit.name} appears elided "
+                    f"(only {audit.insn_count} instruction(s); expected >= 5)"
+                )
 
     return violations, crypto_audits
 

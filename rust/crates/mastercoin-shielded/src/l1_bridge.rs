@@ -390,14 +390,21 @@ impl L1BridgeWatcher {
             "{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n"
         );
 
+        let mut rand_bytes = [0u8; 8];
+        crate::secp256k1::fill_os_random(&mut rand_bytes);
+        let nonce = u64::from_le_bytes(rand_bytes);
         let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(format!(".tmp.{}", std::process::id()));
+        tmp_os.push(format!(".tmp.{}.{:016x}", std::process::id(), nonce));
         let tmp_path = PathBuf::from(tmp_os);
 
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&tmp_path)
             .map_err(|e| format!("open bridge state temp file: {e}"))?;
         #[cfg(unix)]
@@ -405,14 +412,27 @@ impl L1BridgeWatcher {
             use std::os::unix::fs::PermissionsExt;
             let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         }
-        f.write_all(envelope.as_bytes())
-            .map_err(|e| format!("write bridge state temp file: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync bridge state temp file: {e}"))?;
+        if let Err(e) = f.write_all(envelope.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("write/fsync bridge state temp file: {e}"));
+        }
         drop(f);
 
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("atomic rename bridge state file: {e}"))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("atomic rename bridge state file: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if let Ok(dir_file) = fs::File::open(parent) {
+                let _ = dir_file.sync_all();
+            }
+        }
         Ok(())
     }
 

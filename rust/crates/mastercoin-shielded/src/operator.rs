@@ -22,7 +22,12 @@ use mastercoin_wire::hex;
 
 use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
-use crate::timing::{OperatorTimingPolicy, ResponsePacer};
+use crate::timing::{
+    drain_and_shed_overload, read_http_request_with_deadline, write_http_json_graceful,
+    ConcurrencyCap, HttpReadOutcome, OperatorTimingPolicy, ResponsePacer, WorkerTracker,
+    DEFAULT_HTTP_BODY_READ_TIMEOUT, DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_HTTP_CONNS, DEFAULT_MAX_CONNS_PER_PEER, DEFAULT_MAX_HTTP_INTAKE_CONNS,
+};
 use crate::zeroize::{ct_eq_bytes, SecretBytes, SecretScalar};
 
 /// Build the v2 checkpoint signing context matching `PRIVACY-FOUNDATION.md §2.3`.
@@ -120,7 +125,7 @@ impl OperatorSigner {
         state_root: &[u8; 32],
     ) -> Vec<u8> {
         let ctx = checkpoint_signing_context(pool_id, epoch, state_root);
-        let proof = prove_schnorr(self.sk.expose(), &ctx);
+        let proof = prove_schnorr(*self.sk.expose_ref(), &ctx);
         proof.serialize()
     }
 }
@@ -131,6 +136,7 @@ pub struct OperatorSignerServer {
     pub operator_id: String,
     pub pubkey_bytes: [u8; 33],
     stop: Arc<AtomicBool>,
+    workers: Arc<WorkerTracker>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -159,15 +165,40 @@ impl OperatorSignerServer {
         let signer = Arc::new(signer);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let conn_cap = ConcurrencyCap::with_per_peer(
+            DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+            DEFAULT_MAX_CONNS_PER_PEER,
+        );
+        let intake_cap = ConcurrencyCap::new(DEFAULT_MAX_HTTP_INTAKE_CONNS);
+        let workers = Arc::new(WorkerTracker::new());
+        let workers_bg = workers.clone();
 
         let handle = thread::spawn(move || {
             let server_origin = Instant::now();
-            while !stop_bg.load(Ordering::Relaxed) {
+            while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer_addr)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        handle_operator_http(&mut stream, &signer, timing, server_origin);
+                        if let Some(intake_permit) = intake_cap.try_acquire() {
+                            let signer_c = signer.clone();
+                            let cap_c = conn_cap.clone();
+                            let stop_w = stop_bg.clone();
+                            let peer_ip = Some(peer_addr.ip());
+                            let _ = workers_bg.spawn(move || {
+                                let _intake = intake_permit;
+                                handle_operator_http(
+                                    &mut stream,
+                                    peer_ip,
+                                    &signer_c,
+                                    timing,
+                                    server_origin,
+                                    &cap_c,
+                                    &stop_w,
+                                );
+                            });
+                        } else {
+                            drain_and_shed_overload(&mut stream, "", timing.sign_pad_ms, &stop_bg);
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1));
@@ -182,15 +213,17 @@ impl OperatorSignerServer {
             operator_id,
             pubkey_bytes,
             stop,
+            workers,
             handle: Some(handle),
         })
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.workers.join_all();
     }
 }
 
@@ -201,30 +234,39 @@ impl Drop for OperatorSignerServer {
 }
 
 fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(resp.as_bytes());
+    write_http_json_graceful(stream, status, "", body);
 }
 
 fn handle_operator_http(
     stream: &mut TcpStream,
+    peer_ip: Option< std::net::IpAddr>,
     signer: &OperatorSigner,
     timing: OperatorTimingPolicy,
     server_origin: Instant,
+    conn_cap: &ConcurrencyCap,
+    stop: &AtomicBool,
 ) {
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let (headers, body) = match read_http_request_with_deadline(
+        stream,
+        DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+        DEFAULT_HTTP_BODY_READ_TIMEOUT,
+        64 * 1024,
+    ) {
+        HttpReadOutcome::Ok { headers, body } => (headers, body),
+        HttpReadOutcome::Timeout => {
+            write_http_json(stream, "408 Request Timeout", r#"{"error":"request read timeout"}"#);
+            return;
+        }
+        HttpReadOutcome::PayloadTooLarge => {
+            write_http_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+            return;
+        }
+        HttpReadOutcome::MalformedOrEof => {
+            write_http_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
+            return;
+        }
     };
     let started_at = Instant::now();
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let Some((headers, body)) = req.split_once("\r\n\r\n") else {
-        write_http_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
-        return;
-    };
     let request_line = headers.lines().next().unwrap_or("");
     if request_line.starts_with("GET /health ") {
         let resp = format!(
@@ -237,8 +279,18 @@ fn handle_operator_http(
     }
 
     let pacer = ResponsePacer::new(server_origin, timing.sign_pad_ms, timing.tick_ms);
-    let (status, resp) = process_operator_auth_request(request_line, headers, body, signer);
-    pacer.wait_from(started_at);
+    let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+        pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+        write_http_json_graceful(
+            stream,
+            "503 Service Unavailable",
+            "Retry-After: 1\r\n",
+            r#"{"error":"server busy"}"#,
+        );
+        return;
+    };
+    let (status, resp) = process_operator_auth_request(request_line, &headers, &body, signer);
+    pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
     write_http_json(stream, status, &resp);
 }
 
