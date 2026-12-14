@@ -140,7 +140,7 @@ pub fn sync_indexer_once(
     let mut connected = 0u32;
     for h in start_h..=live_tip {
         let hash = client.get_block_hash(h)?;
-        let (prev_hash, txs) = client.fetch_block_omni_txs_with_prev(&hash, network)?;
+        let (prev_hash, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network)?;
         let mut guard = shared.write().map_err(|_| "indexer lock poisoned")?;
         if guard.state.tip_height + 1 != h {
             break;
@@ -154,7 +154,7 @@ pub fn sync_indexer_once(
                 ));
             }
         }
-        guard.connect_block(h, hash, &txs);
+        guard.connect_block_with_time(h, hash, block_time, &txs);
         connected += 1;
     }
     Ok(connected)
@@ -679,10 +679,11 @@ fn dispatch_omni_method(
             if !state.properties.contains_key(&pid) {
                 return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
             }
-            let raw_bal = state.balance_of(addr, pid);
+            let bal = state.balance_of(addr, pid);
             let res = state.reserved_of(addr, pid);
-            let is_frz = state.is_frozen(addr, pid);
-            let (bal, frz) = if is_frz { (0, raw_bal) } else { (raw_bal, 0) };
+            // Parity with omnicored `BalanceToJSON`: `balance` stays available tally,
+            // and `frozen` mirrors `balance` while the address is frozen (omnicore.cpp:294-325).
+            let frz = if state.is_frozen(addr, pid) { bal } else { 0 };
             let obj = format!(
                 "{{\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
                 state.format_balance(pid, bal),
@@ -719,10 +720,9 @@ fn dispatch_omni_method(
                     .get(&pid)
                     .map(|p| p.name.as_str())
                     .unwrap_or("");
-                let raw_bal = state.balance_of(addr, pid);
+                let bal = state.balance_of(addr, pid);
                 let res = state.reserved_of(addr, pid);
-                let is_frz = state.is_frozen(addr, pid);
-                let (bal, frz) = if is_frz { (0, raw_bal) } else { (raw_bal, 0) };
+                let frz = if state.is_frozen(addr, pid) { bal } else { 0 };
                 items.push(format!(
                     "{{\"propertyid\":{},\"name\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
                     pid,
@@ -760,10 +760,9 @@ fn dispatch_omni_method(
             }
             let mut items = Vec::with_capacity(addrs.len());
             for addr in addrs {
-                let raw_bal = state.balance_of(&addr, pid);
+                let bal = state.balance_of(&addr, pid);
                 let res = state.reserved_of(&addr, pid);
-                let is_frz = state.is_frozen(&addr, pid);
-                let (bal, frz) = if is_frz { (0, raw_bal) } else { (raw_bal, 0) };
+                let frz = if state.is_frozen(&addr, pid) { bal } else { 0 };
                 items.push(format!(
                     "{{\"address\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
                     json_escape(&addr),

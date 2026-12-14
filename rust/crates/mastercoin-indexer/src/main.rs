@@ -189,8 +189,8 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
     if start_height <= tip {
         for h in start_height..=tip {
             let hash = client.get_block_hash(h)?;
-            let txs = client.fetch_block_omni_txs(&hash, network)?;
-            indexer.connect_block(h, hash, &txs);
+            let (_prev, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network)?;
+            indexer.connect_block_with_time(h, hash, block_time, &txs);
         }
     }
 
@@ -215,17 +215,24 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
             }
         }
         for (addr, pid) in keys {
-            let expected_bal = indexer
-                .state
-                .format_balance(pid, indexer.state.balance_of(&addr, pid));
+            let raw_bal = indexer.state.balance_of(&addr, pid);
+            let expected_bal = indexer.state.format_balance(pid, raw_bal);
             let expected_res = indexer
                 .state
                 .format_balance(pid, indexer.state.reserved_of(&addr, pid));
-            let (node_bal, node_res) = client.omni_get_balance(&addr, pid)?;
-            if node_bal != expected_bal || node_res != expected_res {
+            let expected_frz = indexer.state.format_balance(
+                pid,
+                if indexer.state.is_frozen(&addr, pid) {
+                    raw_bal
+                } else {
+                    0
+                },
+            );
+            let (node_bal, node_res, node_frz) = client.omni_get_balance_full(&addr, pid)?;
+            if node_bal != expected_bal || node_res != expected_res || node_frz != expected_frz {
                 return Err(format!(
-                    "parity mismatch for {} on #{}: indexer=({},{}) vs omnicored=({},{})",
-                    addr, pid, expected_bal, expected_res, node_bal, node_res
+                    "parity mismatch for {} on #{}: indexer=({},{},{}) vs omnicored=({},{},{})",
+                    addr, pid, expected_bal, expected_res, expected_frz, node_bal, node_res, node_frz
                 ));
             }
             verified_balances += 1;

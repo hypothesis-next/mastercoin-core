@@ -15,8 +15,9 @@ pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_ad
 pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
-    CrowdsaleInfo, IndexedTxResult, MetaDexOrder, NonFungibleRange, OmniState, OracleAttestation,
-    PegState, PendingBondWithdraw, PropertyInfo, ReorgSafeIndexer, PROPERTY_TYPE_NONFUNGIBLE,
+    calculate_fundraiser, calculate_missed_issuer_bonus, CrowdsaleInfo, IndexedTxResult,
+    MetaDexOrder, NonFungibleRange, OmniState, OracleAttestation, PegState, PendingBondWithdraw,
+    PropertyInfo, ReorgSafeIndexer, PROPERTY_TYPE_NONFUNGIBLE,
 };
 pub use voting::{IndexedProposal, IndexedVote, ProposalStatus, ProposalTally, VotingState};
 
@@ -1345,9 +1346,9 @@ mod tests {
         assert!(!r7[0].valid && r7[1].valid);
         assert!(idx.state.pegs[&5].pending_withdraw.is_none());
 
-        // Verify MSCSNAP2 binary snapshot roundtrip preserves NFT ranges, Pegs, and state_hash
+        // Verify MSCSNAP3 binary snapshot roundtrip preserves NFT ranges, Pegs, crowdsale tallies, and state_hash
         let snap2 = idx.state.to_snapshot_bytes();
-        assert_eq!(&snap2[..8], b"MSCSNAP2");
+        assert_eq!(&snap2[..8], b"MSCSNAP3");
         let restored = OmniState::from_snapshot_bytes(&snap2).expect("restore MSCSNAP2");
         assert_eq!(restored, idx.state);
         assert_eq!(restored.state_hash(), idx.state.state_hash());
@@ -1417,5 +1418,512 @@ mod tests {
             "{}",
             resp3
         );
+    }
+
+    fn parity_ptx(
+        txid: &str,
+        sender: &str,
+        reference: Option<&str>,
+        payload: OmniPayload,
+    ) -> ParsedOmniTx {
+        ParsedOmniTx {
+            txid: txid.to_string(),
+            sender: sender.to_string(),
+            reference: reference.map(String::from),
+            stm_outputs: BTreeMap::new(),
+            payload,
+        }
+    }
+
+    fn p2pkh_addr(hash: [u8; 20], network: Network) -> String {
+        Address {
+            network,
+            kind: mastercoin_wire::AddressKind::P2pkh(hash),
+        }
+        .encode()
+    }
+
+    #[test]
+    fn test_parity_frozen_balance_rpc_matches_omnicored() {
+        use std::sync::{Arc, RwLock};
+        let issuer = p2pkh_addr([0x11; 20], Network::Regtest);
+        let bob_addr = p2pkh_addr([0x22; 20], Network::Regtest);
+        let mut bob_bytes = vec![0x6fu8];
+        bob_bytes.extend_from_slice(&[0x22; 20]);
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        idx.connect_block(
+            1,
+            "b1".into(),
+            &[
+                parity_ptx(
+                    "t1",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceManaged {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "USD".into(),
+                        name: "FrzUSD".into(),
+                        url: "".into(),
+                        data: "".into(),
+                    },
+                ),
+                parity_ptx(
+                    "t2",
+                    &issuer,
+                    Some(&bob_addr),
+                    OmniPayload::Grant {
+                        property_id: 3,
+                        amount: 10_000_000_000,
+                        info: "".into(),
+                    },
+                ),
+                parity_ptx("t3", &issuer, None, OmniPayload::EnableFreezing { property_id: 3 }),
+                parity_ptx(
+                    "t4",
+                    &issuer,
+                    None,
+                    OmniPayload::FreezeTokens {
+                        property_id: 3,
+                        amount: 10_000_000_000,
+                        address_bytes: bob_bytes,
+                    },
+                ),
+            ],
+        );
+
+        let shared = Arc::new(RwLock::new(idx));
+        let (st1, r1) = dispatch_jsonrpc(
+            &format!("{{\"id\":1,\"method\":\"omni_getbalance\",\"params\":[\"{}\",3]}}", bob_addr),
+            &shared,
+            None,
+        );
+        assert_eq!(st1, 200, "{}", r1);
+        assert!(
+            r1.contains("\"balance\":\"100.00000000\"")
+                && r1.contains("\"reserved\":\"0.00000000\"")
+                && r1.contains("\"frozen\":\"100.00000000\""),
+            "{}",
+            r1
+        );
+
+        let (st2, r2) = dispatch_jsonrpc(
+            &format!("{{\"id\":2,\"method\":\"omni_getallbalancesforaddress\",\"params\":[\"{}\"]}}", bob_addr),
+            &shared,
+            None,
+        );
+        assert_eq!(st2, 200, "{}", r2);
+        assert!(
+            r2.contains("\"balance\":\"100.00000000\"") && r2.contains("\"frozen\":\"100.00000000\""),
+            "{}",
+            r2
+        );
+
+        let (st3, r3) = dispatch_jsonrpc(
+            "{\"id\":3,\"method\":\"omni_getallbalancesforid\",\"params\":[3]}",
+            &shared,
+            None,
+        );
+        assert_eq!(st3, 200, "{}", r3);
+        assert!(
+            r3.contains("\"balance\":\"100.00000000\"") && r3.contains("\"frozen\":\"100.00000000\""),
+            "{}",
+            r3
+        );
+    }
+
+    #[test]
+    fn test_parity_crowdsale_participation_early_bird_issuer_pct_cap_and_expiry() {
+        // Exact sp.cpp calculateFundraiser math: 2 weeks early, 5% early bonus/week -> +10% bonus
+        // 5.00000000 desired * 10.00000000/unit * 1.10 = 55.00000000 user tokens, 10% issuer = 5.50000000
+        let deadline = 1_800_000_000u64;
+        let two_weeks_early = deadline - 2 * 604_800;
+        let (user_toks, issuer_toks, closed) = calculate_fundraiser(
+            false,
+            500_000_000,
+            5,
+            deadline,
+            two_weeks_early,
+            1_000_000_000,
+            10,
+            0,
+        );
+        assert_eq!(user_toks, 5_500_000_000);
+        assert_eq!(issuer_toks, 550_000_000);
+        assert!(!closed);
+
+        // Indivisible desired currency inflates by 10^8: 2 indivisible units * 10.00000000 = 20.00000000
+        let (u_ind, i_ind, c_ind) = calculate_fundraiser(true, 2, 0, deadline, deadline, 1_000_000_000, 0, 0);
+        assert_eq!(u_ind, 2_000_000_000);
+        assert_eq!(i_ind, 0);
+        assert!(!c_ind);
+
+        // Hitting MAX_INT_8_BYTES caps supply and sets close_crowdsale = true;
+        // total_tokens >= MAX_INT_8_BYTES (M1) must not panic!
+        let max_i64 = i64::MAX as u64;
+        let (u_cap, i_cap, c_cap) =
+            calculate_fundraiser(false, 1_000_000_000, 0, deadline, deadline, 1_000_000_000, 10, max_i64 - 1_000);
+        assert!(c_cap);
+        assert_eq!(u_cap + i_cap, 1_000);
+        assert_eq!(
+            calculate_fundraiser(false, 1_000_000_000, 0, deadline, deadline, 1_000_000_000, 10, max_i64 + 42),
+            (0, 0, true)
+        );
+
+        // End-to-end SimpleSend investment + deadline boundary (H1: active at == deadline, expires at deadline + 1)
+        // + GetMissedIssuerBonus (H2) + IssuanceVariable deadline/issuer_percentage rules (H4)
+        let issuer = p2pkh_addr([0x31; 20], Network::Regtest);
+        let buyer = p2pkh_addr([0x32; 20], Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        let r1 = idx.connect_block_with_time(
+            1,
+            "b1".into(),
+            two_weeks_early,
+            &[
+                parity_ptx(
+                    "c1",
+                    &buyer,
+                    None,
+                    OmniPayload::IssuanceFixed {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "Base".into(),
+                        name: "BaseUSD".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        amount: 10_000_000_000,
+                    },
+                ),
+                // H4: past deadline rejected; > i64::MAX deadline rejected
+                parity_ptx(
+                    "c_past",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceVariable {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "CS".into(),
+                        name: "PastCS".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        property_id_desired: 3,
+                        amount_per_unit: 1_000_000_000,
+                        deadline: two_weeks_early - 1,
+                        early_bonus: 0,
+                        issuer_percentage: 10,
+                    },
+                ),
+                parity_ptx(
+                    "c_huge_dl",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceVariable {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "CS".into(),
+                        name: "HugeDL".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        property_id_desired: 3,
+                        amount_per_unit: 1_000_000_000,
+                        deadline: (i64::MAX as u64) + 1,
+                        early_bonus: 0,
+                        issuer_percentage: 10,
+                    },
+                ),
+                // Valid crowdsale #4 (early_bonus=5, issuer_percentage=10)
+                parity_ptx(
+                    "c2",
+                    &issuer,
+                    None,
+                    OmniPayload::IssuanceVariable {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "CS".into(),
+                        name: "CrowdTKN".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        property_id_desired: 3,
+                        amount_per_unit: 1_000_000_000,
+                        deadline,
+                        early_bonus: 5,
+                        issuer_percentage: 10,
+                    },
+                ),
+                parity_ptx(
+                    "c3",
+                    &buyer,
+                    Some(&issuer),
+                    OmniPayload::SimpleSend {
+                        property_id: 3,
+                        amount: 500_000_000,
+                    },
+                ),
+            ],
+        );
+        assert!(r1[0].valid && !r1[1].valid && !r1[2].valid && r1[3].valid && r1[4].valid);
+        assert_eq!(idx.state.balance_of(&buyer, 4), 5_500_000_000);
+        assert_eq!(idx.state.balance_of(&issuer, 4), 550_000_000);
+        assert_eq!(idx.state.properties[&4].total_tokens, 6_050_000_000);
+
+        // H1: At block_time == deadline, crowdsale is STILL ACTIVE (strict `>` in sp.cpp:430)!
+        // Two truncating purchases (amount=3 willets at 1:1 with issuer_percentage=15 -> 0 issuer bonus each,
+        // cumulative 6 * 15 / 100 = 0; let's use amount=5 -> 50 user tokens -> 5 issuer tokens, or 3 -> 30 -> 3;
+        // use amount=1 willet at 10/unit -> 10 user tokens; with issuer_percentage=10: 10*10/100=1).
+        // Let's send 1 willet at deadline (0 early bonus): 1 * 10 = 10 user tokens, 1 issuer token.
+        idx.connect_block_with_time(
+            2,
+            "b2".into(),
+            deadline,
+            &[parity_ptx(
+                "c4_at_deadline",
+                &buyer,
+                Some(&issuer),
+                OmniPayload::SimpleSend {
+                    property_id: 3,
+                    amount: 1,
+                },
+            )],
+        );
+        assert!(idx.state.crowdsales[&4].active, "crowdsale must remain active at block_time == deadline");
+        assert_eq!(idx.state.balance_of(&buyer, 4), 5_500_000_010);
+
+        // H1 + H2: Block at deadline + 1 expires crowdsale cleanly; subsequent SimpleSend mints nothing!
+        // Also test explicit GetMissedIssuerBonus with issuer_percentage = 150 (>100 allowed per H4!)
+        let issuer2 = p2pkh_addr([0x33; 20], Network::Regtest);
+        idx.connect_block_with_time(
+            3,
+            "b3".into(),
+            deadline + 1,
+            &[
+                parity_ptx(
+                    "c5_after_deadline",
+                    &buyer,
+                    Some(&issuer),
+                    OmniPayload::SimpleSend {
+                        property_id: 3,
+                        amount: 500_000_000,
+                    },
+                ),
+                // H4: issuer_percentage = 150 (valid uint8_t in tx.cpp) + 2 truncating purchases
+                parity_ptx(
+                    "c6_150pct",
+                    &issuer2,
+                    None,
+                    OmniPayload::IssuanceVariable {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "Fin".into(),
+                        subcategory: "CS".into(),
+                        name: "Bonus150".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        property_id_desired: 3,
+                        amount_per_unit: 100_000_000, // 1:1
+                        deadline: deadline + 100,
+                        early_bonus: 0,
+                        issuer_percentage: 150,
+                    },
+                ),
+                // 3 willets -> user=3, issuer=floor(3*150/100)=4 (0.5 missed)
+                parity_ptx(
+                    "c7_buy1",
+                    &buyer,
+                    Some(&issuer2),
+                    OmniPayload::SimpleSend { property_id: 3, amount: 3 },
+                ),
+                // 3 willets -> user=3, issuer=floor(3*150/100)=4 (0.5 missed; total missed = 1!)
+                parity_ptx(
+                    "c8_buy2",
+                    &buyer,
+                    Some(&issuer2),
+                    OmniPayload::SimpleSend { property_id: 3, amount: 3 },
+                ),
+                parity_ptx(
+                    "c9_close",
+                    &issuer2,
+                    None,
+                    OmniPayload::CloseCrowdsale { property_id: 5 },
+                ),
+            ],
+        );
+        assert!(!idx.state.crowdsales[&4].active);
+        assert_eq!(idx.state.balance_of(&buyer, 4), 5_500_000_010);
+        // Bonus150 (#5): buyer=6, issuer=4+4 + 1 (missed bonus) = 9, total=15!
+        assert_eq!(idx.state.balance_of(&buyer, 5), 6);
+        assert_eq!(idx.state.balance_of(&issuer2, 5), 9);
+        assert_eq!(idx.state.properties[&5].total_tokens, 15);
+
+        // H3: Pre-GRANTEFFECTS Grant (mainnet height < 394,500) triggers crowdsale; >= 394,500 does not!
+        let m_iss = p2pkh_addr([0x35; 20], Network::Mainnet);
+        let m_crowd = p2pkh_addr([0x36; 20], Network::Mainnet);
+        let mut midx = ReorgSafeIndexer::new(Network::Mainnet, 8);
+        midx.connect_block_with_time(
+            394_499,
+            "gm1".into(),
+            deadline,
+            &[
+                parity_ptx(
+                    "gm_m",
+                    &m_iss,
+                    None,
+                    OmniPayload::IssuanceManaged {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "F".into(),
+                        subcategory: "U".into(),
+                        name: "MUSD".into(),
+                        url: "".into(),
+                        data: "".into(),
+                    },
+                ),
+                parity_ptx(
+                    "gm_cs",
+                    &m_crowd,
+                    None,
+                    OmniPayload::IssuanceVariable {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "F".into(),
+                        subcategory: "C".into(),
+                        name: "MCS".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        property_id_desired: 3,
+                        amount_per_unit: 100_000_000,
+                        deadline: deadline + 1000,
+                        early_bonus: 0,
+                        issuer_percentage: 0,
+                    },
+                ),
+                parity_ptx(
+                    "gm_grant_pre",
+                    &m_iss,
+                    Some(&m_crowd),
+                    OmniPayload::Grant { property_id: 3, amount: 100_000_000, info: "".into() },
+                ),
+            ],
+        );
+        assert_eq!(midx.state.balance_of(&m_iss, 4), 100_000_000);
+        midx.connect_block_with_time(
+            394_500,
+            "gm2".into(),
+            deadline + 10,
+            &[parity_ptx(
+                "gm_grant_post",
+                &m_iss,
+                Some(&m_crowd),
+                OmniPayload::Grant { property_id: 3, amount: 100_000_000, info: "".into() },
+            )],
+        );
+        // At 394,500 FEATURE_GRANTEFFECTS is active -> Grant no longer mints crowdsale tokens!
+        assert_eq!(midx.state.balance_of(&m_iss, 4), 100_000_000);
+    }
+
+    #[test]
+    fn test_parity_mainnet_metadex_tradeallpairs_height_gate() {
+        let alice = p2pkh_addr([0x41; 20], Network::Mainnet);
+        let mut idx = ReorgSafeIndexer::new(Network::Mainnet, 8);
+        idx.connect_block(
+            438_498,
+            "m1".into(),
+            &[
+                parity_ptx(
+                    "m_p3",
+                    &alice,
+                    None,
+                    OmniPayload::IssuanceFixed {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "A".into(),
+                        subcategory: "B".into(),
+                        name: "P3".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        amount: 1_000_000_000,
+                    },
+                ),
+                parity_ptx(
+                    "m_p4",
+                    &alice,
+                    None,
+                    OmniPayload::IssuanceFixed {
+                        ecosystem: 1,
+                        property_type: 2,
+                        previous_property_id: 0,
+                        category: "A".into(),
+                        subcategory: "B".into(),
+                        name: "P4".into(),
+                        url: "".into(),
+                        data: "".into(),
+                        amount: 1_000_000_000,
+                    },
+                ),
+            ],
+        );
+        // Before block 438,500: non-OMNI pair #3 vs #4 rejected, OMNI pair #3 vs #1 accepted
+        let r_pre = idx.connect_block(
+            438_499,
+            "m2".into(),
+            &[
+                parity_ptx(
+                    "m_bad",
+                    &alice,
+                    None,
+                    OmniPayload::MetaDexTrade {
+                        property_for_sale: 3,
+                        amount_for_sale: 100_000_000,
+                        property_desired: 4,
+                        amount_desired: 100_000_000,
+                    },
+                ),
+                parity_ptx(
+                    "m_ok_omni",
+                    &alice,
+                    None,
+                    OmniPayload::MetaDexTrade {
+                        property_for_sale: 3,
+                        amount_for_sale: 100_000_000,
+                        property_desired: 1,
+                        amount_desired: 100_000_000,
+                    },
+                ),
+            ],
+        );
+        assert!(!r_pre[0].valid, "non-OMNI pair must be rejected before 438500");
+        assert!(r_pre[1].valid, "OMNI pair must be accepted before 438500");
+
+        // At block 438,500: TRADEALLPAIRS active -> #3 vs #4 accepted!
+        let r_at = idx.connect_block(
+            438_500,
+            "m3".into(),
+            &[parity_ptx(
+                "m_ok_all",
+                &alice,
+                None,
+                OmniPayload::MetaDexTrade {
+                    property_for_sale: 3,
+                    amount_for_sale: 100_000_000,
+                    property_desired: 4,
+                    amount_desired: 100_000_000,
+                },
+            )],
+        );
+        assert!(r_at[0].valid, "non-OMNI pair must be accepted at 438500");
     }
 }
