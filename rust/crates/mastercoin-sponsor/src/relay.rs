@@ -44,7 +44,7 @@ use crate::policy::{
 use crate::pool::{SponsorPool, SponsorUtxo};
 use crate::ratchet::{
     all_spks_for_secret_key, derive_sponsor_ratchet_address, derive_sponsor_ratchet_key,
-    validate_prepare_quantum_hygiene,
+    derive_sponsor_receipt_key, validate_prepare_quantum_hygiene,
 };
 use crate::receipt::{
     canonicalize_sender_str, compute_prepare_intent_id, SponsorCancelReason,
@@ -575,7 +575,8 @@ impl GaslessRelay {
     /// Enable strict Tier-1 at-rest quantum hygiene (`--quantum-safe-hygiene`) and hardened
     /// `HMAC-SHA256` one-time sponsor change-key ratcheting starting after `start_step`.
     ///
-    /// Rejects `SpendingKind::P2tr` on `sponsor_kind` or any currently pooled/leased UTXO.
+    /// Rejects `SpendingKind::P2tr` and rejects any unratcheted (`step 0`) sponsor UTXO already
+    /// in the pool so the `step 0` root bond key is never revealed on-chain.
     pub fn enable_quantum_hygiene(&self, start_step: u64) -> Result<(), String> {
         if self.sponsor_kind == SpendingKind::P2tr {
             return Err(
@@ -591,6 +592,14 @@ impl GaslessRelay {
                 "quantum-safe-hygiene: sponsor UTXO pool contains a P2TR input (Taproot exposes raw secp256k1 key on-chain at rest)"
                     .to_string(),
             );
+        }
+        for out_key in guard.pool.all_outpoint_keys() {
+            if !guard.utxo_ratchet_steps.contains_key(&out_key) {
+                return Err(
+                    "quantum-safe-hygiene: StrictAtRest forbids unratcheted step-0 sponsor UTXOs (insert UTXOs via add_ratcheted_sponsor_utxo with step >= 1 so root_bond_address is never exposed on-chain)"
+                        .to_string(),
+                );
+            }
         }
         guard.quantum_hygiene = QuantumHygienePolicy::StrictAtRest;
         if start_step > guard.next_ratchet_step {
@@ -608,6 +617,17 @@ impl GaslessRelay {
 
     pub fn current_ratchet_step(&self) -> u64 {
         self.inner.lock().map(|g| g.next_ratchet_step).unwrap_or(0)
+    }
+
+    /// Return the 33-byte compressed `secp256k1` public key currently used to sign off-chain
+    /// [`SponsorCancellationReceipt`] responses (`derive_sponsor_receipt_key` under `StrictAtRest`,
+    /// or `sponsor_key` under `Permissive`).
+    pub fn cancellation_signer_pubkey(&self) -> Result<[u8; 33], String> {
+        if self.quantum_hygiene_policy() == QuantumHygienePolicy::StrictAtRest {
+            Ok(derive_sponsor_receipt_key(&self.sponsor_key, self.network)?.compressed_pubkey())
+        } else {
+            Ok(self.sponsor_key.compressed_pubkey())
+        }
     }
 
     pub fn now_unix() -> u64 {
@@ -736,7 +756,8 @@ impl GaslessRelay {
         let _ = self.add_ratcheted_sponsor_utxo(utxo, None);
     }
 
-    /// Insert a sponsor UTXO optionally controlled by hardened ratchet `step >= 1` (`None` = root key).
+    /// Insert a sponsor UTXO optionally controlled by hardened ratchet `step >= 1` (`None` = root key,
+    /// permitted only in `Permissive` mode).
     ///
     /// Automatically advances `next_ratchet_step` to at least `step` so subsequent change outputs
     /// never collide with an imported ratcheted UTXO.
@@ -746,12 +767,19 @@ impl GaslessRelay {
         ratchet_step: Option<u64>,
     ) -> Result<(), String> {
         let mut guard = self.lock_inner()?;
-        if guard.quantum_hygiene == QuantumHygienePolicy::StrictAtRest
-            && utxo.kind == SpendingKind::P2tr
-        {
-            return Err(
-                "quantum-safe-hygiene: cannot add P2TR sponsor UTXO under StrictAtRest".to_string(),
-            );
+        if guard.quantum_hygiene == QuantumHygienePolicy::StrictAtRest {
+            if utxo.kind == SpendingKind::P2tr {
+                return Err(
+                    "quantum-safe-hygiene: cannot add P2TR sponsor UTXO under StrictAtRest"
+                        .to_string(),
+                );
+            }
+            if ratchet_step.is_none() {
+                return Err(
+                    "quantum-safe-hygiene: StrictAtRest requires ratchet_step >= 1 on sponsor UTXOs so the step-0 root key is never exposed on-chain; derive step >= 1 via `mastercoin-sponsor derive-ratchet`"
+                        .to_string(),
+                );
+            }
         }
         if let Some(step) = ratchet_step {
             let _ = derive_sponsor_ratchet_key(&self.sponsor_key, self.network, step)?;
@@ -809,8 +837,22 @@ impl GaslessRelay {
         now_unix: u64,
         message: String,
     ) -> PrepareError {
+        let derived_receipt_sk = if guard.quantum_hygiene == QuantumHygienePolicy::StrictAtRest {
+            match derive_sponsor_receipt_key(&self.sponsor_key, self.network) {
+                Ok(sk) => Some(sk),
+                Err(e) => {
+                    return PrepareError::Rejected(format!(
+                        "{} (failed deriving hardened cancellation receipt key: {})",
+                        message, e
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+        let signer_sk = derived_receipt_sk.as_ref().unwrap_or(&self.sponsor_key);
         match SponsorCancellationReceipt::sign(
-            &self.sponsor_key,
+            signer_sk,
             intent_id.to_string(),
             sender.to_string(),
             property_id,
@@ -1026,7 +1068,14 @@ impl GaslessRelay {
                         return Err(PrepareError::Rejected(e));
                     }
                 },
-                None => all_spks_for_secret_key(&self.sponsor_key),
+                None => {
+                    guard.pool.return_utxo(sponsor_utxo);
+                    guard.quotas.rollback_last(&canonical_sender, now_unix);
+                    return Err(PrepareError::Rejected(
+                        "quantum-safe-hygiene: StrictAtRest forbids spending unratcheted step-0 sponsor UTXOs"
+                            .to_string(),
+                    ));
+                }
             };
             let change_spks =
                 match derive_sponsor_ratchet_key(&self.sponsor_key, self.network, change_step) {
@@ -1869,6 +1918,13 @@ impl GaslessRelay {
             return Err(e);
         }
 
+        if hygiene_policy == QuantumHygienePolicy::StrictAtRest && input_ratchet_step.is_none() {
+            self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
+            return Err(
+                "quantum-safe-hygiene: StrictAtRest forbids signing vin[1] with unratcheted step-0 root sponsor key"
+                    .to_string(),
+            );
+        }
         let derived_input_sk = match input_ratchet_step {
             Some(step) => match derive_sponsor_ratchet_key(&self.sponsor_key, self.network, step) {
                 Ok(sk) => Some(sk),

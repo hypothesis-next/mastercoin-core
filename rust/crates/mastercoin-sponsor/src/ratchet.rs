@@ -35,6 +35,12 @@ pub const SPONSOR_RATCHET_SEED_DOMAIN: &[u8] = b"Mastercoin:Sponsor:HardenedRatc
 /// Domain separator deriving per-step one-time `secp256k1` change scalars from the ratchet master seed.
 pub const SPONSOR_RATCHET_KEY_DOMAIN: &[u8] = b"Mastercoin:Sponsor:HardenedChangeKey:v1";
 
+/// Domain separator deriving a dedicated off-chain `SponsorCancellationReceipt` signing key from
+/// the hardened ratchet master seed so HTTP 422 policy-cancellation responses under `StrictAtRest`
+/// never reveal the `step 0` root bond identity public key (`root_pk`).
+pub const SPONSOR_RATCHET_RECEIPT_DOMAIN: &[u8] =
+    b"Mastercoin:Sponsor:HardenedCancelReceiptKey:v1";
+
 /// Maximum batch size permitted in a single `derive-ratchet` CLI invocation.
 pub const MAX_DERIVE_RATCHET_COUNT: u32 = 1_024;
 
@@ -62,6 +68,42 @@ fn derive_hardened_master_seed(root_sponsor_key: &SecretKey) -> Result<[u8; 32],
     let master_seed = hmac_sha256(SPONSOR_RATCHET_SEED_DOMAIN, &raw[1..33]);
     zeroize_slice(&mut raw);
     Ok(master_seed)
+}
+
+/// Deterministically derive the hardened off-chain [`SponsorCancellationReceipt`](crate::SponsorCancellationReceipt)
+/// signing [`SecretKey`] under `StrictAtRest`.
+///
+/// Even if an attacker harvests HTTP 422 cancellation receipts and solves `log_G(receipt_pk)`,
+/// the one-way `HMAC-SHA256` barrier reveals **zero** information about `master_seed`, the
+/// unspent `step 0` `root_bond_address` (`root_sk`), or any ratcheted BTC UTXO key (`step >= 1`).
+pub fn derive_sponsor_receipt_key(
+    root_sponsor_key: &SecretKey,
+    network: Network,
+) -> Result<SecretKey, String> {
+    let mut master_seed = derive_hardened_master_seed(root_sponsor_key)?;
+    let root_pk = root_sponsor_key.compressed_pubkey();
+    let domain_len = SPONSOR_RATCHET_RECEIPT_DOMAIN.len();
+    let mut msg = [0u8; SPONSOR_RATCHET_RECEIPT_DOMAIN.len() + 4];
+    msg[..domain_len].copy_from_slice(SPONSOR_RATCHET_RECEIPT_DOMAIN);
+
+    for ctr in 0u32..256 {
+        msg[domain_len..domain_len + 4].copy_from_slice(&ctr.to_be_bytes());
+        let mut candidate = hmac_sha256(&master_seed, &msg);
+        let sk_res = SecretKey::from_bytes(candidate, network);
+        zeroize_slice(&mut candidate);
+        if let Ok(sk) = sk_res {
+            if sk.compressed_pubkey() != root_pk {
+                zeroize_slice(&mut msg);
+                zeroize_slice(&mut master_seed);
+                return Ok(sk);
+            }
+        }
+    }
+
+    zeroize_slice(&mut msg);
+    zeroize_slice(&mut master_seed);
+    Err("failed to derive valid secp256k1 receipt signing key within 256 HMAC-SHA256 attempts"
+        .to_string())
 }
 
 /// Deterministically derive the hardened one-time sponsor change [`SecretKey`] for `step >= 1`.

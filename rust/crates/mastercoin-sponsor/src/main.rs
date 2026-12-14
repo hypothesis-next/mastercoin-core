@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use mastercoin_issuer::ProxyRpcClient;
 use mastercoin_sponsor::{
-    derive_sponsor_ratchet_address, derive_sponsor_ratchet_key, spawn_sponsor_server, GaslessRelay,
-    SponsorPolicy, SponsorUtxo, MAX_DERIVE_RATCHET_COUNT,
+    derive_sponsor_ratchet_address, derive_sponsor_ratchet_key, derive_sponsor_receipt_key,
+    spawn_sponsor_server, GaslessRelay, SponsorPolicy, SponsorUtxo, MAX_DERIVE_RATCHET_COUNT,
 };
 use mastercoin_tx::{SecretKey, SpendingKind};
 use mastercoin_wire::{hex, Address, Network, OutPoint};
@@ -293,11 +293,15 @@ fn build_derive_ratchet_json(args: &[String]) -> Result<String, String> {
         }
     }
 
+    let receipt_pk_hex =
+        hex::encode(&derive_sponsor_receipt_key(&sponsor_key, network)?.compressed_pubkey());
+
     Ok(format!(
-        "{{\"network\":\"{}\",\"sponsor_kind\":\"{}\",\"root_bond_address\":\"{}\",\"entries\":[{}]}}",
+        "{{\"network\":\"{}\",\"sponsor_kind\":\"{}\",\"root_bond_address\":\"{}\",\"receipt_signer_pubkey\":\"{}\",\"entries\":[{}]}}",
         network_name(network),
         spending_kind_name(sponsor_kind),
         root_bond_addr.encode(),
+        receipt_pk_hex,
         entries
     ))
 }
@@ -439,7 +443,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
     let mut parsed_utxos = Vec::with_capacity(utxo_specs.len());
     for spec in &utxo_specs {
-        parsed_utxos.push(parse_sponsor_utxo_entry(spec, sponsor_kind)?);
+        let (utxo, step) = parse_sponsor_utxo_entry(spec, sponsor_kind)?;
+        if step.is_some() && !quantum_safe_hygiene {
+            return Err(
+                "--utxo :ratchet_step requires --quantum-safe-hygiene (prevents sweeping ratcheted UTXOs back into step-0 root address)"
+                    .to_string(),
+            );
+        }
+        parsed_utxos.push((utxo, step));
     }
     let proxy_client = match (proxy_addr, api_key) {
         (Some(addr), Some(key)) => Some(ProxyRpcClient::new(addr, key)),
@@ -597,7 +608,8 @@ mod tests {
             "   ".to_string(),
         ])
         .is_err());
-        // --quantum-safe-hygiene rejects --sponsor-kind p2tr and --ratchet-start-step without --quantum-safe-hygiene
+        // --quantum-safe-hygiene rejects --sponsor-kind p2tr, unratcheted step-0 --utxo, and
+        // rejects :ratchet_step or --ratchet-start-step when --quantum-safe-hygiene is omitted
         assert!(cmd_serve(&[
             "--sponsor-wif".to_string(),
             wif.clone(),
@@ -609,12 +621,27 @@ mod tests {
         assert!(cmd_serve(&[
             "--sponsor-wif".to_string(),
             wif.clone(),
+            "--quantum-safe-hygiene".to_string(),
+            "--utxo".to_string(),
+            format!("{}:0:50000:p2wpkh", valid_txid),
+        ])
+        .is_err());
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif.clone(),
+            "--utxo".to_string(),
+            format!("{}:0:50000:p2wpkh:1", valid_txid),
+        ])
+        .is_err());
+        assert!(cmd_serve(&[
+            "--sponsor-wif".to_string(),
+            wif.clone(),
             "--ratchet-start-step".to_string(),
             "5".to_string(),
         ])
         .is_err());
 
-        // 6. derive-ratchet JSON output determinism and P2TR / bounds rejection
+        // 6. derive-ratchet JSON output determinism, receipt_signer_pubkey isolation, and P2TR rejection
         let derived_json = build_derive_ratchet_json(&[
             "--network".to_string(),
             "regtest".to_string(),
@@ -632,7 +659,18 @@ mod tests {
             derive_sponsor_ratchet_address(&sk, Network::Regtest, SpendingKind::P2wpkh, 1)
                 .unwrap()
                 .encode();
+        let expected_receipt_pk = hex::encode(
+            &derive_sponsor_receipt_key(&sk, Network::Regtest)
+                .unwrap()
+                .compressed_pubkey(),
+        );
+        let root_pk_hex = hex::encode(&sk.compressed_pubkey());
         assert!(derived_json.contains(&expected_s1));
+        assert!(derived_json.contains(&expected_receipt_pk));
+        assert!(
+            !derived_json.contains(&root_pk_hex),
+            "derive-ratchet must never expose raw step-0 root pubkey"
+        );
         assert!(!derived_json.contains("\"wif\":"));
         assert!(build_derive_ratchet_json(&[
             "--sponsor-wif".to_string(),

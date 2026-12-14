@@ -25,8 +25,9 @@ pub use policy::{
 };
 pub use pool::{SponsorLease, SponsorPool, SponsorUtxo};
 pub use ratchet::{
-    derive_sponsor_ratchet_address, derive_sponsor_ratchet_key, MAX_DERIVE_RATCHET_COUNT,
-    SPONSOR_RATCHET_KEY_DOMAIN, SPONSOR_RATCHET_SEED_DOMAIN,
+    derive_sponsor_ratchet_address, derive_sponsor_ratchet_key, derive_sponsor_receipt_key,
+    MAX_DERIVE_RATCHET_COUNT, SPONSOR_RATCHET_KEY_DOMAIN, SPONSOR_RATCHET_RECEIPT_DOMAIN,
+    SPONSOR_RATCHET_SEED_DOMAIN,
 };
 pub use receipt::{
     canonicalize_sender_str, compute_prepare_intent_id, SponsorCancelReason,
@@ -2522,6 +2523,26 @@ mod tests {
             ..SponsorPolicy::default()
         };
 
+        // Pre-populated unratcheted step-0 UTXO must block enable_quantum_hygiene,
+        // and add_ratcheted_sponsor_utxo(..., None) must fail closed under StrictAtRest!
+        let unratcheted_relay = GaslessRelay::new(
+            Network::Regtest,
+            sponsor_root_sk.clone(),
+            SpendingKind::P2wpkh,
+            vec![SponsorUtxo {
+                outpoint: OutPoint {
+                    txid: [0x77; 32],
+                    vout: 0,
+                },
+                value_sats: 50_000,
+                kind: SpendingKind::P2wpkh,
+            }],
+            policy.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(unratcheted_relay.enable_quantum_hygiene(0).is_err());
+
         // Start pool at hardened ratchet step 1 so root_sponsor_sk's pubkey is NEVER revealed on-chain!
         let relay = GaslessRelay::new(
             Network::Regtest,
@@ -2533,6 +2554,19 @@ mod tests {
         )
         .unwrap();
         relay.enable_quantum_hygiene(0).expect("enable StrictAtRest");
+        assert!(relay
+            .add_ratcheted_sponsor_utxo(
+                SponsorUtxo {
+                    outpoint: OutPoint {
+                        txid: [0x87; 32],
+                        vout: 0,
+                    },
+                    value_sats: 90_000,
+                    kind: SpendingKind::P2wpkh,
+                },
+                None,
+            )
+            .is_err());
         relay
             .add_ratcheted_sponsor_utxo(
                 SponsorUtxo {
@@ -2552,6 +2586,38 @@ mod tests {
         let merchant_sk = test_key(44);
         let merchant_addr =
             Address::p2wpkh_from_pubkey(&merchant_sk.compressed_pubkey(), Network::Regtest);
+
+        // 0. Off-chain HTTP 422 / policy cancellation receipts MUST sign with hardened
+        //    `derive_sponsor_receipt_key` (never leaking step-0 `sponsor_root_sk` raw pubkey!).
+        let cancel_err = relay
+            .prepare_with_cancellation_receipt(
+                &PrepareRequest {
+                    sender_address: merchant_addr.encode(),
+                    sender_txid: "10".repeat(32),
+                    sender_vout: 0,
+                    sender_value_sats: 930,
+                    sender_kind: SpendingKind::P2wpkh,
+                    property_id: 999_999,
+                    amount: 10_000,
+                    recipient_address: merchant_addr.encode(),
+                },
+                1_700_099_999,
+            )
+            .unwrap_err();
+        match cancel_err {
+            PrepareError::Cancelled { receipt, .. } => {
+                receipt.verify().expect("valid cancellation receipt");
+                let root_pk_hex = hex::encode(&sponsor_root_sk.compressed_pubkey());
+                let expected_receipt_pk_hex =
+                    hex::encode(&relay.cancellation_signer_pubkey().unwrap());
+                assert_ne!(
+                    receipt.signer_pubkey_hex, root_pk_hex,
+                    "cancellation receipt leaked raw step-0 root sponsor pubkey!"
+                );
+                assert_eq!(receipt.signer_pubkey_hex, expected_receipt_pk_hex);
+            }
+            other => panic!("expected PrepareError::Cancelled, got {other:?}"),
+        }
 
         // 1. Negative: P2TR recipient, P2TR sender, sender==recipient, cross-format P2PKH->P2WPKH self-send,
         //    and MetaDEx prepare_swap MUST all fail closed without advancing ratchet step!
