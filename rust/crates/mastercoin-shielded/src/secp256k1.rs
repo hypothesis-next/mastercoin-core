@@ -426,6 +426,7 @@ impl Scalar {
         Scalar(ct_select_u256_limbs(borrow, r, d))
     }
 
+    #[inline(never)]
     pub fn mul(self, rhs: Scalar) -> Scalar {
         let t = mul_u256_wide(&self.0, &rhs.0);
         // Fixed-iteration branchless reduction mod N using 2^256 === N_COMPLEMENT (< 2^129).

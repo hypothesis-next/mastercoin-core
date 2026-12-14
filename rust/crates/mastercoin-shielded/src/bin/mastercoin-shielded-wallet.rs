@@ -355,6 +355,7 @@ fn main() -> ExitCode {
                 timing.sync_pad_ms = v;
                 if v == 0 {
                     timing.sync_per_note_ms = 0;
+                    timing.sync_max_extra_ms = 0;
                 }
             }
             Err(_) => {

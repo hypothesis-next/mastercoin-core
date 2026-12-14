@@ -40,14 +40,20 @@ pub const DEFAULT_WALLET_FAST_PAD_MS: u64 = 20;
 pub const DEFAULT_WALLET_SYNC_PAD_MS: u64 = 50;
 /// Default per-fetched-note duration budget (ms) added on top of `sync_pad_ms` in `POST /wallet/sync`.
 /// Because the fetched pool note count `N` is public (`/v2/notes`), adding `N * sync_per_note_ms`
-/// keeps `0`-hit and `N`-hit scans on the exact same deadline even for large sync batches.
-pub const DEFAULT_WALLET_SYNC_PER_NOTE_MS: u64 = 10;
+/// (capped at [`DEFAULT_WALLET_SYNC_MAX_EXTRA_MS`]) keeps `0`-hit and `N`-hit incremental scans on
+/// the exact same deadline without stalling cold initial syncs of thousands of historical notes.
+pub const DEFAULT_WALLET_SYNC_PER_NOTE_MS: u64 = 5;
+/// Default ceiling (ms) on the extra per-note duration added to `sync_pad_ms` in `POST /wallet/sync`
+/// so a cold initial sync of e.g. 10,000 historical notes caps its base slot at `2.05 s` (and
+/// quantizes larger scans via overrun slot rounding) rather than sleeping for 50–100+ seconds.
+pub const DEFAULT_WALLET_SYNC_MAX_EXTRA_MS: u64 = 2_000;
 /// Default minimum response duration (ms) for KDF-bearing wallet endpoints
 /// (`POST /wallet/backup`, `POST /wallet/restore`).
 pub const DEFAULT_WALLET_KDF_PAD_MS: u64 = 200;
 /// Default minimum response duration (ms) for M2 proving wallet endpoints
-/// (`POST /wallet/send`, `POST /wallet/cover`).
-pub const DEFAULT_WALLET_SEND_PAD_MS: u64 = 1_000;
+/// (`POST /wallet/send`, `POST /wallet/cover`), sized with headroom above typical 0.50–0.87s
+/// release M2 proving p99 so normal sends stay inside slot 1 (`k = 1`).
+pub const DEFAULT_WALLET_SEND_PAD_MS: u64 = 1_500;
 /// Default block-scan equalization floor (ms) for the `mastercoin-shielded-bridge watch` CLI daemon.
 pub const DEFAULT_BRIDGE_CLI_SCAN_PAD_MS: u64 = 50;
 
@@ -87,6 +93,10 @@ pub fn next_grid_tick(origin: Instant, interval: Duration, after: Instant) -> In
 ///   - When `tick > 0`: `origin + ceil((finished_at - origin) / tick) * tick`.
 ///   - When `tick == 0` and `slot = min_duration + extra_min > 0`:
 ///     `started_at + ceil((finished_at - started_at) / slot) * slot`.
+///   Note: overrun rounding hides fine-grained sub-slot secret timing variation, but the
+///   quantized integer slot count `k = ceil(elapsed / slot)` remains observable whenever
+///   processing exceeds `1 * slot`. Production slot lengths should therefore be sized above
+///   the worst-case p99 latency of the secret-bearing path.
 ///
 /// Because `started_at`, `min_duration`, `extra_min` (public-only, e.g. public pool note count),
 /// and `tick` are independent of secret state, both fast error/miss paths and slow success/hit
@@ -349,6 +359,9 @@ pub struct WalletTimingPolicy {
     /// Additional public-only budget (ms) per newly fetched pool note in `POST /wallet/sync`
     /// so `0`-hit and `N`-hit scans finish on the same deterministic deadline.
     pub sync_per_note_ms: u64,
+    /// Upper bound (ms) on `N * sync_per_note_ms` so cold initial syncs of thousands of notes
+    /// never pad for tens/hundreds of seconds (`0` = uncapped when `sync_per_note_ms > 0`).
+    pub sync_max_extra_ms: u64,
     /// Minimum response duration (ms) for KDF endpoints (`POST /wallet/backup`, `POST /wallet/restore`).
     pub kdf_pad_ms: u64,
     /// Minimum response duration (ms) for M2 proving endpoints (`POST /wallet/send`, `POST /wallet/cover`).
@@ -363,6 +376,7 @@ impl Default for WalletTimingPolicy {
             fast_pad_ms: DEFAULT_WALLET_FAST_PAD_MS,
             sync_pad_ms: DEFAULT_WALLET_SYNC_PAD_MS,
             sync_per_note_ms: DEFAULT_WALLET_SYNC_PER_NOTE_MS,
+            sync_max_extra_ms: DEFAULT_WALLET_SYNC_MAX_EXTRA_MS,
             kdf_pad_ms: DEFAULT_WALLET_KDF_PAD_MS,
             send_pad_ms: DEFAULT_WALLET_SEND_PAD_MS,
             tick_ms: 0,
@@ -377,10 +391,22 @@ impl WalletTimingPolicy {
             fast_pad_ms: 0,
             sync_pad_ms: 0,
             sync_per_note_ms: 0,
+            sync_max_extra_ms: 0,
             kdf_pad_ms: 0,
             send_pad_ms: 0,
             tick_ms: 0,
         }
+    }
+
+    /// Compute the bounded public-note extra pad duration for `POST /wallet/sync`.
+    pub fn sync_extra_duration(&self, public_fetched_notes: usize) -> Duration {
+        let raw_ms = (public_fetched_notes as u64).saturating_mul(self.sync_per_note_ms);
+        let capped_ms = if self.sync_max_extra_ms > 0 {
+            raw_ms.min(self.sync_max_extra_ms)
+        } else {
+            raw_ms
+        };
+        Duration::from_millis(capped_ms)
     }
 }
 
@@ -589,5 +615,21 @@ mod tests {
         drop(p2);
         drop(p3);
         assert_eq!(cap.active_count(), 0);
+    }
+
+    #[test]
+    fn wallet_sync_extra_duration_caps_large_cold_syncs() {
+        let policy = WalletTimingPolicy::default();
+        // Incremental 4-note batch: 4 * 5ms = 20ms (< 2000ms cap)
+        assert_eq!(policy.sync_extra_duration(4), Duration::from_millis(20));
+        // Cold 10,000-note sync: capped at 2,000ms (total slot 2.05s, never 50s/100s)
+        assert_eq!(
+            policy.sync_extra_duration(10_000),
+            Duration::from_millis(DEFAULT_WALLET_SYNC_MAX_EXTRA_MS)
+        );
+        assert_eq!(
+            WalletTimingPolicy::disabled().sync_extra_duration(10_000),
+            Duration::ZERO
+        );
     }
 }

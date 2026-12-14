@@ -132,10 +132,14 @@ class TestCheckCtDisasm(unittest.TestCase):
             f"expected idiv violation, got {violations}",
         )
 
-    def test_rejects_div_in_surjection_and_prove_ring_spend(self) -> None:
+    def test_rejects_div_in_surjection_provers_keccak_and_zeroize(self) -> None:
         for sym in (
             "mastercoin_shielded::surjection::prove_asset_surjection",
             "mastercoin_shielded::shielded::prove_ring_spend",
+            "mastercoin_shielded::shielded_v2::prove_transfer_v2",
+            "mastercoin_shielded::shielded_m2::prove_transfer_m2",
+            "mastercoin_shielded::keccak::keccak_f1600",
+            "mastercoin_shielded::zeroize::ct_eq_bytes",
         ):
             bad = CLEAN_SYNTHETIC_X86_DISASM + f"""
 0000000000001900 <{sym}>:
@@ -176,8 +180,13 @@ class TestCheckCtDisasm(unittest.TestCase):
         violations, _ = audit_disassembly("0000000000001000 <main>:\n    1000: c3 ret\n")
         self.assertTrue(violations)
 
-    def test_inlined_helpers_pass_only_when_provably_inlined_and_fail_if_called_externally(self) -> None:
+    def test_inlined_helpers_pass_only_when_not_called_externally_and_scalar_mul_required(self) -> None:
         inlined_clean = """\
+0000000000001100 <<mastercoin_shielded::secp256k1::Scalar>::mul>:
+    1100: 48 89 f8              mov    %rdi,%rax
+    1103: 48 f7 e6              mul    %rsi
+    1106: c3                    ret
+
 0000000000001400 <mastercoin_shielded::secp256k1::scalar_mul_ct>:
     1400: 31 c9                 xor    %ecx,%ecx
     1402: 48 ff c1              inc    %rcx
@@ -197,13 +206,20 @@ class TestCheckCtDisasm(unittest.TestCase):
 0000000000001600 <mastercoin_shielded::pq_kem::ntt>:
     1600: 48 69 c0 01 0d 00 00  imul   $0xd01,%rax,%rax
     1607: c3                    ret
-
-0000000000001700 <mastercoin_shielded::triptych::prove_triptych>:
-    1700: 48 31 c0              xor    %rax,%rax
-    1703: c3                    ret
 """
         violations, _ = audit_disassembly(inlined_clean)
         self.assertEqual(violations, [])
+
+        # Missing standalone Scalar::mul MUST fail closed even if prove_triptych is present
+        no_scalar_mul = inlined_clean.replace(
+            "<<mastercoin_shielded::secp256k1::Scalar>::mul>",
+            "<mastercoin_shielded::triptych::prove_triptych>",
+        )
+        v_missing_smul, _ = audit_disassembly(no_scalar_mul)
+        self.assertTrue(
+            any("Scalar::mul" in v for v in v_missing_smul),
+            f"expected missing Scalar::mul failure, got {v_missing_smul}",
+        )
 
         # If scalar_mul_ct calls Fe::mul externally while Fe::mul is absent from audited symbols, MUST fail!
         missing_external = inlined_clean.replace(
@@ -215,6 +231,45 @@ class TestCheckCtDisasm(unittest.TestCase):
             any("Fe::mul" in v and "called externally" in v for v in violations2),
             f"expected external-call failure for missing Fe::mul, got {violations2}",
         )
+
+    def test_live_rustc_forced_inlined_div_in_shielded_m2_is_caught(self) -> None:
+        if not sys.platform.startswith("linux") or shutil.which("rustc") is None or shutil.which("objdump") is None:
+            self.skipTest("live rustc+objdump forced-division check runs on Linux with rustc & objdump")
+        import subprocess
+        import tempfile
+
+        src = """\
+pub mod surjection {
+    #[inline(always)]
+    pub fn wrap_bad(idx: usize, k: usize) -> usize {
+        idx % core::hint::black_box(k)
+    }
+}
+pub mod shielded_m2 {
+    #[inline(never)]
+    pub fn prove_transfer_m2(i: usize, k: usize) -> usize {
+        crate::surjection::wrap_bad(i, k)
+    }
+}
+fn main() {
+    std::process::exit(shielded_m2::prove_transfer_m2(7, 3) as i32);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            rs_path = Path(td) / "mastercoin_shielded.rs"
+            bin_path = Path(td) / "mastercoin_shielded"
+            rs_path.write_text(src, encoding="utf-8")
+            subprocess.run(
+                ["rustc", "-C", "opt-level=3", "--crate-name", "mastercoin_shielded", str(rs_path), "-o", str(bin_path)],
+                check=True,
+            )
+            disasm = run_objdump(bin_path)
+            violations, audits = audit_disassembly(disasm, require_core_symbols=False)
+            self.assertGreaterEqual(len(audits), 1)
+            self.assertTrue(
+                any("hardware division" in v and "shielded_m2::prove_transfer_m2" in v for v in violations),
+                f"expected forced inlined division in shielded_m2::prove_transfer_m2 to be caught, got {violations}",
+            )
 
     def test_live_poc_rs_release_binary_disassembly(self) -> None:
         in_linux_ci = sys.platform.startswith("linux") and (

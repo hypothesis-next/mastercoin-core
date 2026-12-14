@@ -259,7 +259,15 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
 
     // ML-KEM-768 decaps pools (equal 32-entry heap pools so Class A & B match cache footprint):
     // (1) fixed key + 32 valid CT copies vs 32 tampered CTs (implicit rejection path)
-    // (2) 32 fixed (dk, CT) copies vs 32 distinct random (dk, CT) pairs
+    // (2) 32 extremal all-zero-secret (dk, CT) pairs vs 32 random-secret (dk, CT) pairs sharing
+    //     the EXACT SAME 32 public matrix seeds `rho_i = ek_i[1152..1184]`.
+    //     Why match `rho_i`? Inside `mlkem768_decaps`, FIPS 203 FO re-encryption regenerates
+    //     matrix A_hat from the PUBLIC encapsulation-key seed `rho` via `SampleNTT` rejection
+    //     sampling (`d < 3329`). Comparing 1 fixed `rho` against 32 distinct `rho_i`s conflated
+    //     public `SampleNTT` block-count / branch-predictor differences with secret timing.
+    //     Pairing `s_hat = 0, e = 0 -> t_hat = 0`, `z = 0`, and `m = 0` with each public `rho_i`
+    //     holds the public `SampleNTT(rho_i)` work item-for-item identical while varying every
+    //     secret (`s_hat`, `z`, `m'`, `r'`, `s'`, `e1'`, `e2'`).
     let (ek_fix, dk_fix) = mlkem768_keygen(&[0x11u8; 32], &[0x22u8; 32]);
     let (ss_valid, ct_valid) = mlkem768_encaps(&ek_fix, &[0x33u8; 32]).unwrap();
     let ct_valid_pool: Vec<Vec<u8>> = (0..32).map(|_| ct_valid.clone()).collect();
@@ -272,22 +280,35 @@ fn test_dudect_welch_timing_hardened_crypto_primitives() {
             c
         })
         .collect();
-    let mlkem_fix_pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..32)
-        .map(|_| (dk_fix.clone(), ct_valid.clone()))
-        .collect();
-    let mlkem_rand_pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..32)
-        .map(|_| {
-            let mut d = [0u8; 32];
-            let mut z = [0u8; 32];
-            let mut m = [0u8; 32];
-            rng.fill_bytes(&mut d);
-            rng.fill_bytes(&mut z);
-            rng.fill_bytes(&mut m);
-            let (ek, dk) = mlkem768_keygen(&d, &z);
-            let (_, ct) = mlkem768_encaps(&ek, &m).unwrap();
-            (dk, ct)
-        })
-        .collect();
+    let mut mlkem_fix_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(32);
+    let mut mlkem_rand_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let mut d = [0u8; 32];
+        let mut z = [0u8; 32];
+        let mut m = [0u8; 32];
+        rng.fill_bytes(&mut d);
+        rng.fill_bytes(&mut z);
+        rng.fill_bytes(&mut m);
+        let (ek_rand, dk_rand) = mlkem768_keygen(&d, &z);
+        let (ss_rand, ct_rand) = mlkem768_encaps(&ek_rand, &m).unwrap();
+        assert_eq!(mlkem768_decaps(&dk_rand, &ct_rand).unwrap(), ss_rand);
+
+        // Build extremal zero-secret keypair sharing the exact same public `rho` (`ek_rand[1152..1184]`):
+        // when s = 0 and e = 0, t_hat = A_hat * 0 + 0 = 0 (`ek_zero[0..1152] = 0`).
+        let mut ek_zero = vec![0u8; 1184];
+        ek_zero[1152..1184].copy_from_slice(&ek_rand[1152..1184]);
+        let h_ek_zero = sha3_256(&ek_zero);
+        let mut dk_zero = Vec::with_capacity(2400);
+        dk_zero.extend_from_slice(&[0u8; 1152]); // s_hat = 0
+        dk_zero.extend_from_slice(&ek_zero); // ek (t_hat = 0 || rho_i)
+        dk_zero.extend_from_slice(&h_ek_zero); // H(ek)
+        dk_zero.extend_from_slice(&[0u8; 32]); // z = 0
+        let (ss_zero, ct_zero) = mlkem768_encaps(&ek_zero, &[0u8; 32]).unwrap();
+        assert_eq!(mlkem768_decaps(&dk_zero, &ct_zero).unwrap(), ss_zero);
+
+        mlkem_fix_pairs.push((dk_zero, ct_zero));
+        mlkem_rand_pairs.push((dk_rand, ct_rand));
+    }
 
     // Keccak absorb (multi-block 256-byte secret inputs, equal-sized pools)
     let keccak_fix: Vec<[u8; 256]> = vec![[0u8; 256]; pool];
