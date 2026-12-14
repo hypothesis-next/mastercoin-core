@@ -67,6 +67,12 @@ impl SponsorPool {
             .fold(0u64, |acc, u| acc.saturating_add(u.value_sats))
     }
 
+    /// Return `true` if any available or currently leased sponsor UTXO uses `kind`.
+    pub fn has_spending_kind(&self, kind: SpendingKind) -> bool {
+        self.available.iter().any(|u| u.kind == kind)
+            || self.leases.values().any(|l| l.sponsor_utxo.kind == kind)
+    }
+
     /// Return expired leases back to the available UTXO queue.
     pub fn evict_expired(&mut self, now_unix: u64) {
         let expired_ids: Vec<String> = self

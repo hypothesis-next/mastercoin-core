@@ -34,11 +34,11 @@ Most post-quantum roadmaps assume only Shor's algorithm against elliptic-curve (
 
 ---
 
-## 3. L1 & Commerce Protections Shipped on `main` (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-issuer`, `mastercoin-indexer`, `mastercoin-proxy`, `mastercoin-escrow`)
+## 3. L1 & Commerce Protections Shipped on `main` (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-issuer`, `mastercoin-indexer`, `mastercoin-proxy`, `mastercoin-escrow`, `mastercoin-sponsor`)
 
-### 3.1 Strict At-Rest Quantum Hygiene (`mastercoin-tx` & `mastercoin-issuer`)
+### 3.1 Strict At-Rest Quantum Hygiene (`mastercoin-tx`, `mastercoin-issuer` & `mastercoin-sponsor`)
 
-Before any L1 consensus change activates on mainnet, wallet, holder, and managed-property issuer transaction builders can eliminate **100% of Tier-1 at-rest ECC exposure** by enforcing two deterministic rules (`QuantumHygienePolicy::StrictAtRest`, `--quantum-safe-hygiene` on both `mastercoin-tx` and `mastercoin-issuer`):
+Before any L1 consensus change activates on mainnet, wallet, holder, managed-property issuer, and gasless fee-sponsor transaction builders can eliminate **100% of Tier-1 at-rest ECC exposure** by enforcing two deterministic rules (`QuantumHygienePolicy::StrictAtRest`, `--quantum-safe-hygiene` on `mastercoin-tx`, `mastercoin-issuer`, and `mastercoin-sponsor`):
 
 1. **Reject Raw-Pubkey-At-Rest (`P2TR`) Outputs & Inputs:** Taproot (`OP_1 <32-byte x-only pubkey>`) publishes the spendable elliptic-curve point directly in `scriptPubKey` at funding time, giving an attacker unlimited offline time to run Shor's algorithm before the owner ever spends. Under `StrictAtRest`, outputs must commit via `HASH160` (`P2PKH`, `P2SH`, `P2WPKH`), `SHA-256` (`P2WSH`), or `QSB` (`qs1...`).
 2. **Reject Sender-to-Change Address Reuse & Rotate Issuer Authority:** Spending an input reveals its raw `secp256k1` public key on-chain forever. Sending BTC change or Mastercoin reference outputs back to any input's address turns a hashed-at-rest address into a permanently exposed-key address. `StrictAtRest` hard-rejects transactions whose `change_address` or recipient `scriptPubKey` matches any input address; managed-property / stablecoin co-op issuers rotate single-use authority to a fresh hashed-at-rest address via `mastercoin-issuer change-issuer --property <id> --new-issuer <addr> --quantum-safe-hygiene`.
@@ -106,6 +106,20 @@ To ensure commerce trust graphs, arbiter/pool-operator revocations, and OG `MSC`
    mastercoin-wot pq-verify --file ./artifact.json --mode hash-only --expected-pq-root <pq_or_mcqr_root_64hex>
    ```
    Bounded (`<= 64 KiB`), duplicate/unknown-field-rejecting JSON deserialization that **fails closed** in `--mode hash-only` unless an explicit `--expected-pq-root` (or `--mcqr-root`) anchor is supplied.
+
+### 3.5 Hardened `HMAC-SHA256` Gasless Sponsor Change-Key Ratchet (`mastercoin-sponsor`)
+
+In unhardened gasless fee sponsorship, chaining BTC change outputs (`vin[1] -> chained_change_vout`) back to a static sponsor address permanently parks the sponsor's entire BTC fee pool in a reused, exposed-pubkey address on-chain — while unhardened additive key tweaks ($d_i = d + H(P \parallel i)$) allow a quantum adversary who solves one spent input $d_1 = \log_G(P_1)$ to recover $d$ and compromise every future unspent change output.
+
+Under `--quantum-safe-hygiene` (`GaslessRelay::enable_quantum_hygiene`), `mastercoin-sponsor` enforces:
+
+1. **Hardened `HMAC-SHA256` One-Time Change Keys (`mastercoin-sponsor::ratchet`):**
+   - Derives `master_seed = HMAC-SHA256("Mastercoin:Sponsor:HardenedRatchetSeed:v1", root_sk)` and per-lease one-time keys `sk_step = HMAC-SHA256(master_seed, "Mastercoin:Sponsor:HardenedChangeKey:v1" || step_u64_be || ctr_u32_be)` (`step >= 1`).
+   - Successive sponsor keys have **zero algebraic linkage**: even if an adversary solves $\log_G(P_1)$ offline after `step 1` is spent, inverting $sk_1 \to \text{master\_seed}$ or $sk_2$ requires breaking 256-bit `HMAC-SHA256` (128-bit Grover post-quantum security), while $P_2$ remains hidden behind `HASH160` (`P2PKH`, `P2SH-P2WPKH`, or `P2WPKH`).
+   - Operators keep their `MSC` (#1) bond on the unspent `step 0` root address (`root_bond_address`) and fund their initial BTC fee pool at `step >= 1` (`mastercoin-sponsor derive-ratchet --network mainnet --sponsor-wif-file ./sponsor.wif --sponsor-kind p2wpkh --start-step 1 --count 8`, `--utxo <txid:vout:sats:p2wpkh:1>`), so the root sponsor public key is **never revealed on-chain**.
+2. **Two-Phase `StrictAtRest` Enforcement (`prepare` + Pre-Broadcast `finalize`):**
+   - Phase 1 (`prepare` / `prepare_batch`) rejects `P2TR` inputs/outputs, direct or cross-format (`P2PKH <-> P2WPKH <-> P2SH-P2WPKH`) sender-to-recipient reuse, and self-crediting MetaDEx `prepare_swap` requests without advancing the ratchet counter on failed requests.
+   - Phase 2 (`finalize`, pre-broadcast) runs `mastercoin_tx::quantum_hygiene::audit_tx_quantum_exposure(&tx)` across all revealed `vin[0]` and `vin[1]` SEC1 public keys (catching even `P2SH-P2WPKH -> P2PKH` cross-encoding self-sends once `redeemScript` is revealed) before broadcasting or chaining the ratcheted change UTXO.
 
 ---
 
