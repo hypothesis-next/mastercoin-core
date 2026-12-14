@@ -29,11 +29,11 @@ pub use dispute::{
 };
 pub use dlc::{
     build_single_party_refund_tx, build_split_payout_cets, build_winner_take_all_cet,
-    extract_equivocated_oracle_key, finalize_dlc_input_regular,
-    finalize_dlc_input_with_oracle_scalar, sign_dlc_input_adaptor, sign_dlc_input_regular,
-    verify_dlc_input_adaptor, DlcFundingOutpoint, DlcFundingScript, OracleAnnouncement,
-    OracleAttestation, OracleQuorum, DLC_OUTCOME_TAG, MAX_DLC_LABEL_BYTES, MAX_DLC_OUTCOMES,
-    MIN_DLC_OUTCOMES,
+    decode_adaptor_sig, encode_adaptor_sig, extract_equivocated_oracle_key,
+    finalize_dlc_input_regular, finalize_dlc_input_with_oracle_scalar, sign_dlc_input_adaptor,
+    sign_dlc_input_regular, verify_dlc_input_adaptor, DlcFundingOutpoint, DlcFundingScript,
+    OracleAnnouncement, OracleAttestation, OracleQuorum, ADAPTOR_SIG_BYTES, DLC_OUTCOME_TAG,
+    MAX_DLC_JSON_BYTES, MAX_DLC_LABEL_BYTES, MAX_DLC_OUTCOMES, MIN_DLC_OUTCOMES,
 };
 pub use flow::{
     build_funding_tx, build_refund_tx, build_release_agent_fee_tx, build_release_tx,
