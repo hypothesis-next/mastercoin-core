@@ -18,7 +18,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
@@ -39,6 +39,7 @@ use crate::subaddress::{
     encrypt_subaddress_note_envelope, ShieldedSubaddress, SubaddressIndex, SubaddressViewKey,
     SubaddressWallet, ENV_VERSION_SUBADDR_V3,
 };
+use crate::timing::{ResponsePacer, WalletTimingPolicy};
 use crate::triptych::compute_triptych_nullifier;
 use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, SecretScalar};
 
@@ -761,6 +762,14 @@ impl ShieldedWallet {
     /// privacy (pool never learns which notes belong to the wallet) while avoiding redundant
     /// re-downloads of already-scanned Hybrid PQ envelopes.
     pub fn sync_from_pool(&mut self) -> Result<usize, String> {
+        self.sync_from_pool_with_count()
+            .map(|(newly_found, _)| newly_found)
+    }
+
+    /// Same as [`Self::sync_from_pool`], also returning the public count of pool notes fetched
+    /// in this sync batch (`(newly_found_owned, fetched_pool_notes)`) so `ShieldedWalletServer`
+    /// can size its public per-note timing budget without depending on the secret hit count.
+    pub fn sync_from_pool_with_count(&mut self) -> Result<(usize, usize), String> {
         let path = if self.synced_note_count == 0 {
             "/v2/notes".to_string()
         } else {
@@ -786,7 +795,7 @@ impl ShieldedWallet {
                 self.synced_note_count = 0;
                 self.cached_ring_points.clear();
                 self.owned_notes.clear();
-                return self.sync_from_pool();
+                return self.sync_from_pool_with_count();
             }
         }
         let (indexed_notes, nfs) = parse_pool_notes_json_indexed(&body)?;
@@ -815,12 +824,13 @@ impl ShieldedWallet {
             new_pts.push((c, p));
             notes.push(n);
         }
+        let fetched_count = notes.len();
         let newly_found = self.scan_notes_from(start_index, &notes, &nfs);
         self.cached_ring_points.extend(new_pts);
         self.synced_note_count = start_index
-            .checked_add(notes.len())
+            .checked_add(fetched_count)
             .ok_or_else(|| "synced_note_count overflow".to_string())?;
-        Ok(newly_found)
+        Ok((newly_found, fetched_count))
     }
 
     /// Build, prove (single-nullifier M2 Triptych + 64-bit Bulletproofs + Asset Surjection),
@@ -1058,6 +1068,20 @@ impl ShieldedWalletServer {
         wallet: ShieldedWallet,
         auth_token: [u8; 32],
     ) -> Result<Self, String> {
+        Self::start_with_timing(
+            bind_addr,
+            wallet,
+            auth_token,
+            WalletTimingPolicy::default(),
+        )
+    }
+
+    pub fn start_with_timing(
+        bind_addr: &str,
+        wallet: ShieldedWallet,
+        auth_token: [u8; 32],
+        timing: WalletTimingPolicy,
+    ) -> Result<Self, String> {
         let listener =
             TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
         let actual_addr = listener
@@ -1075,15 +1099,16 @@ impl ShieldedWalletServer {
         let stop_bg = stop.clone();
 
         let handle = thread::spawn(move || {
+            let server_origin = Instant::now();
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                        handle_wallet_http(&mut stream, &bg_wallet, &token);
+                        handle_wallet_http(&mut stream, &bg_wallet, &token, timing, server_origin);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(1));
                     }
                     Err(_) => break,
                 }
@@ -1112,10 +1137,30 @@ impl Drop for ShieldedWalletServer {
     }
 }
 
+fn wallet_endpoint_base_pad_ms(req_line: &str, timing: WalletTimingPolicy) -> u64 {
+    if req_line.starts_with("POST /wallet/send ") || req_line.starts_with("POST /wallet/cover ") {
+        timing.send_pad_ms
+    } else if req_line.starts_with("POST /wallet/sync ") {
+        timing.sync_pad_ms
+    } else if req_line.starts_with("POST /wallet/backup ")
+        || req_line.starts_with("POST /wallet/restore ")
+    {
+        timing.kdf_pad_ms
+    } else {
+        timing.fast_pad_ms
+    }
+}
+
+fn wallet_error_json(msg: &str) -> String {
+    format!(r#"{{"error":"{}"}}"#, json_escape_str(msg))
+}
+
 fn handle_wallet_http(
     stream: &mut TcpStream,
     wallet: &Arc<Mutex<ShieldedWallet>>,
     auth_token: &SecretBytes<32>,
+    timing: WalletTimingPolicy,
+    server_origin: Instant,
 ) {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -1182,6 +1227,32 @@ fn handle_wallet_http(
         return;
     }
 
+    let started_at = Instant::now();
+    let base_pad_ms = wallet_endpoint_base_pad_ms(req_line, timing);
+    let (status, resp, zeroize_resp, public_fetched_notes) =
+        dispatch_wallet_http_inner(req_line, &headers, &body, wallet, auth_token);
+
+    let extra = Duration::from_millis(
+        (public_fetched_notes as u64).saturating_mul(timing.sync_per_note_ms),
+    );
+    let pacer = ResponsePacer::new(server_origin, base_pad_ms, timing.tick_ms);
+    pacer.wait_from_with_extra(started_at, extra);
+    write_wallet_json(stream, status, &resp);
+    if zeroize_resp {
+        let mut resp_bytes = resp.into_bytes();
+        zeroize_bytes(&mut resp_bytes);
+    }
+}
+
+/// Dispatch an authenticated wallet HTTP request, returning
+/// `(http_status, json_body, should_zeroize_response, public_fetched_note_count)`.
+fn dispatch_wallet_http_inner(
+    req_line: &str,
+    headers: &str,
+    body: &str,
+    wallet: &Arc<Mutex<ShieldedWallet>>,
+    auth_token: &SecretBytes<32>,
+) -> (&'static str, String, bool, usize) {
     // Constant-time Bearer auth required on ALL wallet endpoints
     let presented = headers.lines().find_map(|line| {
         if line.to_ascii_lowercase().starts_with("authorization:") {
@@ -1196,8 +1267,7 @@ fn handle_wallet_http(
         .map(|b| ct_eq_bytes(&b, auth_token.as_bytes()))
         .unwrap_or(false);
     if !auth_ok {
-        write_wallet_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
-        return;
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string(), false, 0);
     }
 
     if req_line.starts_with("GET /wallet/address ") {
@@ -1211,8 +1281,7 @@ fn handle_wallet_http(
             hex::encode(&addr.x25519_pk),
             hex::encode(&addr.mlkem768_ek)
         );
-        write_wallet_json(stream, "200 OK", &resp);
-        return;
+        return ("200 OK", resp, false, 0);
     }
 
     if req_line.starts_with("POST /wallet/subaddress ") {
@@ -1222,40 +1291,31 @@ fn handle_wallet_http(
         } else {
             match parse_flat_json_object(trimmed) {
                 Ok(m) => m,
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         };
         for k in fields.keys() {
             if k != "account" && k != "index" {
-                write_wallet_error(
-                    stream,
+                return (
                     "400 Bad Request",
-                    &format!("unknown field '{k}' in /wallet/subaddress"),
+                    wallet_error_json(&format!("unknown field '{k}' in /wallet/subaddress")),
+                    false,
+                    0,
                 );
-                return;
             }
         }
         let account = match fields.get("account") {
             None => 0u32,
             Some(raw) => match parse_strict_json_u32(raw, "account") {
                 Ok(v) => v,
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             },
         };
         let explicit_index = match fields.get("index") {
             None => None,
             Some(raw) => match parse_strict_json_u32(raw, "index") {
                 Ok(v) => Some(v),
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             },
         };
 
@@ -1267,7 +1327,7 @@ fn handle_wallet_http(
             }
             None => w.next_receiving_subaddress(account),
         };
-        match derived {
+        return match derived {
             Ok((idx, addr)) => match addr.encode_unified() {
                 Ok(unified) => {
                     let resp = format!(
@@ -1278,13 +1338,12 @@ fn handle_wallet_http(
                         hex::encode(&addr.spend_pk),
                         hex::encode(&addr.view_pk)
                     );
-                    write_wallet_json(stream, "200 OK", &resp);
+                    ("200 OK", resp, false, 0)
                 }
-                Err(e) => write_wallet_error(stream, "500 Internal Server Error", &e),
+                Err(e) => ("500 Internal Server Error", wallet_error_json(&e), false, 0),
             },
-            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
-        }
-        return;
+            Err(e) => ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
     }
 
     if req_line.starts_with("GET /wallet/subaddresses ") {
@@ -1322,8 +1381,7 @@ fn handle_wallet_http(
             acct_entries.join(","),
             total_entries.join(",")
         );
-        write_wallet_json(stream, "200 OK", &resp);
-        return;
+        return ("200 OK", resp, false, 0);
     }
 
     if req_line.starts_with("GET /wallet/audit-key ") {
@@ -1359,10 +1417,7 @@ fn handle_wallet_http(
         zeroize_bytes(&mut mlkem_hex);
         let mut sub_fields_bytes = sub_fields.into_bytes();
         zeroize_bytes(&mut sub_fields_bytes);
-        write_wallet_json(stream, "200 OK", &resp);
-        let mut resp_bytes = resp.into_bytes();
-        zeroize_bytes(&mut resp_bytes);
-        return;
+        return ("200 OK", resp, true, 0);
     }
 
     if req_line.starts_with("GET /wallet/balance ") {
@@ -1383,14 +1438,13 @@ fn handle_wallet_http(
             w.owned_notes.len(),
             sub_note_count
         );
-        write_wallet_json(stream, "200 OK", &resp);
-        return;
+        return ("200 OK", resp, false, 0);
     }
 
     if req_line.starts_with("POST /wallet/sync ") {
         let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-        match w.sync_from_pool() {
-            Ok(new_cnt) => {
+        return match w.sync_from_pool_with_count() {
+            Ok((new_cnt, fetched_cnt)) => {
                 let bals = w.balances();
                 let entries: Vec<String> = bals
                     .iter()
@@ -1401,57 +1455,63 @@ fn handle_wallet_http(
                     new_cnt,
                     entries.join(",")
                 );
-                write_wallet_json(stream, "200 OK", &resp);
+                ("200 OK", resp, false, fetched_cnt)
             }
-            Err(e) => write_wallet_error(stream, "502 Bad Gateway", &e),
-        }
-        return;
+            Err(e) => ("502 Bad Gateway", wallet_error_json(&e), false, 0),
+        };
     }
 
     if req_line.starts_with("POST /wallet/send ") {
         let (Some(aid), Some(amt)) = (
-            extract_json_u64(&body, "asset_id"),
-            extract_json_u64(&body, "amount"),
+            extract_json_u64(body, "asset_id"),
+            extract_json_u64(body, "amount"),
         ) else {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing send fields"}"#);
-            return;
+            return ("400 Bad Request", r#"{"error":"missing send fields"}"#.to_string(), false, 0);
         };
         let Ok(aid_u32) = u32::try_from(aid) else {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"asset_id exceeds u32::MAX"}"#);
-            return;
+            return (
+                "400 Bad Request",
+                r#"{"error":"asset_id exceeds u32::MAX"}"#.to_string(),
+                false,
+                0,
+            );
         };
-        let memo_str = extract_json_str(&body, "memo").unwrap_or_default();
-        let batched = extract_json_bool(&body, "batched").unwrap_or(false);
+        let memo_str = extract_json_str(body, "memo").unwrap_or_default();
+        let batched = extract_json_bool(body, "batched").unwrap_or(false);
 
-        let recipient = if let Some(addr_str) = extract_json_str(&body, "address") {
+        let recipient = if let Some(addr_str) = extract_json_str(body, "address") {
             match ShieldedRecipient::decode_unified(&addr_str) {
                 Ok(r) => r,
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else {
             let (Some(sp_hex), Some(xp_hex), Some(ek_hex)) = (
-                extract_json_str(&body, "spend_pk"),
-                extract_json_str(&body, "x25519_pk"),
-                extract_json_str(&body, "mlkem768_ek"),
+                extract_json_str(body, "spend_pk"),
+                extract_json_str(body, "x25519_pk"),
+                extract_json_str(body, "mlkem768_ek"),
             ) else {
-                write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing recipient address or key fields"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"missing recipient address or key fields"}"#.to_string(),
+                    false,
+                    0,
+                );
             };
             let (Ok(sp_v), Ok(xp_v), Ok(ek_v)) =
                 (hex::decode(&sp_hex), hex::decode(&xp_hex), hex::decode(&ek_hex))
             else {
-                write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient hex"}"#);
-                return;
+                return ("400 Bad Request", r#"{"error":"invalid recipient hex"}"#.to_string(), false, 0);
             };
             let (Ok(spend_pk), Ok(x25519_pk)) = (
                 <[u8; 33]>::try_from(sp_v),
                 <[u8; 32]>::try_from(xp_v),
             ) else {
-                write_wallet_json(stream, "400 Bad Request", r#"{"error":"invalid recipient key lengths"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid recipient key lengths"}"#.to_string(),
+                    false,
+                    0,
+                );
             };
             ShieldedRecipient::Primary(HybridShieldedAddress {
                 spend_pk,
@@ -1461,100 +1521,94 @@ fn handle_wallet_http(
         };
         let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
         let res = w.send_private_recipient(&recipient, aid_u32, amt, memo_str.as_bytes(), batched);
-        match res {
-            Ok(digest) => write_wallet_json(
-                stream,
+        return match res {
+            Ok(digest) => (
                 "200 OK",
-                &format!(r#"{{"ok":true,"tx_digest":"{digest}","batched":{batched}}}"#),
+                format!(r#"{{"ok":true,"tx_digest":"{digest}","batched":{batched}}}"#),
+                false,
+                0,
             ),
-            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
-        }
-        return;
+            Err(e) => ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
     }
 
     if req_line.starts_with("POST /wallet/cover ") {
-        let Some(aid) = extract_json_u64(&body, "asset_id") else {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing asset_id"}"#);
-            return;
+        let Some(aid) = extract_json_u64(body, "asset_id") else {
+            return ("400 Bad Request", r#"{"error":"missing asset_id"}"#.to_string(), false, 0);
         };
         let Ok(aid_u32) = u32::try_from(aid) else {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"asset_id exceeds u32::MAX"}"#);
-            return;
+            return (
+                "400 Bad Request",
+                r#"{"error":"asset_id exceeds u32::MAX"}"#.to_string(),
+                false,
+                0,
+            );
         };
         let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-        match w.send_cover_traffic(aid_u32) {
-            Ok(digest) => write_wallet_json(
-                stream,
+        return match w.send_cover_traffic(aid_u32) {
+            Ok(digest) => (
                 "200 OK",
-                &format!(r#"{{"ok":true,"tx_digest":"{digest}","cover":true,"batched":true}}"#),
+                format!(r#"{{"ok":true,"tx_digest":"{digest}","cover":true,"batched":true}}"#),
+                false,
+                0,
             ),
-            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
-        }
-        return;
+            Err(e) => ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
     }
 
     if req_line.starts_with("POST /wallet/pegin-payload ") {
         let fields = match parse_flat_json_object(body.trim()) {
             Ok(m) => m,
-            Err(e) => {
-                write_wallet_error(stream, "400 Bad Request", &e);
-                return;
-            }
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
         };
         for k in fields.keys() {
             if !matches!(
                 k.as_str(),
                 "asset_id" | "amount" | "memo" | "address" | "account" | "index"
             ) {
-                write_wallet_error(
-                    stream,
+                return (
                     "400 Bad Request",
-                    &format!("unknown field '{k}' in /wallet/pegin-payload"),
+                    wallet_error_json(&format!("unknown field '{k}' in /wallet/pegin-payload")),
+                    false,
+                    0,
                 );
-                return;
             }
         }
         let (Some(aid_raw), Some(amt_raw)) = (fields.get("asset_id"), fields.get("amount")) else {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"missing asset_id or amount"}"#);
-            return;
+            return (
+                "400 Bad Request",
+                r#"{"error":"missing asset_id or amount"}"#.to_string(),
+                false,
+                0,
+            );
         };
         let aid_u32 = match parse_strict_json_u32(aid_raw, "asset_id") {
             Ok(v) => v,
-            Err(e) => {
-                write_wallet_error(stream, "400 Bad Request", &e);
-                return;
-            }
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
         };
         let amt = match parse_strict_json_u64(amt_raw, "amount") {
             Ok(v) => v,
-            Err(e) => {
-                write_wallet_error(stream, "400 Bad Request", &e);
-                return;
-            }
+            Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
         };
         if amt == 0 {
-            write_wallet_json(stream, "400 Bad Request", r#"{"error":"amount must be > 0"}"#);
-            return;
+            return ("400 Bad Request", r#"{"error":"amount must be > 0"}"#.to_string(), false, 0);
         }
         let memo_str = match fields.get("memo") {
             None => String::new(),
             Some(raw) => match parse_strict_json_string(raw, "memo") {
                 Ok(s) => s,
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             },
         };
         let has_addr = fields.contains_key("address");
         let has_acct_or_idx = fields.contains_key("account") || fields.contains_key("index");
         if has_addr && has_acct_or_idx {
-            write_wallet_json(
-                stream,
+            return (
                 "400 Bad Request",
-                r#"{"error":"cannot specify both address and account/index"}"#,
+                r#"{"error":"cannot specify both address and account/index"}"#.to_string(),
+                false,
+                0,
             );
-            return;
         }
 
         let mut bl = random_scalar_from_urandom();
@@ -1563,8 +1617,7 @@ fn handle_wallet_http(
                 Ok(s) => s,
                 Err(e) => {
                     zeroize_u64s(&mut bl.0);
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
+                    return ("400 Bad Request", wallet_error_json(&e), false, 0);
                 }
             };
             match ShieldedRecipient::decode_unified(&addr_str) {
@@ -1576,8 +1629,7 @@ fn handle_wallet_http(
                 }
                 Err(e) => {
                     zeroize_u64s(&mut bl.0);
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
+                    return ("400 Bad Request", wallet_error_json(&e), false, 0);
                 }
             }
         } else if has_acct_or_idx {
@@ -1587,8 +1639,7 @@ fn handle_wallet_http(
                     Ok(v) => v,
                     Err(e) => {
                         zeroize_u64s(&mut bl.0);
-                        write_wallet_error(stream, "400 Bad Request", &e);
-                        return;
+                        return ("400 Bad Request", wallet_error_json(&e), false, 0);
                     }
                 },
             };
@@ -1598,8 +1649,7 @@ fn handle_wallet_http(
                     Ok(v) => v,
                     Err(e) => {
                         zeroize_u64s(&mut bl.0);
-                        write_wallet_error(stream, "400 Bad Request", &e);
-                        return;
+                        return ("400 Bad Request", wallet_error_json(&e), false, 0);
                     }
                 },
             };
@@ -1616,7 +1666,7 @@ fn handle_wallet_http(
             encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
         };
 
-        match enc_res {
+        return match enc_res {
             Ok((note_pk, env)) => {
                 let commit = pedersen_commit_asset(amt, bl, aid_u32);
                 zeroize_u64s(&mut bl.0);
@@ -1626,14 +1676,13 @@ fn handle_wallet_http(
                     hex::encode(&note_pk),
                     hex::encode(&env)
                 );
-                write_wallet_json(stream, "200 OK", &resp);
+                ("200 OK", resp, false, 0)
             }
             Err(e) => {
                 zeroize_u64s(&mut bl.0);
-                write_wallet_error(stream, "400 Bad Request", &e);
+                ("400 Bad Request", wallet_error_json(&e), false, 0)
             }
-        }
-        return;
+        };
     }
 
     if req_line.starts_with("GET /wallet/status ") {
@@ -1654,29 +1703,28 @@ fn handle_wallet_http(
             w.owned_notes.len(),
             w.synced_note_count
         );
-        write_wallet_json(stream, "200 OK", &resp);
-        return;
+        return ("200 OK", resp, false, 0);
     }
 
     if req_line.starts_with("POST /wallet/backup ") {
-        if extract_json_bool(&body, "confirm") != Some(true) {
-            write_wallet_error(
-                stream,
+        if extract_json_bool(body, "confirm") != Some(true) {
+            return (
                 "400 Bad Request",
-                "backup requires explicit confirm=true",
+                wallet_error_json("backup requires explicit confirm=true"),
+                false,
+                0,
             );
-            return;
         }
-        let Some(passphrase) = extract_json_str(&body, "passphrase") else {
-            write_wallet_error(
-                stream,
+        let Some(passphrase) = extract_json_str(body, "passphrase") else {
+            return (
                 "400 Bad Request",
-                "missing required 'passphrase' (min 8 characters)",
+                wallet_error_json("missing required 'passphrase' (min 8 characters)"),
+                false,
+                0,
             );
-            return;
         };
         let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-        match w.export_encrypted_backup_bytes(&passphrase) {
+        return match w.export_encrypted_backup_bytes(&passphrase) {
             Ok(raw_mcw) => {
                 let b64 = crate::wallet_store::encode_base64(&raw_mcw);
                 let sha = hex::encode(&crate::sha256::sha256(&raw_mcw));
@@ -1686,21 +1734,20 @@ fn handle_wallet_http(
                     raw_mcw.len(),
                     w.is_persistent()
                 );
-                write_wallet_json(stream, "200 OK", &resp);
+                ("200 OK", resp, false, 0)
             }
-            Err(e) => write_wallet_error(stream, "400 Bad Request", &e),
-        }
-        return;
+            Err(e) => ("400 Bad Request", wallet_error_json(&e), false, 0),
+        };
     }
 
     if req_line.starts_with("POST /wallet/export-seed ") {
-        if extract_json_bool(&body, "confirm_reveal_secret") != Some(true) {
-            write_wallet_error(
-                stream,
+        if extract_json_bool(body, "confirm_reveal_secret") != Some(true) {
+            return (
                 "400 Bad Request",
-                "export-seed requires explicit confirm_reveal_secret=true",
+                wallet_error_json("export-seed requires explicit confirm_reveal_secret=true"),
+                false,
+                0,
             );
-            return;
         }
         let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
         let code = w.recovery_code();
@@ -1710,85 +1757,74 @@ fn handle_wallet_http(
             r#"{{"ok":true,"recovery_code":"{code}","seed_hex":"{seed_hex}","seed_fingerprint":"{fp}","persistent":{},"warning":"KEEP OFFLINE — anyone with this recovery code or hex seed can spend all your shielded funds."}}"#,
             w.is_persistent()
         );
-        write_wallet_json(stream, "200 OK", &resp);
-        return;
+        return ("200 OK", resp, true, 0);
     }
 
     if req_line.starts_with("POST /wallet/restore ") {
-        if extract_json_bool(&body, "confirm_overwrite") != Some(true) {
-            write_wallet_error(
-                stream,
+        if extract_json_bool(body, "confirm_overwrite") != Some(true) {
+            return (
                 "400 Bad Request",
-                "restore requires explicit confirm_overwrite=true",
+                wallet_error_json("restore requires explicit confirm_overwrite=true"),
+                false,
+                0,
             );
-            return;
         }
-        let mcw_b64 = extract_json_str(&body, "mcw_base64").filter(|s| !s.trim().is_empty());
+        let mcw_b64 = extract_json_str(body, "mcw_base64").filter(|s| !s.trim().is_empty());
         let recovery_code =
-            extract_json_str(&body, "recovery_code").filter(|s| !s.trim().is_empty());
-        let seed_hex_opt = extract_json_str(&body, "seed_hex").filter(|s| !s.trim().is_empty());
+            extract_json_str(body, "recovery_code").filter(|s| !s.trim().is_empty());
+        let seed_hex_opt = extract_json_str(body, "seed_hex").filter(|s| !s.trim().is_empty());
         let supplied_count = [mcw_b64.is_some(), recovery_code.is_some(), seed_hex_opt.is_some()]
             .iter()
             .filter(|&&b| b)
             .count();
         if supplied_count != 1 {
-            write_wallet_error(
-                stream,
+            return (
                 "400 Bad Request",
-                "provide exactly one of 'mcw_base64', 'recovery_code', or 'seed_hex'",
+                wallet_error_json("provide exactly one of 'mcw_base64', 'recovery_code', or 'seed_hex'"),
+                false,
+                0,
             );
-            return;
         }
 
-        let passphrase_opt = extract_json_str(&body, "passphrase");
+        let passphrase_opt = extract_json_str(body, "passphrase");
         let (restored_seed, restored_pool) = if let Some(b64) = mcw_b64 {
             let Some(ref pass) = passphrase_opt else {
-                write_wallet_error(
-                    stream,
+                return (
                     "400 Bad Request",
-                    "restoring from mcw_base64 requires 'passphrase'",
+                    wallet_error_json("restoring from mcw_base64 requires 'passphrase'"),
+                    false,
+                    0,
                 );
-                return;
             };
             let raw = match crate::wallet_store::decode_base64(
                 &b64,
                 crate::wallet_store::MAX_WALLET_FILE_BYTES,
             ) {
                 Ok(r) => r,
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             };
             match crate::wallet_store::decrypt_wallet_bytes(&raw, pass) {
                 Ok(stored) => (stored.seed, Some(stored.pool_addr)),
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else if let Some(code) = recovery_code {
             match crate::wallet_store::decode_recovery_code(&code) {
                 Ok(s) => (s, None),
-                Err(e) => {
-                    write_wallet_error(stream, "400 Bad Request", &e);
-                    return;
-                }
+                Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else {
             let sh = seed_hex_opt.unwrap();
             let trimmed = sh.trim();
             if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                write_wallet_error(
-                    stream,
+                return (
                     "400 Bad Request",
-                    "seed_hex must be exactly 64 hex characters",
+                    wallet_error_json("seed_hex must be exactly 64 hex characters"),
+                    false,
+                    0,
                 );
-                return;
             }
             let Ok(v) = hex::decode(trimmed) else {
-                write_wallet_error(stream, "400 Bad Request", "invalid seed_hex");
-                return;
+                return ("400 Bad Request", wallet_error_json("invalid seed_hex"), false, 0);
             };
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&v);
@@ -1796,11 +1832,11 @@ fn handle_wallet_http(
         };
 
         let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-        let preserve_pool = extract_json_bool(&body, "keep_current_pool").unwrap_or(true);
+        let preserve_pool = extract_json_bool(body, "keep_current_pool").unwrap_or(true);
         let next_pool = if preserve_pool { None } else { restored_pool };
         w.restore_from_seed(restored_seed.as_bytes(), next_pool);
 
-        let save_pass = extract_json_str(&body, "save_passphrase")
+        let save_pass = extract_json_str(body, "save_passphrase")
             .filter(|s| !s.is_empty())
             .or_else(|| passphrase_opt.filter(|s| !s.is_empty()));
         let mut persisted_to_disk = false;
@@ -1813,12 +1849,14 @@ fn handle_wallet_http(
                 &pass,
                 crate::wallet_store::DEFAULT_KDF_ROUNDS,
             ) {
-                write_wallet_error(
-                    stream,
+                return (
                     "500 Internal Server Error",
-                    &format!("restored in memory, but failed to update wallet file: {e}"),
+                    wallet_error_json(&format!(
+                        "restored in memory, but failed to update wallet file: {e}"
+                    )),
+                    false,
+                    0,
                 );
-                return;
             }
             persisted_to_disk = true;
         }
@@ -1830,11 +1868,10 @@ fn handle_wallet_http(
             json_escape_str(&unified),
             w.is_persistent()
         );
-        write_wallet_json(stream, "200 OK", &resp);
-        return;
+        return ("200 OK", resp, false, 0);
     }
 
-    write_wallet_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+    ("404 Not Found", r#"{"error":"not found"}"#.to_string(), false, 0)
 }
 
 fn is_valid_json_number(s: &str) -> bool {
@@ -2118,10 +2155,6 @@ fn json_escape_str(s: &str) -> String {
         }
     }
     out
-}
-
-fn write_wallet_error(stream: &mut TcpStream, status: &str, msg: &str) {
-    write_wallet_json(stream, status, &format!(r#"{{"error":"{}"}}"#, json_escape_str(msg)));
 }
 
 fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {

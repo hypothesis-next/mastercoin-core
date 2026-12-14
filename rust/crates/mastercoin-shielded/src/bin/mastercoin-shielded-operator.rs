@@ -9,12 +9,14 @@ use std::time::Duration;
 
 use mastercoin_shielded::operator::{OperatorSigner, OperatorSignerServer};
 use mastercoin_shielded::secp256k1::{random_scalar_from_urandom, Scalar};
+use mastercoin_shielded::timing::{OperatorTimingPolicy, DEFAULT_OPERATOR_SIGN_PAD_MS};
 use mastercoin_wire::hex;
 
 fn usage() -> &'static str {
     "mastercoin-shielded-operator — Rust Federation Operator Signer (P4-F8)\n\n\
 USAGE:\n\
   mastercoin-shielded-operator --operator-id <id> --bind <127.0.0.1:port> --token-hex <64hex> [--sk-hex <64hex>]\n\
+                               [--response-pad-ms <MS>] [--response-tick-ms <MS>]\n\
   mastercoin-shielded-operator --help\n"
 }
 
@@ -62,6 +64,31 @@ fn main() -> ExitCode {
         None => random_scalar_from_urandom(),
     };
 
+    let sign_pad_ms: u64 = match flag_val(&args, "--response-pad-ms") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("error: invalid --response-pad-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => DEFAULT_OPERATOR_SIGN_PAD_MS,
+    };
+    let tick_ms: u64 = match flag_val(&args, "--response-tick-ms") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("error: invalid --response-tick-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 0,
+    };
+    let timing = OperatorTimingPolicy {
+        sign_pad_ms,
+        tick_ms,
+    };
+
     let signer = match OperatorSigner::new(op_id, sk, token) {
         Ok(s) => s,
         Err(e) => {
@@ -69,7 +96,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let server = match OperatorSignerServer::start(&bind, signer) {
+    let server = match OperatorSignerServer::start_with_timing(&bind, signer, timing) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -78,10 +105,12 @@ fn main() -> ExitCode {
     };
 
     println!(
-        "{{\"status\":\"listening\",\"operator_id\":\"{}\",\"bind\":\"{}\",\"pubkey\":\"{}\"}}",
+        "{{\"status\":\"listening\",\"operator_id\":\"{}\",\"bind\":\"{}\",\"pubkey\":\"{}\",\"response_pad_ms\":{},\"response_tick_ms\":{}}}",
         server.operator_id,
         server.bind_addr,
-        hex::encode(&server.pubkey_bytes)
+        hex::encode(&server.pubkey_bytes),
+        timing.sign_pad_ms,
+        timing.tick_ms
     );
     loop {
         thread::sleep(Duration::from_secs(60));
