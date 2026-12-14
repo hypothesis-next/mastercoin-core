@@ -1,34 +1,47 @@
 //! Pure-Rust secp256k1 field, scalar, and Jacobian point arithmetic.
 //!
-//! PROTOTYPE — NOT FOR MAINNET KEY HANDLING.
+//! PROTOTYPE — NOT FOR MAINNET KEY HANDLING (pending independent audit and
+//! assembly/statistical side-channel verification).
 //!
-//! Constant-time status (M4.1): the scalar-multiplication *ladder* used on
-//! secret-bearing prover paths is fixed-sequence: `mul_g_ct` / `mul_h_ct` /
-//! `scalar_mul_ct` (Montgomery ladder, 256 unconditional double+add steps,
-//! branchless conditional swaps) are used for — Pedersen commitments
-//! (value and blinding), nullifier derivation (v1 ring and Triptych),
-//! ring-spend / Schnorr / surjection prover nonces and secrets, Bulletproof
-//! prover commitments (alpha, rho, tau1, tau2, t1, t2 and the secret-vector
-//! MSMs incl. the IPA rounds), Triptych bit-commitments, polynomial sums,
-//! masks and nullifier, and the v2/M2 transfer blinding deltas and output
-//! blindings. Verifier paths operate on public data only and intentionally
-//! remain variable-time (`mul_g` / `scalar_mul` / `msm` with zero-skip).
+//! Hardening status (hardened toward constant time; NOT formally verified at
+//! machine-code level):
+//!   - Field arithmetic (`Fe::add`, `Fe::sub`, `Fe::neg`, `Fe::mul`, `Fe::sq`,
+//!     `Fe::inv` with fixed public exponent `P - 2`) and scalar arithmetic
+//!     (`Scalar::add`, `Scalar::sub`, `Scalar::mul`, `Scalar::from_be_bytes_mod_n`,
+//!     `Scalar::inv` with fixed public exponent `N - 2`) are fixed-iteration and
+//!     branchless at the Rust source level, with `core::hint::black_box` barriers
+//!     on selection masks (`ct_select_u64`) to inhibit LLVM branchification.
+//!   - Complete Jacobian point arithmetic (`JacPoint::add_ct`, `JacPoint::double_ct`,
+//!     `JacPoint::to_affine_ct`, `AffinePoint::to_jac_ct`, `point_add_ct`)
+//!     eliminates infinity / doubling / inverse branches, including `z == 0`.
+//!   - Secret-bearing prover scalar multiplications (`mul_g_ct`, `mul_h_ct`,
+//!     `scalar_mul_ct`, `pedersen_commit`, `pedersen_commit_asset`) and
+//!     range-proof bit paths (`bulletproofs.rs`, `shielded.rs`) run
+//!     fixed-sequence ladders with branchless selection and `to_affine_ct`.
+//!   - Verifier paths operate on public data only and intentionally remain
+//!     variable-time (`mul_g`, `scalar_mul`, `msm` with zero-skip).
 //!
-//! What REMAINS variable-time, honestly:
-//!   - Fe/Scalar field arithmetic: reduction and inversion loops are
-//!     data-dependent at the limb level (no constant-time field layer).
-//!   - Jacobian add/double formulas branch on exceptional cases (infinity,
-//!     equal points); the ladder hides the scalar's bits, not point values.
+//! What REMAINS unverified or variable-time, honestly:
+//!   - Compiled machine code has not yet been formally verified with `ctgrind` /
+//!     per-target disassembly audit; pure-Rust `black_box` barriers and Welch's
+//!     t-test measurements (`tests/timing_harness.rs`, run with `--ignored`) are
+//!     empirical checks, not a formal constant-time proof.
+//!   - `Fe::pow` / `Scalar::pow` branch on exponent bits (safe for `inv()` and
+//!     `sqrt()` only because `P - 2`, `N - 2`, and `(P + 1) / 4` are public
+//!     constants; do NOT call with secret exponents).
+//!   - `JacPoint::to_affine` (public verifier path) checks `z == 0` once; secret
+//!     paths use `JacPoint::to_affine_ct` which runs `self.z.inv()` unconditionally.
 //!   - `hash_to_curve` is try-and-increment: its inputs here are public
 //!     (note public keys, generator derivation), but the loop count varies.
-//!   - `prove_range` (v1 40-bit proof) branches on each secret value bit to
-//!     pick the simulated side of the OR-proof; its nonces are CT, the
-//!     branch itself is not.
-//!   - Random scalar generation rejection-samples (data-dependent retries).
-//!   - The Python implementation (poc/crypto.py) has no constant-time
-//!     guarantees at all: CPython big-int arithmetic is inherently
-//!     variable-time. Python signing/decryption paths are therefore NOT
-//!     constant-time and are listed as remaining work, not mitigated.
+//!   - `random_scalar_from_urandom` reduces 256 CSPRNG bits mod N and retries
+//!     only if 0 (probability < 2^-255).
+//!   - `prove_ring_spend` (legacy v1 linear ring, retired in v2/M2 Triptych) and
+//!     `prove_asset_surjection` (`surjection.rs`) traverse the ring starting at
+//!     `(secret_index + 1) % n` and write `responses[secret_index]` last, so
+//!     memory-access order depends on the secret index.
+//!   - The Python PoC (`contrib/mastercoin/poc/crypto.py`) has no constant-time
+//!     guarantees at all (CPython big-ints are inherently variable-time) and is
+//!     retired from live signing paths.
 //!
 //! Matches the exact secp256k1 parameters, SEC1 encoding, and hash-to-curve
 //! domain separation of contrib/mastercoin/poc/crypto.py so Python and Rust
@@ -117,6 +130,52 @@ fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     (out, borrow != 0)
 }
 
+/// Branchless 256-bit subtraction without conditional branches.
+#[inline(always)]
+fn sub_u256_ct(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        out[i] = d2;
+        borrow = (b1 as u64) | (b2 as u64);
+    }
+    (out, borrow)
+}
+
+#[inline(always)]
+fn ct_select_u256_limbs(choice: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [
+        ct_select_u64(choice, a[0], b[0]),
+        ct_select_u64(choice, a[1], b[1]),
+        ct_select_u64(choice, a[2], b[2]),
+        ct_select_u64(choice, a[3], b[3]),
+    ]
+}
+
+/// Zeroize a byte slice with volatile writes + compiler fence so LLVM cannot elide it.
+#[inline(never)]
+#[allow(dead_code)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed `&mut u8`.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Zeroize a u64 limb slice with volatile writes + compiler fence.
+#[inline(never)]
+#[allow(dead_code)]
+pub fn zeroize_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, uniquely borrowed `&mut u64`.
+        unsafe { core::ptr::write_volatile(w, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 #[inline]
 fn mul_u256_wide(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
     let mut out = [0u64; 8];
@@ -151,83 +210,6 @@ pub fn to_be_bytes(limbs: &[u64; 4]) -> [u8; 32] {
     out
 }
 
-/// Zeroize a byte slice with volatile writes + compiler fence so the optimizer cannot elide it.
-#[inline(never)]
-pub fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe { core::ptr::write_volatile(b, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
-/// Zeroize a u64 limb slice with volatile writes + compiler fence.
-#[inline(never)]
-pub fn zeroize_u64s(buf: &mut [u64]) {
-    for w in buf.iter_mut() {
-        unsafe { core::ptr::write_volatile(w, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
-/// Fill `buf` with OS CSPRNG bytes (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
-pub fn fill_os_random(buf: &mut [u8]) {
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        extern "system" {
-            fn BCryptGenRandom(
-                h_algorithm: *mut core::ffi::c_void,
-                pb_buffer: *mut u8,
-                cb_buffer: u32,
-                dw_flags: u32,
-            ) -> i32;
-        }
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        for chunk in buf.chunks_mut(u32::MAX as usize) {
-            let status = unsafe {
-                BCryptGenRandom(
-                    core::ptr::null_mut(),
-                    chunk.as_mut_ptr(),
-                    chunk.len() as u32,
-                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-                )
-            };
-            assert!(status >= 0, "BCryptGenRandom failed with NTSTATUS 0x{:08x}", status as u32);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        use std::fs::File;
-        use std::io::Read;
-        let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
-        f.read_exact(buf).expect("failed to read /dev/urandom");
-    }
-}
-
-/// Branchless sub_u256 without conditional branches.
-#[inline(always)]
-fn sub_u256_ct(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
-    let mut out = [0u64; 4];
-    let mut borrow = 0u64;
-    for i in 0..4 {
-        let (d1, b1) = a[i].overflowing_sub(b[i]);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        out[i] = d2;
-        borrow = (b1 as u64) | (b2 as u64);
-    }
-    (out, borrow)
-}
-
-#[inline(always)]
-fn ct_select_u256_limbs(choice: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    [
-        ct_select_u64(choice, a[0], b[0]),
-        ct_select_u64(choice, a[1], b[1]),
-        ct_select_u64(choice, a[2], b[2]),
-        ct_select_u64(choice, a[3], b[3]),
-    ]
-}
-
 // ---------------------------------------------------------------------------
 // FieldElement mod P
 // ---------------------------------------------------------------------------
@@ -260,6 +242,7 @@ impl Fe {
     #[inline(always)]
     pub fn ct_is_zero(self) -> u64 {
         let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        // Collapse non-zero to bit 63 = 1, then invert.
         let nz = (or_all | or_all.wrapping_neg()) >> 63;
         nz ^ 1
     }
@@ -289,6 +272,7 @@ impl Fe {
     pub fn add(self, rhs: Fe) -> Fe {
         let (s, carry) = add_u256(&self.0, &rhs.0);
         let (r, borrow) = sub_u256_ct(&s, &P);
+        // Reduce iff carry == true OR s >= P (borrow == 0).
         let reduce = (carry as u64) | (borrow ^ 1);
         ct_select_fe(reduce, Fe(r), Fe(s))
     }
@@ -334,7 +318,7 @@ impl Fe {
         // Unconditional third fold for carry2 (0 or 1).
         let (s3, c3) = add_u256(&out, &[P_COMPLEMENT.wrapping_mul(carry2 as u64), 0, 0, 0]);
         out = s3;
-        // Two branchless conditional subtractions of P suffice since out < 2P.
+        // Two branchless conditional subtractions of P guarantee out < P since out < 2P.
         let (r1, b1) = sub_u256_ct(&out, &P);
         out = ct_select_u256_limbs((c3 as u64) | (b1 ^ 1), r1, out);
         let (r2, b2) = sub_u256_ct(&out, &P);
@@ -442,10 +426,11 @@ impl Scalar {
         Scalar(ct_select_u256_limbs(borrow, r, d))
     }
 
+    #[inline(never)]
     pub fn mul(self, rhs: Scalar) -> Scalar {
         let t = mul_u256_wide(&self.0, &rhs.0);
         // Fixed-iteration branchless reduction mod N using 2^256 === N_COMPLEMENT (< 2^129).
-        // Fold 1: t[0..4] + t[4..8] * N_COMPLEMENT -> fits in 7 limbs (acc1[0..7], < 2^386).
+        // Fold 1: t[0..4] + t[4..8] * N_COMPLEMENT -> fits in 7 limbs (acc1[0..7], < 2^385).
         let mut acc1 = [0u64; 8];
         acc1[0..4].copy_from_slice(&t[0..4]);
         for i in 0..4 {
@@ -462,7 +447,7 @@ impl Scalar {
                 carry = s >> 64;
             }
         }
-        // Fold 2: acc1[0..4] + acc1[4..7] * N_COMPLEMENT -> fits in 5 limbs (acc2[0..5], acc2[4] < 10).
+        // Fold 2: acc1[0..4] + acc1[4..7] * N_COMPLEMENT -> fits in 5 limbs (acc2[0..5], acc2[4] <= 2).
         let mut acc2 = [0u64; 6];
         acc2[0..4].copy_from_slice(&acc1[0..4]);
         for i in 0..3 {
@@ -479,7 +464,7 @@ impl Scalar {
                 carry = s >> 64;
             }
         }
-        // Fold 3: acc2[0..4] + acc2[4] * N_COMPLEMENT -> < 2^256 + 10*2^129 < 2*N (carry3 in {0,1}).
+        // Fold 3: acc2[0..4] + acc2[4] * N_COMPLEMENT -> < 2^256 + 3*2^129 < 2*N (carry3 in {0,1}).
         let mut out = [acc2[0], acc2[1], acc2[2], acc2[3]];
         let hi = acc2[4] as u128;
         let mut carry = 0u128;
@@ -577,6 +562,20 @@ impl AffinePoint {
                 z: Fe::ONE,
             }
         }
+    }
+
+    /// Branchless conversion to Jacobian coordinates (avoids branching on `self.infinity`).
+    #[inline]
+    pub fn to_jac_ct(self) -> JacPoint {
+        ct_select_jac(
+            self.infinity as u64,
+            JacPoint::INFINITY,
+            JacPoint {
+                x: self.x,
+                y: self.y,
+                z: Fe::ONE,
+            },
+        )
     }
 
     pub fn neg(self) -> AffinePoint {
@@ -721,8 +720,8 @@ impl JacPoint {
         ct_select_jac(is_inf, JacPoint::INFINITY, res)
     }
 
-    /// Branchless constant-time complete Jacobian addition (eliminates ctz(k) infinity
-    /// early-return and all equal/inverse exceptional-case branches).
+    /// Branchless constant-time complete Jacobian addition (eliminates all exceptional-case
+    /// branches: infinity, equal points, and inverse points).
     #[inline]
     pub fn add_ct(self, rhs: JacPoint) -> JacPoint {
         let z1_zero = self.z.ct_is_zero();
@@ -751,8 +750,10 @@ impl JacPoint {
         let doubled = self.double_ct();
         let u_eq = u1.ct_eq(u2);
         let s_eq = s1.ct_eq(s2);
+        // When u1 == u2: if s1 == s2 -> doubled, else -> INFINITY.
         let eq_case = ct_select_jac(s_eq, doubled, JacPoint::INFINITY);
         let mut out = ct_select_jac(u_eq, eq_case, general);
+        // Handle identity operands branchlessly.
         out = ct_select_jac(z2_zero, self, out);
         out = ct_select_jac(z1_zero, rhs, out);
         out
@@ -771,6 +772,28 @@ impl JacPoint {
             infinity: false,
         }
     }
+
+    /// Branchless affine conversion: runs `self.z.inv()` unconditionally so
+    /// `z == 0` (e.g., `0 * P` on a secret zero bit/scalar) does not shortcut
+    /// past field inversion.
+    pub fn to_affine_ct(self) -> AffinePoint {
+        let z_is_zero = self.z.ct_is_zero();
+        let z_inv = self.z.inv();
+        let z_inv2 = z_inv.sq();
+        let z_inv3 = z_inv2.mul(z_inv);
+        let x = ct_select_fe(z_is_zero, Fe::ZERO, self.x.mul(z_inv2));
+        let y = ct_select_fe(z_is_zero, Fe::ZERO, self.y.mul(z_inv3));
+        AffinePoint {
+            x,
+            y,
+            infinity: core::hint::black_box(z_is_zero) == 1,
+        }
+    }
+}
+
+/// Hardened branchless affine point addition via complete `JacPoint::add_ct`.
+pub fn point_add_ct(a: AffinePoint, b: AffinePoint) -> AffinePoint {
+    a.to_jac_ct().add_ct(b.to_jac_ct()).to_affine_ct()
 }
 
 pub fn point_add(a: AffinePoint, b: AffinePoint) -> AffinePoint {
@@ -920,10 +943,19 @@ pub fn mul_h(k: Scalar) -> AffinePoint {
 }
 
 /// Constant-time select: returns `a` if `choice == 1`, `b` if `choice == 0` (branchless).
+///
+/// Uses `core::hint::black_box` on the derived mask (same barrier pattern as `subtle::Choice`)
+/// to discourage LLVM from converting the bitwise selection back into a conditional branch.
 #[inline(always)]
 fn ct_select_u64(choice: u64, a: u64, b: u64) -> u64 {
-    let mask = 0u64.wrapping_sub(choice & 1);
+    let mask = core::hint::black_box(0u64.wrapping_sub(choice & 1));
     (a & mask) | (b & !mask)
+}
+
+/// Constant-time scalar select: returns `a` if `choice == 1`, `b` if `choice == 0`.
+#[inline(always)]
+pub fn ct_select_scalar(choice: u64, a: Scalar, b: Scalar) -> Scalar {
+    Scalar(ct_select_u256_limbs(choice, a.0, b.0))
 }
 
 #[inline(always)]
@@ -945,7 +977,7 @@ fn ct_select_jac(choice: u64, a: JacPoint, b: JacPoint) -> JacPoint {
     }
 }
 
-/// Constant-time fixed-256-bit basepoint multiplication (branchless field + Jacobian ops).
+/// Hardened fixed-256-bit basepoint multiplication (branchless field + Jacobian ops).
 pub fn mul_g_ct(k: Scalar) -> AffinePoint {
     let tbl = g_table();
     let mut res = JacPoint::INFINITY;
@@ -957,13 +989,13 @@ pub fn mul_g_ct(k: Scalar) -> AffinePoint {
             res = ct_select_jac(b, added, res);
         }
     }
-    res.to_affine()
+    res.to_affine_ct()
 }
 
-/// Constant-time fixed-256-bit variable-base scalar multiplication (branchless field + Jacobian ops).
+/// Hardened fixed-256-bit variable-base scalar multiplication (branchless field + Jacobian ops).
 pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
     let mut acc = JacPoint::INFINITY;
-    let mut cur = p.to_jac();
+    let mut cur = p.to_jac_ct();
     for &limb in k.0.iter() {
         for bit in 0..64 {
             let b = (limb >> bit) & 1;
@@ -972,16 +1004,16 @@ pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
             cur = cur.double_ct();
         }
     }
-    acc.to_affine()
+    acc.to_affine_ct()
 }
 
-/// Constant-time multiplication by the Pedersen generator H (`scalar_mul_ct` ladder).
+/// Hardened multiplication by the Pedersen generator H (`scalar_mul_ct` ladder).
 pub fn mul_h_ct(k: Scalar) -> AffinePoint {
     scalar_mul_ct(k, generator_h())
 }
 
 pub fn pedersen_commit(value: u64, blinding: Scalar) -> AffinePoint {
-    point_add(mul_h_ct(Scalar::from_u64(value)), mul_g_ct(blinding))
+    point_add_ct(mul_h_ct(Scalar::from_u64(value)), mul_g_ct(blinding))
 }
 
 /// Nothing-up-my-sleeve Confidential Asset generator for an Omni property ID.
@@ -992,7 +1024,7 @@ pub fn asset_generator(asset_id: u32) -> AffinePoint {
 /// Asset-bound Pedersen commitment: C = value * H_{asset_id} + blinding * G.
 pub fn pedersen_commit_asset(value: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
     let h_a = asset_generator(asset_id);
-    point_add(scalar_mul_ct(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
+    point_add_ct(scalar_mul_ct(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
 }
 
 pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {
@@ -1003,6 +1035,57 @@ pub fn compute_nullifier(note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {
     scalar_mul_ct(note_sk, hash_point_for_nullifier(note_pk))
 }
 
+/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
+///
+/// Uses Win32 `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) on Windows
+/// (`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`) and `/dev/urandom` on
+/// Unix / non-Windows platforms, keeping the crate zero-dependency.
+#[cfg(windows)]
+pub fn fill_os_random(buf: &mut [u8]) {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    for chunk in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `chunk` is a valid mutable slice whose length fits in `u32`,
+        // and `h_algorithm` is NULL as required by `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert!(
+            status >= 0,
+            "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+            status as u32
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fill_os_random(buf: &mut [u8]) {
+    use std::fs::File;
+    use std::io::Read;
+    if buf.is_empty() {
+        return;
+    }
+    let mut f = File::open("/dev/urandom").expect("failed to open /dev/urandom");
+    f.read_exact(buf).expect("failed to read /dev/urandom");
+}
+
+/// Sample a uniform non-zero secp256k1 scalar from the OS CSPRNG
+/// (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
 pub fn random_scalar_from_urandom() -> Scalar {
     let mut buf = [0u8; 32];
     loop {
@@ -1019,4 +1102,37 @@ pub fn random_scalar_from_urandom() -> Scalar {
 #[allow(dead_code)]
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     sha256(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fill_os_random_nonzero_and_distinct() {
+        fill_os_random(&mut []);
+
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_os_random(&mut a);
+        fill_os_random(&mut b);
+
+        assert_ne!(a, [0u8; 32], "OS CSPRNG returned all zeros");
+        assert_ne!(b, [0u8; 32], "OS CSPRNG returned all zeros");
+        assert_ne!(a, b, "OS CSPRNG returned identical 32-byte outputs");
+
+        let mut large = [0u8; 256];
+        fill_os_random(&mut large);
+        assert!(large.iter().any(|&byte| byte != 0));
+        assert_ne!(&large[..128], &large[128..]);
+    }
+
+    #[test]
+    fn test_random_scalar_from_urandom_nonzero_and_distinct() {
+        let s1 = random_scalar_from_urandom();
+        let s2 = random_scalar_from_urandom();
+        assert!(!s1.is_zero());
+        assert!(!s2.is_zero());
+        assert_ne!(s1, s2);
+    }
 }

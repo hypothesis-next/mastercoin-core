@@ -4,10 +4,12 @@
 
 use std::env;
 use std::process::ExitCode;
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient};
+use mastercoin_shielded::timing::{
+    next_grid_tick, sleep_until_deadline, BridgeTimingPolicy, DEFAULT_BRIDGE_CLI_SCAN_PAD_MS,
+};
 use mastercoin_shielded::wallet_daemon::HybridShieldedAddress;
 
 fn usage() -> &'static str {
@@ -17,6 +19,7 @@ USAGE:\n\
   mastercoin-shielded-bridge watch  --omni-rpc <host:port> --pool <host:port> --pool-admin-token <64hex>\n\
                                     --peg-address <l1_addr> [--state-file <path>] [--assets 0,1,31]\n\
                                     [--min-conf 1] [--start-height <H>] [--poll-secs 10] [--once]\n\
+                                    [--scan-pad-ms <MS>] [--pegout-pace-ms <MS>] [--tick-ms <MS>]\n\
                                     [--btc-deposit <l1_addr>=<msc1...>]...\n\
                                     [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
@@ -159,6 +162,36 @@ fn main() -> ExitCode {
                 },
                 None => 10,
             };
+            let scan_pad_ms: u64 = match flag_val(&args, "--scan-pad-ms") {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("error: invalid --scan-pad-ms integer '{s}'");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => DEFAULT_BRIDGE_CLI_SCAN_PAD_MS,
+            };
+            let pegout_pace_ms: u64 = match flag_val(&args, "--pegout-pace-ms") {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("error: invalid --pegout-pace-ms integer '{s}'");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 0,
+            };
+            let tick_ms: u64 = match flag_val(&args, "--tick-ms") {
+                Some(s) => match s.parse::<u64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("error: invalid --tick-ms integer '{s}'");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 0,
+            };
             let once = args.iter().any(|a| a == "--once");
 
             let client = build_rpc_client(&args, ep);
@@ -180,7 +213,12 @@ fn main() -> ExitCode {
             };
 
             let mut watcher =
-                L1BridgeWatcher::new(client, pool, pool_tok, peg_addr, &assets, min_conf);
+                L1BridgeWatcher::new(client, pool, pool_tok, peg_addr, &assets, min_conf)
+                    .with_timing_policy(BridgeTimingPolicy {
+                        scan_pad_ms,
+                        pegout_pace_ms,
+                        tick_ms,
+                    });
 
             if let Some(state_path) = flag_val(&args, "--state-file") {
                 watcher = match watcher.with_state_file(state_path) {
@@ -211,6 +249,10 @@ fn main() -> ExitCode {
                 }
             }
 
+            // Fixed monotonic poll-tick schedule prevents deposit-mint processing duration
+            // from drifting the phase of subsequent L1 RPC polls.
+            let poll_origin = Instant::now();
+            let poll_interval = Duration::from_secs(poll_secs);
             loop {
                 match watcher.scan_and_mint_pegins(start_height) {
                     Ok((minted, reorged)) => {
@@ -232,7 +274,8 @@ fn main() -> ExitCode {
                 if once {
                     return ExitCode::SUCCESS;
                 }
-                thread::sleep(Duration::from_secs(poll_secs));
+                let next_poll_tick = next_grid_tick(poll_origin, poll_interval, Instant::now());
+                sleep_until_deadline(next_poll_tick);
             }
         }
         other => {

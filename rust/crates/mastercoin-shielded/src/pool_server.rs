@@ -14,7 +14,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
@@ -24,6 +24,7 @@ use crate::secp256k1::AffinePoint;
 use crate::sha256::Sha256;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
 use crate::shielded_v2::triptych_depth;
+use crate::timing::{next_grid_tick, PoolTimingPolicy, ResponsePacer};
 use crate::wal::{
     append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate, MAX_WAL_RECORD_LEN,
 };
@@ -560,6 +561,24 @@ impl ShieldedPoolServer {
         coordinator: Option<QuorumCoordinator>,
         policy: EpochFlushPolicy,
     ) -> Result<Self, String> {
+        Self::start_with_policies(
+            bind_addr,
+            state,
+            admin_token,
+            coordinator,
+            policy,
+            PoolTimingPolicy::default(),
+        )
+    }
+
+    pub fn start_with_policies(
+        bind_addr: &str,
+        state: ShieldedPoolState,
+        admin_token: [u8; 32],
+        coordinator: Option<QuorumCoordinator>,
+        policy: EpochFlushPolicy,
+        timing: PoolTimingPolicy,
+    ) -> Result<Self, String> {
         let listener =
             TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
         let actual_addr = listener
@@ -578,7 +597,9 @@ impl ShieldedPoolServer {
         let stop_bg = stop.clone();
 
         let handle = thread::spawn(move || {
-            let mut last_auto_flush = std::time::Instant::now();
+            let server_origin = Instant::now();
+            let flush_interval = Duration::from_secs(policy.flush_interval_secs);
+            let mut next_auto_flush = server_origin + flush_interval;
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -590,26 +611,34 @@ impl ShieldedPoolServer {
                             &admin_secret,
                             coord.as_ref().as_ref(),
                             policy,
+                            timing,
+                            server_origin,
                         );
                     }
                     Err(ref e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::Interrupted =>
                     {
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(1));
                     }
                     Err(_) => break,
                 }
-                if policy.flush_interval_secs > 0
-                    && last_auto_flush.elapsed() >= Duration::from_secs(policy.flush_interval_secs)
-                {
-                    let min_needed = policy.min_batch_size.max(1);
-                    let mut st = bg_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.pending_epoch_txs.len() >= min_needed {
-                        if let Err(e) = st.flush_epoch(coord.as_ref().as_ref()) {
-                            eprintln!("warn: auto-flush epoch failed: {e}");
+                if policy.flush_interval_secs > 0 {
+                    let now = Instant::now();
+                    if now >= next_auto_flush {
+                        // Advance on a fixed monotonic tick grid even when pending < min_batch_size
+                        // so epoch flushes only occur on scheduled ticks, never triggered on demand
+                        // by the arrival instant of the min_batch_size-th transaction.
+                        let min_needed = policy.min_batch_size.max(1);
+                        let mut st = bg_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.pending_epoch_txs.len() >= min_needed {
+                            if let Err(e) = st.flush_epoch(coord.as_ref().as_ref()) {
+                                eprintln!("warn: auto-flush epoch failed: {e}");
+                            }
                         }
-                        last_auto_flush = std::time::Instant::now();
+                        drop(st);
+                        let after = Instant::now();
+                        next_auto_flush = next_grid_tick(server_origin, flush_interval, after);
                     }
                 }
             }
@@ -712,18 +741,23 @@ fn handle_pool_http(
     admin_secret: &SecretBytes<32>,
     coordinator: Option<&QuorumCoordinator>,
     policy: EpochFlushPolicy,
+    timing: PoolTimingPolicy,
+    server_origin: Instant,
 ) {
     let Some((headers, body)) = read_http_request(stream) else {
         write_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
         return;
     };
+    let started_at = Instant::now();
     let req_line = headers.lines().next().unwrap_or("");
+    let transfer_pacer = ResponsePacer::new(server_origin, timing.transfer_pad_ms, timing.tick_ms);
+    let admin_pacer = ResponsePacer::new(server_origin, timing.admin_pad_ms, timing.tick_ms);
 
     if req_line.starts_with("GET /v2/status ") {
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
         let assets: Vec<String> = st.allowed_assets.iter().map(|a| a.to_string()).collect();
         let resp = format!(
-            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
+            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"response_pad_ms":{},"admin_pad_ms":{},"response_tick_ms":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
             hex::encode(&st.pool_id),
             st.epoch,
             st.notes.len(),
@@ -733,6 +767,9 @@ fn handle_pool_http(
             policy.min_batch_size,
             policy.flush_interval_secs,
             policy.batch_only,
+            timing.transfer_pad_ms,
+            timing.admin_pad_ms,
+            timing.tick_ms,
             assets.join(","),
             hex::encode(&st.state_root())
         );
@@ -821,133 +858,165 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("POST /v2/pegin ") {
-        if !check_bearer(&headers, admin_secret) {
-            write_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
-            return;
-        }
-        let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
-            extract_json_str(&body, "commitment"),
-            extract_json_str(&body, "note_pk"),
-            extract_json_str(&body, "envelope_hex"),
-        ) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing pegin fields"}"#);
-            return;
-        };
-        let (Ok(c_v), Ok(p_v), Ok(ev_v)) =
-            (hex::decode(&c_hex), hex::decode(&p_hex), hex::decode(&ev_hex))
-        else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid hex"}"#);
-            return;
-        };
-        if c_v.len() != 33 || p_v.len() != 33 {
-            write_json(stream, "400 Bad Request", r#"{"error":"points must be 33 bytes"}"#);
-            return;
-        }
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
-            Ok(idx) => {
-                let resp = format!(
-                    r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,
-                    idx,
-                    hex::encode(&st.state_root())
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        let (status, resp) = process_pegin(&headers, &body, state, admin_secret);
+        admin_pacer.wait_from(started_at);
+        write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/transfer ") {
-        if policy.batch_only {
-            write_json(
-                stream,
-                "403 Forbidden",
-                r#"{"error":"immediate transfers disabled in batch_only mode; use /v2/epoch/submit"}"#,
-            );
-            return;
-        }
-        let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
-            return;
-        };
-        let Ok(tx_bytes) = hex::decode(&tx_hex) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
-            return;
-        };
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.submit_transfer_m2(&tx_bytes) {
-            Ok(digest) => {
-                let resp = format!(
-                    r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
-                    hex::encode(&digest),
-                    st.notes.len(),
-                    hex::encode(&st.state_root())
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        let (status, resp) = process_transfer(&body, state, policy);
+        transfer_pacer.wait_from(started_at);
+        write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/epoch/submit ") {
-        let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
-            return;
-        };
-        let Ok(tx_bytes) = hex::decode(&tx_hex) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
-            return;
-        };
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.queue_transfer_m2(&tx_bytes) {
-            Ok(digest) => {
-                let resp = format!(
-                    r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
-                    hex::encode(&digest),
-                    st.pending_epoch_txs.len()
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        let (status, resp) = process_epoch_submit(&body, state);
+        transfer_pacer.wait_from(started_at);
+        write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/epoch/flush ") {
-        if !check_bearer(&headers, admin_secret) {
-            write_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
-            return;
-        }
-        let force = extract_json_bool(&body, "force").unwrap_or(false);
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !force && policy.min_batch_size > 0 && st.pending_epoch_txs.len() < policy.min_batch_size {
-            let resp = format!(
-                r#"{{"error":"pending batch ({}) below min_batch_size ({})"}}"#,
-                st.pending_epoch_txs.len(),
-                policy.min_batch_size
-            );
-            write_json(stream, "409 Conflict", &resp);
-            return;
-        }
-        match st.flush_epoch(coordinator) {
-            Ok((cp, opret)) => {
-                let resp = format!(
-                    r#"{{"ok":true,"epoch":{},"state_root":"{}","opreturn_hex":"{}","attestation_count":{}}}"#,
-                    cp.epoch,
-                    hex::encode(&cp.state_root),
-                    hex::encode(&opret),
-                    cp.attestations.len()
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "503 Service Unavailable", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        let (status, resp) = process_epoch_flush(&headers, &body, state, admin_secret, coordinator, policy);
+        admin_pacer.wait_from(started_at);
+        write_json(stream, status, &resp);
         return;
     }
 
     write_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+}
+
+fn process_pegin(
+    headers: &str,
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+) -> (&'static str, String) {
+    if !check_bearer(headers, admin_secret) {
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    }
+    let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
+        extract_json_str(body, "commitment"),
+        extract_json_str(body, "note_pk"),
+        extract_json_str(body, "envelope_hex"),
+    ) else {
+        return ("400 Bad Request", r#"{"error":"missing pegin fields"}"#.to_string());
+    };
+    let (Ok(c_v), Ok(p_v), Ok(ev_v)) =
+        (hex::decode(&c_hex), hex::decode(&p_hex), hex::decode(&ev_hex))
+    else {
+        return ("400 Bad Request", r#"{"error":"invalid hex"}"#.to_string());
+    };
+    if c_v.len() != 33 || p_v.len() != 33 {
+        return ("400 Bad Request", r#"{"error":"points must be 33 bytes"}"#.to_string());
+    }
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
+        Ok(idx) => {
+            let resp = format!(
+                r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,
+                idx,
+                hex::encode(&st.state_root())
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    }
+}
+
+fn process_transfer(
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    policy: EpochFlushPolicy,
+) -> (&'static str, String) {
+    if policy.batch_only {
+        return (
+            "403 Forbidden",
+            r#"{"error":"immediate transfers disabled in batch_only mode; use /v2/epoch/submit"}"#
+                .to_string(),
+        );
+    }
+    let Some(tx_hex) = extract_json_str(body, "tx_hex") else {
+        return ("400 Bad Request", r#"{"error":"missing tx_hex"}"#.to_string());
+    };
+    let Ok(tx_bytes) = hex::decode(&tx_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
+    };
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.submit_transfer_m2(&tx_bytes) {
+        Ok(digest) => {
+            let resp = format!(
+                r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
+                hex::encode(&digest),
+                st.notes.len(),
+                hex::encode(&st.state_root())
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    }
+}
+
+fn process_epoch_submit(
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Some(tx_hex) = extract_json_str(body, "tx_hex") else {
+        return ("400 Bad Request", r#"{"error":"missing tx_hex"}"#.to_string());
+    };
+    let Ok(tx_bytes) = hex::decode(&tx_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
+    };
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.queue_transfer_m2(&tx_bytes) {
+        Ok(digest) => {
+            let resp = format!(
+                r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
+                hex::encode(&digest),
+                st.pending_epoch_txs.len()
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    }
+}
+
+fn process_epoch_flush(
+    headers: &str,
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+    coordinator: Option<&QuorumCoordinator>,
+    policy: EpochFlushPolicy,
+) -> (&'static str, String) {
+    if !check_bearer(headers, admin_secret) {
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    }
+    let force = extract_json_bool(body, "force").unwrap_or(false);
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if !force && policy.min_batch_size > 0 && st.pending_epoch_txs.len() < policy.min_batch_size {
+        let resp = format!(
+            r#"{{"error":"pending batch ({}) below min_batch_size ({})"}}"#,
+            st.pending_epoch_txs.len(),
+            policy.min_batch_size
+        );
+        return ("409 Conflict", resp);
+    }
+    match st.flush_epoch(coordinator) {
+        Ok((cp, opret)) => {
+            let resp = format!(
+                r#"{{"ok":true,"epoch":{},"state_root":"{}","opreturn_hex":"{}","attestation_count":{}}}"#,
+                cp.epoch,
+                hex::encode(&cp.state_root),
+                hex::encode(&opret),
+                cp.attestations.len()
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => ("503 Service Unavailable", format!(r#"{{"error":"{e}"}}"#)),
+    }
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {

@@ -119,7 +119,118 @@ fn sponge(rate: usize, pad_byte: u8, input: &[u8], out_len: usize) -> Vec<u8> {
             keccak_f1600(&mut state);
         }
     }
+    // Scrub sponge state and padding block so secret inputs (keys/seeds/KDF) do not linger on stack.
+    for lane in &mut state {
+        // SAFETY: `lane` is a valid, aligned, uniquely borrowed `&mut u64`.
+        unsafe { core::ptr::write_volatile(lane, 0u64) };
+    }
+    for byte in &mut block {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed `&mut u8`.
+        unsafe { core::ptr::write_volatile(byte, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     out
+}
+
+/// Streaming FIPS 202 SHAKE128 extendable-output function (rate = 168 bytes).
+///
+/// Used by FIPS 203 ML-KEM `SampleNTT` (Algorithm 7) so rejection sampling
+/// can squeeze an unbounded number of XOF blocks without a fixed buffer limit.
+pub struct Shake128Xof {
+    state: [u64; 25],
+    buf: [u8; 168],
+    pos: usize,
+}
+
+impl Shake128Xof {
+    const RATE: usize = 168;
+
+    pub fn new(input: &[u8]) -> Self {
+        let mut state = [0u64; 25];
+        let mut block = [0u8; Self::RATE];
+
+        let mut pos = 0;
+        while pos + Self::RATE <= input.len() {
+            for i in 0..(Self::RATE / 8) {
+                let off = pos + i * 8;
+                let lane = u64::from_le_bytes([
+                    input[off],
+                    input[off + 1],
+                    input[off + 2],
+                    input[off + 3],
+                    input[off + 4],
+                    input[off + 5],
+                    input[off + 6],
+                    input[off + 7],
+                ]);
+                state[i] ^= lane;
+            }
+            keccak_f1600(&mut state);
+            pos += Self::RATE;
+        }
+
+        let rem = &input[pos..];
+        block[..rem.len()].copy_from_slice(rem);
+        block[rem.len()] ^= 0x1f;
+        block[Self::RATE - 1] ^= 0x80;
+
+        for i in 0..(Self::RATE / 8) {
+            let off = i * 8;
+            let lane = u64::from_le_bytes([
+                block[off],
+                block[off + 1],
+                block[off + 2],
+                block[off + 3],
+                block[off + 4],
+                block[off + 5],
+                block[off + 6],
+                block[off + 7],
+            ]);
+            state[i] ^= lane;
+        }
+        keccak_f1600(&mut state);
+
+        let mut xof = Self {
+            state,
+            buf: [0u8; Self::RATE],
+            pos: 0,
+        };
+        xof.fill_buf();
+        xof
+    }
+
+    fn fill_buf(&mut self) {
+        for i in 0..(Self::RATE / 8) {
+            self.buf[i * 8..(i + 1) * 8].copy_from_slice(&self.state[i].to_le_bytes());
+        }
+        self.pos = 0;
+    }
+
+    pub fn squeeze(&mut self, out: &mut [u8]) {
+        let mut written = 0;
+        while written < out.len() {
+            if self.pos == Self::RATE {
+                keccak_f1600(&mut self.state);
+                self.fill_buf();
+            }
+            let take = (out.len() - written).min(Self::RATE - self.pos);
+            out[written..written + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            written += take;
+        }
+    }
+}
+
+impl Drop for Shake128Xof {
+    fn drop(&mut self) {
+        for lane in &mut self.state {
+            unsafe { core::ptr::write_volatile(lane, 0u64) };
+        }
+        for b in &mut self.buf {
+            unsafe { core::ptr::write_volatile(b, 0u8) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub fn sha3_256(input: &[u8]) -> [u8; 32] {

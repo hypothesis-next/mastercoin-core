@@ -11,9 +11,19 @@
 //!                            for some allowed pool asset a_j without revealing j.
 
 use crate::secp256k1::{
-    asset_generator, hash_scalar, mul_g, mul_g_ct, point_add, point_sub,
-    random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
+    asset_generator, hash_scalar, mul_g, mul_g_ct, point_add, point_add_ct, point_sub,
+    random_scalar_from_urandom, scalar_mul, zeroize_u64s, AffinePoint, Scalar,
 };
+
+/// Division-free, branchless `(idx + 1) % len` for `0 <= idx < len`.
+#[inline(always)]
+fn wrap_inc_ct(idx: usize, len: usize) -> usize {
+    let next = idx + 1;
+    let diff = next ^ len;
+    let nz = (diff | diff.wrapping_neg()) >> (usize::BITS - 1);
+    let mask = core::hint::black_box(0usize.wrapping_sub(nz));
+    next & mask
+}
 
 #[derive(Clone, Debug)]
 pub struct AssetSurjectionProof {
@@ -61,29 +71,35 @@ impl AssetSurjectionProof {
 /// Create a blinded asset tag A_out = H_{asset_id} + r_a * G.
 pub fn blind_asset_tag(asset_id: u32) -> (AffinePoint, Scalar) {
     let r_a = random_scalar_from_urandom();
-    let tag = point_add(asset_generator(asset_id), mul_g_ct(r_a));
+    let tag = point_add_ct(asset_generator(asset_id), mul_g_ct(r_a));
     (tag, r_a)
 }
 
 /// Prove that `blinded_tag` is a blinding of `allowed_asset_ids[secret_pos]` (without revealing `secret_pos`).
+///
+/// Uses division-free `wrap_inc_ct` for ring-index wraparound and CT scalar
+/// multiplication for the secret nonce `alpha`. Note: ring-index memory write
+/// order still starts at `secret_pos + 1` (known cache-access pattern of AOS
+/// rings; documented as remaining side-channel work).
 pub fn prove_asset_surjection(
     allowed_asset_ids: &[u32],
     secret_pos: usize,
-    r_a: Scalar,
+    mut r_a: Scalar,
     blinded_tag: AffinePoint,
     context: &[u8],
 ) -> Result<AssetSurjectionProof, String> {
     let k = allowed_asset_ids.len();
     if k == 0 || secret_pos >= k {
+        zeroize_u64s(&mut r_a.0);
         return Err("invalid allowed_asset_ids or secret_pos".to_string());
     }
     let tag_bytes = blinded_tag.to_bytes();
     let mut challenges = vec![Scalar::ZERO; k];
     let mut responses = vec![Scalar::ZERO; k];
 
-    let alpha = random_scalar_from_urandom();
+    let mut alpha = random_scalar_from_urandom();
     let l_k = mul_g_ct(alpha);
-    let next_idx = (secret_pos + 1) % k;
+    let next_idx = wrap_inc_ct(secret_pos, k);
     challenges[next_idx] = hash_scalar(
         b"Mastercoin:AssetSurjection:v2",
         &[context, &tag_bytes, &l_k.to_bytes()],
@@ -95,7 +111,7 @@ pub fn prove_asset_surjection(
         responses[idx] = s_i;
         let diff_i = point_sub(blinded_tag, asset_generator(allowed_asset_ids[idx]));
         let l_i = point_add(mul_g(s_i), scalar_mul(challenges[idx], diff_i));
-        let next_i = (idx + 1) % k;
+        let next_i = wrap_inc_ct(idx, k);
         challenges[next_i] = hash_scalar(
             b"Mastercoin:AssetSurjection:v2",
             &[context, &tag_bytes, &l_i.to_bytes()],
@@ -104,6 +120,8 @@ pub fn prove_asset_surjection(
     }
 
     responses[secret_pos] = alpha.sub(challenges[secret_pos].mul(r_a));
+    zeroize_u64s(&mut alpha.0);
+    zeroize_u64s(&mut r_a.0);
     Ok(AssetSurjectionProof {
         c0: challenges[0],
         responses,

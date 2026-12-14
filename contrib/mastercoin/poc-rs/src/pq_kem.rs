@@ -3,7 +3,26 @@
 
 #![allow(dead_code)]
 
-use crate::keccak::{sha3_256, sha3_512, shake128, shake256};
+use crate::keccak::{sha3_256, sha3_512, shake256, Shake128Xof};
+use std::sync::OnceLock;
+
+#[inline(never)]
+fn zeroize_bytes_local(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed `&mut u8`.
+        unsafe { core::ptr::write_volatile(b, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_i32s_local(buf: &mut [i32]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, uniquely borrowed `&mut i32`.
+        unsafe { core::ptr::write_volatile(w, 0i32) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
 // ---------------------------------------------------------------------------
 // RFC 7748 X25519 (Curve25519 Montgomery Ladder over GF(2^255 - 19))
@@ -83,7 +102,7 @@ impl Fe {
     }
 
     fn cswap(p: &mut Fe, q: &mut Fe, b: i64) {
-        let c = !(b - 1);
+        let c = core::hint::black_box(!(b - 1));
         for i in 0..16 {
             let t = c & (p.0[i] ^ q.0[i]);
             p.0[i] ^= t;
@@ -159,6 +178,7 @@ pub fn x25519(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
         Fe::cswap(&mut a, &mut b, r);
         Fe::cswap(&mut c, &mut d, r);
     }
+    zeroize_bytes_local(&mut z);
     Fe::mul(a, Fe::inv(c)).to_bytes()
 }
 
@@ -185,18 +205,43 @@ pub const MLKEM768_CT_BYTES: usize = 32 * (DU * K + DV); // 1,088
 
 type Poly = [i32; N];
 
-fn mod_q(x: i32) -> i32 {
-    x.rem_euclid(Q)
+/// Branchless reduction of `x in [0, 2*Q - 1]` into `[0, Q - 1]`.
+#[inline(always)]
+fn cond_sub_q(x: i32) -> i32 {
+    let d = x - Q;
+    let mask = core::hint::black_box(d >> 31);
+    d + (Q & mask)
+}
+
+/// Branchless reduction of `x in [-Q, Q - 1]` into `[0, Q - 1]`.
+#[inline(always)]
+fn cond_add_q(x: i32) -> i32 {
+    let mask = core::hint::black_box(x >> 31);
+    x + (Q & mask)
+}
+
+/// Division-free branchless Barrett reduction modulo `Q = 3329` for `x in [0, 25_000_000]`.
+///
+/// `BARRETT_MUL_Q = floor(2^36 / 3329) = 20_642_678`. For all `x <= 25_000_000`
+/// (above the max `multiply_ntts` sum `2 * 3328^2 = 22_151_168`), `q_est` is
+/// either `floor(x / Q)` or `floor(x / Q) - 1`, so `r in [0, 2*Q - 1]` and a
+/// single branchless `cond_sub_q` produces exact `x % Q`.
+#[inline(always)]
+fn barrett_mod_q(x: u32) -> i32 {
+    const BARRETT_MUL_Q: u64 = 20_642_678;
+    let q_est = ((x as u64) * BARRETT_MUL_Q) >> 36;
+    let r = (x as i32) - (q_est as i32) * Q;
+    cond_sub_q(r)
 }
 
 fn pow_mod_q(mut base: i32, mut exp: u32) -> i32 {
     let mut res = 1i32;
-    base = mod_q(base);
+    base = cond_add_q(base);
     while exp > 0 {
         if (exp & 1) == 1 {
-            res = (res * base) % Q;
+            res = barrett_mod_q((res as u32) * (base as u32));
         }
-        base = (base * base) % Q;
+        base = barrett_mod_q((base as u32) * (base as u32));
         exp >>= 1;
     }
     res
@@ -211,20 +256,26 @@ fn bit_rev_7(mut x: u32) -> u32 {
     r
 }
 
-fn zetas() -> [i32; 128] {
-    let mut z = [0i32; 128];
-    for i in 0..128 {
-        z[i] = pow_mod_q(17, bit_rev_7(i as u32));
-    }
-    z
+fn zetas() -> &'static [i32; 128] {
+    static Z: OnceLock<[i32; 128]> = OnceLock::new();
+    Z.get_or_init(|| {
+        let mut z = [0i32; 128];
+        for i in 0..128 {
+            z[i] = pow_mod_q(17, bit_rev_7(i as u32));
+        }
+        z
+    })
 }
 
-fn gammas() -> [i32; 128] {
-    let mut g = [0i32; 128];
-    for i in 0..128 {
-        g[i] = pow_mod_q(17, 2 * bit_rev_7(i as u32) + 1);
-    }
-    g
+fn gammas() -> &'static [i32; 128] {
+    static G: OnceLock<[i32; 128]> = OnceLock::new();
+    G.get_or_init(|| {
+        let mut g = [0i32; 128];
+        for i in 0..128 {
+            g[i] = pow_mod_q(17, 2 * bit_rev_7(i as u32) + 1);
+        }
+        g
+    })
 }
 
 fn ntt(f: &Poly) -> Poly {
@@ -238,9 +289,9 @@ fn ntt(f: &Poly) -> Poly {
             let zeta = z[k];
             k += 1;
             for j in start..start + length {
-                let t = (zeta * a[j + length]) % Q;
-                a[j + length] = mod_q(a[j] - t);
-                a[j] = mod_q(a[j] + t);
+                let t = barrett_mod_q((zeta as u32) * (a[j + length] as u32));
+                a[j + length] = cond_add_q(a[j] - t);
+                a[j] = cond_sub_q(a[j] + t);
             }
             start += 2 * length;
         }
@@ -261,15 +312,16 @@ fn inv_ntt(f: &Poly) -> Poly {
             k = k.saturating_sub(1);
             for j in start..start + length {
                 let t = a[j];
-                a[j] = mod_q(t + a[j + length]);
-                a[j + length] = mod_q(zeta * mod_q(a[j + length] - t));
+                a[j] = cond_sub_q(t + a[j + length]);
+                let diff = cond_add_q(a[j + length] - t);
+                a[j + length] = barrett_mod_q((zeta as u32) * (diff as u32));
             }
             start += 2 * length;
         }
         length <<= 1;
     }
     for x in &mut a {
-        *x = (*x * INV_128_MOD_Q) % Q;
+        *x = barrett_mod_q((*x as u32) * (INV_128_MOD_Q as u32));
     }
     a
 }
@@ -278,11 +330,12 @@ fn multiply_ntts(f: &Poly, g: &Poly) -> Poly {
     let gam = gammas();
     let mut h = [0i32; N];
     for i in 0..128 {
-        let (a0, a1) = (f[2 * i], f[2 * i + 1]);
-        let (b0, b1) = (g[2 * i], g[2 * i + 1]);
-        let gamma = gam[i];
-        h[2 * i] = (a0 * b0 + ((a1 * b1) % Q) * gamma) % Q;
-        h[2 * i + 1] = (a0 * b1 + a1 * b0) % Q;
+        let (a0, a1) = (f[2 * i] as u32, f[2 * i + 1] as u32);
+        let (b0, b1) = (g[2 * i] as u32, g[2 * i + 1] as u32);
+        let gamma = gam[i] as u32;
+        let a1b1 = barrett_mod_q(a1 * b1) as u32;
+        h[2 * i] = barrett_mod_q(a0 * b0 + a1b1 * gamma);
+        h[2 * i + 1] = barrett_mod_q(a0 * b1 + a1 * b0);
     }
     h
 }
@@ -290,7 +343,7 @@ fn multiply_ntts(f: &Poly, g: &Poly) -> Poly {
 fn poly_add(a: &Poly, b: &Poly) -> Poly {
     let mut out = [0i32; N];
     for i in 0..N {
-        out[i] = mod_q(a[i] + b[i]);
+        out[i] = cond_sub_q(a[i] + b[i]);
     }
     out
 }
@@ -298,13 +351,34 @@ fn poly_add(a: &Poly, b: &Poly) -> Poly {
 fn poly_sub(a: &Poly, b: &Poly) -> Poly {
     let mut out = [0i32; N];
     for i in 0..N {
-        out[i] = mod_q(a[i] - b[i]);
+        out[i] = cond_add_q(a[i] - b[i]);
     }
     out
 }
 
+/// Division-free branchless FIPS 203 `Compress_d(x)` (KyberSlash-hardened).
+///
+/// Uses `DIV_Q_CEIL_2P36 = ceil(2^36 / 3329) = 20_642_679`. For every `x in 0..3329`
+/// and `d in 1..=11`, `n = (x << d) + 1664 <= 6_817_408` satisfies
+/// `(n * DIV_Q_CEIL_2P36) >> 36 == n / 3329` identically with zero division instructions.
+#[inline(always)]
 fn compress(x: i32, d: usize) -> i32 {
-    ((((x as i64) << d) + (Q as i64 / 2)) / (Q as i64)) as i32 & ((1 << d) - 1)
+    const DIV_Q_CEIL_2P36: u64 = 20_642_679;
+    let n = ((x as u64) << d) + ((Q as u64) >> 1);
+    let q = (n * DIV_Q_CEIL_2P36) >> 36;
+    (q as i32) & ((1 << d) - 1)
+}
+
+/// Benchmark hook for `tests/timing_harness.rs` to directly measure the
+/// division-free `barrett_mod_q` + `compress` hot paths on a 256-coeff polynomial.
+#[doc(hidden)]
+pub fn _bench_barrett_compress_poly(coeffs: &[i32; 256]) -> i32 {
+    let mut acc = 0i32;
+    for &c in coeffs {
+        let m = barrett_mod_q((c as u32) * 3303);
+        acc ^= compress(m, 1) ^ compress(m, 4) ^ compress(m, 10);
+    }
+    acc
 }
 
 fn decompress(y: i32, d: usize) -> i32 {
@@ -329,7 +403,6 @@ fn byte_encode(f: &Poly, d: usize) -> Vec<u8> {
 }
 
 fn byte_decode(b: &[u8], d: usize) -> Poly {
-    let m = if d == 12 { Q } else { 1 << d };
     let mask = (1u64 << d) - 1;
     let mut out = [0i32; N];
     let mut idx = 0usize;
@@ -339,7 +412,9 @@ fn byte_decode(b: &[u8], d: usize) -> Poly {
         bit_buf |= (byte as u64) << bit_len;
         bit_len += 8;
         while bit_len >= d && idx < N {
-            out[idx] = ((bit_buf & mask) as i32) % m;
+            let val = (bit_buf & mask) as i32;
+            // For d == 12, val is in [0, 4095] < 2*Q so cond_sub_q is exact val % Q without division.
+            out[idx] = if d == 12 { cond_sub_q(val) } else { val };
             idx += 1;
             bit_buf >>= d;
             bit_len -= d;
@@ -348,20 +423,21 @@ fn byte_decode(b: &[u8], d: usize) -> Poly {
     out
 }
 
+/// FIPS 203 Algorithm 7 (`SampleNTT`) with unbounded streaming SHAKE128 XOF.
 fn sample_ntt(rho: &[u8; 32], j_byte: u8, i_byte: u8) -> Poly {
     let mut seed = [0u8; 34];
     seed[..32].copy_from_slice(rho);
     seed[32] = j_byte;
     seed[33] = i_byte;
-    let stream = shake128(&seed, 840);
+    let mut xof = Shake128Xof::new(&seed);
     let mut a = [0i32; N];
     let mut count = 0usize;
-    let mut pos = 0usize;
+    let mut chunk = [0u8; 3];
     while count < N {
-        let b0 = stream[pos] as i32;
-        let b1 = stream[pos + 1] as i32;
-        let b2 = stream[pos + 2] as i32;
-        pos += 3;
+        xof.squeeze(&mut chunk);
+        let b0 = chunk[0] as i32;
+        let b1 = chunk[1] as i32;
+        let b2 = chunk[2] as i32;
         let d1 = b0 + 256 * (b1 & 0x0f);
         let d2 = (b1 >> 4) + 16 * b2;
         if d1 < Q {
@@ -380,7 +456,7 @@ fn sample_poly_cbd2(sigma: &[u8; 32], nonce: u8) -> Poly {
     let mut seed = [0u8; 33];
     seed[..32].copy_from_slice(sigma);
     seed[32] = nonce;
-    let buf = shake256(&seed, 128);
+    let mut buf = shake256(&seed, 128);
     let mut f = [0i32; N];
     for i in 0..N {
         let bit_idx = 4 * i;
@@ -389,8 +465,10 @@ fn sample_poly_cbd2(sigma: &[u8; 32], nonce: u8) -> Poly {
         let bits = (byte >> shift) & 0x0f;
         let x = ((bits & 1) + ((bits >> 1) & 1)) as i32;
         let y = (((bits >> 2) & 1) + ((bits >> 3) & 1)) as i32;
-        f[i] = mod_q(x - y);
+        f[i] = cond_add_q(x - y);
     }
+    zeroize_bytes_local(&mut seed);
+    zeroize_bytes_local(&mut buf);
     f
 }
 
@@ -398,7 +476,7 @@ fn kpke_keygen(d: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     let mut g_in = [0u8; 33];
     g_in[..32].copy_from_slice(d);
     g_in[32] = K as u8;
-    let g = sha3_512(&g_in);
+    let mut g = sha3_512(&g_in);
     let mut rho = [0u8; 32];
     let mut sigma = [0u8; 32];
     rho.copy_from_slice(&g[..32]);
@@ -414,8 +492,12 @@ fn kpke_keygen(d: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     let mut s_hat = [[0i32; N]; K];
     let mut e_hat = [[0i32; N]; K];
     for i in 0..K {
-        s_hat[i] = ntt(&sample_poly_cbd2(&sigma, i as u8));
-        e_hat[i] = ntt(&sample_poly_cbd2(&sigma, (K + i) as u8));
+        let mut s_poly = sample_poly_cbd2(&sigma, i as u8);
+        let mut e_poly = sample_poly_cbd2(&sigma, (K + i) as u8);
+        s_hat[i] = ntt(&s_poly);
+        e_hat[i] = ntt(&e_poly);
+        zeroize_i32s_local(&mut s_poly);
+        zeroize_i32s_local(&mut e_poly);
     }
 
     let mut ek_pke = Vec::with_capacity(MLKEM768_EK_BYTES);
@@ -423,14 +505,26 @@ fn kpke_keygen(d: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     for i in 0..K {
         let mut acc = [0i32; N];
         for j in 0..K {
-            let prod = multiply_ntts(&a_hat[i][j], &s_hat[j]);
+            let mut prod = multiply_ntts(&a_hat[i][j], &s_hat[j]);
             acc = poly_add(&acc, &prod);
+            zeroize_i32s_local(&mut prod);
         }
         let t_hat_i = poly_add(&acc, &e_hat[i]);
         ek_pke.extend_from_slice(&byte_encode(&t_hat_i, 12));
         dk_pke.extend_from_slice(&byte_encode(&s_hat[i], 12));
+        zeroize_i32s_local(&mut acc);
     }
     ek_pke.extend_from_slice(&rho);
+
+    zeroize_bytes_local(&mut g_in);
+    zeroize_bytes_local(&mut g);
+    zeroize_bytes_local(&mut sigma);
+    for p in &mut s_hat {
+        zeroize_i32s_local(p);
+    }
+    for p in &mut e_hat {
+        zeroize_i32s_local(p);
+    }
     (ek_pke, dk_pke)
 }
 
@@ -452,42 +546,60 @@ fn kpke_encrypt(ek_pke: &[u8], m: &[u8; 32], r_seed: &[u8; 32]) -> Vec<u8> {
     let mut r_hat = [[0i32; N]; K];
     let mut e1 = [[0i32; N]; K];
     for i in 0..K {
-        r_hat[i] = ntt(&sample_poly_cbd2(r_seed, i as u8));
+        let mut r_poly = sample_poly_cbd2(r_seed, i as u8);
+        r_hat[i] = ntt(&r_poly);
+        zeroize_i32s_local(&mut r_poly);
         e1[i] = sample_poly_cbd2(r_seed, (K + i) as u8);
     }
-    let e2 = sample_poly_cbd2(r_seed, (2 * K) as u8);
+    let mut e2 = sample_poly_cbd2(r_seed, (2 * K) as u8);
 
     let mut ct = Vec::with_capacity(MLKEM768_CT_BYTES);
     for i in 0..K {
         let mut acc = [0i32; N];
         for j in 0..K {
-            let prod = multiply_ntts(&a_hat_t[i][j], &r_hat[j]);
+            let mut prod = multiply_ntts(&a_hat_t[i][j], &r_hat[j]);
             acc = poly_add(&acc, &prod);
+            zeroize_i32s_local(&mut prod);
         }
-        let u_i = poly_add(&inv_ntt(&acc), &e1[i]);
+        let mut u_i = poly_add(&inv_ntt(&acc), &e1[i]);
         let mut comp = [0i32; N];
         for c in 0..N {
             comp[c] = compress(u_i[c], DU);
         }
         ct.extend_from_slice(&byte_encode(&comp, DU));
+        zeroize_i32s_local(&mut acc);
+        zeroize_i32s_local(&mut u_i);
     }
 
-    let m_bits = byte_decode(m, 1);
+    let mut m_bits = byte_decode(m, 1);
     let mut mu = [0i32; N];
     for i in 0..N {
         mu[i] = decompress(m_bits[i], 1);
     }
     let mut v_acc = [0i32; N];
     for i in 0..K {
-        let prod = multiply_ntts(&t_hat[i], &r_hat[i]);
+        let mut prod = multiply_ntts(&t_hat[i], &r_hat[i]);
         v_acc = poly_add(&v_acc, &prod);
+        zeroize_i32s_local(&mut prod);
     }
-    let v = poly_add(&poly_add(&inv_ntt(&v_acc), &e2), &mu);
+    let mut v = poly_add(&poly_add(&inv_ntt(&v_acc), &e2), &mu);
     let mut v_comp = [0i32; N];
     for c in 0..N {
         v_comp[c] = compress(v[c], DV);
     }
     ct.extend_from_slice(&byte_encode(&v_comp, DV));
+
+    for p in &mut r_hat {
+        zeroize_i32s_local(p);
+    }
+    for p in &mut e1 {
+        zeroize_i32s_local(p);
+    }
+    zeroize_i32s_local(&mut e2);
+    zeroize_i32s_local(&mut m_bits);
+    zeroize_i32s_local(&mut mu);
+    zeroize_i32s_local(&mut v_acc);
+    zeroize_i32s_local(&mut v);
     ct
 }
 
@@ -515,17 +627,28 @@ fn kpke_decrypt(dk_pke: &[u8], ct: &[u8]) -> [u8; 32] {
 
     let mut acc = [0i32; N];
     for i in 0..K {
-        let prod = multiply_ntts(&s_hat[i], &u_hat[i]);
+        let mut prod = multiply_ntts(&s_hat[i], &u_hat[i]);
         acc = poly_add(&acc, &prod);
+        zeroize_i32s_local(&mut prod);
     }
-    let w = poly_sub(&v, &inv_ntt(&acc));
+    let mut inv_acc = inv_ntt(&acc);
+    let mut w = poly_sub(&v, &inv_acc);
     let mut m_bits = [0i32; N];
     for c in 0..N {
         m_bits[c] = compress(w[c], 1);
     }
-    let m_vec = byte_encode(&m_bits, 1);
+    let mut m_vec = byte_encode(&m_bits, 1);
     let mut out = [0u8; 32];
     out.copy_from_slice(&m_vec);
+
+    for p in &mut s_hat {
+        zeroize_i32s_local(p);
+    }
+    zeroize_i32s_local(&mut acc);
+    zeroize_i32s_local(&mut inv_acc);
+    zeroize_i32s_local(&mut w);
+    zeroize_i32s_local(&mut m_bits);
+    zeroize_bytes_local(&mut m_vec);
     out
 }
 
@@ -584,12 +707,15 @@ pub fn mlkem768_encaps(ek: &[u8], msg: &[u8; 32]) -> Result<([u8; 32], Vec<u8>),
     let mut kr_in = [0u8; 64];
     kr_in[..32].copy_from_slice(msg);
     kr_in[32..64].copy_from_slice(&h_ek);
-    let kr = sha3_512(&kr_in);
+    let mut kr = sha3_512(&kr_in);
     let mut k_shared = [0u8; 32];
     let mut r_seed = [0u8; 32];
     k_shared.copy_from_slice(&kr[..32]);
     r_seed.copy_from_slice(&kr[32..64]);
     let ct = kpke_encrypt(ek, msg, &r_seed);
+    zeroize_bytes_local(&mut kr_in);
+    zeroize_bytes_local(&mut kr);
+    zeroize_bytes_local(&mut r_seed);
     Ok((k_shared, ct))
 }
 
@@ -612,11 +738,11 @@ pub fn mlkem768_decaps(dk: &[u8], ct: &[u8]) -> Result<[u8; 32], String> {
         return Err("FIPS 203 §7.3 ML-KEM-768 dk hash check H(ek) failed".to_string());
     }
 
-    let m_prime = kpke_decrypt(dk_pke, ct);
+    let mut m_prime = kpke_decrypt(dk_pke, ct);
     let mut kr_in = [0u8; 64];
     kr_in[..32].copy_from_slice(&m_prime);
     kr_in[32..64].copy_from_slice(h_ek);
-    let kr_prime = sha3_512(&kr_in);
+    let mut kr_prime = sha3_512(&kr_in);
     let mut k_prime = [0u8; 32];
     let mut r_prime = [0u8; 32];
     k_prime.copy_from_slice(&kr_prime[..32]);
@@ -625,9 +751,9 @@ pub fn mlkem768_decaps(dk: &[u8], ct: &[u8]) -> Result<[u8; 32], String> {
     let mut kbar_in = Vec::with_capacity(32 + ct.len());
     kbar_in.extend_from_slice(z);
     kbar_in.extend_from_slice(ct);
-    let k_bar_vec = shake256(&kbar_in, 32);
+    let mut k_bar_vec = shake256(&kbar_in, 32);
 
-    let ct_prime = kpke_encrypt(ek_pke, &m_prime, &r_prime);
+    let mut ct_prime = kpke_encrypt(ek_pke, &m_prime, &r_prime);
     // Branchless constant-time implicit-rejection selection:
     // diff == 0 -> (0u16.wrapping_sub(1)) >> 8 == 0xff; diff != 0 -> 0x00
     let mut diff: u8 = 0;
@@ -639,6 +765,15 @@ pub fn mlkem768_decaps(dk: &[u8], ct: &[u8]) -> Result<[u8; 32], String> {
     for i in 0..32 {
         out[i] = (k_prime[i] & mask) | (k_bar_vec[i] & !mask);
     }
+
+    zeroize_bytes_local(&mut m_prime);
+    zeroize_bytes_local(&mut kr_in);
+    zeroize_bytes_local(&mut kr_prime);
+    zeroize_bytes_local(&mut k_prime);
+    zeroize_bytes_local(&mut r_prime);
+    zeroize_bytes_local(&mut kbar_in);
+    zeroize_bytes_local(&mut k_bar_vec);
+    zeroize_bytes_local(&mut ct_prime);
     Ok(out)
 }
 
@@ -675,13 +810,20 @@ pub fn derive_hybrid_pq_keypair(seed: &[u8]) -> HybridPQKeypair {
 
     let mut d_in = b"Mastercoin:HybridKEM:MLKEM768:d:v1".to_vec();
     d_in.extend_from_slice(seed);
-    let d_seed = sha3_256(&d_in);
+    let mut d_seed = sha3_256(&d_in);
 
     let mut z_in = b"Mastercoin:HybridKEM:MLKEM768:z:v1".to_vec();
     z_in.extend_from_slice(seed);
-    let z_seed = sha3_256(&z_in);
+    let mut z_seed = sha3_256(&z_in);
 
     let (mlkem768_ek, mlkem768_dk) = mlkem768_keygen(&d_seed, &z_seed);
+
+    zeroize_bytes_local(&mut x_in);
+    zeroize_bytes_local(&mut d_in);
+    zeroize_bytes_local(&mut z_in);
+    zeroize_bytes_local(&mut d_seed);
+    zeroize_bytes_local(&mut z_seed);
+
     HybridPQKeypair {
         x25519_sk,
         x25519_pk,
@@ -704,7 +846,9 @@ fn combine_hybrid_secret(
     buf.extend_from_slice(mlkem_ct);
     buf.extend_from_slice(eph_x25519_pk);
     buf.extend_from_slice(recipient_x25519_pk);
-    sha3_256(&buf)
+    let out = sha3_256(&buf);
+    zeroize_bytes_local(&mut buf);
+    out
 }
 
 pub fn hybrid_encaps_deterministic(
@@ -714,12 +858,19 @@ pub fn hybrid_encaps_deterministic(
     mlkem_msg: &[u8; 32],
 ) -> Result<([u8; 32], [u8; 32], Vec<u8>), String> {
     let eph_pk = x25519_base(eph_x25519_sk);
-    let ss_x25519 = x25519(eph_x25519_sk, recipient_x25519_pk);
+    let mut ss_x25519 = x25519(eph_x25519_sk, recipient_x25519_pk);
     // RFC 7748 §6.1: reject low-order / all-zero X25519 shared secret
     if ct_is_zero_32(&ss_x25519) {
+        zeroize_bytes_local(&mut ss_x25519);
         return Err("RFC 7748 X25519 low-order public key produced all-zero shared secret".into());
     }
-    let (ss_mlkem, mlkem_ct) = mlkem768_encaps(recipient_mlkem_ek, mlkem_msg)?;
+    let (mut ss_mlkem, mlkem_ct) = match mlkem768_encaps(recipient_mlkem_ek, mlkem_msg) {
+        Ok(res) => res,
+        Err(e) => {
+            zeroize_bytes_local(&mut ss_x25519);
+            return Err(e);
+        }
+    };
     let ss_hybrid = combine_hybrid_secret(
         &ss_mlkem,
         &ss_x25519,
@@ -727,6 +878,8 @@ pub fn hybrid_encaps_deterministic(
         &eph_pk,
         recipient_x25519_pk,
     );
+    zeroize_bytes_local(&mut ss_x25519);
+    zeroize_bytes_local(&mut ss_mlkem);
     Ok((ss_hybrid, eph_pk, mlkem_ct))
 }
 
@@ -735,18 +888,28 @@ pub fn hybrid_decaps(
     eph_x25519_pk: &[u8; 32],
     mlkem_ct: &[u8],
 ) -> Result<[u8; 32], String> {
-    let ss_x25519 = x25519(&kp.x25519_sk, eph_x25519_pk);
+    let mut ss_x25519 = x25519(&kp.x25519_sk, eph_x25519_pk);
     if ct_is_zero_32(&ss_x25519) {
+        zeroize_bytes_local(&mut ss_x25519);
         return Err("RFC 7748 X25519 low-order ephemeral public key rejected".into());
     }
-    let ss_mlkem = mlkem768_decaps(&kp.mlkem768_dk, mlkem_ct)?;
-    Ok(combine_hybrid_secret(
+    let mut ss_mlkem = match mlkem768_decaps(&kp.mlkem768_dk, mlkem_ct) {
+        Ok(ss) => ss,
+        Err(e) => {
+            zeroize_bytes_local(&mut ss_x25519);
+            return Err(e);
+        }
+    };
+    let out = combine_hybrid_secret(
         &ss_mlkem,
         &ss_x25519,
         mlkem_ct,
         eph_x25519_pk,
         &kp.x25519_pk,
-    ))
+    );
+    zeroize_bytes_local(&mut ss_x25519);
+    zeroize_bytes_local(&mut ss_mlkem);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -809,5 +972,170 @@ mod tests {
         let mut bad_dk = kp.mlkem768_dk.clone();
         bad_dk[768 * K + 32] ^= 0x01;
         assert!(mlkem768_decaps(&bad_dk, &ct).is_err());
+    }
+
+    #[test]
+    fn test_barrett_mod_q_and_compress_ct_exhaustive_parity() {
+        // Exhaustively verify division-free compress(x, d) against exact FIPS 203 formula
+        for d in [1usize, 4, 10, 11] {
+            let mask = (1i32 << d) - 1;
+            for x in 0..Q {
+                let ref_val = ((((x as i64) << d) + (Q as i64 / 2)) / (Q as i64)) as i32 & mask;
+                assert_eq!(compress(x, d), ref_val, "compress mismatch at x={x}, d={d}");
+            }
+        }
+        // Verify cond_sub_q over full [0, 2*Q - 1] and cond_add_q over full [-Q, Q - 1]
+        for x in 0..(2 * Q) {
+            assert_eq!(cond_sub_q(x), x % Q);
+        }
+        for x in (-Q)..Q {
+            assert_eq!(cond_add_q(x), x.rem_euclid(Q));
+        }
+        // Verify barrett_mod_q at every multiple boundary k*Q +/- 1 across [0, 25_000_000]
+        // plus dense sweeps at 0..=100_000 and around max multiply_ntts sum (22_151_168).
+        for x in 0u32..=100_000 {
+            assert_eq!(barrett_mod_q(x), (x % (Q as u32)) as i32);
+        }
+        for x in 22_100_000u32..=22_200_000 {
+            assert_eq!(barrett_mod_q(x), (x % (Q as u32)) as i32);
+        }
+        for k in 1u32..=7_510 {
+            let m = k * (Q as u32);
+            for x in [m - 1, m, m + 1] {
+                if x <= 25_000_000 {
+                    assert_eq!(barrett_mod_q(x), (x % (Q as u32)) as i32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_ntt_and_barrett_extremal_boundary_polynomials() {
+        // Exact schoolbook polynomial multiplication in R_q = Z_q[X] / (X^256 + 1)
+        // using i64 arithmetic (zero Barrett/NTT shortcuts) as differential oracle.
+        fn schoolbook_mul_rq(f: &Poly, g: &Poly) -> Poly {
+            let mut acc = [0i64; N];
+            for i in 0..N {
+                let fi = f[i] as i64;
+                if fi == 0 {
+                    continue;
+                }
+                for j in 0..N {
+                    let prod = fi * (g[j] as i64);
+                    if i + j < N {
+                        acc[i + j] += prod;
+                    } else {
+                        acc[i + j - N] -= prod;
+                    }
+                }
+            }
+            let mut out = [0i32; N];
+            for i in 0..N {
+                out[i] = acc[i].rem_euclid(Q as i64) as i32;
+            }
+            out
+        }
+
+        let mut alt_0_qm1 = [0i32; N];
+        let mut alt_qm1_0 = [0i32; N];
+        let mut half_q = [0i32; N];
+        let mut impulse_0 = [0i32; N];
+        let mut impulse_255 = [0i32; N];
+        let mut biased_rand = [0i32; N];
+        impulse_0[0] = Q - 1;
+        impulse_255[N - 1] = Q - 1;
+        let boundary_vals = [0i32, 1, 2, (Q - 1) / 2, (Q + 1) / 2, Q - 2, Q - 1];
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        for i in 0..N {
+            alt_0_qm1[i] = if i % 2 == 0 { 0 } else { Q - 1 };
+            alt_qm1_0[i] = if i % 2 == 0 { Q - 1 } else { 0 };
+            half_q[i] = if i % 2 == 0 { 1664 } else { 1665 };
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let r = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            biased_rand[i] = if (r & 0x7) < 6 {
+                boundary_vals[(r >> 3) as usize % boundary_vals.len()]
+            } else {
+                ((r >> 8) as i32).rem_euclid(Q)
+            };
+        }
+
+        let polys: [(&str, Poly); 9] = [
+            ("all_zero", [0i32; N]),
+            ("all_one", [1i32; N]),
+            ("all_q_minus_1", [Q - 1; N]),
+            ("all_q_minus_2", [Q - 2; N]),
+            ("alt_0_qm1", alt_0_qm1),
+            ("alt_qm1_0", alt_qm1_0),
+            ("half_q_1664_1665", half_q),
+            ("impulse_0_qm1", impulse_0),
+            ("impulse_255_qm1", impulse_255),
+        ];
+
+        // 1. NTT -> inv_ntt exact roundtrip + canonical range [0, Q - 1] on every extremal poly
+        for (name, f) in &polys {
+            let f_hat = ntt(f);
+            assert!(
+                f_hat.iter().all(|&c| (0..Q).contains(&c)),
+                "ntt({name}) produced out-of-range coeff"
+            );
+            let rt = inv_ntt(&f_hat);
+            assert_eq!(&rt, f, "inv_ntt(ntt({name})) roundtrip mismatch");
+        }
+        assert_eq!(inv_ntt(&ntt(&biased_rand)), biased_rand);
+
+        // 2. Full pairwise R_q multiplication parity against exact i64 schoolbook oracle
+        for (na, a) in &polys {
+            let a_hat = ntt(a);
+            for (nb, b) in &polys {
+                let b_hat = ntt(b);
+                let prod_ntt = inv_ntt(&multiply_ntts(&a_hat, &b_hat));
+                let prod_ref = schoolbook_mul_rq(a, b);
+                assert_eq!(
+                    prod_ntt, prod_ref,
+                    "NTT multiply mismatch vs schoolbook for ({na}, {nb})"
+                );
+            }
+            let prod_b = inv_ntt(&multiply_ntts(&a_hat, &ntt(&biased_rand)));
+            assert_eq!(prod_b, schoolbook_mul_rq(a, &biased_rand));
+        }
+
+        // 3. Direct worst-case NTT-domain multiply_ntts boundary checks:
+        //    (a) [q-1; 256] * [q-1; 256]: odd term a0*b1 + a1*b0 hits exact max
+        //        2 * (Q - 1)^2 = 22_151_168 (even term has a1*b1 % Q = 1 -> ~11.08M).
+        //    (b) Even-term worst case: a0 = b0 = a1 = Q - 1, b1 = 1 -> a1*b1 % Q = Q - 1,
+        //        driving a0*b0 + (a1*b1 % Q)*gamma up to 22_097_920 (at max gamma = 3312).
+        let max_hat = [Q - 1; N];
+        let direct = multiply_ntts(&max_hat, &max_hat);
+        let gam = gammas();
+        for i in 0..128 {
+            let a0 = (Q - 1) as i64;
+            let g = gam[i] as i64;
+            let exp0 = (a0 * a0 + ((a0 * a0) % (Q as i64)) * g).rem_euclid(Q as i64) as i32;
+            let exp1 = (2 * a0 * a0).rem_euclid(Q as i64) as i32;
+            assert_eq!(direct[2 * i], exp0, "direct max multiply_ntts even idx {i}");
+            assert_eq!(direct[2 * i + 1], exp1, "direct max multiply_ntts odd idx {i}");
+        }
+        let mut even_max_b = [Q - 1; N];
+        for i in 0..128 {
+            even_max_b[2 * i + 1] = 1;
+        }
+        let direct_even = multiply_ntts(&max_hat, &even_max_b);
+        for i in 0..128 {
+            let a0 = (Q - 1) as i64;
+            let g = gam[i] as i64;
+            let exp0 = (a0 * a0 + a0 * g).rem_euclid(Q as i64) as i32;
+            let exp1 = (a0 + a0 * a0).rem_euclid(Q as i64) as i32;
+            assert_eq!(direct_even[2 * i], exp0, "direct even-max multiply_ntts even idx {i}");
+            assert_eq!(direct_even[2 * i + 1], exp1, "direct even-max multiply_ntts odd idx {i}");
+        }
+
+        // 4. Extremal poly_add / poly_sub boundaries
+        let z = [0i32; N];
+        let m = [Q - 1; N];
+        assert_eq!(poly_add(&m, &m), [Q - 2; N]);
+        assert_eq!(poly_sub(&z, &m), [1i32; N]);
+        assert_eq!(poly_sub(&m, &m), z);
     }
 }

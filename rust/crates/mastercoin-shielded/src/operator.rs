@@ -16,12 +16,13 @@ use std::sync::{
     Arc,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
 use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
+use crate::timing::{OperatorTimingPolicy, ResponsePacer};
 use crate::zeroize::{ct_eq_bytes, SecretBytes, SecretScalar};
 
 /// Build the v2 checkpoint signing context matching `PRIVACY-FOUNDATION.md §2.3`.
@@ -135,6 +136,14 @@ pub struct OperatorSignerServer {
 
 impl OperatorSignerServer {
     pub fn start(bind_addr: &str, signer: OperatorSigner) -> Result<Self, String> {
+        Self::start_with_timing(bind_addr, signer, OperatorTimingPolicy::default())
+    }
+
+    pub fn start_with_timing(
+        bind_addr: &str,
+        signer: OperatorSigner,
+        timing: OperatorTimingPolicy,
+    ) -> Result<Self, String> {
         let listener =
             TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
         let actual_addr = listener
@@ -152,15 +161,16 @@ impl OperatorSignerServer {
         let stop_bg = stop.clone();
 
         let handle = thread::spawn(move || {
+            let server_origin = Instant::now();
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        handle_operator_http(&mut stream, &signer);
+                        handle_operator_http(&mut stream, &signer, timing, server_origin);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(1));
                     }
                     Err(_) => break,
                 }
@@ -198,12 +208,18 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
-fn handle_operator_http(stream: &mut TcpStream, signer: &OperatorSigner) {
+fn handle_operator_http(
+    stream: &mut TcpStream,
+    signer: &OperatorSigner,
+    timing: OperatorTimingPolicy,
+    server_origin: Instant,
+) {
     let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
         _ => return,
     };
+    let started_at = Instant::now();
     let req = String::from_utf8_lossy(&buf[..n]);
     let Some((headers, body)) = req.split_once("\r\n\r\n") else {
         write_http_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
@@ -220,6 +236,18 @@ fn handle_operator_http(stream: &mut TcpStream, signer: &OperatorSigner) {
         return;
     }
 
+    let pacer = ResponsePacer::new(server_origin, timing.sign_pad_ms, timing.tick_ms);
+    let (status, resp) = process_operator_auth_request(request_line, headers, body, signer);
+    pacer.wait_from(started_at);
+    write_http_json(stream, status, &resp);
+}
+
+fn process_operator_auth_request(
+    request_line: &str,
+    headers: &str,
+    body: &str,
+    signer: &OperatorSigner,
+) -> (&'static str, String) {
     // Authenticate Bearer token in constant time
     let bearer = headers.lines().find_map(|line| {
         let lower = line.to_ascii_lowercase();
@@ -233,35 +261,31 @@ fn handle_operator_http(stream: &mut TcpStream, signer: &OperatorSigner) {
     match bearer {
         Some(tok) if signer.verify_bearer_hex(&tok) => {}
         _ => {
-            write_http_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
-            return;
+            return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
         }
     }
 
     if !request_line.starts_with("POST /sign/checkpoint ") {
-        write_http_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
-        return;
+        return ("404 Not Found", r#"{"error":"not found"}"#.to_string());
     }
 
     let Some(pool_hex) = extract_json_str(body, "pool_id") else {
-        write_http_json(stream, "400 Bad Request", r#"{"error":"missing pool_id"}"#);
-        return;
+        return ("400 Bad Request", r#"{"error":"missing pool_id"}"#.to_string());
     };
     let Some(root_hex) = extract_json_str(body, "state_root") else {
-        write_http_json(stream, "400 Bad Request", r#"{"error":"missing state_root"}"#);
-        return;
+        return ("400 Bad Request", r#"{"error":"missing state_root"}"#.to_string());
     };
     let Some(epoch) = extract_json_u32(body, "epoch") else {
-        write_http_json(stream, "400 Bad Request", r#"{"error":"missing epoch"}"#);
-        return;
+        return ("400 Bad Request", r#"{"error":"missing epoch"}"#.to_string());
     };
     let (Ok(pool_v), Ok(root_v)) = (hex::decode(&pool_hex), hex::decode(&root_hex)) else {
-        write_http_json(stream, "400 Bad Request", r#"{"error":"invalid hex"}"#);
-        return;
+        return ("400 Bad Request", r#"{"error":"invalid hex"}"#.to_string());
     };
     if pool_v.len() != 32 || root_v.len() != 32 {
-        write_http_json(stream, "400 Bad Request", r#"{"error":"expected 32-byte pool_id and state_root"}"#);
-        return;
+        return (
+            "400 Bad Request",
+            r#"{"error":"expected 32-byte pool_id and state_root"}"#.to_string(),
+        );
     }
     let pool_id: [u8; 32] = pool_v.try_into().unwrap();
     let state_root: [u8; 32] = root_v.try_into().unwrap();
@@ -271,7 +295,7 @@ fn handle_operator_http(stream: &mut TcpStream, signer: &OperatorSigner) {
         signer.operator_id,
         hex::encode(&sig)
     );
-    write_http_json(stream, "200 OK", &resp);
+    ("200 OK", resp)
 }
 
 /// Endpoint descriptor used by [`QuorumCoordinator`].

@@ -14,6 +14,9 @@ use mastercoin_shielded::operator::{OperatorEndpoint, QuorumCoordinator};
 use mastercoin_shielded::pool_server::{EpochFlushPolicy, ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::secp256k1::AffinePoint;
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::timing::{
+    PoolTimingPolicy, DEFAULT_POOL_ADMIN_PAD_MS, DEFAULT_POOL_TRANSFER_PAD_MS,
+};
 use mastercoin_wire::hex;
 
 fn usage() -> &'static str {
@@ -23,6 +26,7 @@ USAGE:\n\
                            [--pool-id-hex <64hex>] [--assets 1,31] [--ring-size 16] [--wal <path>]\n\
                            [--operator <id>,<host:port>,<66hex_pubkey>,<64hex_token>]... [--quorum <M>]\n\
                            [--socks5 <127.0.0.1:9050>] [--min-batch-size <N>] [--flush-interval-secs <S>] [--batch-only]\n\
+                           [--response-pad-ms <MS>] [--admin-pad-ms <MS>] [--response-tick-ms <MS>]\n\
   mastercoin-shielded-pool --help\n"
 }
 
@@ -37,6 +41,9 @@ struct ParsedArgs {
     socks5: Option<String>,
     min_batch_size: Option<String>,
     flush_interval_secs: Option<String>,
+    response_pad_ms: Option<String>,
+    admin_pad_ms: Option<String>,
+    response_tick_ms: Option<String>,
     batch_only: bool,
     operators: Vec<String>,
 }
@@ -61,6 +68,9 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         socks5: None,
         min_batch_size: None,
         flush_interval_secs: None,
+        response_pad_ms: None,
+        admin_pad_ms: None,
+        response_tick_ms: None,
         batch_only: false,
         operators: Vec::new(),
     };
@@ -115,6 +125,18 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--flush-interval-secs" => {
                 let v = next_val(&mut i, "--flush-interval-secs")?;
                 set_once(&mut out.flush_interval_secs, "--flush-interval-secs", v)?;
+            }
+            "--response-pad-ms" => {
+                let v = next_val(&mut i, "--response-pad-ms")?;
+                set_once(&mut out.response_pad_ms, "--response-pad-ms", v)?;
+            }
+            "--admin-pad-ms" => {
+                let v = next_val(&mut i, "--admin-pad-ms")?;
+                set_once(&mut out.admin_pad_ms, "--admin-pad-ms", v)?;
+            }
+            "--response-tick-ms" => {
+                let v = next_val(&mut i, "--response-tick-ms")?;
+                set_once(&mut out.response_tick_ms, "--response-tick-ms", v)?;
             }
             "--batch-only" => {
                 if out.batch_only {
@@ -308,6 +330,42 @@ fn main() -> ExitCode {
         },
         None => 0,
     };
+    let transfer_pad_ms: u64 = match parsed.response_pad_ms {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("error: invalid --response-pad-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => DEFAULT_POOL_TRANSFER_PAD_MS,
+    };
+    let admin_pad_ms: u64 = match parsed.admin_pad_ms {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("error: invalid --admin-pad-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => {
+            if transfer_pad_ms == 0 {
+                0
+            } else {
+                DEFAULT_POOL_ADMIN_PAD_MS
+            }
+        }
+    };
+    let response_tick_ms: u64 = match parsed.response_tick_ms {
+        Some(s) => match s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("error: invalid --response-tick-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 0,
+    };
     let socks5_proxy = match parsed.socks5 {
         Some(proxy) => {
             if let Err(e) = validate_host_port(&proxy) {
@@ -427,22 +485,33 @@ fn main() -> ExitCode {
         flush_interval_secs,
         batch_only: parsed.batch_only,
     };
+    let timing = PoolTimingPolicy {
+        transfer_pad_ms,
+        admin_pad_ms,
+        tick_ms: response_tick_ms,
+    };
     let op_count = coordinator.as_ref().map(|c| c.endpoints.len()).unwrap_or(0);
     let quorum_m = coordinator.as_ref().map(|c| c.quorum).unwrap_or(0);
     let tor_enabled = coordinator
         .as_ref()
         .and_then(|c| c.socks5_proxy.as_ref())
         .is_some();
-    let server =
-        match ShieldedPoolServer::start_with_policy(&bind, state, admin_token, coordinator, policy) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let server = match ShieldedPoolServer::start_with_policies(
+        &bind,
+        state,
+        admin_token,
+        coordinator,
+        policy,
+        timing,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     println!(
-        "{{\"status\":\"listening\",\"bind\":\"{}\",\"pool_id\":\"{}\",\"operators\":{},\"quorum\":{},\"tor_socks5\":{},\"min_batch_size\":{},\"flush_interval_secs\":{},\"batch_only\":{}}}",
+        "{{\"status\":\"listening\",\"bind\":\"{}\",\"pool_id\":\"{}\",\"operators\":{},\"quorum\":{},\"tor_socks5\":{},\"min_batch_size\":{},\"flush_interval_secs\":{},\"batch_only\":{},\"response_pad_ms\":{},\"admin_pad_ms\":{},\"response_tick_ms\":{}}}",
         server.bind_addr,
         hex::encode(&pool_id),
         op_count,
@@ -450,7 +519,10 @@ fn main() -> ExitCode {
         tor_enabled,
         min_batch_size,
         flush_interval_secs,
-        parsed.batch_only
+        parsed.batch_only,
+        timing.transfer_pad_ms,
+        timing.admin_pad_ms,
+        timing.tick_ms
     );
     loop {
         thread::sleep(Duration::from_secs(60));

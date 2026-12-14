@@ -22,6 +22,9 @@ pub mod json;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mastercoin_escrow::{
     ingest_bundle_or_artifact_json, load_or_new_wot_graph, sync_mirrors_into_graph,
@@ -73,6 +76,93 @@ const REQUIRED_QSB_FIELDS: &[&str] = &[
     "sig_r2",
 ];
 
+/// Default minimum response duration (ms) for `shielded_get_wallet` MCP relay calls.
+pub const DEFAULT_MCP_SHIELDED_PAD_MS: u64 = 50;
+/// Default minimum response duration (ms) for `shielded_sync_pool` MCP relay calls.
+pub const DEFAULT_MCP_SHIELDED_SYNC_PAD_MS: u64 = 100;
+/// Default minimum response duration (ms) for confirmed `shielded_send_private` MCP relay calls.
+pub const DEFAULT_MCP_SHIELDED_SEND_PAD_MS: u64 = 1_200;
+
+static MCP_TIMING_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn mcp_timing_origin() -> Instant {
+    *MCP_TIMING_ORIGIN.get_or_init(Instant::now)
+}
+
+/// Compute the deterministic shielded MCP release deadline for a call that started at
+/// `started_at` and finished processing at `finished_at`.
+///
+/// Mirrors `mastercoin_shielded::timing::ResponsePacer::deadline_for_completion`:
+/// - Fast calls wait until slot 1 (`started_at + min_ms`, or next `origin + k * tick_ms`).
+/// - Overrun calls (`finished_at` past slot 1) round **up** to the next slot boundary
+///   rather than returning early off-slot.
+pub fn shielded_mcp_deadline_for_completion(
+    origin: Instant,
+    started_at: Instant,
+    finished_at: Instant,
+    min_ms: u64,
+    tick_ms: u64,
+) -> Option<Instant> {
+    if min_ms == 0 && tick_ms == 0 {
+        return None;
+    }
+    let slot = Duration::from_millis(min_ms);
+    let earliest = started_at.checked_add(slot).unwrap_or(started_at);
+    let effective_now = if finished_at > started_at {
+        finished_at
+    } else {
+        started_at
+    };
+    if tick_ms > 0 {
+        let floor = earliest.max(effective_now);
+        let tick_nanos = Duration::from_millis(tick_ms).as_nanos();
+        let since_origin = floor.saturating_duration_since(origin).as_nanos();
+        let slots = since_origin.div_ceil(tick_nanos).max(1);
+        let target_nanos = slots.saturating_mul(tick_nanos);
+        let secs = (target_nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
+        let subsec = (target_nanos % 1_000_000_000) as u32;
+        return origin
+            .checked_add(Duration::new(secs, subsec))
+            .or(Some(floor));
+    }
+    let slot_nanos = slot.as_nanos();
+    let elapsed_nanos = effective_now.saturating_duration_since(started_at).as_nanos();
+    let slots = elapsed_nanos.div_ceil(slot_nanos).max(1);
+    let target_nanos = slots.saturating_mul(slot_nanos);
+    let secs = (target_nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
+    let subsec = (target_nanos % 1_000_000_000) as u32;
+    started_at
+        .checked_add(Duration::new(secs, subsec))
+        .or(Some(earliest))
+}
+
+/// Hold a shielded MCP relay response until `started_at + min_ms` (rounding overruns up
+/// to the next slot boundary, and optionally snapping to `origin + k * tick_ms`) so
+/// success and error paths take equal time.
+pub fn equalize_shielded_mcp_response(started_at: Instant, min_ms: u64, tick_ms: u64) {
+    let origin = mcp_timing_origin();
+    let finished_at = Instant::now();
+    let Some(deadline) =
+        shielded_mcp_deadline_for_completion(origin, started_at, finished_at, min_ms, tick_ms)
+    else {
+        return;
+    };
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        if rem > Duration::from_millis(2) {
+            thread::sleep(rem - Duration::from_millis(1));
+        } else if rem > Duration::from_micros(500) {
+            thread::sleep(Duration::from_micros(250));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
 /// Configuration for the local `mastercoin-mcp` stdio server.
 #[derive(Debug, Clone)]
 pub struct McpConfig {
@@ -85,6 +175,14 @@ pub struct McpConfig {
     pub proxy_api_key: Option<String>,
     pub shielded_addr: SocketAddr,
     pub shielded_token_hex: Option<String>,
+    /// Minimum response duration (ms) for `shielded_get_wallet` relay calls (0 = disabled).
+    pub shielded_pad_ms: u64,
+    /// Minimum response duration (ms) for `shielded_sync_pool` relay calls (0 = disabled).
+    pub shielded_sync_pad_ms: u64,
+    /// Minimum response duration (ms) for confirmed `shielded_send_private` relay calls (0 = disabled).
+    pub shielded_send_pad_ms: u64,
+    /// Optional fixed-tick release grid (ms) for shielded MCP relay calls (0 = fixed-minimum only).
+    pub shielded_tick_ms: u64,
     pub sponsor_addr: SocketAddr,
     pub wot_store: Option<PathBuf>,
     pub socks5_proxy: Option<SocketAddr>,
@@ -106,6 +204,10 @@ impl Default for McpConfig {
             proxy_api_key: None,
             shielded_addr: "127.0.0.1:18710".parse().unwrap(),
             shielded_token_hex: None,
+            shielded_pad_ms: DEFAULT_MCP_SHIELDED_PAD_MS,
+            shielded_sync_pad_ms: DEFAULT_MCP_SHIELDED_SYNC_PAD_MS,
+            shielded_send_pad_ms: DEFAULT_MCP_SHIELDED_SEND_PAD_MS,
+            shielded_tick_ms: 0,
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
             wot_store: None,
             socks5_proxy: None,
@@ -1114,9 +1216,10 @@ fn shielded_call(
 }
 
 fn tool_shielded_get_wallet(cfg: &McpConfig) -> (bool, String) {
+    let started_at = Instant::now();
     let addr = shielded_call(cfg, "GET", "/wallet/address", None);
     let bal = shielded_call(cfg, "GET", "/wallet/balance", None);
-    match (addr, bal) {
+    let out = match (addr, bal) {
         (Ok((_, a)), Ok((_, b))) => (
             false,
             obj(vec![
@@ -1126,15 +1229,20 @@ fn tool_shielded_get_wallet(cfg: &McpConfig) -> (bool, String) {
             .to_json_string(),
         ),
         (Err(e), _) | (_, Err(e)) => (true, format!("shielded wallet error: {}", e)),
-    }
+    };
+    equalize_shielded_mcp_response(started_at, cfg.shielded_pad_ms, cfg.shielded_tick_ms);
+    out
 }
 
 fn tool_shielded_sync_pool(cfg: &McpConfig) -> (bool, String) {
-    match shielded_call(cfg, "POST", "/wallet/sync", Some("{}")) {
+    let started_at = Instant::now();
+    let out = match shielded_call(cfg, "POST", "/wallet/sync", Some("{}")) {
         Ok((st, body)) if st < 400 => (false, body),
         Ok((st, body)) => (true, format!("HTTP {}: {}", st, body)),
         Err(e) => (true, format!("shielded sync error: {}", e)),
-    }
+    };
+    equalize_shielded_mcp_response(started_at, cfg.shielded_sync_pad_ms, cfg.shielded_tick_ms);
+    out
 }
 
 fn tool_shielded_send_private(args: &Json, cfg: &McpConfig) -> (bool, String) {
@@ -1266,6 +1374,7 @@ fn tool_shielded_send_private(args: &Json, cfg: &McpConfig) -> (bool, String) {
         return (true, format!("REFUSED: approval audit log error: {}", e));
     }
 
+    let started_at = Instant::now();
     let payload = obj(vec![
         ("spend_pk", Json::Str(spend_pk.to_string())),
         ("x25519_pk", Json::Str(x25519_pk.to_string())),
@@ -1276,11 +1385,13 @@ fn tool_shielded_send_private(args: &Json, cfg: &McpConfig) -> (bool, String) {
     ])
     .to_json_string();
 
-    match shielded_call(cfg, "POST", "/wallet/send", Some(&payload)) {
+    let out = match shielded_call(cfg, "POST", "/wallet/send", Some(&payload)) {
         Ok((st, body)) if st < 400 => (false, body),
         Ok((st, body)) => (true, format!("HTTP {}: {}", st, body)),
         Err(e) => (true, format!("shielded send error: {}", e)),
-    }
+    };
+    equalize_shielded_mcp_response(started_at, cfg.shielded_send_pad_ms, cfg.shielded_tick_ms);
+    out
 }
 
 fn tool_estimate(args: &Json) -> (bool, String) {
@@ -2867,5 +2978,304 @@ mod tests {
         assert_eq!(lines[1].get("approved").and_then(Json::as_bool), Some(false));
 
         let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn shielded_mcp_timing_equalization_preserves_loopback_and_dry_run_safety() {
+        // Loopback-only validation remains strictly enforced even with custom timing settings
+        let mut bad_cfg = McpConfig::default();
+        bad_cfg.shielded_addr = "192.168.1.50:18710".parse().unwrap();
+        bad_cfg.shielded_pad_ms = 25;
+        assert!(bad_cfg.validate().is_err());
+
+        // Dry-run shielded_send_private never touches the network and stays fast (unpadded)
+        let mut cfg = McpConfig::default();
+        cfg.shielded_pad_ms = 30;
+        cfg.shielded_sync_pad_ms = 35;
+        cfg.shielded_send_pad_ms = 45;
+        let t_dry = Instant::now();
+        let dry_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":1000}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(dry_resp.contains("dry_run"), "got: {dry_resp}");
+        assert!(t_dry.elapsed() < Duration::from_millis(40));
+
+        // Missing-token error paths on shielded_get_wallet, shielded_sync_pool, and confirmed
+        // shielded_send_private are all held to their configured minimum duration
+        let t_gw = Instant::now();
+        let gw_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"shielded_get_wallet","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(gw_resp.contains(r#""isError":true"#));
+        assert!(t_gw.elapsed() >= Duration::from_millis(28));
+
+        let t_sy = Instant::now();
+        let sy_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"shielded_sync_pool","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(sy_resp.contains(r#""isError":true"#));
+        assert!(t_sy.elapsed() >= Duration::from_millis(33));
+
+        let t_sd = Instant::now();
+        let sd_resp = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":204,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":1000,"confirm":true}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(sd_resp.contains(r#""isError":true"#));
+        assert!(t_sd.elapsed() >= Duration::from_millis(42));
+    }
+
+    #[test]
+    #[ignore]
+    fn mcp_shielded_relay_timing_before_after_welch_t() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        fn stats(samples: &[f64]) -> (f64, f64, f64, f64) {
+            let mut s = samples.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = s.len() as f64;
+            let mean = s.iter().sum::<f64>() / n;
+            let var = s.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+            let p50 = s[(s.len() * 50) / 100];
+            let p99 = s[((s.len() * 99) / 100).min(s.len() - 1)];
+            (mean, p50, p99, var)
+        }
+        fn welch_t_p95(a: &[f64], b: &[f64]) -> f64 {
+            let mut combined = Vec::with_capacity(a.len() + b.len());
+            combined.extend_from_slice(a);
+            combined.extend_from_slice(b);
+            combined.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let cut = combined[((combined.len() * 95) / 100).min(combined.len() - 1)];
+            let ca: Vec<f64> = a.iter().copied().filter(|&x| x <= cut).collect();
+            let cb: Vec<f64> = b.iter().copied().filter(|&x| x <= cut).collect();
+            let (ma, _, _, va) = stats(&ca);
+            let (mb, _, _, vb) = stats(&cb);
+            let denom = (va / ca.len() as f64 + vb / cb.len() as f64).sqrt();
+            if denom == 0.0 { 0.0 } else { (ma - mb).abs() / denom }
+        }
+
+        // Mock loopback shielded wallet simulating asymmetric backend latencies:
+        // - valid token on /wallet/balance -> 8ms; /wallet/sync -> 18ms; /wallet/send -> 45ms
+        // - invalid token -> 401 immediately (~0ms)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf) else { continue };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let authed = req.contains("Authorization: Bearer good_tok");
+                        let (status, body) = if !authed {
+                            ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                        } else if req.starts_with("GET /wallet/balance ") {
+                            thread::sleep(Duration::from_millis(8));
+                            ("200 OK", r#"{"balances":{"1":5000},"owned_note_count":10}"#)
+                        } else if req.starts_with("POST /wallet/sync ") {
+                            thread::sleep(Duration::from_millis(18));
+                            ("200 OK", r#"{"ok":true,"new_notes":2,"balances":{"1":5000}}"#)
+                        } else if req.starts_with("POST /wallet/send ") {
+                            thread::sleep(Duration::from_millis(45));
+                            ("200 OK", r#"{"ok":true,"tx_digest":"abcd"}"#)
+                        } else {
+                            ("200 OK", r#"{"address":"msc1test"}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let make_cfg = |tok: Option<&str>, pad: u64, sync_pad: u64, send_pad: u64| {
+            let mut c = McpConfig::default();
+            c.shielded_addr = addr;
+            c.shielded_token_hex = tok.map(String::from);
+            c.shielded_pad_ms = pad;
+            c.shielded_sync_pad_ms = sync_pad;
+            c.shielded_send_pad_ms = send_pad;
+            c
+        };
+
+        let cases = [
+            (
+                "MCP shielded_get_wallet (200 ok vs 401/missing)",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shielded_get_wallet","arguments":{}}}"#,
+                50u64,
+                0u64,
+                0u64,
+                20usize,
+            ),
+            (
+                "MCP shielded_sync_pool (200 hit vs 401/missing)",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shielded_sync_pool","arguments":{}}}"#,
+                0u64,
+                100u64,
+                0u64,
+                20usize,
+            ),
+            (
+                "MCP shielded_send_private confirm=true (200 vs 401/missing)",
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shielded_send_private","arguments":{"spend_pk":"02aa","x25519_pk":"bb","mlkem768_ek":"cc","asset_id":1,"amount":1000,"confirm":true}}}"#,
+                0u64,
+                0u64,
+                100u64,
+                15usize,
+            ),
+        ];
+
+        println!("\n=== MASTERCOIN-MCP SHIELDED RELAY TIMING (BEFORE vs AFTER) ===");
+        for (label, line, pad, sync_pad, send_pad, n) in cases {
+            let cfg_b_ok = make_cfg(Some("good_tok"), 0, 0, 0);
+            let cfg_b_err = make_cfg(None, 0, 0, 0);
+            let cfg_a_ok = make_cfg(Some("good_tok"), pad, sync_pad, send_pad);
+            let cfg_a_err = make_cfg(None, pad, sync_pad, send_pad);
+
+            let mut b_ok = Vec::with_capacity(n);
+            let mut b_err = Vec::with_capacity(n);
+            let mut a_ok = Vec::with_capacity(n);
+            let mut a_err = Vec::with_capacity(n);
+
+            for _ in 0..n {
+                let t0 = Instant::now();
+                let r = handle_mcp_line(line, &cfg_b_ok).unwrap();
+                assert!(r.contains(r#""isError":false"#), "got: {r}");
+                b_ok.push(t0.elapsed().as_secs_f64() * 1e6);
+
+                let t1 = Instant::now();
+                let r = handle_mcp_line(line, &cfg_b_err).unwrap();
+                assert!(r.contains(r#""isError":true"#), "got: {r}");
+                b_err.push(t1.elapsed().as_secs_f64() * 1e6);
+            }
+            for _ in 0..n {
+                let t0 = Instant::now();
+                let r = handle_mcp_line(line, &cfg_a_ok).unwrap();
+                assert!(r.contains(r#""isError":false"#), "got: {r}");
+                a_ok.push(t0.elapsed().as_secs_f64() * 1e6);
+
+                let t1 = Instant::now();
+                let r = handle_mcp_line(line, &cfg_a_err).unwrap();
+                assert!(r.contains(r#""isError":true"#), "got: {r}");
+                a_err.push(t1.elapsed().as_secs_f64() * 1e6);
+            }
+            let (mb_ok, p50b_ok, p99b_ok, _) = stats(&b_ok);
+            let (mb_err, p50b_err, p99b_err, _) = stats(&b_err);
+            let (ma_ok, p50a_ok, p99a_ok, _) = stats(&a_ok);
+            let (ma_err, p50a_err, p99a_err, _) = stats(&a_err);
+            let tb = welch_t_p95(&b_ok, &b_err);
+            let ta = welch_t_p95(&a_ok, &a_err);
+            println!("\n[{label}]");
+            println!(
+                "  BEFORE | ok: mean={mb_ok:8.1}us p50={p50b_ok:8.1}us p99={p99b_ok:8.1}us | err: mean={mb_err:8.1}us p50={p50b_err:8.1}us p99={p99b_err:8.1}us | |t|_p95={tb:6.2}"
+            );
+            println!(
+                "  AFTER  | ok: mean={ma_ok:8.1}us p50={p50a_ok:8.1}us p99={p99a_ok:8.1}us | err: mean={ma_err:8.1}us p50={p50a_err:8.1}us p99={p99a_err:8.1}us | |t|_p95={ta:6.2}"
+            );
+            println!(
+                "  ADDED  | ok: {:+7.2} ms | err: {:+7.2} ms",
+                (ma_ok - mb_ok) / 1_000.0,
+                (ma_err - mb_err) / 1_000.0
+            );
+            assert!(tb > 4.5, "expected baseline leak on {label}, got |t|={tb:.2}");
+            assert!(ta < 4.5, "residual MCP timing leak on {label}: |t|={ta:.2}");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn shielded_mcp_deadline_rounds_overruns_up_to_next_slot() {
+        let origin = Instant::now();
+        let start = origin + Duration::from_millis(10);
+
+        // Disabled
+        assert!(shielded_mcp_deadline_for_completion(origin, start, start, 0, 0).is_none());
+
+        // Fixed per-request slot (50ms): fast -> +50ms; overrun 51ms -> +100ms; 101ms -> +150ms
+        assert_eq!(
+            shielded_mcp_deadline_for_completion(
+                origin,
+                start,
+                start + Duration::from_millis(5),
+                50,
+                0
+            )
+            .unwrap()
+            .duration_since(start),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            shielded_mcp_deadline_for_completion(
+                origin,
+                start,
+                start + Duration::from_millis(51),
+                50,
+                0
+            )
+            .unwrap()
+            .duration_since(start),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            shielded_mcp_deadline_for_completion(
+                origin,
+                start,
+                start + Duration::from_millis(101),
+                50,
+                0
+            )
+            .unwrap()
+            .duration_since(start),
+            Duration::from_millis(150)
+        );
+
+        // Fixed tick grid (min=40ms, tick=25ms): start=10ms -> initial 50ms -> overrun 51ms -> 75ms
+        assert_eq!(
+            shielded_mcp_deadline_for_completion(
+                origin,
+                start,
+                origin + Duration::from_millis(20),
+                40,
+                25
+            )
+            .unwrap()
+            .duration_since(origin),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            shielded_mcp_deadline_for_completion(
+                origin,
+                start,
+                origin + Duration::from_millis(51),
+                40,
+                25
+            )
+            .unwrap()
+            .duration_since(origin),
+            Duration::from_millis(75)
+        );
     }
 }
