@@ -1685,6 +1685,964 @@ impl BondCapacityLedger {
     }
 }
 
+/// Maximum serialized JSON byte size accepted for a single post-algebraic WoT or bond artifact (`64 KiB`).
+pub const MAX_PQ_ARTIFACT_JSON_BYTES: usize = 65_536;
+/// Maximum hex string length accepted for a serialized [`HashMerkleSignature`] (`8,192` hex chars = `4,096` bytes).
+pub const MAX_PQ_SIG_HEX_LEN: usize = 8_192;
+
+fn check_allowed_json_keys(
+    fields: &[(String, crate::wot_store::JsonVal)],
+    allowed: &[&str],
+) -> Result<(), String> {
+    for (k, _) in fields {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!("unexpected JSON field '{}'", k));
+        }
+    }
+    Ok(())
+}
+
+fn field_unique_nullable_u64(
+    fields: &[(String, crate::wot_store::JsonVal)],
+    key: &str,
+) -> Result<Option<u64>, String> {
+    let mut seen = false;
+    let mut found: Option<u64> = None;
+    for (k, v) in fields {
+        if k == key {
+            if seen {
+                return Err(format!("duplicate '{}' field", key));
+            }
+            seen = true;
+            match v {
+                crate::wot_store::JsonVal::Null => found = None,
+                crate::wot_store::JsonVal::Num(raw) => {
+                    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("'{}' must be a non-negative integer or null", key));
+                    }
+                    let n = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("'{}' integer overflow", key))?;
+                    found = Some(n);
+                }
+                _ => return Err(format!("'{}' must be an unsigned integer or null", key)),
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn parse_pq_sig_hex(s: &str, label: &str) -> Result<HashMerkleSignature, String> {
+    let t = s.trim();
+    if t.len() < 2
+        || t.len() > MAX_PQ_SIG_HEX_LEN
+        || t.len() % 2 != 0
+        || !t.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "{} must be even hexadecimal within 2..={} chars",
+            label, MAX_PQ_SIG_HEX_LEN
+        ));
+    }
+    let raw = hex::decode(t).map_err(|_| format!("invalid hex for {}", label))?;
+    HashMerkleSignature::from_bytes(&raw).map_err(|e| format!("invalid {}: {}", label, e))
+}
+
+/// Unified parsed post-algebraic Web-of-Trust or cryptographic bond-delegation JSON artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PqWotArtifact {
+    IdentityBinding(PqIdentityBinding),
+    Attestation(PqWotAttestation),
+    BondDelegation(BondDelegationProof),
+    BondRevocation(BondRevocationProof),
+}
+
+impl PqWotArtifact {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::IdentityBinding(_) => "pq_identity_binding",
+            Self::Attestation(_) => "pq_wot_attestation",
+            Self::BondDelegation(_) => "bond_delegation",
+            Self::BondRevocation(_) => "bond_revocation",
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        match self {
+            Self::IdentityBinding(b) => b.to_json(),
+            Self::Attestation(a) => a.to_json(),
+            Self::BondDelegation(d) => d.to_json(),
+            Self::BondRevocation(r) => r.to_json(),
+        }
+    }
+
+    /// Verify a parsed artifact under `mode`, optionally pinning the authorizing signer's
+    /// 32-byte PQ root (`previous_pq_root` for rotations, `pq_root` for initial bindings,
+    /// `issuer_pq_root` for attestations, or `bond_pq_root` for bond delegations/revocations).
+    ///
+    /// In [`PostAlgebraicMode::HashOnlyEmergency`], stateless verification **fails closed**
+    /// (`Ok(false)`) unless `expected_signer_pq_root` is `Some(...)`, preventing self-asserted
+    /// PQ-root spoofing against arbitrary `secp256k1` identities when ECDSA is disabled.
+    pub fn verify(
+        &self,
+        mode: PostAlgebraicMode,
+        expected_signer_pq_root: Option<&[u8; 32]>,
+    ) -> Result<bool, String> {
+        if mode == PostAlgebraicMode::HashOnlyEmergency && expected_signer_pq_root.is_none() {
+            return Ok(false);
+        }
+        match self {
+            Self::IdentityBinding(b) => {
+                if let Some(req_root) = expected_signer_pq_root {
+                    let authorizing_root = b.previous_pq_root.as_ref().unwrap_or(&b.pq_root);
+                    if !ct_eq_32(authorizing_root, req_root) {
+                        return Ok(false);
+                    }
+                }
+                b.verify(mode)
+            }
+            Self::Attestation(a) => {
+                if let Some(req_root) = expected_signer_pq_root {
+                    if !ct_eq_32(&a.issuer_pq_root, req_root) {
+                        return Ok(false);
+                    }
+                }
+                a.verify(mode)
+            }
+            Self::BondDelegation(d) => d.verify(mode, expected_signer_pq_root),
+            Self::BondRevocation(r) => r.verify(mode, expected_signer_pq_root),
+        }
+    }
+}
+
+/// Parse a bounded JSON string into a [`PqWotArtifact`], validating structural invariants.
+pub fn parse_pq_wot_artifact_json(raw: &str) -> Result<PqWotArtifact, String> {
+    if raw.len() > MAX_PQ_ARTIFACT_JSON_BYTES {
+        return Err(format!(
+            "PQ artifact JSON exceeds {} byte limit",
+            MAX_PQ_ARTIFACT_JSON_BYTES
+        ));
+    }
+    let fields = crate::wot_store::parse_json_root_object(raw)?;
+    let kind = crate::wot_store::field_unique_str(&fields, "kind")?
+        .ok_or_else(|| "missing required 'kind' field".to_string())?;
+    match kind {
+        "pq_identity_binding" => {
+            PqIdentityBinding::from_json_fields(&fields).map(PqWotArtifact::IdentityBinding)
+        }
+        "pq_wot_attestation" => {
+            PqWotAttestation::from_json_fields(&fields).map(PqWotArtifact::Attestation)
+        }
+        "bond_delegation" => {
+            BondDelegationProof::from_json_fields(&fields).map(PqWotArtifact::BondDelegation)
+        }
+        "bond_revocation" => {
+            BondRevocationProof::from_json_fields(&fields).map(PqWotArtifact::BondRevocation)
+        }
+        other => Err(format!("unknown PQ WoT artifact kind '{}'", other)),
+    }
+}
+
+impl PqIdentityBinding {
+    /// Stateless CLI variant of [`Self::create_initial`] signing at an explicit `leaf_index`.
+    pub fn create_initial_at_leaf(
+        identity_sk: &SecretKey,
+        pq_kp: &HashMerkleKeypair,
+        pq_leaf: u32,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
+        if pq_leaf >= pq_kp.max_signatures() {
+            return Err(format!(
+                "pq_leaf {} >= tree capacity {}",
+                pq_leaf,
+                pq_kp.max_signatures()
+            ));
+        }
+        let identity_pubkey = identity_sk.compressed_pubkey();
+        let pq_root = pq_kp.root();
+        let digest = compute_pq_identity_bind_digest(
+            1,
+            &identity_pubkey,
+            role,
+            McqrScheme::HashMerkleWotsSha256,
+            &pq_root,
+            None,
+            bound_at,
+        );
+        let ecdsa_sig = identity_sk.sign_ecdsa_der(&digest);
+        let pq_sig = pq_kp
+            .sign_at_leaf(pq_leaf, &digest)
+            .map_err(|e| format!("HashMerkle sign failed: {}", e))?;
+        let binding = Self {
+            version: 1,
+            identity_pubkey,
+            role,
+            scheme: McqrScheme::HashMerkleWotsSha256,
+            pq_root,
+            previous_pq_root: None,
+            bound_at,
+            ecdsa_signature: Some(ecdsa_sig),
+            pq_signature: pq_sig,
+            previous_pq_signature: None,
+        };
+        if !binding.verify(PostAlgebraicMode::HybridDual)? {
+            return Err("internal self-verify failed for initial PqIdentityBinding".to_string());
+        }
+        Ok(binding)
+    }
+
+    /// Stateless CLI variant of [`Self::create_rotation`] signing at explicit `(prev_leaf, new_leaf)`.
+    pub fn create_rotation_at_leaves(
+        identity_pubkey: [u8; 33],
+        identity_sk: Option<&SecretKey>,
+        prev_pq_kp: &HashMerkleKeypair,
+        prev_leaf: u32,
+        new_pq_kp: &HashMerkleKeypair,
+        new_leaf: u32,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
+        validate_compressed_pubkey(&identity_pubkey)?;
+        if let Some(sk) = identity_sk {
+            if sk.compressed_pubkey() != identity_pubkey {
+                return Err("identity_sk does not match identity_pubkey".to_string());
+            }
+        }
+        let prev_root = prev_pq_kp.root();
+        let new_root = new_pq_kp.root();
+        if ct_eq_32(&prev_root, &new_root) {
+            return Err("new_pq_kp root must differ from prev_pq_kp root".to_string());
+        }
+        if prev_leaf >= prev_pq_kp.max_signatures() {
+            return Err(format!(
+                "prev_leaf {} >= prev_pq_kp tree capacity {}",
+                prev_leaf,
+                prev_pq_kp.max_signatures()
+            ));
+        }
+        if new_leaf >= new_pq_kp.max_signatures() {
+            return Err(format!(
+                "new_leaf {} >= new_pq_kp tree capacity {}",
+                new_leaf,
+                new_pq_kp.max_signatures()
+            ));
+        }
+        let digest = compute_pq_identity_bind_digest(
+            1,
+            &identity_pubkey,
+            role,
+            McqrScheme::HashMerkleWotsSha256,
+            &new_root,
+            Some(&prev_root),
+            bound_at,
+        );
+        let ecdsa_signature = identity_sk.map(|sk| sk.sign_ecdsa_der(&digest));
+        let prev_sig = prev_pq_kp
+            .sign_at_leaf(prev_leaf, &digest)
+            .map_err(|e| format!("previous HashMerkle sign failed: {}", e))?;
+        let new_sig = new_pq_kp
+            .sign_at_leaf(new_leaf, &digest)
+            .map_err(|e| format!("new HashMerkle sign failed: {}", e))?;
+        let mode = if ecdsa_signature.is_some() {
+            PostAlgebraicMode::HybridDual
+        } else {
+            PostAlgebraicMode::HashOnlyEmergency
+        };
+        let binding = Self {
+            version: 1,
+            identity_pubkey,
+            role,
+            scheme: McqrScheme::HashMerkleWotsSha256,
+            pq_root: new_root,
+            previous_pq_root: Some(prev_root),
+            bound_at,
+            ecdsa_signature,
+            pq_signature: new_sig,
+            previous_pq_signature: Some(prev_sig),
+        };
+        if !binding.verify(mode)? {
+            return Err("internal self-verify failed for rotated PqIdentityBinding".to_string());
+        }
+        Ok(binding)
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_PQ_ARTIFACT_JSON_BYTES {
+            return Err(format!(
+                "PqIdentityBinding JSON exceeds {} byte limit",
+                MAX_PQ_ARTIFACT_JSON_BYTES
+            ));
+        }
+        let fields = crate::wot_store::parse_json_root_object(raw)?;
+        Self::from_json_fields(&fields)
+    }
+
+    fn from_json_fields(
+        fields: &[(String, crate::wot_store::JsonVal)],
+    ) -> Result<Self, String> {
+        check_allowed_json_keys(
+            fields,
+            &[
+                "kind",
+                "version",
+                "identity_pubkey",
+                "role",
+                "scheme",
+                "pq_root",
+                "previous_pq_root",
+                "bound_at",
+                "ecdsa_signature",
+                "pq_signature",
+                "previous_pq_signature",
+            ],
+        )?;
+        let kind = crate::wot_store::field_unique_str(fields, "kind")?
+            .ok_or_else(|| "missing 'kind'".to_string())?;
+        if kind != "pq_identity_binding" {
+            return Err(format!("expected kind 'pq_identity_binding', got '{}'", kind));
+        }
+        let ver_u64 = crate::wot_store::field_unique_u64(fields, "version")?
+            .ok_or_else(|| "missing 'version'".to_string())?;
+        let version = u8::try_from(ver_u64).map_err(|_| "version out of u8 range".to_string())?;
+        let identity_pubkey = crate::wot_store::parse_pubkey_hex(
+            crate::wot_store::field_unique_str(fields, "identity_pubkey")?
+                .ok_or_else(|| "missing 'identity_pubkey'".to_string())?,
+            "identity_pubkey",
+        )?;
+        let role = WotRole::parse(
+            crate::wot_store::field_unique_str(fields, "role")?
+                .ok_or_else(|| "missing 'role'".to_string())?,
+        )?;
+        let scheme_u64 = crate::wot_store::field_unique_u64(fields, "scheme")?
+            .ok_or_else(|| "missing 'scheme'".to_string())?;
+        let scheme_u8 =
+            u8::try_from(scheme_u64).map_err(|_| "scheme out of u8 range".to_string())?;
+        let scheme = McqrScheme::from_u8(scheme_u8).map_err(|e| e.to_string())?;
+        let pq_root = crate::wot_store::parse_hex_32(
+            crate::wot_store::field_unique_str(fields, "pq_root")?
+                .ok_or_else(|| "missing 'pq_root'".to_string())?,
+            "pq_root",
+        )?;
+        let previous_pq_root = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "previous_pq_root",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_hex_32(s, "previous_pq_root")?),
+            None => None,
+        };
+        let bound_at = crate::wot_store::field_unique_u64(fields, "bound_at")?
+            .ok_or_else(|| "missing 'bound_at'".to_string())?;
+        let ecdsa_signature = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "ecdsa_signature",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_der_sig_hex(s, "ecdsa_signature")?),
+            None => None,
+        };
+        let pq_signature = parse_pq_sig_hex(
+            crate::wot_store::field_unique_str(fields, "pq_signature")?
+                .ok_or_else(|| "missing 'pq_signature'".to_string())?,
+            "pq_signature",
+        )?;
+        let previous_pq_signature = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "previous_pq_signature",
+        )? {
+            Some(s) => Some(parse_pq_sig_hex(s, "previous_pq_signature")?),
+            None => None,
+        };
+        let out = Self {
+            version,
+            identity_pubkey,
+            role,
+            scheme,
+            pq_root,
+            previous_pq_root,
+            bound_at,
+            ecdsa_signature,
+            pq_signature,
+            previous_pq_signature,
+        };
+        out.validate_fields()?;
+        Ok(out)
+    }
+}
+
+impl PqWotAttestation {
+    /// Stateless CLI variant of [`Self::create_signed`] signing at an explicit `pq_leaf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf(
+        issuer_pubkey: [u8; 33],
+        issuer_sk: Option<&SecretKey>,
+        issuer_pq_kp: &HashMerkleKeypair,
+        pq_leaf: u32,
+        subject_pubkey: [u8; 33],
+        subject_pq_root: Option<[u8; 32]>,
+        role: WotRole,
+        kind: AttestationKind,
+        issued_at: u64,
+        note_hash: [u8; 32],
+    ) -> Result<Self, String> {
+        if let Some(sk) = issuer_sk {
+            if sk.compressed_pubkey() != issuer_pubkey {
+                return Err("issuer_sk does not match issuer_pubkey".to_string());
+            }
+        }
+        let issuer_pq_root = issuer_pq_kp.root();
+        Self::validate_raw_fields(
+            1,
+            &issuer_pubkey,
+            &issuer_pq_root,
+            &subject_pubkey,
+            subject_pq_root.as_ref(),
+            kind,
+        )?;
+        if pq_leaf >= issuer_pq_kp.max_signatures() {
+            return Err(format!(
+                "pq_leaf {} >= issuer_pq_kp tree capacity {}",
+                pq_leaf,
+                issuer_pq_kp.max_signatures()
+            ));
+        }
+        let digest = compute_pq_attestation_digest(
+            1,
+            &issuer_pubkey,
+            &issuer_pq_root,
+            &subject_pubkey,
+            subject_pq_root.as_ref(),
+            role,
+            kind,
+            issued_at,
+            &note_hash,
+        );
+        let ecdsa_signature = issuer_sk.map(|sk| sk.sign_ecdsa_der(&digest));
+        let pq_signature = issuer_pq_kp
+            .sign_at_leaf(pq_leaf, &digest)
+            .map_err(|e| format!("HashMerkle sign failed: {}", e))?;
+        let mode = if ecdsa_signature.is_some() {
+            PostAlgebraicMode::HybridDual
+        } else {
+            PostAlgebraicMode::HashOnlyEmergency
+        };
+        let att = Self {
+            version: 1,
+            issuer_pubkey,
+            issuer_pq_root,
+            subject_pubkey,
+            subject_pq_root,
+            role,
+            kind,
+            issued_at,
+            note_hash,
+            ecdsa_signature,
+            pq_signature,
+        };
+        if !att.verify(mode)? {
+            return Err("internal self-verify failed for PqWotAttestation".to_string());
+        }
+        Ok(att)
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_PQ_ARTIFACT_JSON_BYTES {
+            return Err(format!(
+                "PqWotAttestation JSON exceeds {} byte limit",
+                MAX_PQ_ARTIFACT_JSON_BYTES
+            ));
+        }
+        let fields = crate::wot_store::parse_json_root_object(raw)?;
+        Self::from_json_fields(&fields)
+    }
+
+    fn from_json_fields(
+        fields: &[(String, crate::wot_store::JsonVal)],
+    ) -> Result<Self, String> {
+        check_allowed_json_keys(
+            fields,
+            &[
+                "kind",
+                "version",
+                "issuer_pubkey",
+                "issuer_pq_root",
+                "subject_pubkey",
+                "subject_pq_root",
+                "role",
+                "attestation",
+                "weight",
+                "reason_hash",
+                "issued_at",
+                "note_hash",
+                "ecdsa_signature",
+                "pq_signature",
+            ],
+        )?;
+        let kind_tag = crate::wot_store::field_unique_str(fields, "kind")?
+            .ok_or_else(|| "missing 'kind'".to_string())?;
+        if kind_tag != "pq_wot_attestation" {
+            return Err(format!("expected kind 'pq_wot_attestation', got '{}'", kind_tag));
+        }
+        let ver_u64 = crate::wot_store::field_unique_u64(fields, "version")?
+            .ok_or_else(|| "missing 'version'".to_string())?;
+        let version = u8::try_from(ver_u64).map_err(|_| "version out of u8 range".to_string())?;
+        let issuer_pubkey = crate::wot_store::parse_pubkey_hex(
+            crate::wot_store::field_unique_str(fields, "issuer_pubkey")?
+                .ok_or_else(|| "missing 'issuer_pubkey'".to_string())?,
+            "issuer_pubkey",
+        )?;
+        let issuer_pq_root = crate::wot_store::parse_hex_32(
+            crate::wot_store::field_unique_str(fields, "issuer_pq_root")?
+                .ok_or_else(|| "missing 'issuer_pq_root'".to_string())?,
+            "issuer_pq_root",
+        )?;
+        let subject_pubkey = crate::wot_store::parse_pubkey_hex(
+            crate::wot_store::field_unique_str(fields, "subject_pubkey")?
+                .ok_or_else(|| "missing 'subject_pubkey'".to_string())?,
+            "subject_pubkey",
+        )?;
+        let subject_pq_root = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "subject_pq_root",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_hex_32(s, "subject_pq_root")?),
+            None => None,
+        };
+        let role = WotRole::parse(
+            crate::wot_store::field_unique_str(fields, "role")?
+                .ok_or_else(|| "missing 'role'".to_string())?,
+        )?;
+        let att_type = crate::wot_store::field_unique_str(fields, "attestation")?
+            .ok_or_else(|| "missing 'attestation'".to_string())?;
+        let kind = match att_type {
+            "vouch" => {
+                if fields.iter().any(|(k, _)| k == "reason_hash") {
+                    return Err("'reason_hash' is not permitted on a 'vouch' attestation".to_string());
+                }
+                let w_u64 = crate::wot_store::field_unique_u64(fields, "weight")?
+                    .ok_or_else(|| "missing 'weight' on vouch attestation".to_string())?;
+                let weight =
+                    u8::try_from(w_u64).map_err(|_| "'weight' out of u8 range".to_string())?;
+                AttestationKind::Vouch { weight }
+            }
+            "revoke" => {
+                if fields.iter().any(|(k, _)| k == "weight") {
+                    return Err("'weight' is not permitted on a 'revoke' attestation".to_string());
+                }
+                let reason_hash = crate::wot_store::parse_hex_32(
+                    crate::wot_store::field_unique_str(fields, "reason_hash")?
+                        .ok_or_else(|| "missing 'reason_hash' on revoke attestation".to_string())?,
+                    "reason_hash",
+                )?;
+                AttestationKind::Revoke { reason_hash }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported attestation '{}' (expected 'vouch' or 'revoke')",
+                    other
+                ))
+            }
+        };
+        let issued_at = crate::wot_store::field_unique_u64(fields, "issued_at")?
+            .ok_or_else(|| "missing 'issued_at'".to_string())?;
+        let note_hash = crate::wot_store::parse_hex_32(
+            crate::wot_store::field_unique_str(fields, "note_hash")?
+                .ok_or_else(|| "missing 'note_hash'".to_string())?,
+            "note_hash",
+        )?;
+        let ecdsa_signature = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "ecdsa_signature",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_der_sig_hex(s, "ecdsa_signature")?),
+            None => None,
+        };
+        let pq_signature = parse_pq_sig_hex(
+            crate::wot_store::field_unique_str(fields, "pq_signature")?
+                .ok_or_else(|| "missing 'pq_signature'".to_string())?,
+            "pq_signature",
+        )?;
+        let out = Self {
+            version,
+            issuer_pubkey,
+            issuer_pq_root,
+            subject_pubkey,
+            subject_pq_root,
+            role,
+            kind,
+            issued_at,
+            note_hash,
+            ecdsa_signature,
+            pq_signature,
+        };
+        out.validate_fields()?;
+        Ok(out)
+    }
+}
+
+impl BondDelegationProof {
+    /// Stateless CLI variant of [`Self::create_signed`] signing at an explicit `(kp, pq_leaf)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf(
+        network: &str,
+        bond_address: String,
+        bond_sk: &SecretKey,
+        bond_pq: Option<(&HashMerkleKeypair, u32)>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        share_bps: u16,
+        issued_at: u64,
+        expires_at: Option<u64>,
+    ) -> Result<Self, String> {
+        let (canonical_net, _) = canonical_network_tag(network)?;
+        let bond_pubkey = bond_sk.compressed_pubkey();
+        validate_compressed_pubkey(&operator_pubkey)?;
+        let canonical_addr =
+            verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+        if share_bps == 0 || share_bps > FULL_BOND_SHARE_BPS {
+            return Err(format!(
+                "share_bps {} must be in 1..={}",
+                share_bps, FULL_BOND_SHARE_BPS
+            ));
+        }
+        if let Some(exp) = expires_at {
+            if exp <= issued_at {
+                return Err("expires_at must be strictly greater than issued_at".to_string());
+            }
+        }
+        if let Some((kp, leaf)) = bond_pq {
+            if leaf >= kp.max_signatures() {
+                return Err(format!(
+                    "pq_leaf {} >= bond_pq_kp tree capacity {}",
+                    leaf,
+                    kp.max_signatures()
+                ));
+            }
+        }
+        let bond_pq_root = bond_pq.map(|(kp, _)| kp.root());
+        let digest = compute_bond_delegation_digest(
+            1,
+            canonical_net,
+            &canonical_addr,
+            &bond_pubkey,
+            bond_pq_root.as_ref(),
+            &operator_pubkey,
+            role,
+            share_bps,
+            issued_at,
+            expires_at,
+        );
+        let ecdsa_sig = bond_sk.sign_ecdsa_der(&digest);
+        let pq_signature = match bond_pq {
+            Some((kp, leaf)) => Some(
+                kp.sign_at_leaf(leaf, &digest)
+                    .map_err(|e| format!("HashMerkle sign failed: {}", e))?,
+            ),
+            None => None,
+        };
+        let proof = Self {
+            version: 1,
+            network: canonical_net.to_string(),
+            bond_address: canonical_addr,
+            bond_pubkey,
+            bond_pq_root,
+            operator_pubkey,
+            role,
+            share_bps,
+            issued_at,
+            expires_at,
+            ecdsa_signature: Some(ecdsa_sig),
+            pq_signature,
+        };
+        if !proof.verify(PostAlgebraicMode::HybridDual, bond_pq_root.as_ref())? {
+            return Err("internal self-verify failed for BondDelegationProof".to_string());
+        }
+        Ok(proof)
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_PQ_ARTIFACT_JSON_BYTES {
+            return Err(format!(
+                "BondDelegationProof JSON exceeds {} byte limit",
+                MAX_PQ_ARTIFACT_JSON_BYTES
+            ));
+        }
+        let fields = crate::wot_store::parse_json_root_object(raw)?;
+        Self::from_json_fields(&fields)
+    }
+
+    fn from_json_fields(
+        fields: &[(String, crate::wot_store::JsonVal)],
+    ) -> Result<Self, String> {
+        check_allowed_json_keys(
+            fields,
+            &[
+                "kind",
+                "version",
+                "network",
+                "bond_address",
+                "bond_pubkey",
+                "bond_pq_root",
+                "operator_pubkey",
+                "role",
+                "share_bps",
+                "issued_at",
+                "expires_at",
+                "ecdsa_signature",
+                "pq_signature",
+            ],
+        )?;
+        let kind_tag = crate::wot_store::field_unique_str(fields, "kind")?
+            .ok_or_else(|| "missing 'kind'".to_string())?;
+        if kind_tag != "bond_delegation" {
+            return Err(format!("expected kind 'bond_delegation', got '{}'", kind_tag));
+        }
+        let ver_u64 = crate::wot_store::field_unique_u64(fields, "version")?
+            .ok_or_else(|| "missing 'version'".to_string())?;
+        let version = u8::try_from(ver_u64).map_err(|_| "version out of u8 range".to_string())?;
+        let network = crate::wot_store::field_unique_str(fields, "network")?
+            .ok_or_else(|| "missing 'network'".to_string())?
+            .to_string();
+        let bond_address = crate::wot_store::field_unique_str(fields, "bond_address")?
+            .ok_or_else(|| "missing 'bond_address'".to_string())?
+            .to_string();
+        let bond_pubkey = crate::wot_store::parse_pubkey_hex(
+            crate::wot_store::field_unique_str(fields, "bond_pubkey")?
+                .ok_or_else(|| "missing 'bond_pubkey'".to_string())?,
+            "bond_pubkey",
+        )?;
+        let bond_pq_root = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "bond_pq_root",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_hex_32(s, "bond_pq_root")?),
+            None => None,
+        };
+        let operator_pubkey = crate::wot_store::parse_pubkey_hex(
+            crate::wot_store::field_unique_str(fields, "operator_pubkey")?
+                .ok_or_else(|| "missing 'operator_pubkey'".to_string())?,
+            "operator_pubkey",
+        )?;
+        let role = WotRole::parse(
+            crate::wot_store::field_unique_str(fields, "role")?
+                .ok_or_else(|| "missing 'role'".to_string())?,
+        )?;
+        let bps_u64 = crate::wot_store::field_unique_u64(fields, "share_bps")?
+            .ok_or_else(|| "missing 'share_bps'".to_string())?;
+        let share_bps =
+            u16::try_from(bps_u64).map_err(|_| "'share_bps' out of u16 range".to_string())?;
+        let issued_at = crate::wot_store::field_unique_u64(fields, "issued_at")?
+            .ok_or_else(|| "missing 'issued_at'".to_string())?;
+        let expires_at = field_unique_nullable_u64(fields, "expires_at")?;
+        let ecdsa_signature = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "ecdsa_signature",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_der_sig_hex(s, "ecdsa_signature")?),
+            None => None,
+        };
+        let pq_signature = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "pq_signature",
+        )? {
+            Some(s) => Some(parse_pq_sig_hex(s, "pq_signature")?),
+            None => None,
+        };
+        let out = Self {
+            version,
+            network,
+            bond_address,
+            bond_pubkey,
+            bond_pq_root,
+            operator_pubkey,
+            role,
+            share_bps,
+            issued_at,
+            expires_at,
+            ecdsa_signature,
+            pq_signature,
+        };
+        out.validate_fields()?;
+        Ok(out)
+    }
+}
+
+impl BondRevocationProof {
+    /// Stateless CLI variant of [`Self::create_signed`] signing at an explicit `(kp, pq_leaf)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf(
+        network: &str,
+        bond_address: String,
+        bond_sk: Option<&SecretKey>,
+        bond_pubkey: [u8; 33],
+        bond_pq: Option<(&HashMerkleKeypair, u32)>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        revoked_at: u64,
+    ) -> Result<Self, String> {
+        validate_compressed_pubkey(&bond_pubkey)?;
+        validate_compressed_pubkey(&operator_pubkey)?;
+        if let Some(sk) = bond_sk {
+            if sk.compressed_pubkey() != bond_pubkey {
+                return Err("bond_sk does not match bond_pubkey".to_string());
+            }
+        }
+        if bond_sk.is_none() && bond_pq.is_none() {
+            return Err(
+                "BondRevocationProof requires at least one of bond_sk or bond_pq".to_string(),
+            );
+        }
+        let (canonical_net, _) = canonical_network_tag(network)?;
+        let canonical_addr =
+            verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+        if let Some((kp, leaf)) = bond_pq {
+            if leaf >= kp.max_signatures() {
+                return Err(format!(
+                    "pq_leaf {} >= bond_pq_kp tree capacity {}",
+                    leaf,
+                    kp.max_signatures()
+                ));
+            }
+        }
+        let bond_pq_root = bond_pq.map(|(kp, _)| kp.root());
+        let digest = compute_bond_revocation_digest(
+            1,
+            canonical_net,
+            &canonical_addr,
+            &bond_pubkey,
+            bond_pq_root.as_ref(),
+            &operator_pubkey,
+            role,
+            revoked_at,
+        );
+        let ecdsa_signature = bond_sk.map(|sk| sk.sign_ecdsa_der(&digest));
+        let pq_signature = match bond_pq {
+            Some((kp, leaf)) => Some(
+                kp.sign_at_leaf(leaf, &digest)
+                    .map_err(|e| format!("HashMerkle sign failed: {}", e))?,
+            ),
+            None => None,
+        };
+        let rev = Self {
+            version: 1,
+            network: canonical_net.to_string(),
+            bond_address: canonical_addr,
+            bond_pubkey,
+            bond_pq_root,
+            operator_pubkey,
+            role,
+            revoked_at,
+            ecdsa_signature,
+            pq_signature,
+        };
+        let mode = if rev.ecdsa_signature.is_some() {
+            PostAlgebraicMode::HybridDual
+        } else {
+            PostAlgebraicMode::HashOnlyEmergency
+        };
+        if !rev.verify(mode, bond_pq_root.as_ref())? {
+            return Err("internal self-verify failed for BondRevocationProof".to_string());
+        }
+        Ok(rev)
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_PQ_ARTIFACT_JSON_BYTES {
+            return Err(format!(
+                "BondRevocationProof JSON exceeds {} byte limit",
+                MAX_PQ_ARTIFACT_JSON_BYTES
+            ));
+        }
+        let fields = crate::wot_store::parse_json_root_object(raw)?;
+        Self::from_json_fields(&fields)
+    }
+
+    fn from_json_fields(
+        fields: &[(String, crate::wot_store::JsonVal)],
+    ) -> Result<Self, String> {
+        check_allowed_json_keys(
+            fields,
+            &[
+                "kind",
+                "version",
+                "network",
+                "bond_address",
+                "bond_pubkey",
+                "bond_pq_root",
+                "operator_pubkey",
+                "role",
+                "revoked_at",
+                "ecdsa_signature",
+                "pq_signature",
+            ],
+        )?;
+        let kind_tag = crate::wot_store::field_unique_str(fields, "kind")?
+            .ok_or_else(|| "missing 'kind'".to_string())?;
+        if kind_tag != "bond_revocation" {
+            return Err(format!("expected kind 'bond_revocation', got '{}'", kind_tag));
+        }
+        let ver_u64 = crate::wot_store::field_unique_u64(fields, "version")?
+            .ok_or_else(|| "missing 'version'".to_string())?;
+        let version = u8::try_from(ver_u64).map_err(|_| "version out of u8 range".to_string())?;
+        let network = crate::wot_store::field_unique_str(fields, "network")?
+            .ok_or_else(|| "missing 'network'".to_string())?
+            .to_string();
+        let bond_address = crate::wot_store::field_unique_str(fields, "bond_address")?
+            .ok_or_else(|| "missing 'bond_address'".to_string())?
+            .to_string();
+        let bond_pubkey = crate::wot_store::parse_pubkey_hex(
+            crate::wot_store::field_unique_str(fields, "bond_pubkey")?
+                .ok_or_else(|| "missing 'bond_pubkey'".to_string())?,
+            "bond_pubkey",
+        )?;
+        let bond_pq_root = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "bond_pq_root",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_hex_32(s, "bond_pq_root")?),
+            None => None,
+        };
+        let operator_pubkey = crate::wot_store::parse_pubkey_hex(
+            crate::wot_store::field_unique_str(fields, "operator_pubkey")?
+                .ok_or_else(|| "missing 'operator_pubkey'".to_string())?,
+            "operator_pubkey",
+        )?;
+        let role = WotRole::parse(
+            crate::wot_store::field_unique_str(fields, "role")?
+                .ok_or_else(|| "missing 'role'".to_string())?,
+        )?;
+        let revoked_at = crate::wot_store::field_unique_u64(fields, "revoked_at")?
+            .ok_or_else(|| "missing 'revoked_at'".to_string())?;
+        let ecdsa_signature = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "ecdsa_signature",
+        )? {
+            Some(s) => Some(crate::wot_store::parse_der_sig_hex(s, "ecdsa_signature")?),
+            None => None,
+        };
+        let pq_signature = match crate::wot_store::field_unique_nullable_str(
+            fields,
+            "pq_signature",
+        )? {
+            Some(s) => Some(parse_pq_sig_hex(s, "pq_signature")?),
+            None => None,
+        };
+        let out = Self {
+            version,
+            network,
+            bond_address,
+            bond_pubkey,
+            bond_pq_root,
+            operator_pubkey,
+            role,
+            revoked_at,
+            ecdsa_signature,
+            pq_signature,
+        };
+        out.validate_fields()?;
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2353,5 +3311,129 @@ mod tests {
             ),
             (75, false)
         );
+    }
+
+    #[test]
+    fn test_pq_wot_json_roundtrip_and_strict_malformed_rejection() {
+        let sk1 = SecretKey::from_bytes([0x71; 32], Network::Regtest).unwrap();
+        let sk2 = SecretKey::from_bytes([0x72; 32], Network::Regtest).unwrap();
+        let kp1 = HashMerkleKeypair::from_seed([0xf1; 32], 2).unwrap();
+        let kp2 = HashMerkleKeypair::from_seed([0xf2; 32], 2).unwrap();
+        let bond_addr =
+            Address::p2wpkh_from_pubkey(&sk1.compressed_pubkey(), Network::Regtest).encode();
+
+        let b_init = PqIdentityBinding::create_initial_at_leaf(
+            &sk1,
+            &kp1,
+            0,
+            WotRole::Arbiter,
+            1_700_000_000,
+        )
+        .unwrap();
+        let b_rot = PqIdentityBinding::create_rotation_at_leaves(
+            sk1.compressed_pubkey(),
+            None,
+            &kp1,
+            1,
+            &kp2,
+            0,
+            WotRole::Arbiter,
+            1_700_000_100,
+        )
+        .unwrap();
+        let att_vouch = PqWotAttestation::create_signed_at_leaf(
+            sk1.compressed_pubkey(),
+            Some(&sk1),
+            &kp2,
+            1,
+            sk2.compressed_pubkey(),
+            None,
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 90 },
+            1_700_000_200,
+            [0x33; 32],
+        )
+        .unwrap();
+        let att_rev = PqWotAttestation::create_signed_at_leaf(
+            sk1.compressed_pubkey(),
+            None,
+            &kp2,
+            2,
+            sk2.compressed_pubkey(),
+            None,
+            WotRole::Seller,
+            AttestationKind::Revoke {
+                reason_hash: [0x44; 32],
+            },
+            1_700_000_300,
+            [0x34; 32],
+        )
+        .unwrap();
+        let del = BondDelegationProof::create_signed_at_leaf(
+            "regtest",
+            bond_addr.clone(),
+            &sk1,
+            Some((&kp1, 2)),
+            sk2.compressed_pubkey(),
+            WotRole::PoolOperator,
+            7_500,
+            1_700_000_400,
+            Some(1_700_010_000),
+        )
+        .unwrap();
+        let rev = BondRevocationProof::create_signed_at_leaf(
+            "regtest",
+            bond_addr,
+            None,
+            sk1.compressed_pubkey(),
+            Some((&kp1, 3)),
+            sk2.compressed_pubkey(),
+            WotRole::PoolOperator,
+            1_700_000_500,
+        )
+        .unwrap();
+
+        assert_eq!(PqIdentityBinding::from_json(&b_init.to_json()).unwrap(), b_init);
+        assert_eq!(PqIdentityBinding::from_json(&b_rot.to_json()).unwrap(), b_rot);
+        assert_eq!(PqWotAttestation::from_json(&att_vouch.to_json()).unwrap(), att_vouch);
+        assert_eq!(PqWotAttestation::from_json(&att_rev.to_json()).unwrap(), att_rev);
+        assert_eq!(BondDelegationProof::from_json(&del.to_json()).unwrap(), del);
+        assert_eq!(BondRevocationProof::from_json(&rev.to_json()).unwrap(), rev);
+
+        // Unified parser round-trips and enforces expected_signer_pq_root anchor fail-closed
+        let parsed_rot = parse_pq_wot_artifact_json(&b_rot.to_json()).unwrap();
+        assert!(!parsed_rot
+            .verify(PostAlgebraicMode::HashOnlyEmergency, None)
+            .unwrap());
+        assert!(!parsed_rot
+            .verify(PostAlgebraicMode::HashOnlyEmergency, Some(&kp2.root()))
+            .unwrap());
+        assert!(parsed_rot
+            .verify(PostAlgebraicMode::HashOnlyEmergency, Some(&kp1.root()))
+            .unwrap());
+
+        let parsed_att = parse_pq_wot_artifact_json(&att_rev.to_json()).unwrap();
+        assert!(!parsed_att
+            .verify(PostAlgebraicMode::HashOnlyEmergency, None)
+            .unwrap());
+        assert!(!parsed_att
+            .verify(PostAlgebraicMode::HashOnlyEmergency, Some(&kp1.root()))
+            .unwrap());
+        assert!(parsed_att
+            .verify(PostAlgebraicMode::HashOnlyEmergency, Some(&kp2.root()))
+            .unwrap());
+
+        let parsed_del = parse_pq_wot_artifact_json(&del.to_json()).unwrap();
+        assert!(parsed_del
+            .verify(PostAlgebraicMode::HashOnlyEmergency, Some(&kp1.root()))
+            .unwrap());
+
+        // Reject unknown fields, duplicate fields, and oversized JSON
+        let with_extra = b_init.to_json().replacen('{', "{\"extra\":1,", 1);
+        assert!(parse_pq_wot_artifact_json(&with_extra).is_err());
+        let with_dup = b_init.to_json().replacen('{', "{\"version\":1,", 1);
+        assert!(parse_pq_wot_artifact_json(&with_dup).is_err());
+        let huge = " ".repeat(MAX_PQ_ARTIFACT_JSON_BYTES + 1);
+        assert!(parse_pq_wot_artifact_json(&huge).is_err());
     }
 }

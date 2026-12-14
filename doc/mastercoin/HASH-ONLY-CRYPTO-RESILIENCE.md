@@ -34,7 +34,7 @@ Most post-quantum roadmaps assume only Shor's algorithm against elliptic-curve (
 
 ---
 
-## 3. L1 Protections Shipped on `main` (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-issuer`, `mastercoin-indexer`, `mastercoin-proxy`)
+## 3. L1 & Commerce Protections Shipped on `main` (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-issuer`, `mastercoin-indexer`, `mastercoin-proxy`, `mastercoin-escrow`)
 
 ### 3.1 Strict At-Rest Quantum Hygiene (`mastercoin-tx` & `mastercoin-issuer`)
 
@@ -89,6 +89,23 @@ Offset  Size  Field         Description
 - **Emergency Circuit-Breaker Protocol (if Tier-2/3 Fast ECC Break Strikes Bitcoin L1):**
   1. **Snapshot & Bridge Freeze:** Maintainers and issuers freeze L1-exposed federated reserve addresses (`mastercoin-issuer freeze --property <id> --target <reserve_addr>`, `Type 185` on managed properties) and pin a pre-break Bitcoin block height `H_cutoff` (before mempool ECDSA hijacks began).
   2. **Hash-Only Ownership Proof:** Any holder or treasury whose address recorded an `MCQR` commitment at `H_bind <= H_cutoff` (or holds a `qs1...` QSB balance) signs the deterministic length-prefixed claim digest `SHA256("Mastercoin:MCQR:Claim:v1" || len16_be(network) || network || len16_be(sender_addr) || sender_addr || H_cutoff_u32_be || len16_be(new_pq_dest) || new_pq_dest)` (with `network in {"mainnet", "testnet", "signet", "regtest"}`) via `mastercoin-tx pq-sign-claim` — proving ownership of their `tally.cpp` balance (`omni_verifypqclaim`) with **zero reliance on ECC, RSA, or lattices**.
+
+### 3.4 Post-Algebraic Web-of-Trust Overlay & Cryptographic Bond Delegation (`mastercoin-escrow::wot_pq`, `mastercoin-wot`)
+
+To ensure commerce trust graphs, arbiter/pool-operator revocations, and OG `MSC` (#1) bond underwriting ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §2.5, [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.5) survive **Tier-2/Tier-3 simultaneous ECC + lattice collapse** without breaking v1 `IdentityCard` or `WotAttestation` wire compatibility, `mastercoin-escrow::wot_pq` and the `mastercoin-wot` CLI provide:
+
+1. **Shor-Resistant PQ Identity Lineage (`PqIdentityBinding` & `PqWotOverlay`):**
+   - Operators bind `(identity_pubkey, role)` to a 32-byte `HashMerkle` (`WOTS+-SHA256`) root (`mastercoin-wot pq-bind`).
+   - Subsequent rotations (`mastercoin-wot pq-rotate`) require a `HashMerkleSignature` from the *previous* `pq_root` (not merely ECDSA) and monotonically increasing `bound_at` timestamps; in `PostAlgebraicMode::HashOnlyEmergency`, ECDSA-bootstrapped initial bindings (`previous_pq_root == None`) are rejected so a Shor adversary cannot overwrite or late-bind unanchored `secp256k1` identities.
+   - `PqWotAttestation` (`mastercoin-wot pq-vouch` / `mastercoin-wot pq-revoke`) supports both `HybridDual` (`ECDSA + WOTS+-SHA256`) and 100% pure-`SHA-256` `HashOnlyEmergency` signing (`--pubkey` / `--issuer` without any `secp256k1` secret key), tracking consumed `(pq_root, leaf_index)` pairs against WOTS+ one-time leaf reuse.
+2. **Cryptographic OG Bond Attribution & Anti-Double-Counting (`BondDelegationProof`, `BondRevocationProof`, `BondCapacityLedger`):**
+   - Self-asserted `bond_address` strings receive **0 willets** of bond credit unless backed by a verified `BondDelegationProof` (`mastercoin-wot bond-delegate`) from a public key cryptographically controlling canonical `bond_address` (`P2PKH`, `P2WPKH`, or `P2SH-P2WPKH`, normalizing BIP-173 Bech32 case and rejecting raw-key-at-rest `P2TR` bond addresses), optionally dual-signed against the underwriter's L1 `MCQR` `pq_root`.
+   - Total active non-expired allocations per `(network, canonical_bond_address)` are strictly capped at $\sum \text{share\_bps} \le 10{,}000$ (`100.00%`), preventing 1-to-$N$ Sybil over-leverage, while `mastercoin-wot bond-revoke` strips delegated credit immediately (including in pure-`SHA-256` emergency mode via `--bond-pubkey` + `--pq-seed-file`).
+3. **Strict Offline Verification CLI (`mastercoin-wot pq-verify`):**
+   ```sh
+   mastercoin-wot pq-verify --file ./artifact.json --mode hash-only --expected-pq-root <pq_or_mcqr_root_64hex>
+   ```
+   Bounded (`<= 64 KiB`), duplicate/unknown-field-rejecting JSON deserialization that **fails closed** in `--mode hash-only` unless an explicit `--expected-pq-root` (or `--mcqr-root`) anchor is supplied.
 
 ---
 

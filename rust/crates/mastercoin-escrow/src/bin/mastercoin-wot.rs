@@ -14,15 +14,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
     broadcast_artifact_to_mirrors, export_passport_bundle_json, ingest_bundle_or_artifact_json,
-    load_or_new_mirror_cursors, load_or_new_wot_graph, parse_verified_artifact_json,
-    save_mirror_cursors, save_wot_graph, sync_mirrors_into_graph, AnonymousReview,
-    AttestationKind, BlindReviewToken, BlindedTradeProof, IdentityCard, MirrorCursorBook,
-    ReceiptOutcome, WotAttestation, WotMirrorClient, WotMirrorServer, WotRole, MAX_BUNDLE_BYTES,
+    load_or_new_mirror_cursors, load_or_new_wot_graph, parse_pq_wot_artifact_json,
+    parse_verified_artifact_json, save_mirror_cursors, save_wot_graph, sync_mirrors_into_graph,
+    AnonymousReview, AttestationKind, BlindReviewToken, BlindedTradeProof, BondDelegationProof,
+    BondRevocationProof, IdentityCard, MirrorCursorBook, PostAlgebraicMode, PqIdentityBinding,
+    PqWotAttestation, ReceiptOutcome, WotAttestation, WotMirrorClient, WotMirrorServer, WotRole,
+    MAX_BUNDLE_BYTES, MAX_PQ_ARTIFACT_JSON_BYTES,
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
+use mastercoin_wire::pq_hash::{HashMerkleKeypair, ZeroizingSeed};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,6 +53,13 @@ fn main() {
         "mirror-serve" => cmd_mirror_serve(rest),
         "mirror-submit" => cmd_mirror_submit(rest),
         "mirror-sync" => cmd_mirror_sync(rest),
+        "pq-bind" => cmd_pq_bind(rest),
+        "pq-rotate" => cmd_pq_rotate(rest),
+        "pq-vouch" => cmd_pq_vouch(rest),
+        "pq-revoke" => cmd_pq_revoke(rest),
+        "bond-delegate" => cmd_bond_delegate(rest),
+        "bond-revoke" => cmd_bond_revoke(rest),
+        "pq-verify" => cmd_pq_verify(rest),
         _ => Err(format!("unknown subcommand '{}' (run --help)", cmd)),
     };
     if let Err(e) = res {
@@ -91,7 +101,32 @@ fn print_usage() {
          \x20 mirror-submit (--mirror <host:port> | --mirrors <m1,m2,...>) [--socks5 <127.0.0.1:9050>]\n\
          \x20               --file <artifact.json>\n\
          \x20 mirror-sync --store <path> (--mirror <host:port> | --mirrors <m1,m2,...>)\n\
-         \x20             [--socks5 <127.0.0.1:9050>] [--since <u64> | --cursors <path>] [--min-mirrors <N>]"
+         \x20             [--socks5 <127.0.0.1:9050>] [--since <u64> | --cursors <path>] [--min-mirrors <N>]\n\
+         \x20 pq-bind (--wif <wif> | --wif-file <path>) (--pq-seed-file <path> | --pq-seed-hex <64hex>)\n\
+         \x20         [--pq-height <1..10>] [--pq-leaf <u32>] --role <role> [--timestamp <u64>]\n\
+         \x20 pq-rotate [--wif <wif> | --wif-file <path> | --pubkey <66hex>]\n\
+         \x20           (--prev-pq-seed-file <path> | --prev-pq-seed-hex <64hex>) [--prev-pq-height <1..10>] --prev-pq-leaf <u32>\n\
+         \x20           (--new-pq-seed-file <path> | --new-pq-seed-hex <64hex>) [--new-pq-height <1..10>] [--new-pq-leaf <u32>]\n\
+         \x20           --role <role> [--timestamp <u64>]\n\
+         \x20 pq-vouch [--wif <wif> | --wif-file <path> | --issuer <66hex>]\n\
+         \x20          (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32>\n\
+         \x20          --subject <66hex> [--subject-pq-root <64hex>] --role <role> --weight <1..100>\n\
+         \x20          [--note <str> | --note-hash <64hex>] [--timestamp <u64>]\n\
+         \x20 pq-revoke [--wif <wif> | --wif-file <path> | --issuer <66hex>]\n\
+         \x20           (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32>\n\
+         \x20           --subject <66hex> [--subject-pq-root <64hex>] --role <role>\n\
+         \x20           [--reason <str> | --reason-hash <64hex>] [--timestamp <u64>]\n\
+         \x20 bond-delegate (--wif <wif> | --wif-file <path>)\n\
+         \x20               [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
+         \x20               --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
+         \x20               --operator <66hex> --role <role> --share-bps <1..10000>\n\
+         \x20               [--timestamp <u64>] [--expires-at <u64>]\n\
+         \x20 bond-revoke [--wif <wif> | --wif-file <path> | --bond-pubkey <66hex>]\n\
+         \x20             [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
+         \x20             --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
+         \x20             --operator <66hex> --role <role> [--timestamp <u64>]\n\
+         \x20 pq-verify --file <artifact.json> [--mode <hybrid|hash-only>]\n\
+         \x20           [--expected-pq-root <64hex> | --mcqr-root <64hex>]"
     );
 }
 
@@ -862,5 +897,481 @@ fn cmd_mirror_sync(args: &[String]) -> Result<(), String> {
         save_mirror_cursors(p, &cursors)?;
     }
     println!("{}", report.to_json());
+    Ok(())
+}
+
+fn load_pq_keypair_from_flags(
+    flags: &BTreeMap<String, String>,
+    file_flag: &str,
+    hex_flag: &str,
+    height_flag: &str,
+    required: bool,
+) -> Result<Option<HashMerkleKeypair>, String> {
+    let seed = match (flags.get(file_flag), flags.get(hex_flag)) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "specify only one of '{}' or '{}'",
+                file_flag, hex_flag
+            ))
+        }
+        (Some(p), None) => Some(
+            ZeroizingSeed::from_file(Path::new(p))
+                .map_err(|e| format!("invalid {}: {}", file_flag, e))?,
+        ),
+        (None, Some(h)) => Some(
+            ZeroizingSeed::from_hex_str(h)
+                .map_err(|_| format!("invalid {} (value redacted)", hex_flag))?,
+        ),
+        (None, None) => {
+            if required {
+                return Err(format!(
+                    "missing required '{}' or '{}'",
+                    file_flag, hex_flag
+                ));
+            }
+            if flags.contains_key(height_flag) {
+                return Err(format!(
+                    "'{}' cannot be used without '{}' or '{}'",
+                    height_flag, file_flag, hex_flag
+                ));
+            }
+            None
+        }
+    };
+    let Some(seed) = seed else {
+        return Ok(None);
+    };
+    let height: u8 = match flags.get(height_flag) {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid {} (expected integer 1..=10)", height_flag));
+            }
+            t.parse::<u8>()
+                .map_err(|_| format!("invalid {} (u8 overflow)", height_flag))?
+        }
+        None => 4,
+    };
+    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
+    drop(seed);
+    Ok(Some(kp))
+}
+
+fn parse_strict_cli_u32(s: &str, flag: &str) -> Result<u32, String> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {} (expected non-negative u32)", flag));
+    }
+    t.parse::<u32>()
+        .map_err(|_| format!("invalid {} (u32 overflow)", flag))
+}
+
+fn load_optional_sk_or_pubkey(
+    flags: &BTreeMap<String, String>,
+    wif_flag: &str,
+    wif_file_flag: &str,
+    pubkey_flag: &str,
+) -> Result<(Option<SecretKey>, [u8; 33]), String> {
+    let has_wif = flags.contains_key(wif_flag) || flags.contains_key(wif_file_flag);
+    let has_pk = flags.contains_key(pubkey_flag);
+    if has_wif && has_pk {
+        return Err(format!(
+            "specify either '{}/{}' or '{}', not both",
+            wif_flag, wif_file_flag, pubkey_flag
+        ));
+    }
+    if has_wif {
+        let sk = load_secret_key_from_flags(flags, wif_flag, wif_file_flag)?;
+        let pk = sk.compressed_pubkey();
+        Ok((Some(sk), pk))
+    } else if let Some(pk_str) = flags.get(pubkey_flag) {
+        let pk = parse_pubkey_33(pk_str, pubkey_flag)?;
+        Ok((None, pk))
+    } else {
+        Err(format!(
+            "missing signer identity: specify '{}', '{}', or '{}'",
+            wif_flag, wif_file_flag, pubkey_flag
+        ))
+    }
+}
+
+fn cmd_pq_bind(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--wif",
+            "--wif-file",
+            "--pq-seed-file",
+            "--pq-seed-hex",
+            "--pq-height",
+            "--pq-leaf",
+            "--role",
+            "--timestamp",
+        ],
+    )?;
+    let sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
+    let kp = load_pq_keypair_from_flags(
+        &flags,
+        "--pq-seed-file",
+        "--pq-seed-hex",
+        "--pq-height",
+        true,
+    )?
+    .ok_or_else(|| "missing PQ seed".to_string())?;
+    let pq_leaf = match flags.get("--pq-leaf") {
+        Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
+        None => 0,
+    };
+    let role = WotRole::parse(req_flag(&flags, "--role")?)?;
+    let bound_at = parse_timestamp(&flags)?;
+    let binding = PqIdentityBinding::create_initial_at_leaf(&sk, &kp, pq_leaf, role, bound_at)?;
+    println!("{}", binding.to_json());
+    Ok(())
+}
+
+fn cmd_pq_rotate(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--wif",
+            "--wif-file",
+            "--pubkey",
+            "--prev-pq-seed-file",
+            "--prev-pq-seed-hex",
+            "--prev-pq-height",
+            "--prev-pq-leaf",
+            "--new-pq-seed-file",
+            "--new-pq-seed-hex",
+            "--new-pq-height",
+            "--new-pq-leaf",
+            "--role",
+            "--timestamp",
+        ],
+    )?;
+    let (opt_sk, pk) =
+        load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--pubkey")?;
+    let prev_kp = load_pq_keypair_from_flags(
+        &flags,
+        "--prev-pq-seed-file",
+        "--prev-pq-seed-hex",
+        "--prev-pq-height",
+        true,
+    )?
+    .ok_or_else(|| "missing previous PQ seed".to_string())?;
+    let prev_leaf = parse_strict_cli_u32(req_flag(&flags, "--prev-pq-leaf")?, "--prev-pq-leaf")?;
+    let new_kp = load_pq_keypair_from_flags(
+        &flags,
+        "--new-pq-seed-file",
+        "--new-pq-seed-hex",
+        "--new-pq-height",
+        true,
+    )?
+    .ok_or_else(|| "missing new PQ seed".to_string())?;
+    let new_leaf = match flags.get("--new-pq-leaf") {
+        Some(s) => parse_strict_cli_u32(s, "--new-pq-leaf")?,
+        None => 0,
+    };
+    let role = WotRole::parse(req_flag(&flags, "--role")?)?;
+    let bound_at = parse_timestamp(&flags)?;
+    let binding = PqIdentityBinding::create_rotation_at_leaves(
+        pk,
+        opt_sk.as_ref(),
+        &prev_kp,
+        prev_leaf,
+        &new_kp,
+        new_leaf,
+        role,
+        bound_at,
+    )?;
+    println!("{}", binding.to_json());
+    Ok(())
+}
+
+fn cmd_pq_vouch(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--wif",
+            "--wif-file",
+            "--issuer",
+            "--pq-seed-file",
+            "--pq-seed-hex",
+            "--pq-height",
+            "--pq-leaf",
+            "--subject",
+            "--subject-pq-root",
+            "--role",
+            "--weight",
+            "--note",
+            "--note-hash",
+            "--timestamp",
+        ],
+    )?;
+    let (opt_sk, issuer_pk) =
+        load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--issuer")?;
+    let kp = load_pq_keypair_from_flags(
+        &flags,
+        "--pq-seed-file",
+        "--pq-seed-hex",
+        "--pq-height",
+        true,
+    )?
+    .ok_or_else(|| "missing PQ seed".to_string())?;
+    let pq_leaf = parse_strict_cli_u32(req_flag(&flags, "--pq-leaf")?, "--pq-leaf")?;
+    let subject_pk = parse_pubkey_33(req_flag(&flags, "--subject")?, "--subject")?;
+    let subject_pq_root = match flags.get("--subject-pq-root") {
+        Some(s) => Some(parse_bytes_32(s, "--subject-pq-root")?),
+        None => None,
+    };
+    let role = WotRole::parse(req_flag(&flags, "--role")?)?;
+    let weight_raw = req_flag(&flags, "--weight")?.trim();
+    if weight_raw.is_empty() || !weight_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid --weight (expected integer 1..=100)".to_string());
+    }
+    let weight: u8 = weight_raw
+        .parse()
+        .map_err(|_| "invalid --weight (u8 overflow)".to_string())?;
+    let note_hash = parse_hash_or_text(&flags, "--note", "--note-hash")?;
+    let issued_at = parse_timestamp(&flags)?;
+    let att = PqWotAttestation::create_signed_at_leaf(
+        issuer_pk,
+        opt_sk.as_ref(),
+        &kp,
+        pq_leaf,
+        subject_pk,
+        subject_pq_root,
+        role,
+        AttestationKind::Vouch { weight },
+        issued_at,
+        note_hash,
+    )?;
+    println!("{}", att.to_json());
+    Ok(())
+}
+
+fn cmd_pq_revoke(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--wif",
+            "--wif-file",
+            "--issuer",
+            "--pq-seed-file",
+            "--pq-seed-hex",
+            "--pq-height",
+            "--pq-leaf",
+            "--subject",
+            "--subject-pq-root",
+            "--role",
+            "--reason",
+            "--reason-hash",
+            "--timestamp",
+        ],
+    )?;
+    let (opt_sk, issuer_pk) =
+        load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--issuer")?;
+    let kp = load_pq_keypair_from_flags(
+        &flags,
+        "--pq-seed-file",
+        "--pq-seed-hex",
+        "--pq-height",
+        true,
+    )?
+    .ok_or_else(|| "missing PQ seed".to_string())?;
+    let pq_leaf = parse_strict_cli_u32(req_flag(&flags, "--pq-leaf")?, "--pq-leaf")?;
+    let subject_pk = parse_pubkey_33(req_flag(&flags, "--subject")?, "--subject")?;
+    let subject_pq_root = match flags.get("--subject-pq-root") {
+        Some(s) => Some(parse_bytes_32(s, "--subject-pq-root")?),
+        None => None,
+    };
+    let role = WotRole::parse(req_flag(&flags, "--role")?)?;
+    let reason_hash = parse_hash_or_text(&flags, "--reason", "--reason-hash")?;
+    let issued_at = parse_timestamp(&flags)?;
+    let att = PqWotAttestation::create_signed_at_leaf(
+        issuer_pk,
+        opt_sk.as_ref(),
+        &kp,
+        pq_leaf,
+        subject_pk,
+        subject_pq_root,
+        role,
+        AttestationKind::Revoke { reason_hash },
+        issued_at,
+        [0u8; 32],
+    )?;
+    println!("{}", att.to_json());
+    Ok(())
+}
+
+fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--wif",
+            "--wif-file",
+            "--pq-seed-file",
+            "--pq-seed-hex",
+            "--pq-height",
+            "--pq-leaf",
+            "--network",
+            "--bond-address",
+            "--operator",
+            "--role",
+            "--share-bps",
+            "--timestamp",
+            "--expires-at",
+        ],
+    )?;
+    let sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
+    let opt_kp = load_pq_keypair_from_flags(
+        &flags,
+        "--pq-seed-file",
+        "--pq-seed-hex",
+        "--pq-height",
+        false,
+    )?;
+    if opt_kp.is_none() && flags.contains_key("--pq-leaf") {
+        return Err("'--pq-leaf' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
+    }
+    let pq_leaf = match flags.get("--pq-leaf") {
+        Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
+        None => 0,
+    };
+    let network = req_flag(&flags, "--network")?;
+    let bond_addr = req_flag(&flags, "--bond-address")?.to_string();
+    let operator_pk = parse_pubkey_33(req_flag(&flags, "--operator")?, "--operator")?;
+    let role = WotRole::parse(req_flag(&flags, "--role")?)?;
+    let bps_raw = req_flag(&flags, "--share-bps")?.trim();
+    if bps_raw.is_empty() || !bps_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid --share-bps (expected integer 1..=10000)".to_string());
+    }
+    let share_bps: u16 = bps_raw
+        .parse()
+        .map_err(|_| "invalid --share-bps (u16 overflow)".to_string())?;
+    let issued_at = parse_timestamp(&flags)?;
+    let expires_at = match flags.get("--expires-at") {
+        Some(s) => Some(parse_strict_cli_u64(s, "--expires-at")?),
+        None => None,
+    };
+    let proof = BondDelegationProof::create_signed_at_leaf(
+        network,
+        bond_addr,
+        &sk,
+        opt_kp.as_ref().map(|kp| (kp, pq_leaf)),
+        operator_pk,
+        role,
+        share_bps,
+        issued_at,
+        expires_at,
+    )?;
+    println!("{}", proof.to_json());
+    Ok(())
+}
+
+fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--wif",
+            "--wif-file",
+            "--bond-pubkey",
+            "--pq-seed-file",
+            "--pq-seed-hex",
+            "--pq-height",
+            "--pq-leaf",
+            "--network",
+            "--bond-address",
+            "--operator",
+            "--role",
+            "--timestamp",
+        ],
+    )?;
+    let (opt_sk, bond_pk) =
+        load_optional_sk_or_pubkey(&flags, "--wif", "--wif-file", "--bond-pubkey")?;
+    let opt_kp = load_pq_keypair_from_flags(
+        &flags,
+        "--pq-seed-file",
+        "--pq-seed-hex",
+        "--pq-height",
+        false,
+    )?;
+    if opt_kp.is_none() && flags.contains_key("--pq-leaf") {
+        return Err("'--pq-leaf' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
+    }
+    let pq_leaf = match flags.get("--pq-leaf") {
+        Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
+        None => 0,
+    };
+    let network = req_flag(&flags, "--network")?;
+    let bond_addr = req_flag(&flags, "--bond-address")?.to_string();
+    let operator_pk = parse_pubkey_33(req_flag(&flags, "--operator")?, "--operator")?;
+    let role = WotRole::parse(req_flag(&flags, "--role")?)?;
+    let revoked_at = parse_timestamp(&flags)?;
+    let rev = BondRevocationProof::create_signed_at_leaf(
+        network,
+        bond_addr,
+        opt_sk.as_ref(),
+        bond_pk,
+        opt_kp.as_ref().map(|kp| (kp, pq_leaf)),
+        operator_pk,
+        role,
+        revoked_at,
+    )?;
+    println!("{}", rev.to_json());
+    Ok(())
+}
+
+fn cmd_pq_verify(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &["--file", "--mode", "--mcqr-root", "--expected-pq-root"],
+    )?;
+    let path = Path::new(req_flag(&flags, "--file")?);
+    let raw = read_capped_utf8(path, MAX_PQ_ARTIFACT_JSON_BYTES)?;
+    let (mode, mode_label) = match flags
+        .get("--mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("hybrid") | Some("hybrid-dual") => (PostAlgebraicMode::HybridDual, "hybrid"),
+        Some("hash-only") | Some("emergency") => {
+            (PostAlgebraicMode::HashOnlyEmergency, "hash-only")
+        }
+        Some(other) => {
+            return Err(format!(
+                "unsupported --mode '{}' (use hybrid or hash-only)",
+                other
+            ))
+        }
+    };
+    let expected_pq_root = match (flags.get("--mcqr-root"), flags.get("--expected-pq-root")) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "specify only one of '--mcqr-root' or '--expected-pq-root'".to_string(),
+            )
+        }
+        (Some(s), None) => Some(parse_bytes_32(s, "--mcqr-root")?),
+        (None, Some(s)) => Some(parse_bytes_32(s, "--expected-pq-root")?),
+        (None, None) => None,
+    };
+    if mode == PostAlgebraicMode::HashOnlyEmergency && expected_pq_root.is_none() {
+        return Err(
+            "stateless '--mode hash-only' verification requires '--expected-pq-root <64hex>' (or '--mcqr-root <64hex>') to anchor signer identity"
+                .to_string(),
+        );
+    }
+    let artifact = parse_pq_wot_artifact_json(&raw)?;
+    if !artifact.verify(mode, expected_pq_root.as_ref())? {
+        return Err(format!(
+            "{} cryptographic verification FAILED under mode '{}'",
+            artifact.kind_str(),
+            mode_label
+        ));
+    }
+    println!(
+        "{{\"verified\":true,\"kind\":\"{}\",\"mode\":\"{}\"}}",
+        artifact.kind_str(),
+        mode_label
+    );
     Ok(())
 }
