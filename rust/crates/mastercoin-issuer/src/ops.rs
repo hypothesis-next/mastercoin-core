@@ -5,10 +5,12 @@
 //! `--fee-utxo` sponsorship, and 3x Omni dust discipline.
 
 use mastercoin_tx::{
-    build_checkpoint_tx_funded, build_class_c_tx, build_send_to_many, BuildClassCRequest,
-    BuildSendToManyRequest, BuiltTransaction, SendToManyRecipient, UtxoInput,
+    build_checkpoint_tx_funded, build_class_c_tx_with_hygiene, build_pq_recovery_bind_tx,
+    build_send_to_many_with_hygiene, enforce_builder_quantum_hygiene, BuildClassCRequest,
+    BuildSendToManyRequest, BuiltTransaction, QuantumHygienePolicy, SendToManyRecipient, UtxoInput,
 };
 use mastercoin_wire::dust::DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+use mastercoin_wire::pq_hash::{McqrBinding, McqrScheme};
 use mastercoin_wire::{Address, OmniPayload, MAX_PEG_ORACLES};
 
 const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
@@ -49,7 +51,7 @@ fn validate_issuance_meta(
     Ok(())
 }
 
-/// Common funding & fee parameters for an issuer operation.
+/// Common funding, fee, and at-rest quantum-hygiene parameters for an issuer operation.
 #[derive(Debug, Clone)]
 pub struct IssuerFunding {
     /// Issuer's own UTXOs (index 0 establishes the Omni issuer address).
@@ -59,6 +61,9 @@ pub struct IssuerFunding {
     pub change_address: Address,
     pub fee_rate_sat_vb: u64,
     pub min_relay_fee_sat_kvb: u64,
+    /// Optional Tier-1 strict at-rest quantum hygiene (`StrictAtRest` rejects raw-key-at-rest
+    /// `P2TR` inputs/outputs and sender-to-change/recipient address reuse).
+    pub quantum_hygiene: QuantumHygienePolicy,
 }
 
 impl IssuerFunding {
@@ -74,7 +79,13 @@ impl IssuerFunding {
             change_address,
             fee_rate_sat_vb,
             min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+            quantum_hygiene: QuantumHygienePolicy::Permissive,
         }
+    }
+
+    pub fn with_quantum_hygiene(mut self, policy: QuantumHygienePolicy) -> Self {
+        self.quantum_hygiene = policy;
+        self
     }
 }
 
@@ -83,16 +94,19 @@ fn build_with_funding(
     recipient: Option<Address>,
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
-    build_class_c_tx(&BuildClassCRequest {
-        payload,
-        recipient,
-        sender_inputs: funding.issuer_inputs.clone(),
-        fee_inputs: funding.fee_inputs.clone(),
-        change_address: funding.change_address.clone(),
-        fee_rate_sat_vb: funding.fee_rate_sat_vb,
-        min_relay_fee_sat_kvb: funding.min_relay_fee_sat_kvb,
-        reference_amount_sats: None,
-    })
+    build_class_c_tx_with_hygiene(
+        &BuildClassCRequest {
+            payload,
+            recipient,
+            sender_inputs: funding.issuer_inputs.clone(),
+            fee_inputs: funding.fee_inputs.clone(),
+            change_address: funding.change_address.clone(),
+            fee_rate_sat_vb: funding.fee_rate_sat_vb,
+            min_relay_fee_sat_kvb: funding.min_relay_fee_sat_kvb,
+            reference_amount_sats: None,
+        },
+        funding.quantum_hygiene,
+    )
 }
 
 /// Type 54: Issue a new managed-supply property (e.g. a private stablecoin backed on Bitcoin).
@@ -293,31 +307,63 @@ pub fn batch_send_to_many(
     if property_id == 0 {
         return Err("property_id must be > 0".to_string());
     }
-    build_send_to_many(&BuildSendToManyRequest {
-        property_id,
-        recipients,
-        sender_inputs: funding.issuer_inputs.clone(),
-        fee_inputs: funding.fee_inputs.clone(),
-        change_address: funding.change_address.clone(),
-        fee_rate_sat_vb: funding.fee_rate_sat_vb,
-        min_relay_fee_sat_kvb: funding.min_relay_fee_sat_kvb,
-        allow_large_op_return,
-    })
+    build_send_to_many_with_hygiene(
+        &BuildSendToManyRequest {
+            property_id,
+            recipients,
+            sender_inputs: funding.issuer_inputs.clone(),
+            fee_inputs: funding.fee_inputs.clone(),
+            change_address: funding.change_address.clone(),
+            fee_rate_sat_vb: funding.fee_rate_sat_vb,
+            min_relay_fee_sat_kvb: funding.min_relay_fee_sat_kvb,
+            allow_large_op_return,
+        },
+        funding.quantum_hygiene,
+    )
 }
 
 /// Anchor a 40-byte `MSC1` shielded-pool state-root checkpoint on Bitcoin L1
-/// (forwarding optional `funding.fee_inputs` sponsor UTXOs).
+/// (forwarding optional `funding.fee_inputs` sponsor UTXOs and enforcing `funding.quantum_hygiene`).
 pub fn anchor_shielded_checkpoint(
     epoch: u32,
     state_root: &[u8; 32],
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
+    enforce_builder_quantum_hygiene(
+        funding.quantum_hygiene,
+        &funding.issuer_inputs,
+        &funding.fee_inputs,
+        &[],
+        &funding.change_address,
+    )?;
     build_checkpoint_tx_funded(
         epoch,
         state_root,
         &funding.issuer_inputs,
         &funding.fee_inputs,
         &funding.change_address,
+        funding.fee_rate_sat_vb,
+        funding.min_relay_fee_sat_kvb,
+    )
+}
+
+/// Type 200 (`MCQR` v1 `AnyData`): Bind the issuer or federated reserve address (`issuer_inputs[0]`)
+/// on Bitcoin L1 to a 32-byte pure-hash (`HashMerkle` / `SLH-DSA` / `QSB`) quantum-emergency
+/// recovery root (`HASH-ONLY-CRYPTO-RESILIENCE.md` §3.3).
+///
+/// Always enforces [`QuantumHygienePolicy::StrictAtRest`] regardless of `funding.quantum_hygiene`
+/// so an `MCQR` binding transaction never parks change in `P2TR` or reuses the exposed sender key.
+pub fn bind_pq_recovery(
+    scheme: McqrScheme,
+    pq_root: [u8; 32],
+    funding: &IssuerFunding,
+) -> Result<BuiltTransaction, String> {
+    let binding = McqrBinding::new(scheme, pq_root).map_err(|e| e.to_string())?;
+    build_pq_recovery_bind_tx(
+        &binding,
+        funding.issuer_inputs.clone(),
+        funding.fee_inputs.clone(),
+        funding.change_address.clone(),
         funding.fee_rate_sat_vb,
         funding.min_relay_fee_sat_kvb,
     )
@@ -688,6 +734,85 @@ mod tests {
                 oracle_threshold: 1,
                 oracles: vec!["mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string()]
             }
+        );
+    }
+
+    #[test]
+    fn test_issuer_quantum_hygiene_single_use_rotation_and_pq_recovery_bind() {
+        use mastercoin_tx::audit_tx_quantum_exposure;
+        use mastercoin_wire::pq_hash::HashMerkleKeypair;
+
+        let issuer_sk = sk(61);
+        let fresh_change_sk = sk(62);
+        let next_issuer_sk = sk(63);
+        let p2tr_sk = sk(64);
+
+        let issuer_addr =
+            Address::p2wpkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Regtest);
+        let fresh_change_addr =
+            Address::p2wpkh_from_pubkey(&fresh_change_sk.compressed_pubkey(), Network::Regtest);
+        let next_issuer_addr =
+            Address::p2sh_p2wpkh_from_pubkey(&next_issuer_sk.compressed_pubkey(), Network::Regtest);
+        let p2tr_addr =
+            Address::p2tr_from_xonly(&p2tr_sk.taproot_output_xonly(), Network::Regtest);
+
+        let make_utxo = |sk_val: SecretKey| UtxoInput {
+            outpoint: OutPoint::from_display_hex(&"ef".repeat(32), 0).unwrap(),
+            value_sats: 120_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(sk_val),
+        };
+
+        // 1. StrictAtRest rejects sender-to-change reuse on mint/freeze/change_issuer
+        let reused_change_funding = IssuerFunding::new(
+            vec![make_utxo(issuer_sk.clone())],
+            vec![],
+            issuer_addr.clone(),
+            5,
+        )
+        .with_quantum_hygiene(QuantumHygienePolicy::StrictAtRest);
+        assert!(mint_grant(3, 100_000_000, "mint", Some(next_issuer_addr.clone()), &reused_change_funding).is_err());
+
+        // 2. StrictAtRest rejects raw-key-at-rest P2TR recipient on mint_grant / change_issuer
+        let clean_funding = IssuerFunding::new(
+            vec![make_utxo(issuer_sk.clone())],
+            vec![],
+            fresh_change_addr.clone(),
+            5,
+        )
+        .with_quantum_hygiene(QuantumHygienePolicy::StrictAtRest);
+        assert!(mint_grant(3, 100_000_000, "mint", Some(p2tr_addr.clone()), &clean_funding).is_err());
+        assert!(change_issuer(3, p2tr_addr, &clean_funding).is_err());
+
+        // 3. Single-use authority rotation (`change_issuer` -> fresh hashed-at-rest P2SH-P2WPKH + fresh BTC change)
+        //    succeeds and passes `audit_tx_quantum_exposure` with `tier1_at_rest_clean == true`!
+        let rot_tx = change_issuer(3, next_issuer_addr, &clean_funding).expect("change_issuer");
+        assert!(rot_tx.signed);
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&rot_tx.payload_hex).unwrap()).unwrap(),
+            OmniPayload::ChangeIssuer { property_id: 3 }
+        );
+        let audit_rot = audit_tx_quantum_exposure(&rot_tx.tx);
+        assert!(audit_rot.tier1_at_rest_clean);
+
+        // 4. `bind_pq_recovery` ALWAYS enforces StrictAtRest (even on Permissive funding) and commits 38B MCQR v1
+        let kp = HashMerkleKeypair::from_seed([0x77; 32], 3).unwrap();
+        let permissive_reused = IssuerFunding::new(
+            vec![make_utxo(issuer_sk)],
+            vec![],
+            issuer_addr,
+            5,
+        );
+        assert!(bind_pq_recovery(McqrScheme::HashMerkleWotsSha256, kp.root(), &permissive_reused).is_err());
+        assert!(bind_pq_recovery(McqrScheme::HashMerkleWotsSha256, [0u8; 32], &clean_funding).is_err());
+
+        let mcqr_tx = bind_pq_recovery(McqrScheme::HashMerkleWotsSha256, kp.root(), &clean_funding)
+            .expect("bind_pq_recovery");
+        let audit_mcqr = audit_tx_quantum_exposure(&mcqr_tx.tx);
+        assert!(audit_mcqr.tier1_at_rest_clean);
+        assert_eq!(
+            audit_mcqr.mcqr_binding,
+            Some((McqrScheme::HashMerkleWotsSha256, hex::encode(&kp.root())))
         );
     }
 }

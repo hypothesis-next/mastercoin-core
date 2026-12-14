@@ -34,14 +34,14 @@ Most post-quantum roadmaps assume only Shor's algorithm against elliptic-curve (
 
 ---
 
-## 3. L1 Protections Shipped in PR-1 (`mastercoin-wire` & `mastercoin-tx`)
+## 3. L1 Protections Shipped on `main` (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-issuer`, `mastercoin-indexer`, `mastercoin-proxy`)
 
-### 3.1 Strict At-Rest Quantum Hygiene (`mastercoin-tx::quantum_hygiene`)
+### 3.1 Strict At-Rest Quantum Hygiene (`mastercoin-tx` & `mastercoin-issuer`)
 
-Before any L1 consensus change activates on mainnet, wallet and CLI transaction builders can eliminate **100% of Tier-1 at-rest ECC exposure** by enforcing two deterministic rules (`QuantumHygienePolicy::StrictAtRest`, `--quantum-safe-hygiene`):
+Before any L1 consensus change activates on mainnet, wallet, holder, and managed-property issuer transaction builders can eliminate **100% of Tier-1 at-rest ECC exposure** by enforcing two deterministic rules (`QuantumHygienePolicy::StrictAtRest`, `--quantum-safe-hygiene` on both `mastercoin-tx` and `mastercoin-issuer`):
 
 1. **Reject Raw-Pubkey-At-Rest (`P2TR`) Outputs & Inputs:** Taproot (`OP_1 <32-byte x-only pubkey>`) publishes the spendable elliptic-curve point directly in `scriptPubKey` at funding time, giving an attacker unlimited offline time to run Shor's algorithm before the owner ever spends. Under `StrictAtRest`, outputs must commit via `HASH160` (`P2PKH`, `P2SH`, `P2WPKH`), `SHA-256` (`P2WSH`), or `QSB` (`qs1...`).
-2. **Reject Sender-to-Change Address Reuse:** Spending an input reveals its raw `secp256k1` public key on-chain forever. Sending BTC change or Mastercoin reference outputs back to any input's address turns a hashed-at-rest address into a permanently exposed-key address. `StrictAtRest` hard-rejects transactions whose `change_address` or recipient `scriptPubKey` matches any known input address.
+2. **Reject Sender-to-Change Address Reuse & Rotate Issuer Authority:** Spending an input reveals its raw `secp256k1` public key on-chain forever. Sending BTC change or Mastercoin reference outputs back to any input's address turns a hashed-at-rest address into a permanently exposed-key address. `StrictAtRest` hard-rejects transactions whose `change_address` or recipient `scriptPubKey` matches any input address; managed-property / stablecoin co-op issuers rotate single-use authority to a fresh hashed-at-rest address via `mastercoin-issuer change-issuer --property <id> --new-issuer <addr> --quantum-safe-hygiene`.
 
 Offline audit command for any raw transaction:
 ```sh
@@ -61,7 +61,7 @@ To ensure Mastercoin has an in-tree, zero-dependency (`std`-only) signature and 
 
 ### 3.3 L1 Quantum-Emergency Recovery Binding (`MCQR` v1 over Type 200 `AnyData`)
 
-Because Mastercoin L1 balances live in an explicit node state table (`src/omnicore/tally.cpp`) rather than opaque Bitcoin scripts, holders can pre-register a **32-byte pure-hash recovery commitment** on Bitcoin L1 *today* — with **zero L1 consensus fork** — using mainnet-live Type 200 (`MSC_TYPE_ANYDATA`):
+Because Mastercoin L1 balances live in an explicit node state table (`src/omnicore/tally.cpp`) rather than opaque Bitcoin scripts, holders and issuers can pre-register a **32-byte pure-hash recovery commitment** on Bitcoin L1 *today* — with **zero L1 consensus fork** — using mainnet-live Type 200 (`MSC_TYPE_ANYDATA`):
 
 ```text
 Offset  Size  Field         Description
@@ -73,14 +73,22 @@ Offset  Size  Field         Description
 6..38   32 B  pq_root       32-byte pure-hash public root committed by vin[0]
 ```
 
-- **Total `AnyData` payload:** `38` bytes (`42` bytes encoded with Type 200 header `0x0000_00c8`), fitting easily inside a single standard 80-byte Class C `OP_RETURN` transaction (`mastercoin-tx build-pq-recovery-bind`).
-- **Binding & Rotation Semantics:** An `MCQR` v1 transaction binds its authenticated L1 sender (`vin[0]`) to `pq_root` as of its confirmation block height `H_bind`. If an address rotates its `MCQR` binding while classical ECDSA is still healthy, the latest confirmed binding at or prior to an emergency cutoff height `H_cutoff` (`H_bind <= H_cutoff`) governs; any rotation confirmed in `block_height > H_cutoff` is ignored.
-- **Indexer & Proxy Read RPCs (`mastercoin-indexer`, `mastercoin-proxy`):**
+- **Total `AnyData` payload:** `38` bytes (`42` bytes encoded with Type 200 header `0x0000_00c8`), fitting easily inside a single standard 80-byte Class C `OP_RETURN` transaction (`mastercoin-tx build-pq-recovery-bind` for holders; `mastercoin-issuer bind-pq-recovery` for managed-property treasuries and federated reserves).
+- **Binding & Rotation Semantics:** An `MCQR` v1 transaction binds its authenticated L1 sender (`vin[0]`) to `pq_root` as of its confirmation block height `H_bind`. If an address rotates its `MCQR` binding while classical ECDSA is still healthy, the latest confirmed binding at or prior to an emergency cutoff height `H_cutoff` (`H_bind <= H_cutoff`) governs (with higher `position_in_block` breaking ties within the same block); any rotation confirmed in `block_height > H_cutoff` is ignored.
+- **Indexer, Snapshot Persistence & Proxy Read RPCs (`mastercoin-indexer`, `mastercoin-proxy`):**
+  - `MSCSNAP4` binary snapshots persist the full genesis-to-tip `PqRecoveryState` registry across daemon restarts; indexers loaded from legacy `MSCSNAP1..=3` snapshots (`tip_height > 0`) or partial `--from-height > 1` syncs **fail closed** (JSON-RPC `-8`) rather than returning false-negative `"hasbinding": false` responses.
   - `omni_getpqrecovery "<address>" [cutoff_height]` — inspects the reorg-safe L1 `MCQR` registry (`PqRecoveryState`) for `<address>`, returning the active `MCQR` binding as of `cutoff_height` (defaulting to current `tip_height`) alongside full chronological rotation history.
   - `omni_verifypqclaim "<sender_address>" <cutoff_height> "<new_pq_destination>" "<sig_hex>" ["<network>"]` — verifies a `HashMerkleSignature` (`WOTS+-SHA256`) against the holder's active `MCQR` root at `H_bind <= cutoff_height` using **only `SHA-256`**, and returns the holder's deterministic historical L1 property balances at `cutoff_height`.
+- **Offline Pure-Hash Claim Signing & Verification CLI (`mastercoin-tx`):**
+  ```sh
+  mastercoin-tx pq-sign-claim --seed-file ./pq.seed --height 6 --leaf 0 \
+    --network mainnet --sender <l1_address> --cutoff-height <H_cutoff> --destination <qs1_or_pq_dest>
+  mastercoin-tx pq-verify-claim --root <pq_root_64hex> \
+    --network mainnet --sender <l1_address> --cutoff-height <H_cutoff> --destination <qs1_or_pq_dest> --sig <sig_hex>
+  ```
 - **Emergency Circuit-Breaker Protocol (if Tier-2/3 Fast ECC Break Strikes Bitcoin L1):**
-  1. **Snapshot & Bridge Freeze:** Maintainers and issuers freeze L1-exposed federated reserve addresses (`Type 185` on managed properties) and pin a pre-break Bitcoin block height `H_cutoff` (before mempool ECDSA hijacks began).
-  2. **Hash-Only Ownership Proof:** Any holder whose address recorded an `MCQR` commitment at `H_bind <= H_cutoff` (or holds a `qs1...` QSB balance) signs the deterministic length-prefixed claim digest `SHA256("Mastercoin:MCQR:Claim:v1" || len16_be(network) || network || len16_be(sender_addr) || sender_addr || H_cutoff_u32_be || len16_be(new_pq_dest) || new_pq_dest)` (with `network in {"mainnet", "testnet", "signet", "regtest"}`) using their `HashMerkle` / QSB secret key — proving ownership of their `tally.cpp` balance (`omni_verifypqclaim`) with **zero reliance on ECC, RSA, or lattices**.
+  1. **Snapshot & Bridge Freeze:** Maintainers and issuers freeze L1-exposed federated reserve addresses (`mastercoin-issuer freeze --property <id> --target <reserve_addr>`, `Type 185` on managed properties) and pin a pre-break Bitcoin block height `H_cutoff` (before mempool ECDSA hijacks began).
+  2. **Hash-Only Ownership Proof:** Any holder or treasury whose address recorded an `MCQR` commitment at `H_bind <= H_cutoff` (or holds a `qs1...` QSB balance) signs the deterministic length-prefixed claim digest `SHA256("Mastercoin:MCQR:Claim:v1" || len16_be(network) || network || len16_be(sender_addr) || sender_addr || H_cutoff_u32_be || len16_be(new_pq_dest) || new_pq_dest)` (with `network in {"mainnet", "testnet", "signet", "regtest"}`) via `mastercoin-tx pq-sign-claim` — proving ownership of their `tally.cpp` balance (`omni_verifypqclaim`) with **zero reliance on ECC, RSA, or lattices**.
 
 ---
 
