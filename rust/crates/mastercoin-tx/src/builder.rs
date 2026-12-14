@@ -759,6 +759,83 @@ pub fn build_checkpoint_tx(
     )
 }
 
+/// Assemble (and optionally offline-sign) any Omni Class C transaction under an explicit
+/// [`crate::quantum_hygiene::QuantumHygienePolicy`].
+pub fn build_class_c_tx_with_hygiene(
+    req: &BuildClassCRequest,
+    policy: crate::quantum_hygiene::QuantumHygienePolicy,
+) -> Result<BuiltTransaction, String> {
+    let rcpts: Vec<&Address> = req.recipient.iter().collect();
+    crate::quantum_hygiene::enforce_builder_quantum_hygiene(
+        policy,
+        &req.sender_inputs,
+        &req.fee_inputs,
+        &rcpts,
+        &req.change_address,
+    )?;
+    build_class_c_tx(req)
+}
+
+/// Assemble (and optionally offline-sign) a Class C Simple Send under an explicit
+/// [`crate::quantum_hygiene::QuantumHygienePolicy`].
+pub fn build_simple_send_with_hygiene(
+    req: &BuildSimpleSendRequest,
+    policy: crate::quantum_hygiene::QuantumHygienePolicy,
+) -> Result<BuiltTransaction, String> {
+    crate::quantum_hygiene::enforce_builder_quantum_hygiene(
+        policy,
+        &req.sender_inputs,
+        &req.fee_inputs,
+        &[&req.recipient],
+        &req.change_address,
+    )?;
+    build_simple_send(req)
+}
+
+/// Assemble (and optionally offline-sign) a Class C Type 7 `SendToMany` transaction under an
+/// explicit [`crate::quantum_hygiene::QuantumHygienePolicy`].
+pub fn build_send_to_many_with_hygiene(
+    req: &BuildSendToManyRequest,
+    policy: crate::quantum_hygiene::QuantumHygienePolicy,
+) -> Result<BuiltTransaction, String> {
+    let rcpts: Vec<&Address> = req.recipients.iter().map(|r| &r.address).collect();
+    crate::quantum_hygiene::enforce_builder_quantum_hygiene(
+        policy,
+        &req.sender_inputs,
+        &req.fee_inputs,
+        &rcpts,
+        &req.change_address,
+    )?;
+    build_send_to_many(req)
+}
+
+/// Assemble (and optionally offline-sign) an `MCQR` v1 Type 200 `AnyData` transaction binding
+/// `sender_inputs[0]` on Bitcoin L1 to a 32-byte pure-hash (`HashMerkle` / `SLH-DSA` / `QSB`)
+/// recovery root, automatically enforcing [`crate::quantum_hygiene::QuantumHygienePolicy::StrictAtRest`].
+pub fn build_pq_recovery_bind_tx(
+    binding: &mastercoin_wire::pq_hash::McqrBinding,
+    sender_inputs: Vec<UtxoInput>,
+    fee_inputs: Vec<UtxoInput>,
+    change_address: Address,
+    fee_rate_sat_vb: u64,
+    min_relay_fee_sat_kvb: u64,
+) -> Result<BuiltTransaction, String> {
+    let payload = binding.to_omni_payload().map_err(|e| e.to_string())?;
+    build_class_c_tx_with_hygiene(
+        &BuildClassCRequest {
+            payload,
+            recipient: None,
+            sender_inputs,
+            fee_inputs,
+            change_address,
+            fee_rate_sat_vb,
+            min_relay_fee_sat_kvb,
+            reference_amount_sats: None,
+        },
+        crate::quantum_hygiene::QuantumHygienePolicy::StrictAtRest,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1467,5 +1544,118 @@ mod tests {
             reference_amount_sats: None,
         })
         .is_err());
+    }
+
+    #[test]
+    fn test_strict_quantum_hygiene_and_mcqr_recovery_bind_audit() {
+        use crate::quantum_hygiene::{
+            audit_tx_quantum_exposure, QuantumHygienePolicy, ScriptQuantumPosture,
+        };
+        use mastercoin_wire::pq_hash::{HashMerkleKeypair, McqrBinding, McqrScheme};
+
+        let sender_sk = test_key(91, Network::Regtest);
+        let recip_sk = test_key(92, Network::Regtest);
+        let fresh_change_sk = test_key(93, Network::Regtest);
+
+        let sender_p2wpkh =
+            Address::p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
+        let sender_p2pkh =
+            Address::p2pkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
+        let recip_p2sh =
+            Address::p2sh_p2wpkh_from_pubkey(&recip_sk.compressed_pubkey(), Network::Regtest);
+        let recip_p2tr =
+            Address::p2tr_from_xonly(&recip_sk.taproot_output_xonly(), Network::Regtest);
+        let fresh_change =
+            Address::p2wpkh_from_pubkey(&fresh_change_sk.compressed_pubkey(), Network::Regtest);
+
+        let mk_utxo = || UtxoInput {
+            outpoint: OutPoint::from_display_hex(&hex::encode(&[0x91u8; 32]), 0).unwrap(),
+            value_sats: 50_000,
+            kind: SpendingKind::P2wpkh,
+            secret_key: Some(sender_sk.clone()),
+        };
+
+        // 1. StrictAtRest rejects P2TR recipient (raw key exposed on-chain at rest)
+        let err_p2tr = build_simple_send_with_hygiene(
+            &BuildSimpleSendRequest {
+                property_id: 1,
+                amount: 10_000,
+                recipient: recip_p2tr.clone(),
+                sender_inputs: vec![mk_utxo()],
+                fee_inputs: vec![],
+                change_address: fresh_change.clone(),
+                fee_rate_sat_vb: 5,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            },
+            QuantumHygienePolicy::StrictAtRest,
+        )
+        .unwrap_err();
+        assert!(err_p2tr.contains("P2TR"), "got: {err_p2tr}");
+
+        // 2. StrictAtRest rejects reusing sender's underlying ECC key as change EVEN across
+        //    different address encodings (spending P2WPKH, sending change to P2PKH of same key)!
+        let err_reuse = build_simple_send_with_hygiene(
+            &BuildSimpleSendRequest {
+                property_id: 1,
+                amount: 10_000,
+                recipient: recip_p2sh.clone(),
+                sender_inputs: vec![mk_utxo()],
+                fee_inputs: vec![],
+                change_address: sender_p2pkh.clone(),
+                fee_rate_sat_vb: 5,
+                min_relay_fee_sat_kvb: 3_000,
+                reference_amount_sats: None,
+            },
+            QuantumHygienePolicy::StrictAtRest,
+        )
+        .unwrap_err();
+        assert!(err_reuse.contains("reuses"), "got: {err_reuse}");
+
+        // 3. Permissive build with reused change + P2TR recipient is flagged by raw-tx auditor!
+        let leaky_built = build_simple_send(&BuildSimpleSendRequest {
+            property_id: 1,
+            amount: 10_000,
+            recipient: recip_p2tr,
+            sender_inputs: vec![mk_utxo()],
+            fee_inputs: vec![],
+            change_address: sender_p2wpkh,
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .unwrap();
+        let leaky_report = audit_tx_quantum_exposure(&leaky_built.tx);
+        assert!(!leaky_report.tier1_at_rest_clean);
+        assert_eq!(leaky_report.reused_input_key_vouts, vec![1]);
+        assert_eq!(leaky_report.exposed_key_at_rest_vouts, vec![2]);
+
+        // 4. Pure-hash MCQR recovery binding tx with fresh hashed-at-rest change passes StrictAtRest
+        //    and is recognized cleanly by audit_tx_quantum_exposure!
+        let kp = HashMerkleKeypair::from_seed([0x5au8; 32], 3).unwrap();
+        let binding = McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp.root()).unwrap();
+        let mcqr_built = build_pq_recovery_bind_tx(
+            &binding,
+            vec![mk_utxo()],
+            vec![],
+            fresh_change,
+            5,
+            3_000,
+        )
+        .unwrap();
+        assert!(mcqr_built.signed);
+        let clean_report = audit_tx_quantum_exposure(&mcqr_built.tx);
+        assert!(clean_report.tier1_at_rest_clean);
+        assert_eq!(
+            clean_report.output_postures,
+            vec![
+                ScriptQuantumPosture::NonSpendableData,
+                ScriptQuantumPosture::HashedAtRest160
+            ]
+        );
+        assert_eq!(
+            clean_report.mcqr_binding,
+            Some((McqrScheme::HashMerkleWotsSha256, hex::encode(&kp.root())))
+        );
     }
 }

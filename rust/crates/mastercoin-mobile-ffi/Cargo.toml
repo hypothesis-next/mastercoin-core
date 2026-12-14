@@ -1,0 +1,15 @@
+[package]
+name = "mastercoin-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency std-only Rust C-ABI core for Mastercoin Mobile (iOS / Android / Flutter dart:ffi)"
+
+[lib]
+name = "mastercoin_mobile"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }
+mastercoin-shielded = { path = "../mastercoin-shielded" }

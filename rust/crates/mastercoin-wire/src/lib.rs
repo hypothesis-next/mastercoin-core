@@ -11,6 +11,7 @@ pub mod hash;
 pub mod hex;
 pub mod payload;
 pub mod peg;
+pub mod pq_hash;
 pub mod qsb;
 pub mod script;
 pub mod tx;
@@ -25,6 +26,13 @@ pub use dust::{
 pub use error::WireError;
 pub use payload::OmniPayload;
 pub use peg::{BondWithdrawAction, PegConfig, PegMode, MAX_PEG_ORACLES, MIN_COVERAGE_BUFFER_BPS};
+pub use pq_hash::{
+    ct_eq_32, derive_psk_hybrid_key, hash_commit_256, mcqr_claim_digest,
+    verify_hash_commit_256, verify_hash_merkle_signature, HashMerkleKeypair, HashMerkleSignature,
+    McqrBinding, McqrScheme, WotsPlusPublicKey, WotsPlusSecretKey, WotsPlusSignature,
+    MAX_HASH_MERKLE_HEIGHT, MCQR_ANYDATA_LEN, MCQR_MAGIC, MCQR_VERSION, MIN_HASH_MERKLE_HEIGHT,
+    WOTS_LEN, WOTS_SIG_BYTES,
+};
 pub use qsb::{decode_qsb_address, encode_qsb_address, recognize_qsb_bare, QsbRecognition};
 pub use script::{
     extract_tx_omni_class_c_payload, msc1_checkpoint_script, omni_class_c_script,

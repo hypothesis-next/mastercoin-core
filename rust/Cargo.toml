@@ -12,6 +12,7 @@ members = [
     "crates/mastercoin-desktop",
     "crates/mastercoin-mcp",
     "crates/mastercoin-indexer",
+    "crates/mastercoin-mobile-ffi",
 ]
 
 [workspace.package]

@@ -23,11 +23,13 @@ use mastercoin_tx::sighash::{bip143_p2wsh_sighash, SIGHASH_ALL};
 use mastercoin_wire::address::{Address, AddressKind, Network};
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::{hash160, sha256};
+use mastercoin_wire::hex;
 use mastercoin_wire::payload::OmniPayload;
 use mastercoin_wire::script::omni_class_c_script;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, MAX_MONEY_SATS};
 
 use crate::flow::LOCKTIME_ENABLED_SEQUENCE;
+use crate::wot_store::{field_unique_str, field_unique_u64, parse_json_root_object, JsonVal};
 
 const OP_0: u8 = 0x00;
 const OP_2: u8 = 0x52;
@@ -120,6 +122,14 @@ pub const MIN_DLC_OUTCOMES: usize = 2;
 pub const MAX_DLC_OUTCOMES: usize = 64;
 /// Maximum byte length of `event_id` or an outcome label.
 pub const MAX_DLC_LABEL_BYTES: usize = 256;
+/// Maximum byte length accepted by public DLC JSON parsers (`OracleAnnouncement::from_json`,
+/// `OracleAttestation::from_json`).
+pub const MAX_DLC_JSON_BYTES: usize = 128 * 1024;
+/// Big-endian secp256k1 group order `n`.
+const SECP256K1_N_BE: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
+];
 
 /// Off-chain, reusable Schnorr oracle event announcement (`L2-CONDITIONAL-CONTRACTS.md` §3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +216,254 @@ impl OracleAnnouncement {
         let e = self.outcome_challenge(outcome)?;
         secp_schnorr_outcome_point(&self.nonce_pubkey, &self.oracle_pubkey, &e)
     }
+
+    /// Canonical JSON representation of this `OracleAnnouncement` (including `anticipated_points`
+    /// omitted so the file stays minimal and round-trippable).
+    pub fn to_json(&self) -> Result<String, String> {
+        self.validate()?;
+        let outcomes_json: Vec<String> = self
+            .outcomes
+            .iter()
+            .map(|o| format!("\"{}\"", escape_json_str(o)))
+            .collect();
+        Ok(format!(
+            "{{\"event_id\":\"{}\",\"maturity_height\":{},\"nonce_pubkey\":\"{}\",\"oracle_pubkey\":\"{}\",\"outcomes\":[{}]}}",
+            escape_json_str(&self.event_id),
+            self.maturity_height,
+            hex::encode(&self.nonce_pubkey),
+            hex::encode(&self.oracle_pubkey),
+            outcomes_json.join(","),
+        ))
+    }
+
+    /// Strictly parse and validate an `OracleAnnouncement` from JSON.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        if json.len() > MAX_DLC_JSON_BYTES {
+            return Err(format!(
+                "OracleAnnouncement JSON exceeds maximum size of {} bytes",
+                MAX_DLC_JSON_BYTES
+            ));
+        }
+        let fields = parse_json_root_object(json)?;
+        for (k, _) in &fields {
+            if !matches!(
+                k.as_str(),
+                "event_id"
+                    | "maturity_height"
+                    | "nonce_pubkey"
+                    | "oracle_pubkey"
+                    | "outcomes"
+                    | "anticipated_points"
+            ) {
+                return Err(format!("unknown OracleAnnouncement JSON field '{}'", k));
+            }
+        }
+        let event_id = field_unique_str(&fields, "event_id")?
+            .ok_or("missing 'event_id'")?
+            .to_string();
+        let maturity_u64 =
+            field_unique_u64(&fields, "maturity_height")?.ok_or("missing 'maturity_height'")?;
+        let maturity_height = u32::try_from(maturity_u64)
+            .map_err(|_| "maturity_height exceeds u32::MAX".to_string())?;
+        let oracle_pubkey = parse_strict_hex_33(
+            field_unique_str(&fields, "oracle_pubkey")?.ok_or("missing 'oracle_pubkey'")?,
+            "oracle_pubkey",
+        )?;
+        let nonce_pubkey = parse_strict_hex_33(
+            field_unique_str(&fields, "nonce_pubkey")?.ok_or("missing 'nonce_pubkey'")?,
+            "nonce_pubkey",
+        )?;
+        let mut outcomes: Option<Vec<String>> = None;
+        let mut anticipated_points_val: Option<&Vec<(String, JsonVal)>> = None;
+        for (k, v) in &fields {
+            if k == "outcomes" {
+                if outcomes.is_some() {
+                    return Err("duplicate 'outcomes' field".to_string());
+                }
+                match v {
+                    JsonVal::Array(items) => {
+                        if items.len() > MAX_DLC_OUTCOMES {
+                            return Err(format!(
+                                "outcomes count {} exceeds maximum {}",
+                                items.len(),
+                                MAX_DLC_OUTCOMES
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            match item {
+                                JsonVal::Str(s) => out.push(s.clone()),
+                                _ => {
+                                    return Err("'outcomes' entries must be JSON strings".to_string())
+                                }
+                            }
+                        }
+                        outcomes = Some(out);
+                    }
+                    _ => return Err("'outcomes' must be a JSON array".to_string()),
+                }
+            } else if k == "anticipated_points" {
+                if anticipated_points_val.is_some() {
+                    return Err("duplicate 'anticipated_points' field".to_string());
+                }
+                match v {
+                    JsonVal::Object(entries) => anticipated_points_val = Some(entries),
+                    _ => return Err("'anticipated_points' must be a JSON object".to_string()),
+                }
+            }
+        }
+        let ann = Self {
+            oracle_pubkey,
+            nonce_pubkey,
+            event_id,
+            outcomes: outcomes.ok_or("missing 'outcomes'")?,
+            maturity_height,
+        };
+        ann.validate()?;
+
+        // If `anticipated_points` is present, verify exact 1-to-1 outcome coverage and
+        // cryptographic consistency against `ann.anticipated_outcome_point(outcome)`.
+        if let Some(entries) = anticipated_points_val {
+            if entries.len() != ann.outcomes.len() {
+                return Err(format!(
+                    "'anticipated_points' has {} entries but 'outcomes' has {}",
+                    entries.len(),
+                    ann.outcomes.len()
+                ));
+            }
+            let mut seen_outcomes = BTreeSet::new();
+            for (ok_label, ok_val) in entries {
+                if !seen_outcomes.insert(ok_label.as_str()) {
+                    return Err(format!(
+                        "duplicate key '{}' in 'anticipated_points'",
+                        ok_label
+                    ));
+                }
+                let pt_hex = match ok_val {
+                    JsonVal::Str(s) => s.as_str(),
+                    _ => {
+                        return Err(format!(
+                            "'anticipated_points[\"{}\"]' must be a JSON string",
+                            ok_label
+                        ))
+                    }
+                };
+                let claimed_pt = parse_strict_hex_33(pt_hex, "anticipated_points entry")?;
+                let expected_pt = ann.anticipated_outcome_point(ok_label)?;
+                if claimed_pt != expected_pt {
+                    return Err(format!(
+                        "forged or inconsistent anticipated_point for outcome '{}'",
+                        ok_label
+                    ));
+                }
+            }
+        }
+
+        Ok(ann)
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_strict_hex_bytes(s: &str, expected_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    let expected_chars = expected_bytes * 2;
+    if s.len() != expected_chars || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{} must be exactly {} raw ASCII hex characters (no 0x prefix or whitespace)",
+            label, expected_chars
+        ));
+    }
+    let raw = hex::decode(s).map_err(|e| format!("invalid {} hex: {}", label, e))?;
+    if raw.len() != expected_bytes {
+        return Err(format!(
+            "{} must be {} bytes, got {}",
+            label,
+            expected_bytes,
+            raw.len()
+        ));
+    }
+    Ok(raw)
+}
+
+fn parse_strict_hex_33(s: &str, label: &str) -> Result<[u8; 33], String> {
+    let raw = parse_strict_hex_bytes(s, 33, label)?;
+    let mut out = [0u8; 33];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn parse_strict_hex_32(s: &str, label: &str) -> Result<[u8; 32], String> {
+    let raw = parse_strict_hex_bytes(s, 32, label)?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn validate_secp256k1_scalar(scalar: &[u8; 32], label: &str) -> Result<(), String> {
+    if scalar.iter().all(|&b| b == 0) || *scalar >= SECP256K1_N_BE {
+        return Err(format!("{} out of secp256k1 scalar range [1, n-1]", label));
+    }
+    Ok(())
+}
+
+/// Fixed 162-byte binary encoding for [`EcdsaAdaptorSig`]:
+/// `r_point (33B) || r_adapted (33B) || s_hat (32B) || dleq_c (32B) || dleq_z (32B)`.
+pub const ADAPTOR_SIG_BYTES: usize = 162;
+
+pub fn encode_adaptor_sig(sig: &EcdsaAdaptorSig) -> [u8; ADAPTOR_SIG_BYTES] {
+    let mut out = [0u8; ADAPTOR_SIG_BYTES];
+    out[0..33].copy_from_slice(&sig.r_point);
+    out[33..66].copy_from_slice(&sig.r_adapted);
+    out[66..98].copy_from_slice(&sig.s_hat);
+    out[98..130].copy_from_slice(&sig.dleq_c);
+    out[130..162].copy_from_slice(&sig.dleq_z);
+    out
+}
+
+pub fn decode_adaptor_sig(bytes: &[u8]) -> Result<EcdsaAdaptorSig, String> {
+    if bytes.len() != ADAPTOR_SIG_BYTES {
+        return Err(format!(
+            "adaptor signature must be {} bytes, got {}",
+            ADAPTOR_SIG_BYTES,
+            bytes.len()
+        ));
+    }
+    let mut r_point = [0u8; 33];
+    let mut r_adapted = [0u8; 33];
+    let mut s_hat = [0u8; 32];
+    let mut dleq_c = [0u8; 32];
+    let mut dleq_z = [0u8; 32];
+    r_point.copy_from_slice(&bytes[0..33]);
+    r_adapted.copy_from_slice(&bytes[33..66]);
+    s_hat.copy_from_slice(&bytes[66..98]);
+    dleq_c.copy_from_slice(&bytes[98..130]);
+    dleq_z.copy_from_slice(&bytes[130..162]);
+    validate_compressed_pubkey(&r_point).map_err(|e| format!("invalid r_point: {}", e))?;
+    validate_compressed_pubkey(&r_adapted).map_err(|e| format!("invalid r_adapted: {}", e))?;
+    validate_secp256k1_scalar(&s_hat, "s_hat")?;
+    validate_secp256k1_scalar(&dleq_c, "dleq_c")?;
+    validate_secp256k1_scalar(&dleq_z, "dleq_z")?;
+    Ok(EcdsaAdaptorSig {
+        r_point,
+        r_adapted,
+        s_hat,
+        dleq_c,
+        dleq_z,
+    })
 }
 
 /// Oracle Schnorr attestation `s_i = r_O + e_i * sk_O mod n` for an announced event outcome.
@@ -265,6 +523,73 @@ impl OracleAttestation {
             return Err("oracle attestation scalar does not match anticipated outcome point".to_string());
         }
         Ok(())
+    }
+
+    /// Canonical JSON representation of this `OracleAttestation`.
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"event_id\":\"{}\",\"nonce_pubkey\":\"{}\",\"oracle_pubkey\":\"{}\",\"outcome\":\"{}\",\"scalar_s\":\"{}\"}}",
+            escape_json_str(&self.event_id),
+            hex::encode(&self.nonce_pubkey),
+            hex::encode(&self.oracle_pubkey),
+            escape_json_str(&self.outcome),
+            hex::encode(&self.scalar_s),
+        )
+    }
+
+    /// Strictly parse and validate an `OracleAttestation` from JSON.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        if json.len() > MAX_DLC_JSON_BYTES {
+            return Err(format!(
+                "OracleAttestation JSON exceeds maximum size of {} bytes",
+                MAX_DLC_JSON_BYTES
+            ));
+        }
+        let fields = parse_json_root_object(json)?;
+        for (k, _) in &fields {
+            if !matches!(
+                k.as_str(),
+                "event_id" | "nonce_pubkey" | "oracle_pubkey" | "outcome" | "scalar_s"
+            ) {
+                return Err(format!("unknown OracleAttestation JSON field '{}'", k));
+            }
+        }
+        let event_id = field_unique_str(&fields, "event_id")?
+            .ok_or("missing 'event_id'")?
+            .to_string();
+        let outcome = field_unique_str(&fields, "outcome")?
+            .ok_or("missing 'outcome'")?
+            .to_string();
+        if event_id.is_empty() || event_id.len() > MAX_DLC_LABEL_BYTES {
+            return Err("attestation event_id length out of bounds".to_string());
+        }
+        if outcome.is_empty() || outcome.len() > MAX_DLC_LABEL_BYTES {
+            return Err("attestation outcome length out of bounds".to_string());
+        }
+        let oracle_pubkey = parse_strict_hex_33(
+            field_unique_str(&fields, "oracle_pubkey")?.ok_or("missing 'oracle_pubkey'")?,
+            "oracle_pubkey",
+        )?;
+        let nonce_pubkey = parse_strict_hex_33(
+            field_unique_str(&fields, "nonce_pubkey")?.ok_or("missing 'nonce_pubkey'")?,
+            "nonce_pubkey",
+        )?;
+        let scalar_s = parse_strict_hex_32(
+            field_unique_str(&fields, "scalar_s")?.ok_or("missing 'scalar_s'")?,
+            "scalar_s",
+        )?;
+        validate_compressed_pubkey(&oracle_pubkey)
+            .map_err(|e| format!("invalid oracle_pubkey: {}", e))?;
+        validate_compressed_pubkey(&nonce_pubkey)
+            .map_err(|e| format!("invalid nonce_pubkey: {}", e))?;
+        validate_secp256k1_scalar(&scalar_s, "scalar_s")?;
+        Ok(Self {
+            oracle_pubkey,
+            nonce_pubkey,
+            event_id,
+            outcome,
+            scalar_s,
+        })
     }
 }
 
@@ -1397,5 +1722,80 @@ mod tests {
             announcements: Vec::new(),
         };
         assert!(bad_quorum.combine_attestations(&[]).is_err());
+    }
+
+    #[test]
+    fn json_and_adaptor_sig_codecs_roundtrip_and_reject_malformed() {
+        let oracle_sk = sk(41);
+        let r_sk = nonce_scalar(42);
+        let ann = OracleAnnouncement {
+            oracle_pubkey: oracle_sk.compressed_pubkey(),
+            nonce_pubkey: secp_point_from_scalar(&r_sk).unwrap(),
+            event_id: "BTC/USD \"2026\"\nclose".to_string(),
+            outcomes: vec!["UP".to_string(), "DOWN".to_string()],
+            maturity_height: 912_345,
+        };
+        let ann_json = ann.to_json().unwrap();
+        assert_eq!(OracleAnnouncement::from_json(&ann_json).unwrap(), ann);
+
+        // Unknown field rejected
+        let bad_ann = ann_json.replace("}", ",\"extra\":1}");
+        assert!(OracleAnnouncement::from_json(&bad_ann).is_err());
+
+        // Valid `anticipated_points` roundtrips; forged, duplicate, or wrong-type rejected (H2)
+        let up_pt = hex::encode(&ann.anticipated_outcome_point("UP").unwrap());
+        let dn_pt = hex::encode(&ann.anticipated_outcome_point("DOWN").unwrap());
+        let with_pts = ann_json.replace(
+            "}",
+            &format!(",\"anticipated_points\":{{\"UP\":\"{}\",\"DOWN\":\"{}\"}}}}", up_pt, dn_pt),
+        );
+        assert_eq!(OracleAnnouncement::from_json(&with_pts).unwrap(), ann);
+        // Forged point (swapped UP/DOWN) MUST be rejected!
+        let forged_pts = ann_json.replace(
+            "}",
+            &format!(",\"anticipated_points\":{{\"UP\":\"{}\",\"DOWN\":\"{}\"}}}}", dn_pt, dn_pt),
+        );
+        assert!(OracleAnnouncement::from_json(&forged_pts).is_err());
+        // Duplicate or non-object anticipated_points MUST be rejected
+        let null_pts = ann_json.replace("}", ",\"anticipated_points\":null}");
+        assert!(OracleAnnouncement::from_json(&null_pts).is_err());
+        // Oversized JSON rejected (M4)
+        let huge = " ".repeat(MAX_DLC_JSON_BYTES + 1);
+        assert!(OracleAnnouncement::from_json(&huge).is_err());
+        assert!(OracleAttestation::from_json(&huge).is_err());
+        // 0x-prefixed hex rejected (L1)
+        let ox_ann = ann_json.replace(&hex::encode(&ann.oracle_pubkey), &format!("0x{}", hex::encode(&ann.oracle_pubkey)));
+        assert!(OracleAnnouncement::from_json(&ox_ann).is_err());
+
+        let att = OracleAttestation::sign(&ann, &r_sk, &oracle_sk, "UP").unwrap();
+        let att_json = att.to_json();
+        assert_eq!(OracleAttestation::from_json(&att_json).unwrap(), att);
+        assert!(OracleAttestation::from_json(&att_json.replace("}", ",\"bogus\":true}")).is_err());
+        // Zero and >= n scalars rejected in OracleAttestation::from_json (M1)
+        let zero_att = att_json.replace(&hex::encode(&att.scalar_s), &"00".repeat(32));
+        assert!(OracleAttestation::from_json(&zero_att).is_err());
+        let ge_n_att = att_json.replace(&hex::encode(&att.scalar_s), &hex::encode(&SECP256K1_N_BE));
+        assert!(OracleAttestation::from_json(&ge_n_att).is_err());
+
+        // Adaptor sig 162-byte encode/decode roundtrip + length/curve/scalar rejection (M1)
+        let alice_sk = sk(51);
+        let msg = [0xab; 32];
+        let pt = ann.anticipated_outcome_point("UP").unwrap();
+        let sig = ecdsa_adaptor_sign(&alice_sk, &msg, &pt).unwrap();
+        let enc = encode_adaptor_sig(&sig);
+        assert_eq!(decode_adaptor_sig(&enc).unwrap(), sig);
+        assert!(decode_adaptor_sig(&enc[..161]).is_err());
+        let mut bad_enc = enc;
+        bad_enc[0] = 0x05; // invalid compressed prefix
+        assert!(decode_adaptor_sig(&bad_enc).is_err());
+        let mut zero_shat = enc;
+        zero_shat[66..98].fill(0);
+        assert!(decode_adaptor_sig(&zero_shat).is_err());
+        let mut n_dleq_c = enc;
+        n_dleq_c[98..130].copy_from_slice(&SECP256K1_N_BE);
+        assert!(decode_adaptor_sig(&n_dleq_c).is_err());
+        let mut zero_dleq_z = enc;
+        zero_dleq_z[130..162].fill(0);
+        assert!(decode_adaptor_sig(&zero_dleq_z).is_err());
     }
 }

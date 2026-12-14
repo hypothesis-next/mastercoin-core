@@ -3,6 +3,8 @@
 c38b4d80660244b3ed7ef8155ffbaea23619bf8d81d1223c568868b6d4db05b2  arm-linux-gnueabihf/omnicore-8daa6a7c695d-arm-linux-gnueabihf-debug.tar.gz
 28307db2257caf33c4b3a39b70529340c8e5e8a3ffe0a524a2aef9f3f1fa8c64  arm-linux-gnueabihf/omnicore-8daa6a7c695d-arm-linux-gnueabihf.tar.gz
 23955baaef5766ea5d49796e78adf88d163dc3592c99f0121f7bb95edae8cca0  dist-archive/omnicore-8daa6a7c695d.tar.gz
+07d76668a13c92ffdb857a05c8a5f9bc6cd53c23a192970578ec38adf6415737  riscv64-linux-gnu/omnicore-8daa6a7c695d-riscv64-linux-gnu-debug.tar.gz
+4354e526e4dd093368c7e289f520c34b296d16f48101182664ddcb1ce58b15b0  riscv64-linux-gnu/omnicore-8daa6a7c695d-riscv64-linux-gnu.tar.gz
 91158e86258ca72cb4a74cc5270dbb52384f6120617e533e22b0ad55d2d65227  x86_64-linux-gnu/omnicore-8daa6a7c695d-x86_64-linux-gnu-debug.tar.gz
 8c977f0b40c045ea92455e2344beadef385722308f4ee5caf2ddc4edc3a38336  x86_64-linux-gnu/omnicore-8daa6a7c695d-x86_64-linux-gnu.tar.gz
 04b89226733ebbba30149e10aa9eaa0d516404d95dc3249bda26d22d28bafb64  x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-debug.zip
