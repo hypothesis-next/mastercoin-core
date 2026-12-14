@@ -1262,10 +1262,19 @@ fn dispatch_omni_method(
                     ),
                 );
             }
-            let min_h = state
-                .pq_recovery
-                .min_indexed_height
-                .max(state.voting.min_indexed_height);
+            if state.pq_recovery.min_indexed_height > 0 {
+                return (
+                    500,
+                    rpc_err(
+                        id_json,
+                        -8,
+                        &format!(
+                            "MCQR registry incomplete: AnyData history prior to height {} was not indexed; resync from genesis",
+                            state.pq_recovery.min_indexed_height
+                        ),
+                    ),
+                );
+            }
             let query_height = if params.len() == 2 {
                 let Some(h) = params[1].as_u32() else {
                     return (
@@ -1273,15 +1282,15 @@ fn dispatch_omni_method(
                         rpc_err(id_json, -32602, "cutoff_height must be a u32"),
                     );
                 };
-                if h < min_h || h > state.tip_height {
+                if h > state.tip_height {
                     return (
                         500,
                         rpc_err(
                             id_json,
                             -8,
                             &format!(
-                                "cutoff_height {} out of indexed range {}..={}",
-                                h, min_h, state.tip_height
+                                "cutoff_height {} out of indexed range 0..={}",
+                                h, state.tip_height
                             ),
                         ),
                     );
@@ -1298,10 +1307,9 @@ fn dispatch_omni_method(
             };
             let hist_items: Vec<String> = history.iter().map(format_mcqr_binding_json).collect();
             let obj = format!(
-                "{{\"address\":\"{}\",\"tipheight\":{},\"minindexedheight\":{},\"queryheight\":{},\"hasbinding\":{},\"activebinding\":{},\"history\":[{}]}}",
+                "{{\"address\":\"{}\",\"tipheight\":{},\"minindexedheight\":0,\"queryheight\":{},\"hasbinding\":{},\"activebinding\":{},\"history\":[{}]}}",
                 json_escape(addr),
                 state.tip_height,
-                min_h,
                 query_height,
                 active.is_some(),
                 active_json,
@@ -2348,6 +2356,24 @@ mod history_rpc_tests {
         assert_eq!(st, 500);
         assert!(err_oversize.contains("-8"), "got: {err_oversize}");
 
+        //    e) Non-hex `signature_hex` MUST return HTTP 500 `-8` uniformly even when sender has NO binding
+        let (st, err_nonhex) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str("bcrt1q_unbound_holder_addr".to_string()),
+                JsonParam::Num("102".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str("zzzz_not_hex".to_string()),
+            ],
+            "11",
+            &idx.state,
+        );
+        assert_eq!(st, 500);
+        assert!(
+            err_nonhex.contains("not valid hexadecimal"),
+            "got: {err_nonhex}"
+        );
+
         // 4. Reorg safety: rollback block 103 and connect clean block 103_fork_b -> `kp_attacker`
         //    is completely purged from `history`!
         idx.rollback_to_before(103).unwrap();
@@ -2360,6 +2386,135 @@ mod history_rpc_tests {
                 .unwrap()
                 .pq_root,
             kp2.root()
+        );
+
+        // 5. Same-block dual rotation: two MCQR bindings by `bob` in block 104 (`position_in_block` 0 vs 1)
+        //    -> higher `position_in_block` (`kp_bob_b`) wins!
+        let bob = "bcrt1q_bob_same_block_rotate".to_string();
+        let kp_bob_a = HashMerkleKeypair::from_seed([0x81; 32], 2).unwrap();
+        let kp_bob_b = HashMerkleKeypair::from_seed([0x82; 32], 2).unwrap();
+        let bind_bob_a =
+            McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp_bob_a.root()).unwrap();
+        let bind_bob_b =
+            McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp_bob_b.root()).unwrap();
+        idx.connect_block(
+            104,
+            "b104".into(),
+            &[
+                ptx(
+                    &"09".repeat(32),
+                    &bob,
+                    None,
+                    bind_bob_a.to_omni_payload().unwrap(),
+                ),
+                ptx(
+                    &"0a".repeat(32),
+                    &bob,
+                    None,
+                    bind_bob_b.to_omni_payload().unwrap(),
+                ),
+            ],
+        );
+        let bob_active = idx.state.pq_recovery.active_binding_at(&bob, 104).unwrap();
+        assert_eq!(bob_active.position_in_block, 1);
+        assert_eq!(bob_active.pq_root, kp_bob_b.root());
+
+        // 6. `MSCSNAP4` snapshot persistence across daemon restart (`--save-snapshot` / `--load-snapshot`):
+        //    Save at height 104, reload into a fresh ReorgSafeIndexer, advance to 105, and verify BOTH
+        //    pre-snapshot `omni_getpqrecovery` queries (`101`, `105` default) AND post-snapshot
+        //    `omni_verifypqclaim` at `105` preserve Alice's pre-snapshot `kp2` binding and `400.00000000` balance!
+        let snap4 = idx.state.to_snapshot_bytes();
+        assert_eq!(&snap4[..8], b"MSCSNAP4");
+        let reloaded_state = OmniState::from_snapshot_bytes(&snap4).expect("reload MSCSNAP4");
+        assert_eq!(reloaded_state.pq_recovery.min_indexed_height, 0);
+        let mut reloaded_idx = ReorgSafeIndexer::from_state(reloaded_state, 16);
+        reloaded_idx.connect_block(105, "b105".into(), &[]);
+
+        let (st, rec_after_snap_tip) = dispatch_omni_method(
+            "omni_getpqrecovery",
+            &[JsonParam::Str(alice.clone())],
+            "12",
+            &reloaded_idx.state,
+        );
+        assert_eq!(st, 200, "got: {rec_after_snap_tip}");
+        assert!(rec_after_snap_tip.contains("\"hasbinding\":true"));
+        assert!(rec_after_snap_tip.contains(&mastercoin_wire::hex::encode(&kp2.root())));
+
+        let (st, rec_after_snap_101) = dispatch_omni_method(
+            "omni_getpqrecovery",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("101".to_string()),
+            ],
+            "13",
+            &reloaded_idx.state,
+        );
+        assert_eq!(st, 200, "got: {rec_after_snap_101}");
+        assert!(rec_after_snap_101.contains(&mastercoin_wire::hex::encode(&kp1.root())));
+
+        let digest_105 = mcqr_claim_digest(Network::Regtest, &alice, 105, qsb_dest).unwrap();
+        let sig_105 = kp2.sign_at_leaf(2, &digest_105).unwrap();
+        let (st, claim_after_snap) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("105".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str(mastercoin_wire::hex::encode(&sig_105.to_bytes())),
+            ],
+            "14",
+            &reloaded_idx.state,
+        );
+        assert_eq!(st, 200, "got: {claim_after_snap}");
+        assert!(claim_after_snap.contains("\"valid\":true"));
+        assert!(claim_after_snap.contains("\"balance\":\"400.00000000\""));
+
+        // Non-monotonic MCQR history tampered into an MSCSNAP4 snapshot MUST be rejected on load
+        let mut bad_pq_state = reloaded_idx.state.clone();
+        bad_pq_state
+            .pq_recovery
+            .bindings_by_address
+            .get_mut(&bob)
+            .unwrap()
+            .swap(0, 1);
+        assert!(OmniState::from_snapshot_bytes(&bad_pq_state.to_snapshot_bytes()).is_err());
+
+        // 7. Legacy `MSCSNAP3` / partial-sync (`min_indexed_height > 0`) MUST fail closed (`-8`)
+        //    even after advancing past the snapshot tip, never returning false-negative `"hasbinding":false`!
+        let mut partial_state = reloaded_idx.state.clone();
+        partial_state.pq_recovery = crate::pq_recovery::PqRecoveryState::seed_from_snapshot(104);
+        let mut partial_idx = ReorgSafeIndexer::from_state(partial_state, 16);
+        partial_idx.connect_block(106, "b106".into(), &[]);
+
+        let (st, fail_closed_get) = dispatch_omni_method(
+            "omni_getpqrecovery",
+            &[JsonParam::Str(alice.clone())],
+            "15",
+            &partial_idx.state,
+        );
+        assert_eq!(st, 500, "got: {fail_closed_get}");
+        assert!(
+            fail_closed_get.contains("MCQR registry incomplete"),
+            "got: {fail_closed_get}"
+        );
+
+        let digest_106 = mcqr_claim_digest(Network::Regtest, &alice, 106, qsb_dest).unwrap();
+        let sig_106 = kp2.sign_at_leaf(3, &digest_106).unwrap();
+        let (st, fail_closed_verify) = dispatch_omni_method(
+            "omni_verifypqclaim",
+            &[
+                JsonParam::Str(alice.clone()),
+                JsonParam::Num("106".to_string()),
+                JsonParam::Str(qsb_dest.to_string()),
+                JsonParam::Str(mastercoin_wire::hex::encode(&sig_106.to_bytes())),
+            ],
+            "16",
+            &partial_idx.state,
+        );
+        assert_eq!(st, 500, "got: {fail_closed_verify}");
+        assert!(
+            fail_closed_verify.contains("MCQR registry incomplete"),
+            "got: {fail_closed_verify}"
         );
     }
 }

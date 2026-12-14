@@ -37,7 +37,7 @@ const EXODUS_MAINNET_STR: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
 /// Testnet/regtest Exodus address (never eligible for `MCQR` holder recovery).
 const EXODUS_TESTNET_STR: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
 
-fn is_exodus_str(addr: &str) -> bool {
+pub(crate) fn is_exodus_str(addr: &str) -> bool {
     addr == EXODUS_MAINNET_STR || addr == EXODUS_TESTNET_STR
 }
 
@@ -91,8 +91,9 @@ pub struct VerifiedPqClaimReport {
 /// Reorg-safe L1 `MCQR` v1 query index attached to `OmniState`.
 #[derive(Debug, Clone, Default)]
 pub struct PqRecoveryState {
-    /// Earliest block height covered by `AnyData` `MCQR` indexing (`0` for genesis sync,
-    /// `tip_height` when seeded from an `MSCSNAP2` consensus snapshot).
+    /// Earliest block height covered by `AnyData` `MCQR` indexing (`0` for genesis sync and
+    /// `MSCSNAP4` snapshots saved from a genesis sync; `> 0` for legacy `MSCSNAP1..3` snapshots
+    /// at `tip_height > 0` or partial `--from-height > 1` syncs, which fail closed on queries).
     pub min_indexed_height: u32,
     /// Per-address chronological `MCQR` v1 bindings ordered by `(block_height, position_in_block)`.
     pub bindings_by_address: BTreeMap<String, Vec<IndexedMcqrBinding>>,
@@ -173,9 +174,10 @@ impl PqRecoveryState {
     /// Verify a pure-hash emergency claim signature against the holder's active `MCQR` v1 binding
     /// at `cutoff_height` and reconstruct their historical L1 balances as of `cutoff_height`.
     ///
-    /// Returns `Err(String)` only when input parameters (`network_tag_override`, `sender_address`,
-    /// `new_pq_destination`, `cutoff_height`, or oversized `signature_hex`) are syntactically
-    /// invalid or outside indexed history; cryptographic/binding mismatches return
+    /// Returns `Err(String)` when the `MCQR` registry lacks genesis history (`min_indexed_height > 0`)
+    /// or input parameters (`network_tag_override`, `sender_address`, `new_pq_destination`,
+    /// `cutoff_height`, or non-hex/oversized `signature_hex`) are syntactically invalid or outside
+    /// indexed balance history; cryptographic/binding mismatches return
     /// `Ok(VerifiedPqClaimReport { valid: false, reason: Some(...), .. })`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_emergency_claim(
@@ -190,6 +192,13 @@ impl PqRecoveryState {
         signature_hex: &str,
         network_tag_override: Option<&str>,
     ) -> Result<VerifiedPqClaimReport, String> {
+        if self.min_indexed_height > 0 {
+            return Err(format!(
+                "MCQR registry incomplete: AnyData history prior to height {} was not indexed; resync from genesis",
+                self.min_indexed_height
+            ));
+        }
+
         let sender = sender_address.trim();
         let dest = new_pq_destination.trim();
         let sig_trimmed = signature_hex.trim();
@@ -212,11 +221,10 @@ impl PqRecoveryState {
             );
         }
 
-        let min_h = self.min_indexed_height.max(voting.min_indexed_height);
-        if cutoff_height < min_h || cutoff_height > tip_height {
+        if cutoff_height < voting.min_indexed_height || cutoff_height > tip_height {
             return Err(format!(
-                "cutoff_height {} out of indexed range {}..={}",
-                cutoff_height, min_h, tip_height
+                "cutoff_height {} out of indexed balance range {}..={}",
+                cutoff_height, voting.min_indexed_height, tip_height
             ));
         }
 
@@ -226,6 +234,8 @@ impl PqRecoveryState {
                 MAX_PQ_CLAIM_SIG_HEX_LEN
             ));
         }
+        let sig_bytes = hex::decode(sig_trimmed)
+            .map_err(|_| "signature_hex is not valid hexadecimal".to_string())?;
 
         let net_raw = network_tag_override.unwrap_or_else(|| network_tag(state_network));
         let canonical_net = match net_raw.trim().to_ascii_lowercase().as_str() {
@@ -280,12 +290,6 @@ impl PqRecoveryState {
             });
         }
 
-        let sig_bytes = match hex::decode(sig_trimmed) {
-            Ok(b) => b,
-            Err(_) => {
-                return Err("signature_hex is not valid hexadecimal".to_string());
-            }
-        };
         let sig = match HashMerkleSignature::from_bytes(&sig_bytes) {
             Ok(s) => s,
             Err(e) => {

@@ -1889,7 +1889,7 @@ impl OmniState {
     }
 
     /// Serialize the full deterministic `OmniState` into a portable binary snapshot
-    /// (`MSCSNAP3` header + little-endian canonical fields + trailing 32-byte SHA-256 checksum).
+    /// (`MSCSNAP4` header + little-endian canonical fields + trailing 32-byte SHA-256 checksum).
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         fn write_str(out: &mut Vec<u8>, s: &str) {
             let bytes = s.as_bytes();
@@ -1898,7 +1898,7 @@ impl OmniState {
         }
 
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MSCSNAP3");
+        buf.extend_from_slice(b"MSCSNAP4");
         buf.push(match self.network {
             Network::Mainnet => 0,
             Network::Testnet => 1,
@@ -2028,16 +2028,39 @@ impl OmniState {
             }
         }
 
+        // MSCSNAP4 extension: L1 MCQR quantum-emergency recovery registry
+        buf.extend_from_slice(&self.pq_recovery.min_indexed_height.to_le_bytes());
+        let non_empty_pq_addrs: Vec<(&String, &Vec<crate::pq_recovery::IndexedMcqrBinding>)> = self
+            .pq_recovery
+            .bindings_by_address
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .collect();
+        buf.extend_from_slice(&(non_empty_pq_addrs.len() as u32).to_le_bytes());
+        for (addr, list) in non_empty_pq_addrs {
+            write_str(&mut buf, addr);
+            buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for b in list {
+                buf.push(b.scheme as u8);
+                buf.extend_from_slice(&b.pq_root);
+                buf.extend_from_slice(&b.block_height.to_le_bytes());
+                let pos_u32 = u32::try_from(b.position_in_block).unwrap_or(u32::MAX);
+                buf.extend_from_slice(&pos_u32.to_le_bytes());
+                write_str(&mut buf, &b.txid);
+            }
+        }
+
         let digest = sha256(&buf);
         buf.extend_from_slice(&digest);
         buf
     }
 
-    /// Deserialize and SHA-256-verify a binary `MSCSNAP1`, `MSCSNAP2`, or `MSCSNAP3` snapshot.
+    /// Deserialize and SHA-256-verify a binary `MSCSNAP1`, `MSCSNAP2`, `MSCSNAP3`, or `MSCSNAP4` snapshot.
     pub fn from_snapshot_bytes(raw: &[u8]) -> Result<Self, String> {
         const MAGIC_V1: &[u8; 8] = b"MSCSNAP1";
         const MAGIC_V2: &[u8; 8] = b"MSCSNAP2";
         const MAGIC_V3: &[u8; 8] = b"MSCSNAP3";
+        const MAGIC_V4: &[u8; 8] = b"MSCSNAP4";
         const MAX_STR_LEN: usize = 65_536;
 
         if raw.len() < 8 + 32 {
@@ -2049,8 +2072,13 @@ impl OmniState {
             2
         } else if &raw[..8] == MAGIC_V3 {
             3
+        } else if &raw[..8] == MAGIC_V4 {
+            4
         } else {
-            return Err("invalid snapshot magic (expected MSCSNAP1, MSCSNAP2, or MSCSNAP3)".to_string());
+            return Err(
+                "invalid snapshot magic (expected MSCSNAP1, MSCSNAP2, MSCSNAP3, or MSCSNAP4)"
+                    .to_string(),
+            );
         };
         let body = &raw[..raw.len() - 32];
         let expected_hash = &raw[raw.len() - 32..];
@@ -2460,6 +2488,89 @@ impl OmniState {
             }
         }
 
+        let pq_recovery = if version >= 4 {
+            let pq_min_indexed_height = r.read_u32()?;
+            if pq_min_indexed_height > tip_height {
+                return Err(format!(
+                    "pq_recovery min_indexed_height {} > snapshot tip_height {}",
+                    pq_min_indexed_height, tip_height
+                ));
+            }
+            // Minimum bytes per address entry: 4B addr_len + 1B addr + 4B bind_count + 109B single binding = 118B
+            let addr_count = r.read_count(118)?;
+            let mut bindings_by_address = BTreeMap::new();
+            for _ in 0..addr_count {
+                let addr = r.read_str()?;
+                if addr.is_empty()
+                    || addr.len() > 128
+                    || !addr.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                    || crate::pq_recovery::is_exodus_str(&addr)
+                {
+                    return Err("invalid MCQR sender address in snapshot".to_string());
+                }
+                // Minimum bytes per binding: 1B scheme + 32B root + 4B height + 4B pos + 4B txid_len + 64B txid = 109B
+                let bind_count = r.read_count(109)?;
+                if bind_count == 0 {
+                    return Err("empty MCQR binding list for address in snapshot".to_string());
+                }
+                let mut list = Vec::with_capacity(bind_count.min(1024));
+                let mut prev_order: Option<(u32, usize)> = None;
+                for _ in 0..bind_count {
+                    let scheme_u8 = r.read_u8()?;
+                    let scheme = mastercoin_wire::pq_hash::McqrScheme::from_u8(scheme_u8)
+                        .map_err(|e| format!("invalid MCQR scheme in snapshot: {}", e))?;
+                    let root_slice = r.read_exact(32)?;
+                    let mut pq_root = [0u8; 32];
+                    pq_root.copy_from_slice(root_slice);
+                    if pq_root == [0u8; 32] {
+                        return Err("all-zero MCQR pq_root in snapshot".to_string());
+                    }
+                    let block_height = r.read_u32()?;
+                    if block_height < pq_min_indexed_height || block_height > tip_height {
+                        return Err(format!(
+                            "MCQR binding block_height {} outside {}..={} in snapshot",
+                            block_height, pq_min_indexed_height, tip_height
+                        ));
+                    }
+                    let position_in_block = r.read_u32()? as usize;
+                    if let Some(prev) = prev_order {
+                        if (block_height, position_in_block) <= prev {
+                            return Err(
+                                "non-monotonic MCQR (block_height, position_in_block) in snapshot"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    prev_order = Some((block_height, position_in_block));
+                    let txid = r.read_str()?;
+                    if txid.len() != 64
+                        || !txid
+                            .bytes()
+                            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+                    {
+                        return Err("non-canonical 64-hex MCQR txid in snapshot".to_string());
+                    }
+                    list.push(crate::pq_recovery::IndexedMcqrBinding {
+                        sender: addr.clone(),
+                        scheme,
+                        pq_root,
+                        block_height,
+                        position_in_block,
+                        txid,
+                    });
+                }
+                if bindings_by_address.insert(addr, list).is_some() {
+                    return Err("duplicate MCQR sender address in snapshot".to_string());
+                }
+            }
+            PqRecoveryState {
+                min_indexed_height: pq_min_indexed_height,
+                bindings_by_address,
+            }
+        } else {
+            PqRecoveryState::seed_from_snapshot(tip_height)
+        };
+
         if r.remaining() != 0 {
             return Err(format!(
                 "snapshot has {} unexpected trailing bytes",
@@ -2469,7 +2580,6 @@ impl OmniState {
 
         let voting =
             VotingState::seed_from_snapshot(tip_height, &properties, &balances, &reserved, &frozen);
-        let pq_recovery = PqRecoveryState::seed_from_snapshot(tip_height);
 
         Ok(OmniState {
             network,

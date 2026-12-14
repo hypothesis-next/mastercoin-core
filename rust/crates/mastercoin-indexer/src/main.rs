@@ -183,6 +183,10 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         if h > tip {
             return Err(format!("from-height {} > tip {}", h, tip));
         }
+        if h > 1 {
+            indexer.state.pq_recovery.min_indexed_height = h;
+            indexer.state.voting.min_indexed_height = h;
+        }
         h
     };
 
