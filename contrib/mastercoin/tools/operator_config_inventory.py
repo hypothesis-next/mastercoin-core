@@ -1866,7 +1866,7 @@ def main(argv=None):
         return 0
 
     if args.markdown:
-        print(render_markdown(inv))
+        sys.stdout.write(render_markdown(inv).rstrip("\n") + "\n")
     else:
         json.dump(inv, sys.stdout, indent=2)
         print()
