@@ -148,10 +148,10 @@ diff -u doc/mastercoin/guix-3403aa290631-SHA256SUMS.part \
   mismatch/404; `depends/` automatically fell back to
   `https://bitcoincore.org/depends-sources` and verified SHA-256 checksums.
 
-### Multi-target Guix build record (`8daa6a7c695d` — Linux x86_64, Linux ARM64, Linux ARM32, Windows x64)
+### Multi-target Guix build record (`8daa6a7c695d` — Linux x86_64, Linux ARM64, Linux ARM32, Linux RISC-V 64, Windows x64)
 
 Following the initial `x86_64-linux-gnu` verification on `3403aa290631`,
-Guix reproducibility was verified across four non-macOS release
+Guix reproducibility was verified across all five non-macOS release
 targets on unified commit `8daa6a7c695d7d46992c999bf618dbb10992457c` (which
 includes `9a71c44fc5`, the Win64 Qt5 `depends/` portability fix, and PR #97
 QSB security fixes):
@@ -159,15 +159,15 @@ QSB security fixes):
 - **Commit built:** `8daa6a7c695d7d46992c999bf618dbb10992457c` (`main` line,
   `SOURCE_DATE_EPOCH=1797141816`)
 - **Targets (`HOSTS`):** `aarch64-linux-gnu`, `arm-linux-gnueabihf`,
-  `x86_64-linux-gnu`, `x86_64-w64-mingw32`
+  `riscv64-linux-gnu`, `x86_64-linux-gnu`, `x86_64-w64-mingw32`
 - **Guix channel & time-machine:** `guix (GNU Guix) 3117a4449d978d95e3250035bb8ce7126639f207`
   (`https://codeberg.org/guix/guix.git`), pinned `guix time-machine` commit
   `998eda3067c7d21e0d9bb3310d2f5a14b8f1c681`
-- **Self-reproducibility verdict:** **MATCH (11/11 artifacts)** — two
+- **Self-reproducibility verdict:** **MATCH (13/13 artifacts)** — two
   independent clean checkouts (`multi-run1` and `multi-run2`), rebuilding
   `depends/` from scratch for every target while sharing only `/gnu/store`
   and `SOURCES_PATH`, produced byte-for-byte identical outputs verified by
-  both `diff -u` and `cmp` across all 11 archives (including the unsigned
+  both `diff -u` and `cmp` across all 13 archives (including the unsigned
   Windows NSIS installer and debug packages).
 
 Published hashes (also saved in
@@ -180,6 +180,8 @@ Published hashes (also saved in
 | `aarch64-linux-gnu/omnicore-8daa6a7c695d-aarch64-linux-gnu-debug.tar.gz` | 496,085,590 | `798d8bee6c6682eeb096b601b4d09c613d44ac986b6b343aa014c07c22c231db` |
 | `arm-linux-gnueabihf/omnicore-8daa6a7c695d-arm-linux-gnueabihf.tar.gz` | 46,040,138 | `28307db2257caf33c4b3a39b70529340c8e5e8a3ffe0a524a2aef9f3f1fa8c64` |
 | `arm-linux-gnueabihf/omnicore-8daa6a7c695d-arm-linux-gnueabihf-debug.tar.gz` | 488,230,281 | `c38b4d80660244b3ed7ef8155ffbaea23619bf8d81d1223c568868b6d4db05b2` |
+| `riscv64-linux-gnu/omnicore-8daa6a7c695d-riscv64-linux-gnu.tar.gz` | 50,494,948 | `4354e526e4dd093368c7e289f520c34b296d16f48101182664ddcb1ce58b15b0` |
+| `riscv64-linux-gnu/omnicore-8daa6a7c695d-riscv64-linux-gnu-debug.tar.gz` | 380,050,109 | `07d76668a13c92ffdb857a05c8a5f9bc6cd53c23a192970578ec38adf6415737` |
 | `x86_64-linux-gnu/omnicore-8daa6a7c695d-x86_64-linux-gnu.tar.gz` | 52,479,323 | `8c977f0b40c045ea92455e2344beadef385722308f4ee5caf2ddc4edc3a38336` |
 | `x86_64-linux-gnu/omnicore-8daa6a7c695d-x86_64-linux-gnu-debug.tar.gz` | 512,551,669 | `91158e86258ca72cb4a74cc5270dbb52384f6120617e533e22b0ad55d2d65227` |
 | `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64.zip` | 50,221,584 | `8d5c830ce0fe5bdc27e86c9dbf4cd2f9c2dbe5410ff373e60444f1715749cf78` |
@@ -187,22 +189,23 @@ Published hashes (also saved in
 | `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-unsigned.tar.gz` | 34,706,907 | `e916a3e05d9a91e44a7fd5ec32c5188d55dc5ac9c6ca11f330e80482d8989b94` |
 | `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-debug.zip` | 566,733,152 | `04b89226733ebbba30149e10aa9eaa0d516404d95dc3249bda26d22d28bafb64` |
 
-#### Independent second-builder verification (`8daa6a7c695d` — 3/3 primary targets MATCH)
+#### Independent second-builder verification (`8daa6a7c695d` — 4/5 targets MATCH)
 
-All **9/9** primary release artifacts (`x86_64-linux-gnu`, `x86_64-w64-mingw32`,
-`aarch64-linux-gnu`) were independently reproduced on fresh GitHub-hosted
-`ubuntu-24.04` x86_64 runners via `.github/workflows/guix-verify.yml` (separate
-hardware, OS image, and host Guix channel commit
-`4b6b807c9f864a3eae189330449aa2c810ffd00c` vs Builder 1's
-`3117a4449d978d95e3250035bb8ce7126639f207`), verifying `diff -u` **MATCH**
-against `doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS` on 14 Dec 2026
-(issues #62, #211):
+**11/11** published release artifacts across four targets (`x86_64-linux-gnu`,
+`x86_64-w64-mingw32`, `aarch64-linux-gnu`, `arm-linux-gnueabihf`) were
+independently reproduced on fresh GitHub-hosted `ubuntu-24.04` x86_64
+runners via `.github/workflows/guix-verify.yml` (separate hardware, OS
+image, and host Guix channel commit `4b6b807c9f864a3eae189330449aa2c810ffd00c`
+vs Builder 1's `3117a4449d978d95e3250035bb8ce7126639f207`), verifying
+`diff -u` **MATCH** against `doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS` on
+14 Dec 2026 (issues #62, #211):
 
 | Target (`HOSTS`) | Artifacts matched | Duration | Independent GitHub Actions run |
 |---|---:|---:|---|
 | `x86_64-linux-gnu` | 3/3 (incl. `dist-archive`) | 1h54m0s | https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49173452970 |
 | `x86_64-w64-mingw32` (Win64 + NSIS) | 5/5 (incl. `dist-archive`) | 1h1m6s | https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49185551815 |
 | `aarch64-linux-gnu` | 3/3 (incl. `dist-archive`) | 1h42m25s | https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49185548939 |
+| `arm-linux-gnueabihf` | 3/3 (incl. `dist-archive`) | 2h2m4s | https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49227130066 |
 
 External community attestations (built on independent non-GitHub Linux hardware
 and GPG-signed) remain welcome on issue #211.
