@@ -135,15 +135,15 @@ Security and budget rules enforced by the gasless fee-sponsor relay.
 | `read_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:21` |
 | `broadcast_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:22` |
 
-### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:324`)
+### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:521`)
 
 Privacy-hardening policy governing shuffled epoch batching on [`ShieldedPoolServer`].
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:327` |
-| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:330` |
-| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:333` |
+| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:524` |
+| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:527` |
+| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:530` |
 
 ### `mastercoin-shielded` — `OperatorEndpoint` (`rust/crates/mastercoin-shielded/src/operator.rs:303`)
 

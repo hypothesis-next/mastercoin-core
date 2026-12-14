@@ -17,7 +17,7 @@ trees, and the org's historical owners are engaged in that discussion.
 
 ## Why: the value proposition
 
-There is no MSC economy today: OMNI sits with its original holders, the
+There is no MSC economy today: MSC sits with its original holders, the
 built-in exchange is empty, and the first era's issuers have left. This
 roadmap exists to change that, on one thesis.
 
@@ -67,35 +67,51 @@ treasurers enforce selective compliance through rule-gated, revocable,
 time-boxed programmable disclosure capabilities (superseding permanent
 static view keys; `PRIVACY-FOUNDATION.md` §2.4, issue #132) and anchor
 solvency, Guix-backed operator attestation receipts, and bonded-redemption
-reserves on Bitcoin L1; and hold OMNI,
+reserves on Bitcoin L1; and hold MSC,
 whose demand in this design comes from three supply-side sinks, not
 from a tax on anyone's trades:
 
 1. **Bond collateral for consensus pegs.** An issuer of a pegged asset
    must lock eligible fixed-supply collateral
-   (`doc/mastercoin/PEG-DESIGN.md` §4.2), and OMNI is that collateral:
+   (`doc/mastercoin/PEG-DESIGN.md` §4.2), and MSC is that collateral:
    an issuer cannot print its own bond and dilute the guarantee, so
-   every live peg is structural demand to hold OMNI for the peg's
+   every live peg is structural demand to hold MSC for the peg's
    lifetime.
 2. **The Send-To-Owners burn.** Send-To-Owners distributions burn
-   OMNI: one transaction that pays every holder of a property their
-   pro-rata share, charging the sender 0.00000001 OMNI per recipient
+   MSC: one transaction that pays every holder of a property their
+   pro-rata share, charging the sender 0.00000001 MSC per recipient
    (priced per recipient, because that one transaction makes the
    network update that many balances), a fee the live v0 rules credit
    to no one, so the supply shrinks a little with every payout. Of the
    three sinks, this is the one already live on mainnet.
 3. **Operator and escrow-agent bonds.** The federation operators of
    the Phase 4 shielded pool and the escrow agents of the commerce
-   layer post OMNI bonds. The escrow design caps the trade size an
+   layer post MSC bonds. The escrow design caps the trade size an
    agent may intermediate at a fraction of their bond, so commerce
-   growth requires more bonded OMNI.
+   growth requires more bonded MSC.
 
-OMNI's fixed supply is the non-dilution guarantee behind the first
-sink, not a value source by itself. The status is stated plainly: the
+MSC's fixed supply (~619k units, concentrated among 2013–2015 early
+holders) is the non-dilution guarantee behind the first sink and a
+curated anti-Sybil bootstrap for the third: early operators either
+acquire MSC OTC from existing holders or are co-bonded / underwritten
+by an existing holder who locks MSC at a dedicated (or explicitly
+share-capped) `bond_address` with a cryptographic bond-key delegation
+signature and a signed `WotAttestation` (`AttestationKind::Vouch`)
+endorsing the operator's `AgentCard` / `IdentityCard`
+(`MASTERCOIN-SPEC.md` §2, `COMMERCE-PRIMITIVES.md` §1.5). Three
+limits remain explicit: (a) because MSC is a fungible bearer asset once
+transferred, supply scarcity is a bootstrap filter, not an ongoing Web
+of Trust — persistent reputation comes from the explicit cryptographic
+WoT; (b) bond protection is bounded by realistic clearing liquidity and
+conservative bond caps (current L1 has no consensus slashing, and
+self-asserted `bond_address` claims without a bond-key signature are
+never credited); and
+(c) OG underwriting is strictly an opt-in market signal, never a
+permissioned gate. The status is stated plainly: the
 first and third sinks switch on with the peg feature and the Phase 4
 pool respectively — both built, both gated — while the burn runs
 today. An earlier draft of this
-section promised that protocol fees distribute to OMNI holders pro rata;
+section promised that protocol fees distribute to MSC holders pro rata;
 that was wrong twice over — `FEATURE_FEES` was never activated on
 mainnet, and it is permanently retired on mainnet by principle: the
 maintainer has decided this protocol will not tax trades to pay
@@ -261,7 +277,7 @@ maintainer height decision. Activation sequence:
 14. **DEX & trustless atomic swaps (issue #30).**
     - **(a) MetaDEx UX:** live 128-bit quote simulator and gasless Type
       25 swap flow shipped in `mastercoin-sponsor` + `mastercoin-desktop`.
-    - **(b) BTC/OMNI ↔ XMR adaptor swaps (`mastercoin-swap`):**
+    - **(b) BTC/MSC ↔ XMR adaptor swaps (`mastercoin-swap`):**
       cross-curve DLEQ, Taproot/P2WSH adaptor scripts, hardened 128-
       round CT proofs, and Monero RPC integration merged on `maintained`
       (PRs #74, #76, #98, #103; audit in

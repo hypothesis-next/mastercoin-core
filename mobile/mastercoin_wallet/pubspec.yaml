@@ -1,0 +1,22 @@
+name: mastercoin_wallet
+description: Mastercoin Mobile Light Wallet (iOS & Android) powered by std-only Rust FFI (mastercoin-mobile-ffi).
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+# Zero external pub.dev dependencies so offline & reproducible CI builds work
+# everywhere (matching Mastercoin Core's zero-external-dep Rust policy).
+# Native App Store / Play Store builds plug iOS Keychain / Android Keystore,
+# biometrics, and camera QR scanning into lib/storage/vault_storage.dart.
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

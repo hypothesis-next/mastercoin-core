@@ -4,7 +4,7 @@ Draft for the Omni team, October 2026. This describes a layer named Mastercoin. 
 
 Mastercoin is the name of a transfer layer for tokens that are already Omni properties. Omni remains the ledger of record. Holders who want a cheap, private payment move value across a bridge into an existing Bitcoin protocol (the candidate set is RGB, Taproot Assets, and Ark) and back to Omni for settlement. The layer is private by default: a transfer is for the sender and the receiver. It is still usable by a regulated stablecoin issuer, which means the issuer can freeze and an auditor can be shown the transfers without publishing them to the world.
 
-Numbers for transaction size and fees live in [FEES.md](FEES.md) and are produced by `contrib/mastercoin/size.py`. Anything that depends on how many transfers share one Bitcoin transaction is an estimate. This text does not set a price for OMNI and does not claim a measured mainnet size for an RGB, Taproot Assets, or Ark transaction.
+Numbers for transaction size and fees live in [FEES.md](FEES.md) and are produced by `contrib/mastercoin/size.py`. Anything that depends on how many transfers share one Bitcoin transaction is an estimate. This text does not set a price for MSC and does not claim a measured mainnet size for an RGB, Taproot Assets, or Ark transaction.
 
 This is an engineering reading of public rules and protocol docs, not a legal opinion.
 
@@ -57,7 +57,7 @@ A chain observer trusts nothing about the layer. The observer trusts Omni for th
 
 **Signers stop, or refuse.** In the pooled design the tokens remain on the bridge address. Users cannot force a peg-out. This is the main residual risk and it should be said in anything the bridge shows a user.
 
-**Signers take the reserve.** Same mechanics as a refusal. An OMNI bond that users can see is a proposal in the section below. Current consensus will not slash it.
+**Signers take the reserve.** Same mechanics as a refusal. An MSC bond that users can see is a proposal in the section below. Current consensus will not slash it.
 
 **Issuer freezes the bridge address.** Freeze on a managed property stops the frozen address from sending. The RPC for `omni_createpayload_freeze` states that the amount is unused and that a frozen address cannot send. `logicMath_FreezeTokens` in `src/omnicore/tx.cpp` records the address as frozen; the sender must be the issuer or the delegate. Freezing the bridge address stops every peg-out. That is an emergency halt of the reserve, not a way to freeze one user. Freezing a user's Omni address does not stop the bridge from sending *to* that user. It stops that user from sending onward once the tokens are back on Omni.
 
@@ -194,17 +194,17 @@ Ark is the reference for the later exit work and for packing many people into on
 
 Freeze and a view key are requirements on the contract we would write on top of RGB. They are not reasons to pretend RGB already has them. If a testnet contract cannot freeze a holding without the issuer signing every transfer, and cannot open the history to an auditor alone, the recommendation gets revisited before any mainnet property is bridged. That checkpoint is in the roadmap.
 
-## Possible roles for OMNI
+## Possible roles for MSC
 
 These are proposals for discussion. This draft does not set a fee, a bond size, or a price.
 
-**A voluntary operator payment, in OMNI, with no consensus change.** A user pays a bridge operator with an ordinary Omni send of OMNI. The bridge can refuse service without it. That is a commercial term, not a protocol rule.
+**A voluntary operator payment, in MSC, with no consensus change.** A user pays a bridge operator with an ordinary Omni send of MSC. The bridge can refuse service without it. That is a commercial term, not a protocol rule.
 
-**A public bond, with no automatic slash.** Operators send OMNI to a published address and leave it there so users can see the balance. If the operators take the reserve, the bond still sits there unless someone with the keys moves it. Slashing it inside consensus would be a consensus change. This design does not include that change. A bond that signers can withdraw themselves is a signal, not a cryptographic guarantee.
+**A public bond, with no automatic slash.** Operators send MSC to a published address and leave it there so users can see the balance (or are co-bonded / underwritten by an existing MSC holder alongside a signed Web of Trust vouch; see [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §2 and [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.5). If the operators take the reserve, the bond still sits there unless someone with the keys moves it. Slashing it inside consensus would be a consensus change. This design does not include that change. A bond that signers can withdraw themselves is a signal, not a cryptographic guarantee, and holding MSC alone does not substitute for an explicit cryptographic Web of Trust.
 
 **A protocol-mandatory fee, or a reward paid to watchers from issuance or a new fee type.** Either of those is a consensus change. They are listed so the idea is not confused with the two items above. They are not part of the bridge this document specifies.
 
-**OMNI as a trading pair on the built-in exchange.** OMNI is already a native property. No new role is proposed here.
+**MSC as a trading pair on the built-in exchange.** MSC is already a native property. No new role is proposed here.
 
 ## Roadmap
 
@@ -227,7 +227,7 @@ These are proposals for discussion. This draft does not set a fee, a bond size, 
 5. What confirmation depth does the bridge wait, who pays the anchor fee, and how many transfers actually share one anchor? The fee table uses 10, 100, and 1,000 as assumptions so the split is visible. They are not measured round sizes. Arkade's "thousands of users" is their description of settlement, not a byte count.
 6. Which RGB consensus line is the contract written against? Tether's August 2025 note names mainnet 0.11.1. The May 2025 v0.12 release candidate says earlier contracts are incompatible.
 7. If RGB history or backup fails the Phase 2 prototype, does the team switch to Taproot Assets, accepting universe operators as observers, or stop?
-8. Can any OMNI bond be more than a published balance without a consensus change? This design's answer is no.
+8. Can any MSC bond be more than a published balance without a consensus change? This design's answer is no.
 
 ## Sources
 

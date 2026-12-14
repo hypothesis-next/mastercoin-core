@@ -5,7 +5,7 @@
 //! incremental Merkle note tree (`merkle.rs`), 2-of-3 operator quorum checkpoints
 //! (`operator.rs`), and 48-byte pool-bound `MSC1` L1 `OP_RETURN` encoding.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -25,11 +25,147 @@ use crate::sha256::Sha256;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
 use crate::shielded_v2::triptych_depth;
 use crate::timing::{next_grid_tick, PoolTimingPolicy, ResponsePacer};
-use crate::wal::{append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate};
+use crate::wal::{
+    append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate, MAX_WAL_RECORD_LEN,
+};
 use crate::zeroize::{ct_eq_bytes, SecretBytes};
 
 const WAL_REC_PEGIN: u8 = 0x01;
 const WAL_REC_TRANSFER_M2: u8 = 0x02;
+const WAL_REC_EPOCH: u8 = 0x03;
+
+const SCHNORR_PROOF_LEN: usize = 65;
+
+fn validate_wal_operator_id(op_id: &str) -> Result<(), String> {
+    if op_id.is_empty() {
+        return Err("empty operator_id in WAL epoch record".to_string());
+    }
+    if op_id
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+    {
+        return Err("invalid characters in WAL epoch operator_id".to_string());
+    }
+    Ok(())
+}
+
+/// Encode an entire flushed epoch (shuffled M2 transfer batch + quorum checkpoint)
+/// into a single checksummed WAL frame so crash/I/O failures cannot split transfers
+/// from their epoch checkpoint.
+fn encode_wal_epoch_record(batch: &[Vec<u8>], cp: &QuorumCheckpoint) -> Result<Vec<u8>, String> {
+    let tx_count = u32::try_from(batch.len())
+        .map_err(|_| "too many batch transfers for WAL epoch record".to_string())?;
+    let att_count = u16::try_from(cp.attestations.len())
+        .map_err(|_| "too many operator attestations for WAL record".to_string())?;
+    let mut rec = Vec::with_capacity(1 + 4 + 32 + 4 + 2 + cp.attestations.len() * 80);
+    rec.push(WAL_REC_EPOCH);
+    rec.extend_from_slice(&cp.epoch.to_be_bytes());
+    rec.extend_from_slice(&cp.state_root);
+    rec.extend_from_slice(&tx_count.to_be_bytes());
+    for tx_bytes in batch {
+        let tx_len = u32::try_from(tx_bytes.len())
+            .map_err(|_| "transfer too large for WAL epoch record".to_string())?;
+        rec.extend_from_slice(&tx_len.to_be_bytes());
+        rec.extend_from_slice(tx_bytes);
+    }
+    rec.extend_from_slice(&att_count.to_be_bytes());
+    for (op_id, sig) in &cp.attestations {
+        validate_wal_operator_id(op_id)?;
+        let op_bytes = op_id.as_bytes();
+        let op_len = u16::try_from(op_bytes.len())
+            .map_err(|_| "operator_id too long for WAL record".to_string())?;
+        if sig.len() != SCHNORR_PROOF_LEN {
+            return Err(format!(
+                "invalid attestation signature length {} (expected {SCHNORR_PROOF_LEN})",
+                sig.len()
+            ));
+        }
+        let sig_len = SCHNORR_PROOF_LEN as u16;
+        rec.extend_from_slice(&op_len.to_be_bytes());
+        rec.extend_from_slice(op_bytes);
+        rec.extend_from_slice(&sig_len.to_be_bytes());
+        rec.extend_from_slice(sig);
+    }
+    if rec.len() > MAX_WAL_RECORD_LEN {
+        return Err(format!(
+            "encoded WAL epoch record ({} bytes) exceeds MAX_WAL_RECORD_LEN ({MAX_WAL_RECORD_LEN})",
+            rec.len()
+        ));
+    }
+    Ok(rec)
+}
+
+fn decode_wal_epoch_record(
+    rec: &[u8],
+    pool_id: [u8; 32],
+) -> Result<(Vec<Vec<u8>>, QuorumCheckpoint), String> {
+    if rec.len() < 1 + 4 + 32 + 4 + 2 || rec[0] != WAL_REC_EPOCH {
+        return Err("truncated WAL epoch record".to_string());
+    }
+    let epoch = u32::from_be_bytes(rec[1..5].try_into().unwrap());
+    let state_root: [u8; 32] = rec[5..37].try_into().unwrap();
+    let tx_count = u32::from_be_bytes(rec[37..41].try_into().unwrap()) as usize;
+    let mut pos = 41usize;
+    let mut batch = Vec::with_capacity(tx_count.min(1024));
+    for _ in 0..tx_count {
+        if pos + 4 > rec.len() {
+            return Err("truncated WAL epoch transfer length".to_string());
+        }
+        let tx_len = u32::from_be_bytes(rec[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if tx_len == 0 || tx_len > rec.len() - pos {
+            return Err("truncated WAL epoch transfer bytes".to_string());
+        }
+        batch.push(rec[pos..pos + tx_len].to_vec());
+        pos += tx_len;
+    }
+    if pos + 2 > rec.len() {
+        return Err("truncated WAL epoch attestation count".to_string());
+    }
+    let att_count = u16::from_be_bytes(rec[pos..pos + 2].try_into().unwrap()) as usize;
+    pos += 2;
+    let mut attestations = BTreeMap::new();
+    for _ in 0..att_count {
+        if pos + 2 > rec.len() {
+            return Err("truncated WAL epoch operator_id length".to_string());
+        }
+        let op_len = u16::from_be_bytes(rec[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if op_len == 0 || pos + op_len > rec.len() {
+            return Err("invalid WAL epoch operator_id".to_string());
+        }
+        let op_id = std::str::from_utf8(&rec[pos..pos + op_len])
+            .map_err(|_| "invalid UTF-8 operator_id in WAL epoch record".to_string())?
+            .to_string();
+        validate_wal_operator_id(&op_id)?;
+        pos += op_len;
+        if pos + 2 > rec.len() {
+            return Err("truncated WAL epoch signature length".to_string());
+        }
+        let sig_len = u16::from_be_bytes(rec[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if sig_len != SCHNORR_PROOF_LEN || pos + sig_len > rec.len() {
+            return Err("invalid WAL epoch signature bytes".to_string());
+        }
+        let sig = rec[pos..pos + sig_len].to_vec();
+        pos += sig_len;
+        if attestations.insert(op_id, sig).is_some() {
+            return Err("duplicate operator_id in WAL epoch record".to_string());
+        }
+    }
+    if pos != rec.len() {
+        return Err("WAL epoch record has trailing bytes".to_string());
+    }
+    Ok((
+        batch,
+        QuorumCheckpoint {
+            pool_id,
+            epoch,
+            state_root,
+            attestations,
+        },
+    ))
+}
 
 /// Stored shielded note entry inside the federation pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,8 +339,10 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
-            if self.nullifiers.contains(&inp.nullifier) {
-                return Err(format!("input {} nullifier already spent (double-spend rejected)", i));
+            if self.nullifiers.contains(&inp.nullifier)
+                || self.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
         }
         let ring_pts = self.ring_points()?;
@@ -238,13 +376,22 @@ impl ShieldedPoolState {
     /// Shuffle and commit any queued epoch transfers (Fisher-Yates seeded from the OS CSPRNG:
     /// `BCryptGenRandom` on Windows, `/dev/urandom` on Unix),
     /// advance the epoch, collect M-of-N operator signatures if a coordinator is attached,
+    /// persist committed batch records and the epoch checkpoint to the WAL,
     /// and return `(QuorumCheckpoint, 48-byte MSC1 OP_RETURN payload)`.
+    ///
+    /// Fail-closed atomicity: queued transfers are staged in memory and the quorum checkpoint is
+    /// collected *before* mutating live pool state or appending to the WAL. If quorum collection
+    /// fails (e.g., fewer than M operators reachable), `notes`, `nullifiers`, `epoch`,
+    /// `pending_epoch_txs`, and the WAL remain completely unchanged.
     pub fn flush_epoch(
         &mut self,
         coordinator: Option<&QuorumCoordinator>,
     ) -> Result<(QuorumCheckpoint, [u8; 48]), String> {
-        let mut batch = std::mem::take(&mut self.pending_epoch_txs);
-        self.pending_nullifiers.clear();
+        let next_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| "epoch counter overflow".to_string())?;
+        let mut batch = self.pending_epoch_txs.clone();
         if batch.len() > 1 {
             // Cryptographic Fisher-Yates shuffle to break submission-time <-> output-index correlation
             let mut rbuf = [0u8; 8];
@@ -254,12 +401,24 @@ impl ShieldedPoolState {
                 batch.swap(i, j);
             }
         }
-        for tx_bytes in batch {
-            self.apply_transfer_m2_inner(&tx_bytes, true)?;
+        let mut staged = Self {
+            pool_id: self.pool_id,
+            allowed_assets: self.allowed_assets.clone(),
+            decoy_ring_size: self.decoy_ring_size,
+            notes: self.notes.clone(),
+            nullifiers: self.nullifiers.clone(),
+            note_tree: self.note_tree.clone(),
+            epoch: self.epoch,
+            latest_checkpoint: None,
+            wal_path: None,
+            pending_epoch_txs: Vec::new(),
+            pending_nullifiers: BTreeSet::new(),
+        };
+        for tx_bytes in &batch {
+            staged.apply_transfer_m2_inner(tx_bytes, false)?;
         }
 
-        let next_epoch = self.epoch.saturating_add(1);
-        let root = self.state_root();
+        let root = staged.state_root();
         let cp = match coordinator {
             Some(coord) => {
                 let (cp, _errs) = coord.collect_checkpoint(self.pool_id, next_epoch, root)?;
@@ -273,6 +432,17 @@ impl ShieldedPoolState {
             },
         };
         let opreturn = encode_checkpoint_opreturn(&self.pool_id, next_epoch, &root);
+        let epoch_rec = encode_wal_epoch_record(&batch, &cp)?;
+
+        if let Some(ref path) = self.wal_path {
+            append_wal_record(path, &epoch_rec)?;
+        }
+
+        self.notes = staged.notes;
+        self.nullifiers = staged.nullifiers;
+        self.note_tree = staged.note_tree;
+        self.pending_epoch_txs.clear();
+        self.pending_nullifiers.clear();
         self.epoch = next_epoch;
         self.latest_checkpoint = Some(cp.clone());
         Ok((cp, opreturn))
@@ -311,6 +481,33 @@ impl ShieldedPoolState {
                 }
                 WAL_REC_TRANSFER_M2 => {
                     state.apply_transfer_m2_inner(&rec[1..], false)?;
+                }
+                WAL_REC_EPOCH => {
+                    let (batch, cp) = decode_wal_epoch_record(&rec, state.pool_id)?;
+                    let expected_epoch = state
+                        .epoch
+                        .checked_add(1)
+                        .ok_or_else(|| "WAL epoch counter overflow".to_string())?;
+                    if cp.epoch != expected_epoch {
+                        return Err(format!(
+                            "non-contiguous WAL epoch record: expected {}, got {}",
+                            expected_epoch, cp.epoch
+                        ));
+                    }
+                    for tx_bytes in &batch {
+                        state.apply_transfer_m2_inner(tx_bytes, false)?;
+                    }
+                    let expected_root = state.state_root();
+                    if cp.state_root != expected_root {
+                        return Err(format!(
+                            "WAL epoch {} state_root mismatch: expected {}, got {}",
+                            cp.epoch,
+                            hex::encode(&expected_root),
+                            hex::encode(&cp.state_root)
+                        ));
+                    }
+                    state.epoch = cp.epoch;
+                    state.latest_checkpoint = Some(cp);
                 }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }

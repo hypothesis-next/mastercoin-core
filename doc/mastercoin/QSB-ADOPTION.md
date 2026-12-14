@@ -220,3 +220,4 @@ Behind `QSB_BLOCK` (`NEVER_ACTIVATED_BLOCK` on mainnet; `0` on signet, testnet, 
   Antony's alone.
 - If a PR's head moves during QA, QA restarts on the new head — verdicts
   name the exact head SHA they cover.
+- **Post-algebraic / hash-only companion architecture:** QSB's pure-hash (`HORS` + `RIPEMD-160`/`SHA-256`) spend authorization is complemented on mainnet today (prior to `QSB_BLOCK` activation) by strict at-rest key-hygiene guardrails (`mastercoin-tx --quantum-safe-hygiene`) and `MCQR` v1 Type 200 `AnyData` `WOTS+-SHA256` Merkle recovery bindings — see [HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md).

@@ -365,7 +365,7 @@ For **Zero-Download Light Mode (`0 GB`)**, point `--rpc-addr` at your SSH-tunnel
   > "Use the `mastercoin` MCP tools to check my Signet balance and UTXO count. If I have at least 0.002 sBTC, create a QSB address, show me a dry-run to fund it with 0.001 sBTC (wait for my confirmation before broadcasting), and once confirmed export an audited zero-secret GPU grind bundle (works even while my wallet stays locked) targeting Antony's `tb1q...` address or `qsbt1...` payment code for my RunPod/local GPU."
 
 - **Prompt for Private Send:**
-  > "Compare the security and cost of `shielded_pq` vs `qsb_l1` using `estimate_security_and_cost`, sync my shielded wallet against our shared Signet pool, and prepare a dry-run private post-quantum send of 1.0 OMNI (`asset_id=1`, `amount=100000000`) to David's universal `msc1...` shielded address."
+  > "Compare the security and cost of `shielded_pq` vs `qsb_l1` using `estimate_security_and_cost`, sync my shielded wallet against our shared Signet pool, and prepare a dry-run private post-quantum send of 1.0 MSC (`asset_id=1`, `amount=100000000`) to David's universal `msc1...` shielded address."
 
 - **Prompt for Resuming a Dropped GPU Grind:**
   > "Call `qsb_resume_checkpoint` with my `grind_checkpoint.json` contents, tell me which stages are solved, whether I can split Round 1 and Round 2 across two GPUs, and give me the next non-overlapping range (or the final `assemble` command if all 3 stages are solved)."
