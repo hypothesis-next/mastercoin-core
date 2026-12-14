@@ -1232,9 +1232,7 @@ fn handle_wallet_http(
     let (status, resp, zeroize_resp, public_fetched_notes) =
         dispatch_wallet_http_inner(req_line, &headers, &body, wallet, auth_token);
 
-    let extra = Duration::from_millis(
-        (public_fetched_notes as u64).saturating_mul(timing.sync_per_note_ms),
-    );
+    let extra = timing.sync_extra_duration(public_fetched_notes);
     let pacer = ResponsePacer::new(server_origin, base_pad_ms, timing.tick_ms);
     pacer.wait_from_with_extra(started_at, extra);
     write_wallet_json(stream, status, &resp);

@@ -191,6 +191,7 @@ fn test_operator_wallet_and_bridge_timing_cli_and_safety_preserved() {
             fast_pad_ms: 30,
             sync_pad_ms: 40,
             sync_per_note_ms: 5,
+            sync_max_extra_ms: 500,
             kdf_pad_ms: 50,
             send_pad_ms: 60,
             tick_ms: 0,
