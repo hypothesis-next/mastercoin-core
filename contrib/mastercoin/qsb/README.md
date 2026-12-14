@@ -22,7 +22,7 @@ Mastercoin Core now ships a self-contained dual-target CUDA / C++17 Config A sol
 
 - **SHA-256 midstate caching:** Stage 1 (Pinning) caches the SHA-256 midstate right up to `nLockTime` (reducing GPU hashing to **1–2 blocks per candidate**, even for ~9.8 KB QSB→QSB outputs!). Stages 2 & 3 (Round 1 / Round 2) iterate 7-subset prefixes in high-tail colex order so ~70–95% of `scriptCode` stays pre-hashed in the midstate.
 - **8-bit precomputed affine table for $k \cdot G$:** At most 31 mixed additions and **0 point doublings** per candidate.
-- **Dual-`recid` recovery + Montgomery batch inversion:** Computes $Z = (-z \cdot r^{-1}) G$ once and checks both `recid = 0` ($Z + P_0$) and `recid = 1` ($Z - P_0$) — **2× hit rate for ~1× EC work**, with 1 modular inversion per 128 pubkeys.
+- **8-way EC recovery + Montgomery batch inversion:** Computes $Z = (-z \cdot r^{-1}) G$ once and evaluates `recid = 0..3` ($Z \pm P_0$ at $x = r$, plus $Z \pm P_2$ at $x = r + N$ for dual-on-curve $r \in \{2, 4, 6\}$) across both 33-byte compressed and 65-byte uncompressed `key_nonce` encodings — **up to 8 puzzle tries per $k \cdot G$ (~4× throughput)**, with 1 modular inversion per 128 points (256 hashes).
 - **3-byte early-exit DER filter** (`0x30 0x1d 0x02`) before strict BIP 66 low-S DER validation.
 - **Spendable-only Pinning search:** Restricts `qsb_sequence` to `0x80000000..0xFFFFFFFE` (BIP 68 disabled) and `nLockTime` to `[500_000_000, 1_500_000_000)` (always final) so GPUs never waste time on timelocked hits.
 

@@ -150,8 +150,65 @@ def ensure_grinder_binary(
     return bin_path, "cpu", gpus
 
 
-def _compute_stage_ec_params(der_sig_hex: str) -> Tuple[str, str, str]:
-    """Computes (neg_r_inv_hex, p0_x_hex, p0_y_hex) for a fixed stage DER signature."""
+def _decompress_pubkey_33(pk33: bytes) -> bytes:
+    """Decompresses a valid 33-byte compressed secp256k1 pubkey into 65-byte 0x04 || X || Y."""
+    if len(pk33) != 33 or pk33[0] not in (0x02, 0x03):
+        raise ValueError("expected 33-byte compressed secp256k1 pubkey")
+    x = int.from_bytes(pk33[1:], "big")
+    y_sq = (pow(x, 3, qsg.SECP_P) + 7) % qsg.SECP_P
+    y = pow(y_sq, (qsg.SECP_P + 1) // 4, qsg.SECP_P)
+    if (y * y) % qsg.SECP_P != y_sq:
+        raise ValueError("compressed pubkey x is not on secp256k1")
+    if (y & 1) != (pk33[0] & 1):
+        y = qsg.SECP_P - y
+    return b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+
+_QSG_SUPPORTS_UNCOMPRESSED = "include_uncompressed" in getattr(
+    getattr(qsg.recover_pubkeys, "__code__", None), "co_varnames", ()
+)
+
+
+def _resolve_allow_uncompressed(
+    bundle: Dict[str, Any], allow_uncompressed: Optional[bool] = None
+) -> bool:
+    """Resolves whether 65-byte uncompressed key_nonce candidates are active."""
+    if allow_uncompressed is not None:
+        return bool(allow_uncompressed)
+    if "allow_uncompressed_key_nonce" in bundle:
+        return bool(bundle["allow_uncompressed_key_nonce"])
+    gpu_ec = bundle.get("gpu_ec_constants")
+    if isinstance(gpu_ec, dict) and gpu_ec:
+        saw_stage_dict = False
+        for stage_info in gpu_ec.values():
+            if isinstance(stage_info, dict):
+                saw_stage_dict = True
+                if "allow_uncompressed_key_nonce" in stage_info:
+                    return bool(stage_info["allow_uncompressed_key_nonce"])
+        if saw_stage_dict:
+            return False
+    return _QSG_SUPPORTS_UNCOMPRESSED
+
+
+def _recover_stage_pubkeys(
+    sighash_bytes: bytes, der_sig_bytes: bytes, *, allow_uncompressed: bool
+) -> List[Tuple[int, bytes]]:
+    """Recovers (recid, pubkey_bytes) for recid 0..3, optionally including 65B uncompressed."""
+    if not allow_uncompressed:
+        return list(qsg.recover_pubkeys(sighash_bytes, der_sig_bytes))
+    if _QSG_SUPPORTS_UNCOMPRESSED:
+        return list(qsg.recover_pubkeys(sighash_bytes, der_sig_bytes, include_uncompressed=True))
+    out: List[Tuple[int, bytes]] = []
+    for recid, pk33 in qsg.recover_pubkeys(sighash_bytes, der_sig_bytes):
+        out.append((recid, pk33))
+        out.append((recid, _decompress_pubkey_33(pk33)))
+    return out
+
+
+def _compute_stage_ec_params(
+    der_sig_hex: str,
+) -> Tuple[str, str, str, bool, Optional[str], Optional[str]]:
+    """Computes (neg_r_inv_hex, p0_x_hex, p0_y_hex, has_p2, p2_x_hex, p2_y_hex) for a fixed stage DER signature."""
     parsed = qsg.parse_minimal_der_with_hashtype(bytes.fromhex(der_sig_hex))
     if parsed is None:
         raise ValueError("invalid DER signature in grind bundle")
@@ -168,10 +225,30 @@ def _compute_stage_ec_params(der_sig_hex: str) -> Tuple[str, str, str]:
     p0 = qsg._point_mul(u2, (r, y))
     if p0 is None:
         raise ValueError("degenerate EC point P0 = (s*r^-1)*R")
+
+    has_p2 = False
+    p2_x_hex: Optional[str] = None
+    p2_y_hex: Optional[str] = None
+    x_n = r + qsg.SECP_N
+    if x_n < qsg.SECP_P:
+        yn_sq = (pow(x_n, 3, qsg.SECP_P) + 7) % qsg.SECP_P
+        yn = pow(yn_sq, (qsg.SECP_P + 1) // 4, qsg.SECP_P)
+        if (yn * yn) % qsg.SECP_P == yn_sq:
+            if yn & 1:
+                yn = qsg.SECP_P - yn  # recid=2 uses even y at x = r + N
+            p2 = qsg._point_mul(u2, (x_n, yn))
+            if p2 is not None:
+                has_p2 = True
+                p2_x_hex = f"{p2[0]:064x}"
+                p2_y_hex = f"{p2[1]:064x}"
+
     return (
         f"{neg_r_inv:064x}",
         f"{p0[0]:064x}",
         f"{p0[1]:064x}",
+        has_p2,
+        p2_x_hex,
+        p2_y_hex,
     )
 
 
@@ -215,7 +292,7 @@ def _locate_dummy_pushes_opcode_aligned(script: bytes, dummy_hexes: List[str]) -
     return entries
 
 
-def _bundle_tx_parts(bundle: Dict[str, Any]) -> Tuple[bytes, bytes, bytes, bytes]:
+def _bundle_tx_parts(bundle: Dict[str, Any]) -> Tuple[bytes, bytes, bytes, str]:
     """Returns (tx_ver_and_helpers_and_outpoint, vout_bytes, full_script, hash_mode)."""
     tx_ver = struct.pack("<i", int(bundle.get("tx_version", 2)))
     input_count = int(bundle.get("input_count", 2))
@@ -238,6 +315,7 @@ def write_solver_job(
     *,
     fixed_sequence: Optional[int] = None,
     fixed_locktime: Optional[int] = None,
+    allow_uncompressed: Optional[bool] = None,
 ) -> Path:
     """Audits `bundle` and writes a compact key=value job file for `qsb_grinder`."""
     ok, errs = qcg.audit_public_bundle(bundle)
@@ -248,20 +326,30 @@ def write_solver_job(
     if hash_mode not in ("sha256", "ripemd160"):
         raise ValueError(f"unsupported hash_mode '{hash_mode}'")
 
+    use_uncomp = _resolve_allow_uncompressed(bundle, allow_uncompressed)
     lines: List[str] = [
         f"stage={stage}",
         f"hash_mode={hash_mode}",
+        f"allow_uncompressed={1 if use_uncomp else 0}",
     ]
 
     if stage == "pinning":
         pin_sig_hex = bundle["pin_sig"]
-        neg_r_inv, p0_x, p0_y = _compute_stage_ec_params(pin_sig_hex)
+        neg_r_inv, p0_x, p0_y, has_p2, p2_x, p2_y = _compute_stage_ec_params(pin_sig_hex)
         pin_sc = qsg.find_and_delete(full_script, bytes.fromhex(pin_sig_hex))
         pre_seq = tx_prefix_before_sc + qsg.encode_varint(len(pin_sc)) + pin_sc
         lines.extend([
             f"neg_r_inv_hex={neg_r_inv}",
             f"p0_x_hex={p0_x}",
             f"p0_y_hex={p0_y}",
+            f"has_p2={1 if has_p2 else 0}",
+        ])
+        if has_p2 and p2_x is not None and p2_y is not None:
+            lines.extend([
+                f"p2_x_hex={p2_x}",
+                f"p2_y_hex={p2_y}",
+            ])
+        lines.extend([
             f"pre_seq_hex={pre_seq.hex()}",
             f"post_seq_pre_lt_hex={vout_bytes.hex()}",
         ])
@@ -273,7 +361,7 @@ def write_solver_job(
         sig_key = "sig_r1" if stage == "round1" else "sig_r2"
         dummy_key = "round1_dummy_sigs" if stage == "round1" else "round2_dummy_sigs"
         sig_hex = bundle[sig_key]
-        neg_r_inv, p0_x, p0_y = _compute_stage_ec_params(sig_hex)
+        neg_r_inv, p0_x, p0_y, has_p2, p2_x, p2_y = _compute_stage_ec_params(sig_hex)
 
         sc_base = qsg.find_and_delete(full_script, bytes.fromhex(sig_hex))
         dummies = bundle[dummy_key]
@@ -296,6 +384,14 @@ def write_solver_job(
             f"neg_r_inv_hex={neg_r_inv}",
             f"p0_x_hex={p0_x}",
             f"p0_y_hex={p0_y}",
+            f"has_p2={1 if has_p2 else 0}",
+        ])
+        if has_p2 and p2_x is not None and p2_y is not None:
+            lines.extend([
+                f"p2_x_hex={p2_x}",
+                f"p2_y_hex={p2_y}",
+            ])
+        lines.extend([
             f"round_header_hex={round_header.hex()}",
             f"round_sc_base_hex={sc_base.hex()}",
             f"round_suffix_hex={round_suffix.hex()}",
@@ -353,8 +449,10 @@ def verify_stage_hit_local(
     locktime: Optional[int] = None,
     indices: Optional[List[int]] = None,
     test_prefix_bytes: int = 0,
+    allow_uncompressed: Optional[bool] = None,
 ) -> Tuple[bool, str]:
     """Cryptographically verifies a single stage hit locally before accepting or submitting."""
+    use_uncomp = _resolve_allow_uncompressed(bundle, allow_uncompressed)
     if test_prefix_bytes > 0:
         # In fast CI test mode, verify the puzzle hash actually matches the requested test prefix
         full_script = bytes.fromhex(bundle["full_script_hex"])
@@ -376,7 +474,7 @@ def verify_stage_hit_local(
                 sc = qsg.find_and_delete(sc, bytes.fromhex(dummies[idx]))
             sh = qsg.compute_legacy_sighash_all(bundle, sc, sequence, locktime)
         exp_len = 20 if hash_mode == "ripemd160" else 32
-        for recid, pk in qsg.recover_pubkeys(sh, sig):
+        for recid, pk in _recover_stage_pubkeys(sh, sig, allow_uncompressed=use_uncomp):
             ph = qsg.puzzle_hash(pk, hash_mode)
             ok_pref = True
             if test_prefix_bytes >= 1 and ph[0] != 0x30:
@@ -386,7 +484,8 @@ def verify_stage_hit_local(
             if test_prefix_bytes >= 3 and ph[2] != 0x02:
                 ok_pref = False
             if ok_pref:
-                return True, f"test-prefix({test_prefix_bytes}B) verified (recid={recid})"
+                fmt = "uncomp65" if len(pk) == 65 else "comp33"
+                return True, f"test-prefix({test_prefix_bytes}B) verified (recid={recid}, {fmt})"
         return False, f"test-prefix({test_prefix_bytes}B) verification failed"
 
     full_script = bytes.fromhex(bundle["full_script_hex"])
@@ -397,10 +496,11 @@ def verify_stage_hit_local(
         pin_sig = bytes.fromhex(bundle["pin_sig"])
         pin_sc = qsg.find_and_delete(full_script, pin_sig)
         pin_sh = qsg.compute_legacy_sighash_all(bundle, pin_sc, sequence, locktime)
-        for recid, pk in qsg.recover_pubkeys(pin_sh, pin_sig):
+        for recid, pk in _recover_stage_pubkeys(pin_sh, pin_sig, allow_uncompressed=use_uncomp):
             ph = qsg.puzzle_hash(pk, hash_mode)
             if qsg._check_puzzle_recoverable(bundle, full_script, ph, sequence, locktime):
-                return True, f"pinning verified (recid={recid})"
+                fmt = "uncomp65" if len(pk) == 65 else "comp33"
+                return True, f"pinning verified (recid={recid}, {fmt})"
         return False, "pinning candidate failed full BIP 66 + key_puzzle recovery"
 
     if sequence is None or locktime is None or indices is None:
@@ -413,11 +513,13 @@ def verify_stage_hit_local(
     for idx in qcg._validate_hors_indices(indices):
         sc = qsg.find_and_delete(sc, bytes.fromhex(dummies[idx]))
     sh = qsg.compute_legacy_sighash_all(bundle, sc, sequence, locktime)
-    for recid, pk in qsg.recover_pubkeys(sh, sig_r):
+    for recid, pk in _recover_stage_pubkeys(sh, sig_r, allow_uncompressed=use_uncomp):
         ph = qsg.puzzle_hash(pk, hash_mode)
         if qsg._check_puzzle_recoverable(bundle, full_script, ph, sequence, locktime):
-            return True, f"{stage} verified (recid={recid})"
+            fmt = "uncomp65" if len(pk) == 65 else "comp33"
+            return True, f"{stage} verified (recid={recid}, {fmt})"
     return False, f"{stage} candidate failed full BIP 66 + key_puzzle recovery"
+
 
 
 def run_solver_range(
@@ -502,6 +604,7 @@ def run_fleet_worker(
     heartbeat_secs: float = 5.0,
     test_prefix_bytes: int = 0,
     max_leases: int = 0,
+    allow_uncompressed: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Runs a zero-babysitting live worker connected to `qsb_cloud_gpu.py fleet serve`."""
     base_url = coordinator_url.rstrip("/")
@@ -558,7 +661,12 @@ def run_fleet_worker(
             skey = (stage, fixed_seq, fixed_lt)
             if skey != cached_stage_key:
                 write_solver_job(
-                    bundle, stage, job_path, fixed_sequence=fixed_seq, fixed_locktime=fixed_lt
+                    bundle,
+                    stage,
+                    job_path,
+                    fixed_sequence=fixed_seq,
+                    fixed_locktime=fixed_lt,
+                    allow_uncompressed=allow_uncompressed,
                 )
                 cached_stage_key = skey
 
@@ -623,6 +731,7 @@ def run_fleet_worker(
                     locktime=lt_val,
                     indices=idxs_val,
                     test_prefix_bytes=test_prefix_bytes,
+                    allow_uncompressed=allow_uncompressed,
                 )
                 if not ok_hit:
                     print(
@@ -669,6 +778,7 @@ def run_standalone(
     lt_span: int = DEFAULT_LT_SPAN,
     test_prefix_bytes: int = 0,
     max_chunks: int = 0,
+    allow_uncompressed: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Runs standalone local/Colab/RunPod grinding with crash-proof atomic checkpoints."""
     ckpt = qcg.init_checkpoint(bundle, ckpt_path)
@@ -701,7 +811,14 @@ def run_standalone(
 
             fixed_seq = ckpt["stage1_pinning"]["sequence"] if stage != "pinning" else None
             fixed_lt = ckpt["stage1_pinning"]["locktime"] if stage != "pinning" else None
-            write_solver_job(bundle, stage, job_path, fixed_sequence=fixed_seq, fixed_locktime=fixed_lt)
+            write_solver_job(
+                bundle,
+                stage,
+                job_path,
+                fixed_sequence=fixed_seq,
+                fixed_locktime=fixed_lt,
+                allow_uncompressed=allow_uncompressed,
+            )
 
             csize = pinning_chunk if stage == "pinning" else round_chunk
             start, end = qcg.claim_non_overlapping_range(ckpt, stage, csize, worker=worker_name, ckpt_path=ckpt_path)
@@ -733,6 +850,7 @@ def run_standalone(
                     locktime=lt_val,
                     indices=idxs_val,
                     test_prefix_bytes=test_prefix_bytes,
+                    allow_uncompressed=allow_uncompressed,
                 )
                 if ok_hit:
                     qcg.record_stage_hit(
@@ -790,6 +908,19 @@ def main() -> None:
     p_run.add_argument("--lt-span", type=int, default=DEFAULT_LT_SPAN)
     p_run.add_argument("--test-prefix-bytes", type=int, default=0)
     p_run.add_argument("--max-chunks", type=int, default=0)
+    p_run.add_argument(
+        "--allow-uncompressed",
+        dest="allow_uncompressed",
+        action="store_true",
+        default=None,
+        help="Enable 65-byte uncompressed key_nonce candidates (default: auto from verifier/bundle)",
+    )
+    p_run.add_argument(
+        "--no-uncompressed",
+        dest="allow_uncompressed",
+        action="store_false",
+        help="Disable 65-byte uncompressed key_nonce candidates",
+    )
 
     p_wrk = sub.add_parser("worker", help="Connect this GPU to a live `qsb_cloud_gpu.py fleet serve` coordinator")
     p_wrk.add_argument("--coordinator", required=True, help="Coordinator URL (e.g. http://127.0.0.1:8765)")
@@ -802,6 +933,19 @@ def main() -> None:
     p_wrk.add_argument("--heartbeat-secs", type=float, default=5.0)
     p_wrk.add_argument("--test-prefix-bytes", type=int, default=0)
     p_wrk.add_argument("--max-leases", type=int, default=0)
+    p_wrk.add_argument(
+        "--allow-uncompressed",
+        dest="allow_uncompressed",
+        action="store_true",
+        default=None,
+        help="Enable 65-byte uncompressed key_nonce candidates (default: auto from verifier/bundle)",
+    )
+    p_wrk.add_argument(
+        "--no-uncompressed",
+        dest="allow_uncompressed",
+        action="store_false",
+        help="Disable 65-byte uncompressed key_nonce candidates",
+    )
 
     p_bld = sub.add_parser("build", help="Compile qsb_grinder.cu and run arithmetic self-test")
     p_bld.add_argument("--backend", choices=("auto", "cuda", "cpu"), default="auto")
@@ -831,6 +975,7 @@ def main() -> None:
                 lt_span=args.lt_span,
                 test_prefix_bytes=args.test_prefix_bytes,
                 max_chunks=args.max_chunks,
+                allow_uncompressed=args.allow_uncompressed,
             )
             print(json.dumps(summary, indent=2))
         elif args.cmd == "worker":
@@ -845,6 +990,7 @@ def main() -> None:
                 heartbeat_secs=args.heartbeat_secs,
                 test_prefix_bytes=args.test_prefix_bytes,
                 max_leases=args.max_leases,
+                allow_uncompressed=args.allow_uncompressed,
             )
             print(json.dumps(res, indent=2))
     except (ValueError, FileNotFoundError, RuntimeError, json.JSONDecodeError) as exc:
