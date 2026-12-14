@@ -63,13 +63,12 @@ FIXED_LOOP_BRANCH_BOUNDS: Tuple[Tuple[str, int, int], ...] = (
     ("::secp256k1::mul_g_ct", 1, 2),  # <=1 forward OnceLock init + <=2 loop back-edges
 )
 
-# At least these symbols must appear in an unstripped release binary so the
-# check fails closed instead of silently passing on stripped binaries.
+# Non-inlined entrypoints that must appear in an unstripped release binary so
+# the check fails closed instead of silently passing on stripped binaries.
+# Note: smaller helpers marked #[inline] (Fe::mul, Scalar::mul, add_ct, double_ct)
+# are audited directly whenever emitted as standalone symbols, and indirectly via
+# FIXED_LOOP_BRANCH_BOUNDS when newer LLVM LTO inlines them into scalar_mul_ct / mul_g_ct.
 REQUIRED_CORE_SUFFIXES = (
-    "::secp256k1::Fe::mul",
-    "::secp256k1::Scalar::mul",
-    "::secp256k1::JacPoint::add_ct",
-    "::secp256k1::JacPoint::double_ct",
     "::secp256k1::scalar_mul_ct",
     "::secp256k1::mul_g_ct",
     "::pq_kem::ntt",

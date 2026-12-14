@@ -116,6 +116,34 @@ class TestCheckCtDisasm(unittest.TestCase):
         violations, _ = audit_disassembly("0000000000001000 <main>:\n    1000: c3 ret\n")
         self.assertTrue(violations)
 
+    def test_inlined_helpers_pass_when_ladders_and_ntt_are_clean(self) -> None:
+        # Newer LLVM LTO may inline #[inline] Fe::mul / add_ct / double_ct into scalar_mul_ct / mul_g_ct;
+        # the gate must still pass when the inlined ladders satisfy FIXED_LOOP_BRANCH_BOUNDS.
+        inlined_only = """\
+0000000000001400 <mastercoin_shielded::secp256k1::scalar_mul_ct>:
+    1400: 31 c9                 xor    %ecx,%ecx
+    1402: 48 ff c1              inc    %rcx
+    1405: 75 fb                 jne    1402 <mastercoin_shielded::secp256k1::scalar_mul_ct+0x2>
+    1407: 75 f7                 jne    1400 <mastercoin_shielded::secp256k1::scalar_mul_ct>
+    1409: c3                    ret
+
+0000000000001500 <mastercoin_shielded::secp256k1::mul_g_ct>:
+    1500: 85 ff                 test   %edi,%edi
+    1502: 75 0a                 jne    150e <mastercoin_shielded::secp256k1::mul_g_ct+0xe>
+    1504: 48 ff c1              inc    %rcx
+    1507: 75 fb                 jne    1504 <mastercoin_shielded::secp256k1::mul_g_ct+0x4>
+    1509: 75 f9                 jne    1504 <mastercoin_shielded::secp256k1::mul_g_ct+0x4>
+    150b: c3                    ret
+    150e: c3                    ret
+
+0000000000001600 <mastercoin_shielded::pq_kem::ntt>:
+    1600: 48 69 c0 01 0d 00 00  imul   $0xd01,%rax,%rax
+    1607: c3                    ret
+"""
+        violations, audits = audit_disassembly(inlined_only)
+        self.assertEqual(violations, [])
+        self.assertEqual(len(audits), 3)
+
     @unittest.skipUnless(
         sys.platform.startswith("linux")
         and shutil.which("objdump") is not None
