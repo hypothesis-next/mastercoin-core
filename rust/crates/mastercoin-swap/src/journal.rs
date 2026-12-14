@@ -393,7 +393,13 @@ impl SwapJournalRecord {
             claim_sighash: parse_req_hex32(json, "claim_sighash")?,
             presig,
             btc_funding_txid: extract_str(json, "btc_funding_txid"),
-            btc_funding_vout: extract_u64(json, "btc_funding_vout").map(|v| v as u32),
+            btc_funding_vout: match extract_u64(json, "btc_funding_vout") {
+                Some(v) => Some(
+                    u32::try_from(v)
+                        .map_err(|_| SwapError::InvalidState("btc_funding_vout overflow".to_string()))?,
+                ),
+                None => None,
+            },
             btc_funding_sats: extract_u64(json, "btc_funding_sats"),
             btc_fee_sats: extract_u64(json, "btc_fee_sats").unwrap_or(500),
             btc_claim_dest_spk,
@@ -443,11 +449,13 @@ impl SwapJournal {
 
     /// Atomically persist `record` with `0600` permissions and full `sync_all`.
     pub fn save(&self, record: &SwapJournalRecord) -> Result<PathBuf, SwapError> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let final_path = self.record_path(&record.swap_id);
         let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .dir
-            .join(format!(".{}.json.tmp.{}", hex::encode(&record.swap_id), pid));
+            .join(format!(".{}.json.tmp.{}.{}", hex::encode(&record.swap_id), pid, seq));
 
         let mut payload = record.to_json().into_bytes();
 

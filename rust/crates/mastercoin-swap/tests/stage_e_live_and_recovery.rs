@@ -509,6 +509,195 @@ fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
     let _ = std::fs::remove_dir_all(&journal_dir);
 }
 
+fn post_raw_http(addr: &str, path: &str, body: &str) -> String {
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect maker");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
+    use std::sync::atomic::AtomicUsize;
+
+    let journal_dir = std::env::temp_dir().join(format!("mc-stage-e-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&journal_dir);
+    let journal = SwapJournal::open(&journal_dir).unwrap();
+
+    // Mock Monero RPC that counts how many times `sweep_all` is invoked.
+    let sweep_calls = Arc::new(AtomicUsize::new(0));
+    let sweep_calls_bg = sweep_calls.clone();
+    let xmr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let xmr_addr = xmr_listener.local_addr().unwrap().to_string();
+    xmr_listener.set_nonblocking(true).unwrap();
+    let stop_xmr = Arc::new(AtomicBool::new(false));
+    let stop_xmr_bg = stop_xmr.clone();
+    let xmr_thread = thread::spawn(move || {
+        while !stop_xmr_bg.load(Ordering::Relaxed) {
+            match xmr_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp_body = if req.contains("\"sweep_all\"") {
+                        sweep_calls_bg.fetch_add(1, Ordering::SeqCst);
+                        r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["1111111111111111111111111111111111111111111111111111111111111111"]}}"#
+                    } else {
+                        r#"{"id":"0","jsonrpc":"2.0","result":{}}"#
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"daemon-sec-internal"));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"daemon-sec-refund"));
+    let view_sk_scalar = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"daemon-sec-view")));
+    let cfg = MakerConfig {
+        internal_sk,
+        refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+        xmr_view_pk: ed_point_to_bytes(ed_mul_g_ct(view_sk_scalar)),
+        btc_network: TaprootNetwork::Regtest,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        xmr_amount_piconero: 50_000_000_000,
+        csv_refund_blocks: 6,
+        context: "mastercoin-swap:stage-e:sec".to_string(),
+    };
+    let live = MakerLiveBackend {
+        journal: Some(journal.clone()),
+        btc_rpc: None,
+        xmr_rpc: Some(MoneroWalletRpcClient::new(xmr_addr)),
+        refund_sk: Some(refund_sk),
+        xmr_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
+        xmr_claim_dest_address: Some("5dest".to_string()),
+        btc_min_confs: 1,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+
+    let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live).unwrap();
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+
+    // Propose a swap manually so we can test /swap/fund and /swap/settle guards directly.
+    let quote = client.fetch_quote().unwrap();
+    let mut t_bytes = sha256(b"stage-e-sec-adaptor-t");
+    t_bytes[..8].fill(0);
+    let adaptor_secret = mastercoin_swap::dleq::AdaptorSecret::from_be_bytes(&t_bytes).unwrap();
+    let t_scalar = Scalar::from_be_bytes_mod_n(&t_bytes);
+    let (t_secp, t_ed, proof) = mastercoin_swap::dleq::prove_cross_curve_dleq(
+        &adaptor_secret,
+        quote.context.as_bytes(),
+        mastercoin_swap::dleq::DEFAULT_DLEQ_ROUNDS,
+    )
+    .unwrap();
+    let claim_sighash = sha256(b"stage-e-sec-claim-sighash");
+    let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
+    let proposal = client
+        .propose_swap(&swap_id, &t_secp, &t_ed, &proof, &claim_sighash)
+        .unwrap();
+    let swap_id_hex = hex::encode(&swap_id);
+
+    // 1. Reject JSON-RPC injection / non-64-hex txids and overflowing vout on /swap/fund
+    let bad_fund_txid = post_raw_http(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","btc_funding_txid":"aa\",true]"}}"#),
+    );
+    assert!(bad_fund_txid.starts_with("HTTP/1.1 400"), "got: {bad_fund_txid}");
+
+    let bad_fund_vout = post_raw_http(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","btc_funding_vout":4294967296}}"#),
+    );
+    assert!(bad_fund_vout.starts_with("HTTP/1.1 400"), "got: {bad_fund_vout}");
+
+    // Valid funding works, and conflicting overwrite is rejected with 409 Conflict
+    let good_txid_1 = "aa".repeat(32);
+    let good_txid_2 = "bb".repeat(32);
+    let ok_fund = post_raw_http(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","btc_funding_txid":"{good_txid_1}","btc_funding_vout":0}}"#),
+    );
+    assert!(ok_fund.starts_with("HTTP/1.1 200"), "got: {ok_fund}");
+
+    let conflict_fund = post_raw_http(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","btc_funding_txid":"{good_txid_2}"}}"#),
+    );
+    assert!(conflict_fund.starts_with("HTTP/1.1 409"), "got: {conflict_fund}");
+
+    // 2. Reject invalid/injection btc_claim_txid on /swap/settle
+    let final_sig = mastercoin_swap::secp340::bip340_adaptor_complete(
+        &proposal.presig,
+        t_scalar,
+        mul_g_ct(t_scalar),
+    )
+    .unwrap();
+    let sig_hex = hex::encode(&final_sig);
+    let bad_settle_txid = post_raw_http(
+        &server.bind_addr,
+        "/swap/settle",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","bip340_sig":"{sig_hex}","btc_claim_txid":"bad\",true]"}}"#),
+    );
+    assert!(bad_settle_txid.starts_with("HTTP/1.1 400"), "got: {bad_settle_txid}");
+
+    // 3. First valid settle triggers exactly 1 Monero sweep and scrubs secrets on disk
+    let settle_1 = post_raw_http(
+        &server.bind_addr,
+        "/swap/settle",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","bip340_sig":"{sig_hex}"}}"#),
+    );
+    assert!(settle_1.starts_with("HTTP/1.1 200"), "got: {settle_1}");
+    assert_eq!(sweep_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Duplicate settle replay returns 200 OK idempotently WITHOUT re-triggering sweep_all!
+    let settle_2 = post_raw_http(
+        &server.bind_addr,
+        "/swap/settle",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","bip340_sig":"{sig_hex}"}}"#),
+    );
+    assert!(settle_2.starts_with("HTTP/1.1 200"), "got: {settle_2}");
+    assert_eq!(sweep_calls.load(Ordering::SeqCst), 1, "duplicate settle must not re-sweep XMR");
+
+    // 5. Post-settlement /swap/fund is rejected with 409 Conflict and journal remains XmrSwept with scrubbed secrets!
+    let post_settle_fund = post_raw_http(
+        &server.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{swap_id_hex}","xmr_lock_txid":"{good_txid_2}"}}"#),
+    );
+    assert!(post_settle_fund.starts_with("HTTP/1.1 409"), "got: {post_settle_fund}");
+
+    let persisted = journal.load(&swap_id).unwrap();
+    assert_eq!(persisted.phase, SwapPhase::XmrSwept);
+    assert!(persisted.secrets.is_empty(), "scrubbed secrets must not be re-persisted");
+
+    stop_xmr.store(true, Ordering::Relaxed);
+    let _ = xmr_thread.join();
+    let _ = std::fs::remove_dir_all(&journal_dir);
+}
+
 fn extract_simple_str(json: &str, key: &str) -> Option<String> {
     let needle = format!(r#""{key}""#);
     let idx = json.find(&needle)?;

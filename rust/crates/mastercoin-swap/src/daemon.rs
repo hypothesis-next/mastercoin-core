@@ -793,9 +793,36 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
-        let btc_txid = extract_json_str(&body, "btc_funding_txid");
-        let btc_vout = extract_json_u64(&body, "btc_funding_vout").map(|v| v as u32);
-        let xmr_txid = extract_json_str(&body, "xmr_lock_txid");
+        let btc_txid = match extract_json_str(&body, "btc_funding_txid") {
+            Some(txid) => match validate_txid_hex(&txid) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    write_error(stream, "400 Bad Request", msg);
+                    return;
+                }
+            },
+            None => None,
+        };
+        let btc_vout = match extract_json_u64(&body, "btc_funding_vout") {
+            Some(v) => match u32::try_from(v) {
+                Ok(vout) => Some(vout),
+                Err(_) => {
+                    write_error(stream, "400 Bad Request", "btc_funding_vout overflow");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let xmr_txid = match extract_json_str(&body, "xmr_lock_txid") {
+            Some(txid) => match validate_txid_hex(&txid) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    write_error(stream, "400 Bad Request", msg);
+                    return;
+                }
+            },
+            None => None,
+        };
         let xmr_height = extract_json_u64(&body, "xmr_restore_height");
 
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -803,6 +830,44 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "404 Not Found", "unknown swap_id");
             return;
         };
+        if rec.claimed {
+            write_error(
+                stream,
+                "409 Conflict",
+                "swap already settled; cannot update funding",
+            );
+            return;
+        }
+        if let (Some(existing), Some(new_txid)) = (&rec.btc_funding_txid, &btc_txid) {
+            if existing != new_txid {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "btc_funding_txid already recorded for swap",
+                );
+                return;
+            }
+        }
+        if let (Some(existing), Some(new_vout)) = (rec.btc_funding_vout, btc_vout) {
+            if existing != new_vout {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "btc_funding_vout already recorded for swap",
+                );
+                return;
+            }
+        }
+        if let (Some(existing), Some(new_txid)) = (&rec.xmr_lock_txid, &xmr_txid) {
+            if existing != new_txid {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "xmr_lock_txid already recorded for swap",
+                );
+                return;
+            }
+        }
         if let Some(txid) = btc_txid {
             rec.btc_funding_txid = Some(txid);
         }
@@ -842,7 +907,16 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "400 Bad Request", "missing settle fields");
             return;
         };
-        let claim_txid_opt = extract_json_str(&body, "btc_claim_txid");
+        let claim_txid_opt = match extract_json_str(&body, "btc_claim_txid") {
+            Some(txid) => match validate_txid_hex(&txid) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    write_error(stream, "400 Bad Request", msg);
+                    return;
+                }
+            },
+            None => None,
+        };
         let (Ok(id_v), Ok(sig_v)) = (hex::decode(&id_hex), hex::decode(&sig_hex)) else {
             write_error(stream, "400 Bad Request", "invalid hex in settle");
             return;
@@ -887,6 +961,21 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 "400 Bad Request",
                 "extracted scalar failed cross-curve Ed25519 verification",
             );
+            return;
+        }
+
+        // Idempotent short-circuit: never re-run live RPCs or Monero sweep on duplicate settle.
+        if rec_snapshot.claimed {
+            zeroize_bytes(&mut t_be);
+            let sweep_field = match &rec_snapshot.xmr_sweep_txid {
+                Some(txid) => format!(r#","xmr_sweep_txid":"{}""#, json_escape(txid)),
+                None => String::new(),
+            };
+            let resp = format!(
+                r#"{{"ok":true,"swap_id":"{}","status":"claimed","cross_curve_secret_verified":true{sweep_field}}}"#,
+                hex::encode(&swap_id)
+            );
+            write_json(stream, "200 OK", &resp);
             return;
         }
 
@@ -950,19 +1039,25 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "404 Not Found", "unknown swap_id");
             return;
         };
-        rec.claimed = true;
-        rec.extracted_ed_verified = true;
-        rec.btc_claim_txid = claim_txid_opt;
-        rec.xmr_sweep_txid = xmr_sweep_txid.clone();
-        let phase = if rec.xmr_sweep_txid.is_some() {
-            SwapPhase::XmrSwept
+        let final_sweep_txid = if !rec.claimed {
+            rec.claimed = true;
+            rec.extracted_ed_verified = true;
+            rec.btc_claim_txid = claim_txid_opt;
+            rec.xmr_sweep_txid = xmr_sweep_txid.clone();
+            let phase = if rec.xmr_sweep_txid.is_some() {
+                SwapPhase::XmrSwept
+            } else {
+                SwapPhase::BtcClaimed
+            };
+            let rec_clone = rec.clone();
+            let sweep = rec.xmr_sweep_txid.clone();
+            st.persist_record(&swap_id, &rec_clone, phase);
+            sweep
         } else {
-            SwapPhase::BtcClaimed
+            rec.xmr_sweep_txid.clone()
         };
-        let rec_clone = rec.clone();
-        st.persist_record(&swap_id, &rec_clone, phase);
 
-        let sweep_field = match xmr_sweep_txid {
+        let sweep_field = match final_sweep_txid {
             Some(txid) => format!(r#","xmr_sweep_txid":"{}""#, json_escape(&txid)),
             None => String::new(),
         };
@@ -1320,4 +1415,11 @@ fn parse_json_hex32(json: &str, key: &str) -> Result<[u8; 32], SwapError> {
         )));
     }
     Ok(v.try_into().unwrap())
+}
+
+fn validate_txid_hex(s: &str) -> Result<String, &'static str> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("txid must be 64-char hex");
+    }
+    Ok(s.to_ascii_lowercase())
 }
