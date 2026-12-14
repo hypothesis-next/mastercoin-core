@@ -185,6 +185,25 @@ Published hashes (also saved in
 | `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-unsigned.tar.gz` | 34,706,907 | `e916a3e05d9a91e44a7fd5ec32c5188d55dc5ac9c6ca11f330e80482d8989b94` |
 | `x86_64-w64-mingw32/omnicore-8daa6a7c695d-win64-debug.zip` | 566,733,152 | `04b89226733ebbba30149e10aa9eaa0d516404d95dc3249bda26d22d28bafb64` |
 
+#### Independent second-builder verification (`8daa6a7c695d` — 3/3 primary targets MATCH)
+
+All **9/9** artifacts above were independently reproduced on fresh GitHub-hosted
+`ubuntu-24.04` x86_64 runners via `.github/workflows/guix-verify.yml` (separate
+hardware, OS image, and host Guix channel commit
+`4b6b807c9f864a3eae189330449aa2c810ffd00c` vs Builder 1's
+`3117a4449d978d95e3250035bb8ce7126639f207`), verifying `diff -u` **MATCH**
+against `doc/mastercoin/guix-8daa6a7c695d-SHA256SUMS` on 14 Dec 2026
+(issues #62, #211):
+
+| Target (`HOSTS`) | Artifacts matched | Duration | Independent GitHub Actions run |
+|---|---:|---:|---|
+| `x86_64-linux-gnu` | 3/3 (incl. `dist-archive`) | 1h54m0s | https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49173452970 |
+| `x86_64-w64-mingw32` (Win64 + NSIS) | 5/5 (incl. `dist-archive`) | 1h1m6s | https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49185551815 |
+| `aarch64-linux-gnu` | 3/3 (incl. `dist-archive`) | 1h42m25s | https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/49185548939 |
+
+External community attestations (built on independent non-GitHub Linux hardware
+and GPG-signed) remain welcome on issue #211.
+
 ## What the published tarballs are — and are not
 
 The tarballs attached to releases are produced by the
