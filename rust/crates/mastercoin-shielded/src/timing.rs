@@ -8,20 +8,35 @@
 //!
 //! Zero external dependencies (`std::time::Instant` + `std::thread`).
 
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Default upper bound on concurrent in-flight HTTP handler threads per shielded daemon
+/// Default upper bound on concurrent in-flight padded HTTP processing slots per shielded daemon
 /// (`ShieldedPoolServer`, `OperatorSignerServer`, `ShieldedWalletServer`).
 ///
 /// Decoupling per-connection response pacing from the `accept()` loop eliminates
 /// head-of-line blocking (so one client's slot sleep cannot stall another client's
-/// accept latency), while capping active threads prevents thread-exhaustion DoS.
+/// accept latency), while capping active slots prevents thread-exhaustion DoS.
 pub const DEFAULT_MAX_CONCURRENT_HTTP_CONNS: usize = 32;
+/// Default per-peer IP ceiling on concurrent in-flight padded HTTP processing slots so no
+/// single client IP can monopolize all [`DEFAULT_MAX_CONCURRENT_HTTP_CONNS`] worker slots.
+pub const DEFAULT_MAX_CONNS_PER_PEER: usize = 16;
+/// Upper bound on simultaneous pre-read HTTP intake threads (each bounded by a short
+/// [`DEFAULT_HTTP_HEADER_READ_TIMEOUT`] wall-clock header deadline before acquiring any
+/// processing slot, defeating silent/trickle Slowloris sockets).
+pub const DEFAULT_MAX_HTTP_INTAKE_CONNS: usize = 256;
+/// Strict total wall-clock deadline to receive complete HTTP request headers (`\r\n\r\n`)
+/// before a processing slot is acquired.
+pub const DEFAULT_HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_millis(250);
+/// Strict total wall-clock deadline to receive the declared `Content-Length` HTTP body.
+pub const DEFAULT_HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 /// Default minimum response duration (ms) for M2 transfer verification endpoints
 /// (`POST /v2/transfer`, `POST /v2/epoch/submit`) on `ShieldedPoolServer`.
@@ -197,70 +212,353 @@ impl ResponsePacer {
             sleep_until_deadline(deadline);
         }
     }
+
+    /// Same as [`Self::wait_from_with_extra`], but aborts artificial padding sleep promptly
+    /// if `stop` is signaled during graceful daemon shutdown.
+    pub fn wait_from_until_stopped(
+        &self,
+        started_at: Instant,
+        extra_min: Duration,
+        stop: &AtomicBool,
+    ) {
+        let finished_at = Instant::now();
+        if let Some(deadline) = self.deadline_for_completion(started_at, finished_at, extra_min) {
+            sleep_until_deadline_or_stop(deadline, stop);
+        }
+    }
 }
 
-/// Lock-free RAII concurrency cap for bounded per-connection HTTP handler threads.
+#[derive(Default, Debug)]
+struct CapState {
+    active_total: usize,
+    per_peer: BTreeMap<IpAddr, usize>,
+}
+
+/// RAII concurrency cap enforcing both a global active-slot limit and a per-peer IP limit.
 #[derive(Clone, Debug)]
 pub struct ConcurrencyCap {
-    active: Arc<AtomicUsize>,
-    max: usize,
+    state: Arc<Mutex<CapState>>,
+    max_total: usize,
+    max_per_peer: usize,
 }
 
-/// RAII permit acquired from [`ConcurrencyCap::try_acquire`]; decrements the active
-/// connection count automatically when dropped (including on unwind).
+/// RAII permit acquired from [`ConcurrencyCap`]; decrements global and per-peer counts
+/// automatically when dropped (including on unwind).
 #[derive(Debug)]
 pub struct ConnectionPermit {
-    active: Arc<AtomicUsize>,
+    state: Arc<Mutex<CapState>>,
+    peer: Option<IpAddr>,
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut st) = self.state.lock() {
+            st.active_total = st.active_total.saturating_sub(1);
+            if let Some(ip) = self.peer {
+                if let Some(cnt) = st.per_peer.get_mut(&ip) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        st.per_peer.remove(&ip);
+                    }
+                }
+            }
+        }
     }
 }
 
 impl ConcurrencyCap {
     pub fn new(max: usize) -> Self {
+        Self::with_per_peer(max, max)
+    }
+
+    pub fn with_per_peer(max_total: usize, max_per_peer: usize) -> Self {
+        let total = max_total.max(1);
+        let per_peer = max_per_peer.max(1).min(total);
         Self {
-            active: Arc::new(AtomicUsize::new(0)),
-            max: max.max(1),
+            state: Arc::new(Mutex::new(CapState::default())),
+            max_total: total,
+            max_per_peer: per_peer,
         }
     }
 
     pub fn try_acquire(&self) -> Option<ConnectionPermit> {
-        let mut cur = self.active.load(Ordering::Acquire);
-        loop {
-            if cur >= self.max {
+        self.try_acquire_for_peer(None)
+    }
+
+    pub fn try_acquire_for_peer(&self, peer: Option<IpAddr>) -> Option<ConnectionPermit> {
+        let mut st = self.state.lock().ok()?;
+        if st.active_total >= self.max_total {
+            return None;
+        }
+        if let Some(ip) = peer {
+            let cur_peer = st.per_peer.get(&ip).copied().unwrap_or(0);
+            if cur_peer >= self.max_per_peer {
                 return None;
             }
-            match self.active.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(ConnectionPermit {
-                        active: self.active.clone(),
-                    });
-                }
-                Err(actual) => cur = actual,
-            }
+            st.per_peer.insert(ip, cur_peer + 1);
         }
+        st.active_total += 1;
+        drop(st);
+        Some(ConnectionPermit {
+            state: self.state.clone(),
+            peer,
+        })
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.load(Ordering::Acquire)
+        self.state.lock().map(|s| s.active_total).unwrap_or(0)
     }
+}
 
-    /// Wait up to `timeout` for all in-flight connection permits to drain (used during
-    /// graceful daemon `stop()` so handlers finish before callers tear down temp files).
-    pub fn wait_until_idle(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while self.active_count() > 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
+/// Tracks spawned HTTP worker `JoinHandle`s, pruning finished handles on each spawn and
+/// joining **every** worker deterministically on daemon shutdown (no arbitrary timeout).
+pub struct WorkerTracker {
+    handles: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+impl Default for WorkerTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerTracker {
+    pub fn new() -> Self {
+        Self {
+            handles: Mutex::new(Vec::new()),
         }
     }
+
+    pub fn spawn<F>(&self, f: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let Ok(mut list) = self.handles.lock() else {
+            return false;
+        };
+        let mut still_running = Vec::with_capacity(list.len() + 1);
+        for h in list.drain(..) {
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                still_running.push(h);
+            }
+        }
+        match thread::Builder::new().spawn(f) {
+            Ok(h) => {
+                still_running.push(h);
+                *list = still_running;
+                true
+            }
+            Err(_) => {
+                *list = still_running;
+                false
+            }
+        }
+    }
+
+    /// Join every tracked worker thread unconditionally.
+    pub fn join_all(&self) {
+        let handles = match self.handles.lock() {
+            Ok(mut list) => std::mem::take(&mut *list),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Result of reading an incoming HTTP/1.1 request under strict pre-slot wall-clock deadlines.
+#[derive(Debug)]
+pub enum HttpReadOutcome {
+    Ok { headers: String, body: String },
+    Timeout,
+    PayloadTooLarge,
+    MalformedOrEof,
+}
+
+/// Read an HTTP/1.1 request enforcing strict wall-clock header and body deadlines BEFORE
+/// taking a daemon processing slot (defeating silent/trickle Slowloris attacks and ensuring
+/// request bytes are drained from the TCP socket before any `4xx`/`503` response is sent).
+pub fn read_http_request_with_deadline(
+    stream: &mut TcpStream,
+    header_timeout: Duration,
+    body_timeout: Duration,
+    max_body_bytes: usize,
+) -> HttpReadOutcome {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_deadline = Instant::now() + header_timeout;
+    let header_end;
+    loop {
+        let now = Instant::now();
+        if now >= header_deadline {
+            return HttpReadOutcome::Timeout;
+        }
+        let rem = header_deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut chunk) {
+            Ok(0) => return HttpReadOutcome::MalformedOrEof,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos;
+                    break;
+                }
+                if raw.len() > 65_536 {
+                    return HttpReadOutcome::MalformedOrEof;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return HttpReadOutcome::Timeout;
+            }
+            Err(_) => return HttpReadOutcome::MalformedOrEof,
+        }
+    }
+
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let Some(content_len) = parse_strict_http11_headers(&headers) else {
+        return HttpReadOutcome::MalformedOrEof;
+    };
+
+    let body_start = header_end + 4;
+    if content_len > max_body_bytes {
+        // Best-effort bounded drain (up to 64 KiB within 50ms) so typical oversized requests
+        // receive a clean HTTP 413 FIN rather than a kernel TCP RST on unread socket data.
+        let drain_deadline = Instant::now() + Duration::from_millis(50);
+        let mut drained = raw.len().saturating_sub(body_start);
+        while drained < content_len.min(65_536) && Instant::now() < drain_deadline {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+        return HttpReadOutcome::PayloadTooLarge;
+    }
+
+    let body_deadline = Instant::now() + body_timeout;
+    while raw.len() - body_start < content_len {
+        let now = Instant::now();
+        if now >= body_deadline {
+            return HttpReadOutcome::Timeout;
+        }
+        let rem = body_deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut chunk) {
+            Ok(0) => return HttpReadOutcome::MalformedOrEof,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return HttpReadOutcome::Timeout;
+            }
+            Err(_) => return HttpReadOutcome::MalformedOrEof,
+        }
+    }
+
+    let body =
+        String::from_utf8_lossy(&raw[body_start..body_start + content_len]).to_string();
+    HttpReadOutcome::Ok { headers, body }
+}
+
+/// Enforce RFC 9112 §6.1–§6.3 HTTP/1.1 request-framing invariants against request smuggling:
+/// - Request line must contain `METHOD SP TARGET SP HTTP/1.x` with no control characters.
+/// - Reject any `Transfer-Encoding` header (chunked/stacked encodings are unsupported).
+/// - Reject duplicate `Content-Length` headers or non-ASCII-digit `Content-Length` values.
+fn parse_strict_http11_headers(headers: &str) -> Option<usize> {
+    let mut lines = headers.split("\r\n");
+    let req_line = lines.next()?;
+    if req_line.is_empty() || req_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || (!target.starts_with('/') && target != "*")
+        || (version != "HTTP/1.1" && version != "HTTP/1.0")
+    {
+        return None;
+    }
+
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, val) = line.split_once(':')?;
+        let name_trimmed = name.trim();
+        // RFC 9112 §5.1: no whitespace permitted between header field-name and colon
+        if name_trimmed.len() != name.len() || name_trimmed.is_empty() {
+            return None;
+        }
+        if name_trimmed.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if name_trimmed.eq_ignore_ascii_case("content-length") {
+            if content_len.is_some() {
+                // Reject duplicate Content-Length headers (double-CL smuggling)
+                return None;
+            }
+            let v = val.trim();
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            content_len = Some(v.parse::<usize>().ok()?);
+        }
+    }
+    Some(content_len.unwrap_or(0))
+}
+
+/// Best-effort bounded socket drain + flush + `Shutdown::Write` when shedding extreme
+/// intake floods (> [`DEFAULT_MAX_HTTP_INTAKE_CONNS`] simultaneous sockets) so clients
+/// still receive a valid `503` + `Retry-After: 1` instead of a kernel TCP `RST`.
+pub fn drain_and_shed_overload(
+    stream: &mut TcpStream,
+    extra_headers: &str,
+    pad_ms: u64,
+    stop: &AtomicBool,
+) {
+    let started_at = Instant::now();
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(40)));
+    let mut scratch = [0u8; 4096];
+    let _ = stream.read(&mut scratch);
+    if pad_ms > 0 {
+        sleep_until_deadline_or_stop(started_at + Duration::from_millis(pad_ms), stop);
+    }
+    let headers = format!("Retry-After: 1\r\n{extra_headers}");
+    write_http_json_graceful(
+        stream,
+        "503 Service Unavailable",
+        &headers,
+        r#"{"error":"server busy"}"#,
+    );
+}
+
+/// Write an HTTP/1.1 JSON response, flush, and half-close the write side (`Shutdown::Write`)
+/// so the kernel delivers a clean TCP `FIN` rather than resetting the connection.
+pub fn write_http_json_graceful(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_headers: &str,
+    body: &str,
+) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 /// Sleep cleanly until `deadline` using coarse OS sleeps followed by short cooperative yields
@@ -273,6 +571,30 @@ pub fn sleep_until_deadline(deadline: Instant) {
         }
         let remaining = deadline.saturating_duration_since(now);
         if remaining > Duration::from_millis(2) {
+            thread::sleep(remaining - Duration::from_millis(1));
+        } else if remaining > Duration::from_micros(500) {
+            thread::sleep(Duration::from_micros(250));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
+/// Same as [`sleep_until_deadline`], but checks `stop` at <= 10ms intervals so graceful
+/// daemon shutdown wakes padded worker threads promptly without abandoning them.
+pub fn sleep_until_deadline_or_stop(deadline: Instant, stop: &AtomicBool) {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining > Duration::from_millis(12) {
+            thread::sleep(Duration::from_millis(10));
+        } else if remaining > Duration::from_millis(2) {
             thread::sleep(remaining - Duration::from_millis(1));
         } else if remaining > Duration::from_micros(500) {
             thread::sleep(Duration::from_micros(250));
@@ -601,19 +923,32 @@ mod tests {
     }
 
     #[test]
-    fn concurrency_cap_enforces_limit_and_releases_on_drop() {
-        let cap = ConcurrencyCap::new(2);
+    fn concurrency_cap_enforces_global_and_per_peer_limits_and_releases_on_drop() {
+        let cap = ConcurrencyCap::with_per_peer(3, 2);
+        let ip_a: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.0.0.2".parse().unwrap();
         assert_eq!(cap.active_count(), 0);
-        let p1 = cap.try_acquire().expect("slot 1");
-        let p2 = cap.try_acquire().expect("slot 2");
-        assert_eq!(cap.active_count(), 2);
-        assert!(cap.try_acquire().is_none(), "3rd slot must be rejected");
+        let p1 = cap.try_acquire_for_peer(Some(ip_a)).expect("ip_a slot 1");
+        let p2 = cap.try_acquire_for_peer(Some(ip_a)).expect("ip_a slot 2");
+        assert!(
+            cap.try_acquire_for_peer(Some(ip_a)).is_none(),
+            "ip_a 3rd slot must hit per-peer cap (2)"
+        );
+        let p3 = cap
+            .try_acquire_for_peer(Some(ip_b))
+            .expect("ip_b slot 1 still allowed under global cap 3");
+        assert!(
+            cap.try_acquire_for_peer(Some(ip_b)).is_none(),
+            "4th slot must hit global cap (3)"
+        );
         drop(p1);
-        assert_eq!(cap.active_count(), 1);
-        let p3 = cap.try_acquire().expect("slot freed after drop");
         assert_eq!(cap.active_count(), 2);
+        let p4 = cap
+            .try_acquire_for_peer(Some(ip_a))
+            .expect("ip_a slot freed after drop");
         drop(p2);
         drop(p3);
+        drop(p4);
         assert_eq!(cap.active_count(), 0);
     }
 
@@ -630,6 +965,49 @@ mod tests {
         assert_eq!(
             WalletTimingPolicy::disabled().sync_extra_duration(10_000),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn strict_http11_headers_reject_smuggling_and_malformed_content_length() {
+        assert_eq!(
+            parse_strict_http11_headers("GET /v2/status HTTP/1.1\r\nHost: localhost"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_strict_http11_headers(
+                "POST /v2/pegin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42"
+            ),
+            Some(42)
+        );
+        // Transfer-Encoding rejected (CL.TE / TE.CL smuggling guard)
+        assert_eq!(
+            parse_strict_http11_headers(
+                "POST /v2/transfer HTTP/1.1\r\nTransfer-Encoding: chunked"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_strict_http11_headers(
+                "POST /v2/transfer HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked"
+            ),
+            None
+        );
+        // Duplicate Content-Length rejected (double-CL smuggling guard)
+        assert_eq!(
+            parse_strict_http11_headers(
+                "POST /v2/transfer HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 20"
+            ),
+            None
+        );
+        // Non-digit / signed Content-Length and obs-fold / space-before-colon rejected
+        assert_eq!(
+            parse_strict_http11_headers("POST /v2/transfer HTTP/1.1\r\nContent-Length: +10"),
+            None
+        );
+        assert_eq!(
+            parse_strict_http11_headers("POST /v2/transfer HTTP/1.1\r\nContent-Length : 10"),
+            None
         );
     }
 }

@@ -120,8 +120,8 @@ fn test_subaddress_real_pool_triptych_spend_and_auditor_view_key() {
         secret_pos_in_ring: spend_note.pool_index,
         amount: spend_note.amount,
         asset_id: spend_note.asset_id,
-        blinding: spend_note.total_blinding.expose(),
-        note_sk: spend_note.note_sk.expose(),
+        blinding: *spend_note.total_blinding.expose_ref(),
+        note_sk: *spend_note.note_sk.expose_ref(),
     };
 
     let pay_amount = 250_000_000u64;

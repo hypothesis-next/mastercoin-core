@@ -103,6 +103,7 @@ class TestCheckCtDisasm(unittest.TestCase):
             ("mastercoin_shielded::secp256k1::JacPoint::add_ct", "<mastercoin_shielded::secp256k1::JacPoint>::add_ct"),
             ("mastercoin_shielded::secp256k1::JacPoint::double_ct", "<mastercoin_shielded::secp256k1::JacPoint>::double_ct"),
             ("mastercoin_shielded::secp256k1::JacPoint::to_affine_ct", "<mastercoin_shielded::secp256k1::JacPoint>::to_affine_ct"),
+            ("mastercoin_shielded::zeroize::ct_eq_u64s", "mastercoin_shielded::zeroize::ct_eq_u64s::h0123456789abcdef"),
         ]
         for legacy_name, v0_name in helpers:
             for sym_name in (legacy_name, v0_name):
@@ -179,6 +180,22 @@ class TestCheckCtDisasm(unittest.TestCase):
     def test_fails_closed_on_stripped_binary(self) -> None:
         violations, _ = audit_disassembly("0000000000001000 <main>:\n    1000: c3 ret\n")
         self.assertTrue(violations)
+
+    def test_rejects_dead_store_eliminated_zeroize_stub(self) -> None:
+        for sym in (
+            "mastercoin_shielded::zeroize::zeroize_bytes",
+            "mastercoin_shielded::zeroize::zeroize_u64s",
+            "mastercoin_shielded::pq_kem::zeroize_bytes_local",
+        ):
+            elided = CLEAN_SYNTHETIC_X86_DISASM + f"""
+0000000000002200 <{sym}>:
+    2200: c3                    ret
+"""
+            violations, _ = audit_disassembly(elided)
+            self.assertTrue(
+                any("appears elided" in v and sym in v for v in violations),
+                f"expected dead-store-elision violation for {sym}, got {violations}",
+            )
 
     def test_inlined_helpers_pass_only_when_not_called_externally_and_scalar_mul_required(self) -> None:
         inlined_clean = """\

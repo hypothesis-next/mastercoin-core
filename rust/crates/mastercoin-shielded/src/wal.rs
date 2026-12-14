@@ -76,7 +76,27 @@ pub fn decode_checkpoint_opreturn(
 /// Maximum single WAL record payload size (16 MiB) to prevent u32 truncation / OOM.
 pub const MAX_WAL_RECORD_LEN: usize = 16 * 1024 * 1024;
 
-/// Append a single checksummed record to `path` via one contiguous write and `sync_all`.
+/// Flush parent directory metadata on POSIX when creating a new WAL file so its directory
+/// entry survives sudden power loss.
+fn sync_wal_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir_file) = File::open(parent) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Append a single checksummed record to `path` via one contiguous write and `sync_all`
+/// (plus parent-directory `fsync` on POSIX when creating `path` for the first time).
 pub fn append_wal_record(path: &Path, payload: &[u8]) -> Result<(), String> {
     if payload.len() > MAX_WAL_RECORD_LEN {
         return Err(format!(
@@ -85,6 +105,7 @@ pub fn append_wal_record(path: &Path, payload: &[u8]) -> Result<(), String> {
             MAX_WAL_RECORD_LEN
         ));
     }
+    let existed = path.exists();
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -99,7 +120,11 @@ pub fn append_wal_record(path: &Path, payload: &[u8]) -> Result<(), String> {
     frame.extend_from_slice(&digest);
     file.write_all(&frame)
         .and_then(|_| file.sync_all())
-        .map_err(|e| format!("wal write/sync failed: {}", e))
+        .map_err(|e| format!("wal write/sync failed: {}", e))?;
+    if !existed {
+        sync_wal_parent_dir(path);
+    }
+    Ok(())
 }
 
 /// Check whether `tail` contains a complete valid checksummed WAL frame (`MCWL || len || payload || sha256`).
