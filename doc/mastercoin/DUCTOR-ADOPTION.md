@@ -90,7 +90,7 @@ stack ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md),
 | **Work & relay routing** | `application/routing/bundle`: literal declarative YAML bundles, registered pool strategies (`weighted_round_robin`), and parse-time-validated CEL predicates (`#188`) | Multi-agent Fast Lane & peer-mesh job routing (`run_on` host affinity, `<= 85%` CPU guard, repo priority, GPU solver capability) plus `mastercoin-sponsor` / `mastercoin-escrow` Web-of-Trust (`WotGraph`) arbitrator selection |
 | **Configuration & gate drift prevention** | `tools/operator-config-inventory`: Go AST + doc scanner emitting embedded JSON with `secret`/`public` classification and CI SHA-256 drift gate (`#189`) | `contrib/mastercoin/tools/feature_gate_inventory.py` -> [FEATURE-GATES.md](FEATURE-GATES.md) (built, 33 gates + Phase 1 dispositions), extending next to `-omni*` daemon flags and `rust/` service config structs |
 | **Escrowed holds & dispute resolution** | Held market settlements with dispute freeze (`#173`) and balanced `refund_partial` postings with floor-prorated fees (`#209`) | `mastercoin-escrow` ([COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1): 2-of-3 / 3-of-5 BIP-67 P2SH multisig Class C Type 0 `SimpleSend` chains, `SettlementLeg` partial splits, `agent_fee_amount`, and pre-signed `nLockTime` refunds |
-| **Offline auditability & key rotation** | `ductor receipt-verify` (`#199`), ordered witness key-rotation trust manifests (`#205`), and bounded WORM S3 Object Lock anchors (`#210`) | Offline verification bundles for `mastercoin-sponsor`, `mastercoin-escrow`, BitVM challenger evidence ([BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md)), QSB grind audits (`mastercoin-mcp`), and `wot_mirror.rs` / steward trust manifests |
+| **Offline auditability & key rotation** | `ductor receipt-verify` (`#199`), ordered witness key-rotation trust manifests (`#205`), and bounded WORM S3 Object Lock anchors (`#210`) | Offline verification bundles for `mastercoin-sponsor`, `mastercoin-escrow`, BitVM challenger evidence ([BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md)), QSB grind audits (`mastercoin-mcp`), and steward / `wot_mirror.rs` trust manifests |
 | **Privacy-preserving audit proofs** | Selective-disclosure receipt proofs over RFC 9162 §2.1 domain-separated ordered Merkle trees (`#211`) | `mastercoin-shielded` programmable selective disclosure ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md), 48-byte `"MSC1"` Class C anchors) and `mastercoin-escrow/src/privacy.rs` |
 
 ```mermaid
@@ -214,13 +214,15 @@ callback or log line:
    desktop wallet confirmations (`rust/crates/mastercoin-desktop`).**
    `mastercoin-mcp` already enforces loopback-only daemon sockets
    (`127.0.0.1` / `[::1]`), scrubs `FORBIDDEN_SECRET_SUBSTRINGS` from bundle
-   exports, refuses `mainnet` mutations unless `--allow-mainnet` is passed, and
-   returns a dry-run preview on mutating tools (`qsb_fund_address`,
-   `shielded_send_private`) unless `"confirm": true` is explicitly supplied.
-   Adopting `#186`/`#201` completes the chain:
+   exports, gates `qsb_fund_address` on `--allow-mainnet` when configured for
+   `mainnet`, and returns a dry-run preview on mutating tools
+   (`qsb_fund_address`, `shielded_send_private`) unless `"confirm": true` is
+   explicitly supplied. Adopting `#186`/`#201` completes the chain:
    - Check `(config.network, config.allow_mainnet, target_address_network,
-     wallet_scope)` *before* reading `rpc_pass`, `proxy_api_key`, or
-     `shielded_token_hex` onto an outbound socket.
+     wallet_scope)` across *every* mutating tool (including extending
+     `--allow-mainnet` enforcement to `shielded_send_private`) *before* reading
+     `rpc_pass`, `proxy_api_key`, or `shielded_token_hex` onto an outbound
+     socket.
    - Persist an append-only JSONL approval audit record (including rejected
      dry-run turnovers and confirmed spends) with `actor_id`, `actor_roles`,
      `tool_name`, `request_sha256`, and `approved: bool` so local autonomous
@@ -454,13 +456,13 @@ parse and reconciliation time (`application/routing/bundle`,
        enabled: true
    ```
 
-2. **Web-of-Trust escrow arbitrator & sponsor relay selection
+2. **Web-of-Trust escrow arbiter & sponsor relay selection
    (`rust/crates/mastercoin-escrow/src/wot.rs`, `rust/crates/mastercoin-sponsor`).**
    `mastercoin-escrow` maintains a signed Web-of-Trust graph (`WotGraph`,
-   `WotRole`, `wot_mirror.rs`) of bonded commercial arbitrators and service
+   `WotRole`, `wot_mirror.rs`) of bonded commercial arbiters and service
    operators ([COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md)). Adopting the
-   routing-bundle pattern lets marketplaces and wallets express arbitrator-pool
-   selection (filtering eligible `WotRole::Arbitrator` nodes by `MSC` `#1` bond
+   routing-bundle pattern lets marketplaces and wallets express arbiter-pool
+   selection (filtering eligible `WotRole::Arbiter` nodes by `MSC` `#1` bond
    floor, dispute category, region/jurisdiction attributes, and active claim
    load) and gasless `mastercoin-sponsor` relay selection (filtering by
    `allowed_properties` and `fee_rate_sat_vb`) as inspectable local policy
@@ -529,7 +531,7 @@ and shipped binaries via `tools/operator-config-inventory/main.go` (`#189`):
 ## Part 2 — The Consensus Feature-Gate Inventory Tool (Built)
 
 [`contrib/mastercoin/tools/feature_gate_inventory.py`](../../contrib/mastercoin/tools/feature_gate_inventory.py)
-(`450` lines, Python `stdlib` only) implements the `#189` generated-inventory
+(`449` lines, Python `stdlib` only) implements the `#189` generated-inventory
 and drift-gate pattern against Mastercoin's L1 consensus rules in
 `src/omnicore/rules.h` and `src/omnicore/rules.cpp`.
 
@@ -681,8 +683,11 @@ three patterns are adopted into the L2 design record below.
      Mastercoin's height-gated `AUTHORITY_ROTATION_BLOCK`
      ([authority-rotation.md](authority-rotation.md) — historical blocks verify
      against legacy keys; post-rotation blocks verify against steward keys) and
-     `mastercoin-escrow/src/wot_mirror.rs` key rotation, enabling offline tools
-     to verify mixed-era receipt histories without weakening historical pinning.
+     provides the target key-rotation complement to
+     `mastercoin-escrow/src/wot_mirror.rs` (which today implements append-only
+     attestation superseding and `AttestationKind::Revoke` emergency
+     revocations over static `IdentityCard` pubkeys), enabling offline tools to
+     verify mixed-era receipt histories without weakening historical pinning.
 
 ### 3.3 Selective-disclosure receipt proofs via RFC 9162 ordered Merkle trees (`ductor-io/ductor` PR `#211`)
 
@@ -748,9 +753,11 @@ Green =
       (`decrypts == 0` / `rpc_calls == 0`) when network mismatches, `actor_roles`
       is malformed (`> 16` entries or empty role strings), or target gate is
       `RETIRED` (`FEES_FEATURE_BLOCK`, `MSC_BET_BLOCK`).
-- [ ] `mastercoin-mcp` records append-only JSONL approval decisions (both
-      approved `"confirm": true` executions and rejected turnovers) with caller
-      role snapshots and `FORBIDDEN_SECRET_SUBSTRINGS` scrubbing verified by
+- [ ] `mastercoin-mcp` enforces pre-key `(network, allow_mainnet)` scope across
+      both `qsb_fund_address` and `shielded_send_private` and records
+      append-only JSONL approval decisions (both approved `"confirm": true`
+      executions and rejected turnovers) with caller role snapshots and
+      `FORBIDDEN_SECRET_SUBSTRINGS` scrubbing verified by
       `cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-mcp`.
 
 ### Deliverable D-2 — Sponsor fail-closed quotes, pool budgets, and signed cancellation receipts (`#174` / `#187` / `#204` pattern)
