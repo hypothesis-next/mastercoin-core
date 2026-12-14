@@ -20,6 +20,7 @@ pub mod receipt_merkle;
 pub mod reputation;
 pub mod wot;
 pub mod wot_mirror;
+pub mod wot_pq;
 pub mod wot_store;
 
 pub use dispute::{
@@ -29,11 +30,11 @@ pub use dispute::{
 };
 pub use dlc::{
     build_single_party_refund_tx, build_split_payout_cets, build_winner_take_all_cet,
-    extract_equivocated_oracle_key, finalize_dlc_input_regular,
-    finalize_dlc_input_with_oracle_scalar, sign_dlc_input_adaptor, sign_dlc_input_regular,
-    verify_dlc_input_adaptor, DlcFundingOutpoint, DlcFundingScript, OracleAnnouncement,
-    OracleAttestation, OracleQuorum, DLC_OUTCOME_TAG, MAX_DLC_LABEL_BYTES, MAX_DLC_OUTCOMES,
-    MIN_DLC_OUTCOMES,
+    decode_adaptor_sig, encode_adaptor_sig, extract_equivocated_oracle_key,
+    finalize_dlc_input_regular, finalize_dlc_input_with_oracle_scalar, sign_dlc_input_adaptor,
+    sign_dlc_input_regular, verify_dlc_input_adaptor, DlcFundingOutpoint, DlcFundingScript,
+    OracleAnnouncement, OracleAttestation, OracleQuorum, ADAPTOR_SIG_BYTES, DLC_OUTCOME_TAG,
+    MAX_DLC_JSON_BYTES, MAX_DLC_LABEL_BYTES, MAX_DLC_OUTCOMES, MIN_DLC_OUTCOMES,
 };
 pub use flow::{
     build_funding_tx, build_refund_tx, build_release_agent_fee_tx, build_release_tx,
@@ -75,6 +76,13 @@ pub use wot_mirror::{
     SubmitOutcome, WotMirrorClient, WotMirrorServer, MAX_CURSOR_FILE_BYTES,
     MAX_MIRROR_FEED_FILE_BYTES, MAX_MIRROR_FEED_ITEMS, MAX_MIRROR_ITEMS_PER_SIGNER,
     MAX_MIRROR_REVOCATIONS_PER_SIGNER, MAX_TRACKED_MIRRORS,
+};
+pub use wot_pq::{
+    parse_pq_wot_artifact_json, verify_pubkey_controls_bond_address, BondCapacityLedger,
+    BondDelegationProof, BondRevocationProof, PostAlgebraicMode, PqIdentityBinding, PqWotArtifact,
+    PqWotAttestation, PqWotOverlay, FULL_BOND_SHARE_BPS, MAX_BOND_DELEGATIONS,
+    MAX_DELEGATIONS_PER_BOND_ADDR, MAX_PQ_ARTIFACT_JSON_BYTES, MAX_PQ_ATTESTATIONS,
+    MAX_PQ_IDENTITY_BINDINGS, MAX_PQ_SIG_HEX_LEN,
 };
 pub use wot_store::{
     export_passport_bundle_json, ingest_bundle_or_artifact_json, load_or_new_wot_graph,

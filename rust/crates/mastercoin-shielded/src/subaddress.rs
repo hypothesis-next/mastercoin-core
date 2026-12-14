@@ -453,7 +453,7 @@ fn subaddr_envelope_mac(
     mac
 }
 
-fn derive_subaddr_tweak(view_sk: Scalar, index: SubaddressIndex) -> Scalar {
+fn derive_subaddr_tweak(view_sk: &Scalar, index: SubaddressIndex) -> Scalar {
     let mut sk_bytes = view_sk.to_be_bytes();
     let maj = index.major.to_be_bytes();
     let min = index.minor.to_be_bytes();
@@ -705,17 +705,29 @@ impl SubaddressViewKey {
         view_sk: Scalar,
         view_prf_key: [u8; 32],
     ) -> Result<Self, String> {
+        Self::from_secret_parts(
+            spend_pk,
+            SecretScalar::new(view_sk),
+            SecretBytes::new(view_prf_key),
+        )
+    }
+
+    pub fn from_secret_parts(
+        spend_pk: [u8; 33],
+        view_sk: SecretScalar,
+        view_prf_key: SecretBytes<32>,
+    ) -> Result<Self, String> {
         validate_compressed_secp256k1(&spend_pk, "spend_pk")?;
-        if view_sk == Scalar::ZERO {
+        if *view_sk.expose_ref() == Scalar::ZERO {
             return Err("view_sk must be non-zero".into());
         }
-        if view_prf_key.iter().all(|&b| b == 0) {
+        if view_prf_key.as_bytes().iter().all(|&b| b == 0) {
             return Err("view_prf_key cannot be all zeros".into());
         }
         let mut vk = Self {
             spend_pk,
-            view_sk: SecretScalar::new(view_sk),
-            view_prf_key: SecretBytes::new(view_prf_key),
+            view_sk,
+            view_prf_key,
             key_id_index: HashMap::new(),
             account_watermarks: BTreeMap::new(),
             registered_count: 0,
@@ -726,7 +738,7 @@ impl SubaddressViewKey {
     }
 
     pub fn view_sk_bytes(&self) -> [u8; 32] {
-        self.view_sk.expose().to_be_bytes()
+        self.view_sk.expose_ref().to_be_bytes()
     }
 
     pub fn view_prf_key_bytes(&self) -> &[u8; 32] {
@@ -748,12 +760,12 @@ impl SubaddressViewKey {
         index: SubaddressIndex,
     ) -> Result<(Scalar, AffinePoint, AffinePoint), String> {
         let spend_pt = validate_compressed_secp256k1(&self.spend_pk, "spend_pk")?;
-        let m_i = derive_subaddr_tweak(self.view_sk.expose(), index);
+        let m_i = derive_subaddr_tweak(self.view_sk.expose_ref(), index);
         let d_pt = point_add(spend_pt, mul_g_ct(m_i));
         if d_pt.infinity {
             return Err(format!("subaddress {index} produced spend point at infinity"));
         }
-        let c_pt = scalar_mul_ct(self.view_sk.expose(), d_pt);
+        let c_pt = scalar_mul_ct(*self.view_sk.expose_ref(), d_pt);
         if c_pt.infinity {
             return Err(format!("subaddress {index} produced view point at infinity"));
         }
@@ -882,7 +894,7 @@ impl SubaddressViewKey {
 
         // O(1) classical DH: S_classical = view_sk * R = r * C_i
         let r_pt = validate_compressed_secp256k1(&r_pub, "R").ok()?;
-        let s_pt = scalar_mul_ct(self.view_sk.expose(), r_pt);
+        let s_pt = scalar_mul_ct(*self.view_sk.expose_ref(), r_pt);
         if s_pt.infinity {
             return None;
         }
@@ -1070,12 +1082,12 @@ impl SubaddressWallet {
     ) -> Result<ShieldedSubaddress, String> {
         let (_spend_secret, spend_pk, view_secret, prf_secret) = derive_root_keys_from_seed(seed);
         let spend_pt = validate_compressed_secp256k1(&spend_pk, "spend_pk")?;
-        let m_i = derive_subaddr_tweak(view_secret.expose(), index);
+        let m_i = derive_subaddr_tweak(view_secret.expose_ref(), index);
         let d_pt = point_add(spend_pt, mul_g_ct(m_i));
         if d_pt.infinity {
             return Err(format!("subaddress {index} produced spend point at infinity"));
         }
-        let c_pt = scalar_mul_ct(view_secret.expose(), d_pt);
+        let c_pt = scalar_mul_ct(*view_secret.expose_ref(), d_pt);
         if c_pt.infinity {
             return Err(format!("subaddress {index} produced view point at infinity"));
         }
@@ -1094,11 +1106,7 @@ impl SubaddressWallet {
     /// `ShieldedWallet::from_seed`).
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, String> {
         let (spend_secret, spend_pk, view_secret, prf_secret) = derive_root_keys_from_seed(seed);
-        let view = SubaddressViewKey::from_parts(
-            spend_pk,
-            view_secret.expose(),
-            *prf_secret.as_bytes(),
-        )?;
+        let view = SubaddressViewKey::from_secret_parts(spend_pk, view_secret, prf_secret)?;
 
         Ok(Self {
             spend_sk: spend_secret,
@@ -1158,10 +1166,10 @@ impl SubaddressWallet {
 
     /// Export a read-only [`SubaddressViewKey`] (auditor / watch-only; never exposes `spend_sk`).
     pub fn export_view_key(&self) -> Result<SubaddressViewKey, String> {
-        SubaddressViewKey::from_parts(
+        SubaddressViewKey::from_secret_parts(
             self.view.spend_pk,
-            self.view.view_sk.expose(),
-            *self.view.view_prf_key.as_bytes(),
+            self.view.view_sk.clone(),
+            self.view.view_prf_key.clone(),
         )
     }
 
@@ -1189,23 +1197,27 @@ impl SubaddressWallet {
         if dec.amount == 0 {
             return None;
         }
-        let bl = Scalar::from_be_bytes_exact(&dec.total_blinding)?;
+        let mut bl = Scalar::from_be_bytes_exact(&dec.total_blinding)?;
         let expected_c = pedersen_commit_asset(dec.amount, bl, dec.asset_id).to_bytes();
         if !ct_eq_bytes(&expected_c, commitment) {
+            zeroize_u64s(&mut bl.0);
             return None;
         }
-        let note_sk = self.spend_sk.expose().add(m_i).add(stealth_tweak);
+        let mut note_sk = self.spend_sk.expose_ref().add(m_i).add(stealth_tweak);
         if note_sk == Scalar::ZERO {
+            zeroize_u64s(&mut bl.0);
             return None;
         }
         if !ct_eq_bytes(&mul_g_ct(note_sk).to_bytes(), expected_note_pk) {
+            zeroize_u64s(&mut note_sk.0);
+            zeroize_u64s(&mut bl.0);
             return None;
         }
         // Only expand account gap AFTER amount, commitment, and spend key are all verified.
         self.view.expand_account_gap(dec.index);
         let nullifier = compute_triptych_nullifier(note_sk).to_bytes();
         let spent = spent_nullifiers.contains(&nullifier);
-        Some(OwnedSubaddressNote {
+        let out = OwnedSubaddressNote {
             pool_index,
             subaddress: dec.index,
             asset_id: dec.asset_id,
@@ -1215,7 +1227,10 @@ impl SubaddressWallet {
             nullifier,
             spent,
             memo: dec.memo,
-        })
+        };
+        zeroize_u64s(&mut bl.0);
+        zeroize_u64s(&mut note_sk.0);
+        Some(out)
     }
 }
 
@@ -1337,7 +1352,7 @@ mod tests {
             .scan_pool_note(7, &comm, &note_pk, &env, &BTreeSet::new())
             .unwrap();
         assert_eq!(owned.subaddress, idx2);
-        assert_eq!(mul_g_ct(owned.note_sk.expose()).to_bytes(), note_pk);
+        assert_eq!(mul_g_ct(*owned.note_sk.expose_ref()).to_bytes(), note_pk);
 
         // Tampering any byte of R, masked_key_id, mlkem_ct, mac, or ct fails authentication
         for pos in [1usize, 34, 42, SUBADDR_ENVELOPE_HEADER_BYTES - 1, env.len() - 1] {

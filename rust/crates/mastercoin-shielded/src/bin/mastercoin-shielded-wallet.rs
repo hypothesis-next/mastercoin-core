@@ -11,6 +11,7 @@ use mastercoin_shielded::secp256k1::fill_os_random;
 use mastercoin_shielded::subaddress::{
     ShieldedNetwork, ShieldedSubaddress, SubaddressIndex, SubaddressWallet,
 };
+use mastercoin_shielded::timing::WalletTimingPolicy;
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
@@ -25,6 +26,7 @@ USAGE:\n\
                              [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                              [--wallet-file <path> [--passphrase <str> | env MASTERCOIN_SHIELDED_PASSPHRASE]]\n\
                              [--socks5 <127.0.0.1:9050>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
+                             [--response-pad-ms <MS>] [--sync-pad-ms <MS>] [--send-pad-ms <MS>] [--response-tick-ms <MS>]\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
   mastercoin-shielded-wallet subaddress-verify --address <msc1...|tmsc1...|rmsc1...> [--network <mainnet|signet|testnet|regtest>]\n\
@@ -385,8 +387,53 @@ fn main() -> ExitCode {
     };
     wallet = wallet.with_network(network);
 
+    let mut timing = WalletTimingPolicy::default();
+    if let Some(s) = flag_val(&args, "--response-pad-ms") {
+        match s.parse::<u64>() {
+            Ok(0) => timing = WalletTimingPolicy::disabled(),
+            Ok(v) => timing.fast_pad_ms = v,
+            Err(_) => {
+                eprintln!("error: invalid --response-pad-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = flag_val(&args, "--sync-pad-ms") {
+        match s.parse::<u64>() {
+            Ok(v) => {
+                timing.sync_pad_ms = v;
+                if v == 0 {
+                    timing.sync_per_note_ms = 0;
+                    timing.sync_max_extra_ms = 0;
+                }
+            }
+            Err(_) => {
+                eprintln!("error: invalid --sync-pad-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = flag_val(&args, "--send-pad-ms") {
+        match s.parse::<u64>() {
+            Ok(v) => timing.send_pad_ms = v,
+            Err(_) => {
+                eprintln!("error: invalid --send-pad-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = flag_val(&args, "--response-tick-ms") {
+        match s.parse::<u64>() {
+            Ok(v) => timing.tick_ms = v,
+            Err(_) => {
+                eprintln!("error: invalid --response-tick-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     let addr = wallet.address();
-    let server = match ShieldedWalletServer::start(&bind, wallet, auth_token) {
+    let server = match ShieldedWalletServer::start_with_timing(&bind, wallet, auth_token, timing) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
@@ -394,12 +441,16 @@ fn main() -> ExitCode {
         }
     };
     println!(
-        "{{\"status\":\"listening\",\"network\":\"{}\",\"address_prefix\":\"{}\",\"bind\":\"{}\",\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\"}}",
+        "{{\"status\":\"listening\",\"network\":\"{}\",\"address_prefix\":\"{}\",\"bind\":\"{}\",\"spend_pk\":\"{}\",\"x25519_pk\":\"{}\",\"response_pad_ms\":{},\"sync_pad_ms\":{},\"send_pad_ms\":{},\"response_tick_ms\":{}}}",
         network.as_str(),
         network.prefix(),
         server.bind_addr,
         hex::encode(&addr.spend_pk),
-        hex::encode(&addr.x25519_pk)
+        hex::encode(&addr.x25519_pk),
+        timing.fast_pad_ms,
+        timing.sync_pad_ms,
+        timing.send_pad_ms,
+        timing.tick_ms
     );
     loop {
         thread::sleep(Duration::from_secs(60));

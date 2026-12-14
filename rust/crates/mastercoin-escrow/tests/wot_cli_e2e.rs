@@ -479,3 +479,343 @@ fn wot_cli_multi_mirror_broadcast_and_cursors_anti_censorship() {
     m1.shutdown();
     m2.shutdown();
 }
+
+#[test]
+fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
+    use mastercoin_escrow::{
+        BondCapacityLedger, BondDelegationProof, BondRevocationProof, PostAlgebraicMode,
+        PqIdentityBinding, PqWotAttestation, PqWotOverlay, WotRole,
+    };
+    use mastercoin_tx::crypto::SecretKey;
+    use mastercoin_wire::{Address, Network};
+
+    let dir = TempDir::new("pq_bond");
+
+    // 1. Generate keys for trusted seed, OG MSC bond holder, and operator
+    let seed_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let seed_wif = json_str_field(&seed_kg, "wif");
+    let seed_pk_hex = json_str_field(&seed_kg, "pubkey");
+
+    let og_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let og_wif = json_str_field(&og_kg, "wif");
+    let og_pk_hex = json_str_field(&og_kg, "pubkey");
+    let og_sk = SecretKey::from_wif(&og_wif).unwrap();
+    let og_bond_addr =
+        Address::p2wpkh_from_pubkey(&og_sk.compressed_pubkey(), Network::Regtest).encode();
+
+    let op_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let op_wif = json_str_field(&op_kg, "wif");
+    let op_pk_hex = json_str_field(&op_kg, "pubkey");
+
+    let seed_wif_file = dir.0.join("seed.wif");
+    let op_wif_file = dir.0.join("op.wif");
+    let og_wif_file = dir.0.join("og.wif");
+    let seed_pq1_file = dir.0.join("seed_pq1.seed");
+    let seed_pq2_file = dir.0.join("seed_pq2.seed");
+    let op_pq_file = dir.0.join("op_pq.seed");
+    let og_pq_file = dir.0.join("og_pq.seed");
+
+    fs::write(&seed_wif_file, format!("{seed_wif}\n")).unwrap();
+    fs::write(&op_wif_file, format!("{op_wif}\n")).unwrap();
+    fs::write(&og_wif_file, format!("{og_wif}\n")).unwrap();
+    fs::write(&seed_pq1_file, format!("{}\n", "11".repeat(32))).unwrap();
+    fs::write(&seed_pq2_file, format!("{}\n", "22".repeat(32))).unwrap();
+    fs::write(&op_pq_file, format!("{}\n", "33".repeat(32))).unwrap();
+    fs::write(&og_pq_file, format!("{}\n", "44".repeat(32))).unwrap();
+
+    // 2. HybridDual initial PQ bindings via `mastercoin-wot pq-bind` + `pq-verify`
+    let seed_bind_json = run_ok(&[
+        "pq-bind",
+        "--wif-file",
+        seed_wif_file.to_str().unwrap(),
+        "--pq-seed-file",
+        seed_pq1_file.to_str().unwrap(),
+        "--pq-height",
+        "2",
+        "--pq-leaf",
+        "0",
+        "--role",
+        "arbiter",
+        "--timestamp",
+        "1700000100",
+    ]);
+    let seed_bind_path = dir.0.join("seed_bind.json");
+    fs::write(&seed_bind_path, &seed_bind_json).unwrap();
+    let ver1 = run_ok(&[
+        "pq-verify",
+        "--file",
+        seed_bind_path.to_str().unwrap(),
+        "--mode",
+        "hybrid",
+    ]);
+    assert!(ver1.contains("\"verified\":true"), "ver1: {ver1}");
+
+    let op_bind_json = run_ok(&[
+        "pq-bind",
+        "--wif-file",
+        op_wif_file.to_str().unwrap(),
+        "--pq-seed-file",
+        op_pq_file.to_str().unwrap(),
+        "--pq-height",
+        "2",
+        "--pq-leaf",
+        "0",
+        "--role",
+        "pool_operator",
+        "--timestamp",
+        "1700000110",
+    ]);
+    let op_pq_root_hex = json_str_field(&op_bind_json, "pq_root");
+
+    // 3. Seed vouches at leaf 1, rotates `seed_pq1 -> seed_pq2` in 100% pure-SHA256 mode (`--pubkey`, NO WIF!),
+    //    and revokes Operator at `seed_pq2` leaf 1 in pure-SHA256 mode!
+    let vouch_json = run_ok(&[
+        "pq-vouch",
+        "--wif-file",
+        seed_wif_file.to_str().unwrap(),
+        "--pq-seed-file",
+        seed_pq1_file.to_str().unwrap(),
+        "--pq-height",
+        "2",
+        "--pq-leaf",
+        "1",
+        "--subject",
+        &op_pk_hex,
+        "--subject-pq-root",
+        &op_pq_root_hex,
+        "--role",
+        "pool_operator",
+        "--weight",
+        "85",
+        "--note",
+        "co-op pool operator",
+        "--timestamp",
+        "1700000200",
+    ]);
+
+    let rot_json = run_ok(&[
+        "pq-rotate",
+        "--pubkey",
+        &seed_pk_hex,
+        "--prev-pq-seed-file",
+        seed_pq1_file.to_str().unwrap(),
+        "--prev-pq-height",
+        "2",
+        "--prev-pq-leaf",
+        "2",
+        "--new-pq-seed-file",
+        seed_pq2_file.to_str().unwrap(),
+        "--new-pq-height",
+        "2",
+        "--new-pq-leaf",
+        "0",
+        "--role",
+        "arbiter",
+        "--timestamp",
+        "1700000300",
+    ]);
+    let seed_pq1_root_hex = json_str_field(&seed_bind_json, "pq_root");
+    let rot_path = dir.0.join("seed_rot.json");
+    fs::write(&rot_path, &rot_json).unwrap();
+    let ver_rot = run_ok(&[
+        "pq-verify",
+        "--file",
+        rot_path.to_str().unwrap(),
+        "--mode",
+        "hash-only",
+        "--expected-pq-root",
+        &seed_pq1_root_hex,
+    ]);
+    assert!(ver_rot.contains("\"verified\":true"), "ver_rot: {ver_rot}");
+
+    // Negative check: stateless `--mode hash-only` without `--expected-pq-root` / `--mcqr-root`
+    // or with a mismatched root MUST fail closed!
+    let unanchored = Command::new(bin())
+        .args([
+            "pq-verify",
+            "--file",
+            rot_path.to_str().unwrap(),
+            "--mode",
+            "hash-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unanchored.status.success());
+    let wrong_root = Command::new(bin())
+        .args([
+            "pq-verify",
+            "--file",
+            rot_path.to_str().unwrap(),
+            "--mode",
+            "hash-only",
+            "--expected-pq-root",
+            &op_pq_root_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_root.status.success());
+
+    let rev_att_json = run_ok(&[
+        "pq-revoke",
+        "--issuer",
+        &seed_pk_hex,
+        "--pq-seed-file",
+        seed_pq2_file.to_str().unwrap(),
+        "--pq-height",
+        "2",
+        "--pq-leaf",
+        "1",
+        "--subject",
+        &op_pk_hex,
+        "--role",
+        "pool_operator",
+        "--reason",
+        "emergency key rotation drill",
+        "--timestamp",
+        "1700000400",
+    ]);
+
+    let mut overlay = PqWotOverlay::new();
+    let seed_bind = PqIdentityBinding::from_json(&seed_bind_json).unwrap();
+    let seed_pk = seed_bind.identity_pubkey;
+    let op_bind = PqIdentityBinding::from_json(&op_bind_json).unwrap();
+    let op_pk = op_bind.identity_pubkey;
+    overlay
+        .ingest_identity_binding(seed_bind, PostAlgebraicMode::HybridDual)
+        .unwrap();
+    overlay
+        .ingest_identity_binding(op_bind, PostAlgebraicMode::HybridDual)
+        .unwrap();
+    overlay
+        .ingest_attestation(
+            PqWotAttestation::from_json(&vouch_json).unwrap(),
+            WotRole::Arbiter,
+            PostAlgebraicMode::HybridDual,
+        )
+        .unwrap();
+    assert_eq!(
+        overlay.evaluate_seed_posture(&[(seed_pk, WotRole::Arbiter)], &op_pk, WotRole::PoolOperator),
+        (85, false)
+    );
+    overlay
+        .ingest_identity_binding(
+            PqIdentityBinding::from_json(&rot_json).unwrap(),
+            PostAlgebraicMode::HashOnlyEmergency,
+        )
+        .unwrap();
+    overlay
+        .ingest_attestation(
+            PqWotAttestation::from_json(&rev_att_json).unwrap(),
+            WotRole::Arbiter,
+            PostAlgebraicMode::HashOnlyEmergency,
+        )
+        .unwrap();
+    assert_eq!(
+        overlay.evaluate_seed_posture(&[(seed_pk, WotRole::Arbiter)], &op_pk, WotRole::PoolOperator),
+        (0, true)
+    );
+
+    // 4. OG bond delegation (leaf 0) + `pq-verify --mode hash-only --mcqr-root` + pure-SHA256 `bond-revoke` (leaf 1)
+    let del_json = run_ok(&[
+        "bond-delegate",
+        "--wif-file",
+        og_wif_file.to_str().unwrap(),
+        "--pq-seed-file",
+        og_pq_file.to_str().unwrap(),
+        "--pq-height",
+        "2",
+        "--pq-leaf",
+        "0",
+        "--network",
+        "regtest",
+        "--bond-address",
+        &og_bond_addr.to_ascii_uppercase(),
+        "--operator",
+        &op_pk_hex,
+        "--role",
+        "pool_operator",
+        "--share-bps",
+        "6000",
+        "--timestamp",
+        "1700000500",
+        "--expires-at",
+        "1700010000",
+    ]);
+    let og_mcqr_root_hex = json_str_field(&del_json, "bond_pq_root");
+    let del_path = dir.0.join("bond_del.json");
+    fs::write(&del_path, &del_json).unwrap();
+    let ver_del = run_ok(&[
+        "pq-verify",
+        "--file",
+        del_path.to_str().unwrap(),
+        "--mode",
+        "hash-only",
+        "--mcqr-root",
+        &og_mcqr_root_hex,
+    ]);
+    assert!(ver_del.contains("\"verified\":true"), "ver_del: {ver_del}");
+
+    let bond_rev_json = run_ok(&[
+        "bond-revoke",
+        "--bond-pubkey",
+        &og_pk_hex,
+        "--pq-seed-file",
+        og_pq_file.to_str().unwrap(),
+        "--pq-height",
+        "2",
+        "--pq-leaf",
+        "1",
+        "--network",
+        "regtest",
+        "--bond-address",
+        &og_bond_addr,
+        "--operator",
+        &op_pk_hex,
+        "--role",
+        "pool_operator",
+        "--timestamp",
+        "1700000600",
+    ]);
+
+    let og_mcqr_root: [u8; 32] = hex::decode(&og_mcqr_root_hex).unwrap().try_into().unwrap();
+    let mut ledger = BondCapacityLedger::new();
+    ledger
+        .ingest_delegation(
+            BondDelegationProof::from_json(&del_json).unwrap(),
+            1_700_000_550,
+            PostAlgebraicMode::HybridDual,
+            Some(&og_mcqr_root),
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.credited_bond_willets(
+            "regtest",
+            &og_bond_addr,
+            &op_pk,
+            WotRole::PoolOperator,
+            500_0000_0000,
+            1_700_000_550,
+            Some(&og_mcqr_root),
+        ),
+        300_0000_0000
+    );
+    ledger
+        .ingest_revocation(
+            BondRevocationProof::from_json(&bond_rev_json).unwrap(),
+            PostAlgebraicMode::HashOnlyEmergency,
+            Some(&og_mcqr_root),
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.credited_bond_willets(
+            "regtest",
+            &og_bond_addr,
+            &op_pk,
+            WotRole::PoolOperator,
+            500_0000_0000,
+            1_700_000_601,
+            Some(&og_mcqr_root),
+        ),
+        0
+    );
+}

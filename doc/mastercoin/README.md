@@ -28,6 +28,7 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 - **[PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md)** — Hybrid Post-Quantum Shielded Layer (`mastercoin-shielded`: `ML-KEM-768 + X25519`, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed disclosure rules, and 48-byte `"MSC1"` L1 anchors).
 - **[PRIVACY-HARDENING-AUDIT.md](PRIVACY-HARDENING-AUDIT.md)** — Adversarial cryptography and operator-quorum audit checklist for `mastercoin-shielded`.
 - **[QSB-ADOPTION.md](QSB-ADOPTION.md)** — Quantum-Safe Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) bare-script spend authorization, `qs1`/`qsb1` addressing, and multi-GPU grinding. Runbooks: [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md).
+- **[HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md)** — Post-algebraic / hash-only survival architecture (Tier 0–3 threat model assuming ECC, RSA, *and* structured lattices could fail), `WOTS+-SHA256` / `HashMerkle` signatures, `MCQR` L1 emergency recovery bindings, PSK-mixed envelopes, and `mastercoin-tx` quantum-hygiene guardrails.
 - **[DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md)** — User & operator guide for **Mastercoin-Qt** (Quantum, Shielded, Commerce, and 0-Download Light Mode) and `mastercoin-desktop`.
 - **Early L2 exploration notes:** [DESIGN.md](DESIGN.md), [LAYER-NOTE.md](LAYER-NOTE.md), [FEES.md](FEES.md) (`contrib/mastercoin/size.py`), and [POC-MEASUREMENTS.md](POC-MEASUREMENTS.md).
 

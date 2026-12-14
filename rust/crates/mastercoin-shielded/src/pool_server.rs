@@ -5,7 +5,7 @@
 //! incremental Merkle note tree (`merkle.rs`), 2-of-3 operator quorum checkpoints
 //! (`operator.rs`), and 48-byte pool-bound `MSC1` L1 `OP_RETURN` encoding.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mastercoin_wire::hex;
 
@@ -24,11 +24,153 @@ use crate::secp256k1::AffinePoint;
 use crate::sha256::Sha256;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
 use crate::shielded_v2::triptych_depth;
-use crate::wal::{append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate};
+use crate::timing::{
+    drain_and_shed_overload, next_grid_tick, read_http_request_with_deadline,
+    write_http_json_graceful, ConcurrencyCap, HttpReadOutcome, PoolTimingPolicy, ResponsePacer,
+    WorkerTracker, DEFAULT_HTTP_BODY_READ_TIMEOUT, DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_HTTP_CONNS, DEFAULT_MAX_CONNS_PER_PEER, DEFAULT_MAX_HTTP_INTAKE_CONNS,
+};
+use crate::wal::{
+    append_wal_record, encode_checkpoint_opreturn, recover_wal_truncate, MAX_WAL_RECORD_LEN,
+};
 use crate::zeroize::{ct_eq_bytes, SecretBytes};
 
 const WAL_REC_PEGIN: u8 = 0x01;
 const WAL_REC_TRANSFER_M2: u8 = 0x02;
+const WAL_REC_EPOCH: u8 = 0x03;
+
+const SCHNORR_PROOF_LEN: usize = 65;
+
+fn validate_wal_operator_id(op_id: &str) -> Result<(), String> {
+    if op_id.is_empty() {
+        return Err("empty operator_id in WAL epoch record".to_string());
+    }
+    if op_id
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+    {
+        return Err("invalid characters in WAL epoch operator_id".to_string());
+    }
+    Ok(())
+}
+
+/// Encode an entire flushed epoch (shuffled M2 transfer batch + quorum checkpoint)
+/// into a single checksummed WAL frame so crash/I/O failures cannot split transfers
+/// from their epoch checkpoint.
+fn encode_wal_epoch_record(batch: &[Vec<u8>], cp: &QuorumCheckpoint) -> Result<Vec<u8>, String> {
+    let tx_count = u32::try_from(batch.len())
+        .map_err(|_| "too many batch transfers for WAL epoch record".to_string())?;
+    let att_count = u16::try_from(cp.attestations.len())
+        .map_err(|_| "too many operator attestations for WAL record".to_string())?;
+    let mut rec = Vec::with_capacity(1 + 4 + 32 + 4 + 2 + cp.attestations.len() * 80);
+    rec.push(WAL_REC_EPOCH);
+    rec.extend_from_slice(&cp.epoch.to_be_bytes());
+    rec.extend_from_slice(&cp.state_root);
+    rec.extend_from_slice(&tx_count.to_be_bytes());
+    for tx_bytes in batch {
+        let tx_len = u32::try_from(tx_bytes.len())
+            .map_err(|_| "transfer too large for WAL epoch record".to_string())?;
+        rec.extend_from_slice(&tx_len.to_be_bytes());
+        rec.extend_from_slice(tx_bytes);
+    }
+    rec.extend_from_slice(&att_count.to_be_bytes());
+    for (op_id, sig) in &cp.attestations {
+        validate_wal_operator_id(op_id)?;
+        let op_bytes = op_id.as_bytes();
+        let op_len = u16::try_from(op_bytes.len())
+            .map_err(|_| "operator_id too long for WAL record".to_string())?;
+        if sig.len() != SCHNORR_PROOF_LEN {
+            return Err(format!(
+                "invalid attestation signature length {} (expected {SCHNORR_PROOF_LEN})",
+                sig.len()
+            ));
+        }
+        let sig_len = SCHNORR_PROOF_LEN as u16;
+        rec.extend_from_slice(&op_len.to_be_bytes());
+        rec.extend_from_slice(op_bytes);
+        rec.extend_from_slice(&sig_len.to_be_bytes());
+        rec.extend_from_slice(sig);
+    }
+    if rec.len() > MAX_WAL_RECORD_LEN {
+        return Err(format!(
+            "encoded WAL epoch record ({} bytes) exceeds MAX_WAL_RECORD_LEN ({MAX_WAL_RECORD_LEN})",
+            rec.len()
+        ));
+    }
+    Ok(rec)
+}
+
+fn decode_wal_epoch_record(
+    rec: &[u8],
+    pool_id: [u8; 32],
+) -> Result<(Vec<Vec<u8>>, QuorumCheckpoint), String> {
+    if rec.len() < 1 + 4 + 32 + 4 + 2 || rec[0] != WAL_REC_EPOCH {
+        return Err("truncated WAL epoch record".to_string());
+    }
+    let epoch = u32::from_be_bytes(rec[1..5].try_into().unwrap());
+    let state_root: [u8; 32] = rec[5..37].try_into().unwrap();
+    let tx_count = u32::from_be_bytes(rec[37..41].try_into().unwrap()) as usize;
+    let mut pos = 41usize;
+    let mut batch = Vec::with_capacity(tx_count.min(1024));
+    for _ in 0..tx_count {
+        if pos + 4 > rec.len() {
+            return Err("truncated WAL epoch transfer length".to_string());
+        }
+        let tx_len = u32::from_be_bytes(rec[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if tx_len == 0 || tx_len > rec.len() - pos {
+            return Err("truncated WAL epoch transfer bytes".to_string());
+        }
+        batch.push(rec[pos..pos + tx_len].to_vec());
+        pos += tx_len;
+    }
+    if pos + 2 > rec.len() {
+        return Err("truncated WAL epoch attestation count".to_string());
+    }
+    let att_count = u16::from_be_bytes(rec[pos..pos + 2].try_into().unwrap()) as usize;
+    pos += 2;
+    let mut attestations = BTreeMap::new();
+    for _ in 0..att_count {
+        if pos + 2 > rec.len() {
+            return Err("truncated WAL epoch operator_id length".to_string());
+        }
+        let op_len = u16::from_be_bytes(rec[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if op_len == 0 || pos + op_len > rec.len() {
+            return Err("invalid WAL epoch operator_id".to_string());
+        }
+        let op_id = std::str::from_utf8(&rec[pos..pos + op_len])
+            .map_err(|_| "invalid UTF-8 operator_id in WAL epoch record".to_string())?
+            .to_string();
+        validate_wal_operator_id(&op_id)?;
+        pos += op_len;
+        if pos + 2 > rec.len() {
+            return Err("truncated WAL epoch signature length".to_string());
+        }
+        let sig_len = u16::from_be_bytes(rec[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if sig_len != SCHNORR_PROOF_LEN || pos + sig_len > rec.len() {
+            return Err("invalid WAL epoch signature bytes".to_string());
+        }
+        let sig = rec[pos..pos + sig_len].to_vec();
+        pos += sig_len;
+        if attestations.insert(op_id, sig).is_some() {
+            return Err("duplicate operator_id in WAL epoch record".to_string());
+        }
+    }
+    if pos != rec.len() {
+        return Err("WAL epoch record has trailing bytes".to_string());
+    }
+    Ok((
+        batch,
+        QuorumCheckpoint {
+            pool_id,
+            epoch,
+            state_root,
+            attestations,
+        },
+    ))
+}
 
 /// Stored shielded note entry inside the federation pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,8 +344,10 @@ impl ShieldedPoolState {
                     self.decoy_ring_size
                 ));
             }
-            if self.nullifiers.contains(&inp.nullifier) {
-                return Err(format!("input {} nullifier already spent (double-spend rejected)", i));
+            if self.nullifiers.contains(&inp.nullifier)
+                || self.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
         }
         let ring_pts = self.ring_points()?;
@@ -237,13 +381,22 @@ impl ShieldedPoolState {
     /// Shuffle and commit any queued epoch transfers (Fisher-Yates seeded from the OS CSPRNG:
     /// `BCryptGenRandom` on Windows, `/dev/urandom` on Unix),
     /// advance the epoch, collect M-of-N operator signatures if a coordinator is attached,
+    /// persist committed batch records and the epoch checkpoint to the WAL,
     /// and return `(QuorumCheckpoint, 48-byte MSC1 OP_RETURN payload)`.
+    ///
+    /// Fail-closed atomicity: queued transfers are staged in memory and the quorum checkpoint is
+    /// collected *before* mutating live pool state or appending to the WAL. If quorum collection
+    /// fails (e.g., fewer than M operators reachable), `notes`, `nullifiers`, `epoch`,
+    /// `pending_epoch_txs`, and the WAL remain completely unchanged.
     pub fn flush_epoch(
         &mut self,
         coordinator: Option<&QuorumCoordinator>,
     ) -> Result<(QuorumCheckpoint, [u8; 48]), String> {
-        let mut batch = std::mem::take(&mut self.pending_epoch_txs);
-        self.pending_nullifiers.clear();
+        let next_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| "epoch counter overflow".to_string())?;
+        let mut batch = self.pending_epoch_txs.clone();
         if batch.len() > 1 {
             // Cryptographic Fisher-Yates shuffle to break submission-time <-> output-index correlation
             let mut rbuf = [0u8; 8];
@@ -253,12 +406,24 @@ impl ShieldedPoolState {
                 batch.swap(i, j);
             }
         }
-        for tx_bytes in batch {
-            self.apply_transfer_m2_inner(&tx_bytes, true)?;
+        let mut staged = Self {
+            pool_id: self.pool_id,
+            allowed_assets: self.allowed_assets.clone(),
+            decoy_ring_size: self.decoy_ring_size,
+            notes: self.notes.clone(),
+            nullifiers: self.nullifiers.clone(),
+            note_tree: self.note_tree.clone(),
+            epoch: self.epoch,
+            latest_checkpoint: None,
+            wal_path: None,
+            pending_epoch_txs: Vec::new(),
+            pending_nullifiers: BTreeSet::new(),
+        };
+        for tx_bytes in &batch {
+            staged.apply_transfer_m2_inner(tx_bytes, false)?;
         }
 
-        let next_epoch = self.epoch.saturating_add(1);
-        let root = self.state_root();
+        let root = staged.state_root();
         let cp = match coordinator {
             Some(coord) => {
                 let (cp, _errs) = coord.collect_checkpoint(self.pool_id, next_epoch, root)?;
@@ -272,6 +437,17 @@ impl ShieldedPoolState {
             },
         };
         let opreturn = encode_checkpoint_opreturn(&self.pool_id, next_epoch, &root);
+        let epoch_rec = encode_wal_epoch_record(&batch, &cp)?;
+
+        if let Some(ref path) = self.wal_path {
+            append_wal_record(path, &epoch_rec)?;
+        }
+
+        self.notes = staged.notes;
+        self.nullifiers = staged.nullifiers;
+        self.note_tree = staged.note_tree;
+        self.pending_epoch_txs.clear();
+        self.pending_nullifiers.clear();
         self.epoch = next_epoch;
         self.latest_checkpoint = Some(cp.clone());
         Ok((cp, opreturn))
@@ -311,6 +487,33 @@ impl ShieldedPoolState {
                 WAL_REC_TRANSFER_M2 => {
                     state.apply_transfer_m2_inner(&rec[1..], false)?;
                 }
+                WAL_REC_EPOCH => {
+                    let (batch, cp) = decode_wal_epoch_record(&rec, state.pool_id)?;
+                    let expected_epoch = state
+                        .epoch
+                        .checked_add(1)
+                        .ok_or_else(|| "WAL epoch counter overflow".to_string())?;
+                    if cp.epoch != expected_epoch {
+                        return Err(format!(
+                            "non-contiguous WAL epoch record: expected {}, got {}",
+                            expected_epoch, cp.epoch
+                        ));
+                    }
+                    for tx_bytes in &batch {
+                        state.apply_transfer_m2_inner(tx_bytes, false)?;
+                    }
+                    let expected_root = state.state_root();
+                    if cp.state_root != expected_root {
+                        return Err(format!(
+                            "WAL epoch {} state_root mismatch: expected {}, got {}",
+                            cp.epoch,
+                            hex::encode(&expected_root),
+                            hex::encode(&cp.state_root)
+                        ));
+                    }
+                    state.epoch = cp.epoch;
+                    state.latest_checkpoint = Some(cp);
+                }
                 tag => return Err(format!("unknown WAL record tag 0x{tag:02x}")),
             }
         }
@@ -337,6 +540,7 @@ pub struct ShieldedPoolServer {
     pub bind_addr: String,
     pub state: Arc<Mutex<ShieldedPoolState>>,
     stop: Arc<AtomicBool>,
+    workers: Arc<WorkerTracker>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -363,6 +567,24 @@ impl ShieldedPoolServer {
         coordinator: Option<QuorumCoordinator>,
         policy: EpochFlushPolicy,
     ) -> Result<Self, String> {
+        Self::start_with_policies(
+            bind_addr,
+            state,
+            admin_token,
+            coordinator,
+            policy,
+            PoolTimingPolicy::default(),
+        )
+    }
+
+    pub fn start_with_policies(
+        bind_addr: &str,
+        state: ShieldedPoolState,
+        admin_token: [u8; 32],
+        coordinator: Option<QuorumCoordinator>,
+        policy: EpochFlushPolicy,
+        timing: PoolTimingPolicy,
+    ) -> Result<Self, String> {
         let listener =
             TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
         let actual_addr = listener
@@ -379,40 +601,79 @@ impl ShieldedPoolServer {
         let coord = Arc::new(coordinator);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let conn_cap = ConcurrencyCap::with_per_peer(
+            DEFAULT_MAX_CONCURRENT_HTTP_CONNS,
+            DEFAULT_MAX_CONNS_PER_PEER,
+        );
+        let intake_cap = ConcurrencyCap::new(DEFAULT_MAX_HTTP_INTAKE_CONNS);
+        let workers = Arc::new(WorkerTracker::new());
+        let workers_bg = workers.clone();
 
         let handle = thread::spawn(move || {
-            let mut last_auto_flush = std::time::Instant::now();
-            while !stop_bg.load(Ordering::Relaxed) {
+            let server_origin = Instant::now();
+            let flush_interval = Duration::from_secs(policy.flush_interval_secs);
+            let mut next_auto_flush = server_origin + flush_interval;
+            while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer_addr)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                        handle_pool_http(
-                            &mut stream,
-                            &bg_state,
-                            &admin_secret,
-                            coord.as_ref().as_ref(),
-                            policy,
-                        );
+                        if let Some(intake_permit) = intake_cap.try_acquire() {
+                            let st_c = bg_state.clone();
+                            let sec_c = admin_secret.clone();
+                            let coord_c = coord.clone();
+                            let cap_c = conn_cap.clone();
+                            let stop_w = stop_bg.clone();
+                            let peer_ip = Some(peer_addr.ip());
+                            let _ = workers_bg.spawn(move || {
+                                let _intake = intake_permit;
+                                handle_pool_http(
+                                    &mut stream,
+                                    peer_ip,
+                                    &st_c,
+                                    &sec_c,
+                                    coord_c.as_ref().as_ref(),
+                                    policy,
+                                    timing,
+                                    server_origin,
+                                    &cap_c,
+                                    &stop_w,
+                                );
+                            });
+                        } else {
+                            drain_and_shed_overload(
+                                &mut stream,
+                                "",
+                                timing.admin_pad_ms,
+                                &stop_bg,
+                            );
+                        }
                     }
                     Err(ref e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::Interrupted =>
                     {
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(1));
                     }
                     Err(_) => break,
                 }
-                if policy.flush_interval_secs > 0
-                    && last_auto_flush.elapsed() >= Duration::from_secs(policy.flush_interval_secs)
-                {
-                    let min_needed = policy.min_batch_size.max(1);
-                    let mut st = bg_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.pending_epoch_txs.len() >= min_needed {
-                        if let Err(e) = st.flush_epoch(coord.as_ref().as_ref()) {
-                            eprintln!("warn: auto-flush epoch failed: {e}");
+                if policy.flush_interval_secs > 0 {
+                    let now = Instant::now();
+                    if now >= next_auto_flush {
+                        // Advance on a fixed monotonic tick grid even when pending < min_batch_size
+                        // so epoch flushes only occur on scheduled ticks, never triggered on demand
+                        // by the arrival instant of the min_batch_size-th transaction.
+                        let min_needed = policy.min_batch_size.max(1);
+                        if let Ok(mut st) = bg_state.lock() {
+                            if st.pending_epoch_txs.len() >= min_needed {
+                                if let Err(e) = st.flush_epoch(coord.as_ref().as_ref()) {
+                                    eprintln!("warn: auto-flush epoch failed: {e}");
+                                }
+                            }
+                        } else {
+                            eprintln!("error: pool state lock poisoned; skipping auto-flush");
                         }
-                        last_auto_flush = std::time::Instant::now();
+                        let after = Instant::now();
+                        next_auto_flush = next_grid_tick(server_origin, flush_interval, after);
                     }
                 }
             }
@@ -422,15 +683,17 @@ impl ShieldedPoolServer {
             bind_addr: actual_addr,
             state: shared_state,
             stop,
+            workers,
             handle: Some(handle),
         })
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        self.workers.join_all();
     }
 }
 
@@ -440,59 +703,20 @@ impl Drop for ShieldedPoolServer {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end;
-    loop {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos;
-            break;
-        }
-        if raw.len() > 65_536 {
-            return None;
-        }
-    }
-    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let content_len = headers
-        .lines()
-        .find_map(|l| {
-            let lower = l.to_ascii_lowercase();
-            if lower.starts_with("content-length:") {
-                l.split_once(':')?.1.trim().parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0);
-    if content_len > 2 * 1024 * 1024 {
-        return None;
-    }
-    let body_start = header_end + 4;
-    while raw.len() - body_start < content_len {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-    }
-    let body = String::from_utf8_lossy(&raw[body_start..raw.len().min(body_start + content_len)])
-        .to_string();
-    Some((headers, body))
+fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
+    write_http_json_graceful(stream, status, "", body);
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+fn write_pool_503(stream: &mut TcpStream) {
+    write_http_json_graceful(
+        stream,
+        "503 Service Unavailable",
+        "Retry-After: 1\r\n",
+        r#"{"error":"server busy"}"#,
     );
-    let _ = stream.write_all(resp.as_bytes());
 }
+
+const POISONED_STATE_JSON: &str = r#"{"error":"internal state lock poisoned"}"#;
 
 fn check_bearer(headers: &str, expected: &SecretBytes<32>) -> bool {
     let presented = headers.lines().find_map(|line| {
@@ -511,22 +735,49 @@ fn check_bearer(headers: &str, expected: &SecretBytes<32>) -> bool {
 
 fn handle_pool_http(
     stream: &mut TcpStream,
+    peer_ip: Option<std::net::IpAddr>,
     state: &Arc<Mutex<ShieldedPoolState>>,
     admin_secret: &SecretBytes<32>,
     coordinator: Option<&QuorumCoordinator>,
     policy: EpochFlushPolicy,
+    timing: PoolTimingPolicy,
+    server_origin: Instant,
+    conn_cap: &ConcurrencyCap,
+    stop: &AtomicBool,
 ) {
-    let Some((headers, body)) = read_http_request(stream) else {
-        write_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
-        return;
+    let (headers, body) = match read_http_request_with_deadline(
+        stream,
+        DEFAULT_HTTP_HEADER_READ_TIMEOUT,
+        DEFAULT_HTTP_BODY_READ_TIMEOUT,
+        2 * 1024 * 1024,
+    ) {
+        HttpReadOutcome::Ok { headers, body } => (headers, body),
+        HttpReadOutcome::Timeout => {
+            write_json(stream, "408 Request Timeout", r#"{"error":"request read timeout"}"#);
+            return;
+        }
+        HttpReadOutcome::PayloadTooLarge => {
+            write_json(stream, "413 Payload Too Large", r#"{"error":"body too large"}"#);
+            return;
+        }
+        HttpReadOutcome::MalformedOrEof => {
+            write_json(stream, "400 Bad Request", r#"{"error":"malformed http"}"#);
+            return;
+        }
     };
+    let started_at = Instant::now();
     let req_line = headers.lines().next().unwrap_or("");
+    let transfer_pacer = ResponsePacer::new(server_origin, timing.transfer_pad_ms, timing.tick_ms);
+    let admin_pacer = ResponsePacer::new(server_origin, timing.admin_pad_ms, timing.tick_ms);
 
     if req_line.starts_with("GET /v2/status ") {
-        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(st) = state.lock() else {
+            write_json(stream, "500 Internal Server Error", POISONED_STATE_JSON);
+            return;
+        };
         let assets: Vec<String> = st.allowed_assets.iter().map(|a| a.to_string()).collect();
         let resp = format!(
-            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
+            r#"{{"pool_id":"{}","epoch":{},"note_count":{},"nullifier_count":{},"decoy_ring_size":{},"pending_epoch_txs":{},"min_batch_size":{},"flush_interval_secs":{},"batch_only":{},"response_pad_ms":{},"admin_pad_ms":{},"response_tick_ms":{},"allowed_assets":[{}],"state_root":"{}"}}"#,
             hex::encode(&st.pool_id),
             st.epoch,
             st.notes.len(),
@@ -536,6 +787,9 @@ fn handle_pool_http(
             policy.min_batch_size,
             policy.flush_interval_secs,
             policy.batch_only,
+            timing.transfer_pad_ms,
+            timing.admin_pad_ms,
+            timing.tick_ms,
             assets.join(","),
             hex::encode(&st.state_root())
         );
@@ -570,7 +824,10 @@ fn handle_pool_http(
             return;
         };
 
-        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(st) = state.lock() else {
+            write_json(stream, "500 Internal Server Error", POISONED_STATE_JSON);
+            return;
+        };
         let total = st.notes.len();
         let start = since.min(total);
         let mut items = Vec::with_capacity(total - start);
@@ -601,7 +858,10 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("GET /v2/checkpoint ") {
-        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(st) = state.lock() else {
+            write_json(stream, "500 Internal Server Error", POISONED_STATE_JSON);
+            return;
+        };
         if let Some(ref cp) = st.latest_checkpoint {
             let opret = encode_checkpoint_opreturn(&cp.pool_id, cp.epoch, &cp.state_root);
             let mut att = Vec::new();
@@ -624,133 +884,312 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("POST /v2/pegin ") {
-        if !check_bearer(&headers, admin_secret) {
-            write_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
-            return;
-        }
-        let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
-            extract_json_str(&body, "commitment"),
-            extract_json_str(&body, "note_pk"),
-            extract_json_str(&body, "envelope_hex"),
-        ) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing pegin fields"}"#);
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
             return;
         };
-        let (Ok(c_v), Ok(p_v), Ok(ev_v)) =
-            (hex::decode(&c_hex), hex::decode(&p_hex), hex::decode(&ev_hex))
-        else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid hex"}"#);
-            return;
-        };
-        if c_v.len() != 33 || p_v.len() != 33 {
-            write_json(stream, "400 Bad Request", r#"{"error":"points must be 33 bytes"}"#);
-            return;
-        }
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
-            Ok(idx) => {
-                let resp = format!(
-                    r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,
-                    idx,
-                    hex::encode(&st.state_root())
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        let (status, resp) = process_pegin(&headers, &body, state, admin_secret);
+        admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+        write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/transfer ") {
-        if policy.batch_only {
-            write_json(
-                stream,
-                "403 Forbidden",
-                r#"{"error":"immediate transfers disabled in batch_only mode; use /v2/epoch/submit"}"#,
-            );
-            return;
-        }
-        let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
             return;
         };
-        let Ok(tx_bytes) = hex::decode(&tx_hex) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
-            return;
-        };
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.submit_transfer_m2(&tx_bytes) {
-            Ok(digest) => {
-                let resp = format!(
-                    r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
-                    hex::encode(&digest),
-                    st.notes.len(),
-                    hex::encode(&st.state_root())
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        let (status, resp) = process_transfer(&body, state, policy);
+        transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+        write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/epoch/submit ") {
-        let Some(tx_hex) = extract_json_str(&body, "tx_hex") else {
-            write_json(stream, "400 Bad Request", r#"{"error":"missing tx_hex"}"#);
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
             return;
         };
-        let Ok(tx_bytes) = hex::decode(&tx_hex) else {
-            write_json(stream, "400 Bad Request", r#"{"error":"invalid tx_hex"}"#);
-            return;
-        };
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.queue_transfer_m2(&tx_bytes) {
-            Ok(digest) => {
-                let resp = format!(
-                    r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
-                    hex::encode(&digest),
-                    st.pending_epoch_txs.len()
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "400 Bad Request", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        let (status, resp) = process_epoch_submit(&body, state);
+        transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+        write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/epoch/flush ") {
-        if !check_bearer(&headers, admin_secret) {
-            write_json(stream, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
             return;
-        }
-        let force = extract_json_bool(&body, "force").unwrap_or(false);
-        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !force && policy.min_batch_size > 0 && st.pending_epoch_txs.len() < policy.min_batch_size {
-            let resp = format!(
-                r#"{{"error":"pending batch ({}) below min_batch_size ({})"}}"#,
-                st.pending_epoch_txs.len(),
-                policy.min_batch_size
-            );
-            write_json(stream, "409 Conflict", &resp);
-            return;
-        }
-        match st.flush_epoch(coordinator) {
-            Ok((cp, opret)) => {
-                let resp = format!(
-                    r#"{{"ok":true,"epoch":{},"state_root":"{}","opreturn_hex":"{}","attestation_count":{}}}"#,
-                    cp.epoch,
-                    hex::encode(&cp.state_root),
-                    hex::encode(&opret),
-                    cp.attestations.len()
-                );
-                write_json(stream, "200 OK", &resp);
-            }
-            Err(e) => write_json(stream, "503 Service Unavailable", &format!(r#"{{"error":"{e}"}}"#)),
-        }
+        };
+        let (status, resp) = process_epoch_flush(&headers, &body, state, admin_secret, coordinator, policy);
+        admin_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+        write_json(stream, status, &resp);
         return;
     }
 
     write_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+}
+
+fn process_pegin(
+    headers: &str,
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+) -> (&'static str, String) {
+    if !check_bearer(headers, admin_secret) {
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    }
+    let (Some(c_hex), Some(p_hex), Some(ev_hex)) = (
+        extract_json_str(body, "commitment"),
+        extract_json_str(body, "note_pk"),
+        extract_json_str(body, "envelope_hex"),
+    ) else {
+        return ("400 Bad Request", r#"{"error":"missing pegin fields"}"#.to_string());
+    };
+    let (Ok(c_v), Ok(p_v), Ok(ev_v)) =
+        (hex::decode(&c_hex), hex::decode(&p_hex), hex::decode(&ev_hex))
+    else {
+        return ("400 Bad Request", r#"{"error":"invalid hex"}"#.to_string());
+    };
+    if c_v.len() != 33 || p_v.len() != 33 {
+        return ("400 Bad Request", r#"{"error":"points must be 33 bytes"}"#.to_string());
+    }
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    match st.peg_in(c_v.try_into().unwrap(), p_v.try_into().unwrap(), ev_v) {
+        Ok(idx) => {
+            let resp = format!(
+                r#"{{"ok":true,"note_index":{},"state_root":"{}"}}"#,
+                idx,
+                hex::encode(&st.state_root())
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    }
+}
+
+fn process_transfer(
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    policy: EpochFlushPolicy,
+) -> (&'static str, String) {
+    if policy.batch_only {
+        return (
+            "403 Forbidden",
+            r#"{"error":"immediate transfers disabled in batch_only mode; use /v2/epoch/submit"}"#
+                .to_string(),
+        );
+    }
+    let Some(tx_hex) = extract_json_str(body, "tx_hex") else {
+        return ("400 Bad Request", r#"{"error":"missing tx_hex"}"#.to_string());
+    };
+    let Ok(tx_bytes) = hex::decode(&tx_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
+    };
+    // Deserialize and verify Triptych/Bulletproofs/Surjection proofs OUTSIDE `state.lock()`
+    // so the shared pool mutex is held for microseconds rather than ~80ms, preventing
+    // concurrent `/v2/status` or `/v2/notes` probes from observing proof-verification lock contention.
+    let tx = match ShieldedTransferM2::deserialize(&tx_bytes) {
+        Ok(t) => t,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+    let (pool_id, allowed_assets, ring_pts) = {
+        let Ok(st) = state.lock() else {
+            return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+        };
+        for (i, inp) in tx.inputs.iter().enumerate() {
+            if inp.ring_indices.len() != st.decoy_ring_size {
+                return (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"error":"input {} decoy ring size {} != pool decoy_ring_size {}"}}"#,
+                        i,
+                        inp.ring_indices.len(),
+                        st.decoy_ring_size
+                    ),
+                );
+            }
+            if st.nullifiers.contains(&inp.nullifier) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+                );
+            }
+        }
+        match st.ring_points() {
+            Ok(pts) => (st.pool_id, st.allowed_assets.clone(), pts),
+            Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+        }
+    };
+    if let Err(e) = verify_transfer_m2(&ring_pts, &pool_id, &allowed_assets, &tx) {
+        return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
+    }
+    let digest = match tx.digest(&ring_pts) {
+        Ok(d) => d,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+
+    // Re-acquire lock briefly to atomically re-check nullifiers (TOCTOU guard) and commit WAL/state.
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        if st.nullifiers.contains(&inp.nullifier) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"input {} nullifier already spent (double-spend rejected)"}}"#, i),
+            );
+        }
+    }
+    if let Some(ref path) = st.wal_path {
+        let mut rec = Vec::with_capacity(1 + tx_bytes.len());
+        rec.push(WAL_REC_TRANSFER_M2);
+        rec.extend_from_slice(&tx_bytes);
+        if let Err(e) = append_wal_record(path, &rec) {
+            return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
+        }
+    }
+    for inp in &tx.inputs {
+        st.nullifiers.insert(inp.nullifier);
+    }
+    for out in &tx.outputs {
+        st.note_tree
+            .append(hash_note_leaf(&out.commitment, &out.note_pk));
+        st.notes.push(PoolNoteRecord {
+            commitment: out.commitment,
+            note_pk: out.note_pk,
+            envelope_bytes: out.envelope_bytes.clone(),
+        });
+    }
+    let resp = format!(
+        r#"{{"ok":true,"tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
+        hex::encode(&digest),
+        st.notes.len(),
+        hex::encode(&st.state_root())
+    );
+    ("200 OK", resp)
+}
+
+fn process_epoch_submit(
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Some(tx_hex) = extract_json_str(body, "tx_hex") else {
+        return ("400 Bad Request", r#"{"error":"missing tx_hex"}"#.to_string());
+    };
+    let Ok(tx_bytes) = hex::decode(&tx_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
+    };
+    // Verify heavy M2 proofs OUTSIDE `state.lock()`, then re-check nullifiers atomically on commit.
+    let tx = match ShieldedTransferM2::deserialize(&tx_bytes) {
+        Ok(t) => t,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+    let (pool_id, allowed_assets, ring_pts) = {
+        let Ok(st) = state.lock() else {
+            return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+        };
+        for (i, inp) in tx.inputs.iter().enumerate() {
+            if inp.ring_indices.len() != st.decoy_ring_size {
+                return (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"error":"input {} decoy ring size {} != pool decoy_ring_size {}"}}"#,
+                        i,
+                        inp.ring_indices.len(),
+                        st.decoy_ring_size
+                    ),
+                );
+            }
+            if st.nullifiers.contains(&inp.nullifier)
+                || st.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
+                );
+            }
+        }
+        match st.ring_points() {
+            Ok(pts) => (st.pool_id, st.allowed_assets.clone(), pts),
+            Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+        }
+    };
+    if let Err(e) = verify_transfer_m2(&ring_pts, &pool_id, &allowed_assets, &tx) {
+        return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
+    }
+    let digest = match tx.digest(&ring_pts) {
+        Ok(d) => d,
+        Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
+    };
+
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        if st.nullifiers.contains(&inp.nullifier)
+            || st.pending_nullifiers.contains(&inp.nullifier)
+        {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
+            );
+        }
+    }
+    for inp in &tx.inputs {
+        st.pending_nullifiers.insert(inp.nullifier);
+    }
+    st.pending_epoch_txs.push(tx_bytes);
+    let resp = format!(
+        r#"{{"ok":true,"queued":true,"tx_digest":"{}","pending_count":{}}}"#,
+        hex::encode(&digest),
+        st.pending_epoch_txs.len()
+    );
+    ("200 OK", resp)
+}
+
+fn process_epoch_flush(
+    headers: &str,
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+    admin_secret: &SecretBytes<32>,
+    coordinator: Option<&QuorumCoordinator>,
+    policy: EpochFlushPolicy,
+) -> (&'static str, String) {
+    if !check_bearer(headers, admin_secret) {
+        return ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_string());
+    }
+    let force = extract_json_bool(body, "force").unwrap_or(false);
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    if !force && policy.min_batch_size > 0 && st.pending_epoch_txs.len() < policy.min_batch_size {
+        let resp = format!(
+            r#"{{"error":"pending batch ({}) below min_batch_size ({})"}}"#,
+            st.pending_epoch_txs.len(),
+            policy.min_batch_size
+        );
+        return ("409 Conflict", resp);
+    }
+    match st.flush_epoch(coordinator) {
+        Ok((cp, opret)) => {
+            let resp = format!(
+                r#"{{"ok":true,"epoch":{},"state_root":"{}","opreturn_hex":"{}","attestation_count":{}}}"#,
+                cp.epoch,
+                hex::encode(&cp.state_root),
+                hex::encode(&opret),
+                cp.attestations.len()
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => ("503 Service Unavailable", format!(r#"{{"error":"{e}"}}"#)),
+    }
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {

@@ -6,12 +6,15 @@ use std::process::ExitCode;
 
 use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::{
-    add_delegate, attest_price, batch_send_to_many, burn_revoke, deposit_bond, enable_freezing,
-    fetch_compliance_report, freeze_address, issue_against_bond, issue_managed_property,
-    issue_pegged_property, mint_grant, redeem_request, remove_delegate, unfreeze_address,
-    update_oracle_set, withdraw_bond, IssuerFunding, ProxyRpcClient,
+    add_delegate, attest_price, batch_send_to_many, bind_pq_recovery, burn_revoke, change_issuer,
+    deposit_bond, enable_freezing, fetch_compliance_report, freeze_address, issue_against_bond,
+    issue_managed_property, issue_pegged_property, mint_grant, redeem_request, remove_delegate,
+    unfreeze_address, update_oracle_set, withdraw_bond, IssuerFunding, ProxyRpcClient,
 };
-use mastercoin_tx::{BuiltTransaction, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput};
+use mastercoin_tx::{
+    BuiltTransaction, QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
+};
+use mastercoin_wire::pq_hash::McqrScheme;
 use mastercoin_wire::{hex, Address, BondWithdrawAction, OutPoint, PegConfig, PegMode};
 
 fn usage() {
@@ -26,8 +29,10 @@ Usage:
   mastercoin-issuer burn --property <id> --amount <willets> [--memo <text>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer freeze --property <id> --target <addr> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer unfreeze --property <id> --target <addr> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer change-issuer --property <id> --new-issuer <addr> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer add-delegate --property <id> --delegate <addr> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer remove-delegate --property <id> --delegate <addr> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer bind-pq-recovery --pq-root <64hex> [--scheme <wots-merkle|slh-dsa|qsb-sha256>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer batch-pay --property <id> --pay <addr:willets> [--pay <addr:willets> ...] [--allow-large-op-return] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer issue-pegged --name <name> --peg-mode <phase-a|phase-b> --bond-property <id> [--ratio-num <n> --ratio-den <d>] [--coverage-bps <bps>] --epoch-blocks <n> --min-redeem <willets> --withdraw-delay <n> [--oracle-threshold <t> --oracle <addr> ...] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer deposit-bond --property <id> --amount <willets> <funding-flags> [<broadcast-flags>]
@@ -42,6 +47,7 @@ Funding flags:
   --fee-utxo <txid:vout:sats:kind[:wif]>   Optional fee-sponsor UTXO (repeatable)
   --change <address>                       Change address
   --rate <sat/vB>                          Target fee rate (default: 10)
+  --quantum-safe-hygiene                   Enforce StrictAtRest hygiene (reject P2TR & key reuse)
 
 Optional broadcast flags (omit for air-gapped dry-run):
   --proxy <host:port> --api-key <key> --broadcast
@@ -123,12 +129,51 @@ fn finish_tx(built: &BuiltTransaction, flags: &CommonFlags) -> Result<(), String
     Ok(())
 }
 
-fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
+fn parse_pq_root_hex(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return Err("--pq-root must be exactly 64 hex characters (32 bytes)".to_string());
+    }
+    let decoded = hex::decode(trimmed).map_err(|_| "--pq-root is not valid hexadecimal".to_string())?;
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&decoded);
+    if arr == [0u8; 32] {
+        return Err("--pq-root must not be all-zero".to_string());
+    }
+    Ok(arr)
+}
+
+fn parse_mcqr_scheme(raw: &str) -> Result<McqrScheme, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("--scheme must be 1..=32 characters".to_string());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "wots-merkle" | "wots-merkle-sha256" | "hash-merkle" | "1" => {
+            Ok(McqrScheme::HashMerkleWotsSha256)
+        }
+        "slh-dsa" | "slh-dsa-sha2-128s" | "2" => Ok(McqrScheme::SlhDsaSha2_128s),
+        "qsb-sha256" | "qsb-script-sha256" | "qsb" | "3" => Ok(McqrScheme::QsbScriptSha256),
+        other => Err(format!(
+            "unknown --scheme '{}' (expected wots-merkle, slh-dsa, or qsb-sha256)",
+            other
+        )),
+    }
+}
+
+fn parse_common_and_build(
+    cmd: &str,
+    args: &[String],
+) -> Result<Option<(BuiltTransaction, CommonFlags)>, String> {
     let mut property_id: Option<u32> = None;
     let mut amount: Option<u64> = None;
     let mut to_addr: Option<Address> = None;
+    let mut new_issuer_addr: Option<Address> = None;
     let mut delegate_addr: Option<Address> = None;
     let mut target_addr: Option<String> = None;
+    let mut pq_root: Option<[u8; 32]> = None;
+    let mut pq_scheme = McqrScheme::HashMerkleWotsSha256;
+    let mut quantum_safe_hygiene = false;
     let mut batch_recipients: Vec<SendToManyRecipient> = Vec::new();
     let mut allow_large_op_return = false;
     let mut peg_mode: Option<PegMode> = None;
@@ -190,6 +235,13 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
                         .map_err(|e| e.to_string())?,
                 );
             }
+            "--new-issuer" => {
+                i += 1;
+                new_issuer_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --new-issuer")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
             "--delegate" => {
                 i += 1;
                 delegate_addr = Some(
@@ -197,6 +249,15 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
                         .map_err(|e| e.to_string())?,
                 );
             }
+            "--pq-root" => {
+                i += 1;
+                pq_root = Some(parse_pq_root_hex(args.get(i).ok_or("missing --pq-root")?)?);
+            }
+            "--scheme" => {
+                i += 1;
+                pq_scheme = parse_mcqr_scheme(args.get(i).ok_or("missing --scheme")?)?;
+            }
+            "--quantum-safe-hygiene" => quantum_safe_hygiene = true,
             "--pay" => {
                 i += 1;
                 let spec = args.get(i).ok_or("missing --pay")?;
@@ -434,12 +495,18 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
         let client = ProxyRpcClient::new(addr, key);
         let rep = fetch_compliance_report(&client, pid, auditor_vk)?;
         println!("{}", rep.to_json());
-        return Ok(());
+        return Ok(None);
     }
 
     let change = change_address.ok_or("--change is required")?;
+    let policy = if quantum_safe_hygiene {
+        QuantumHygienePolicy::StrictAtRest
+    } else {
+        QuantumHygienePolicy::Permissive
+    };
     let common = CommonFlags {
-        funding: IssuerFunding::new(issuer_inputs, fee_inputs, change, rate),
+        funding: IssuerFunding::new(issuer_inputs, fee_inputs, change, rate)
+            .with_quantum_hygiene(policy),
         proxy,
         api_key,
         broadcast,
@@ -482,6 +549,11 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
             &target_addr.ok_or("--target is required")?,
             &common.funding,
         )?,
+        "change-issuer" => change_issuer(
+            property_id.ok_or("--property is required")?,
+            new_issuer_addr.ok_or("--new-issuer is required")?,
+            &common.funding,
+        )?,
         "add-delegate" => add_delegate(
             property_id.ok_or("--property is required")?,
             delegate_addr.ok_or("--delegate is required")?,
@@ -490,6 +562,11 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
         "remove-delegate" => remove_delegate(
             property_id.ok_or("--property is required")?,
             delegate_addr.ok_or("--delegate is required")?,
+            &common.funding,
+        )?,
+        "bind-pq-recovery" => bind_pq_recovery(
+            pq_scheme,
+            pq_root.ok_or("--pq-root is required")?,
             &common.funding,
         )?,
         "batch-pay" => batch_send_to_many(
@@ -559,7 +636,14 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
         other => return Err(format!("unknown subcommand '{}'", other)),
     };
 
-    finish_tx(&built, &common)
+    Ok(Some((built, common)))
+}
+
+fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
+    if let Some((built, common)) = parse_common_and_build(cmd, args)? {
+        finish_tx(&built, &common)?;
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -579,5 +663,119 @@ fn main() -> ExitCode {
             eprintln!("error: {}", e);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_wire::{Network, OmniPayload};
+
+    #[test]
+    fn test_cli_quantum_hygiene_change_issuer_and_bind_pq_recovery() {
+        let issuer_sk = SecretKey::from_bytes([0x21; 32], Network::Regtest).unwrap();
+        let change_sk = SecretKey::from_bytes([0x22; 32], Network::Regtest).unwrap();
+        let next_sk = SecretKey::from_bytes([0x23; 32], Network::Regtest).unwrap();
+        let p2tr_sk = SecretKey::from_bytes([0x24; 32], Network::Regtest).unwrap();
+
+        let issuer_addr =
+            Address::p2wpkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Regtest).encode();
+        let change_addr =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest).encode();
+        let next_addr =
+            Address::p2wpkh_from_pubkey(&next_sk.compressed_pubkey(), Network::Regtest).encode();
+        let p2tr_addr =
+            Address::p2tr_from_xonly(&p2tr_sk.taproot_output_xonly(), Network::Regtest).encode();
+        let utxo_spec = format!("{}:0:100000:p2wpkh:{}", "aa".repeat(32), issuer_sk.to_wif());
+
+        // 1. change-issuer with --quantum-safe-hygiene rejects sender-to-change reuse & P2TR new_issuer
+        assert!(parse_common_and_build(
+            "change-issuer",
+            &[
+                "--property".into(),
+                "3".into(),
+                "--new-issuer".into(),
+                next_addr.clone(),
+                "--utxo".into(),
+                utxo_spec.clone(),
+                "--change".into(),
+                issuer_addr,
+                "--quantum-safe-hygiene".into(),
+            ]
+        )
+        .is_err());
+
+        assert!(parse_common_and_build(
+            "change-issuer",
+            &[
+                "--property".into(),
+                "3".into(),
+                "--new-issuer".into(),
+                p2tr_addr,
+                "--utxo".into(),
+                utxo_spec.clone(),
+                "--change".into(),
+                change_addr.clone(),
+                "--quantum-safe-hygiene".into(),
+            ]
+        )
+        .is_err());
+
+        // 2. change-issuer with fresh change + hashed-at-rest new_issuer succeeds
+        let (rot_tx, _) = parse_common_and_build(
+            "change-issuer",
+            &[
+                "--property".into(),
+                "3".into(),
+                "--new-issuer".into(),
+                next_addr,
+                "--utxo".into(),
+                utxo_spec.clone(),
+                "--change".into(),
+                change_addr.clone(),
+                "--quantum-safe-hygiene".into(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&rot_tx.payload_hex).unwrap()).unwrap(),
+            OmniPayload::ChangeIssuer { property_id: 3 }
+        );
+
+        // 3. bind-pq-recovery commits 38B MCQR v1 payload and rejects all-zero root
+        assert!(parse_common_and_build(
+            "bind-pq-recovery",
+            &[
+                "--pq-root".into(),
+                "00".repeat(32),
+                "--utxo".into(),
+                utxo_spec.clone(),
+                "--change".into(),
+                change_addr.clone(),
+            ]
+        )
+        .is_err());
+
+        let (bind_tx, _) = parse_common_and_build(
+            "bind-pq-recovery",
+            &[
+                "--pq-root".into(),
+                "55".repeat(32),
+                "--scheme".into(),
+                "wots-merkle".into(),
+                "--utxo".into(),
+                utxo_spec,
+                "--change".into(),
+                change_addr,
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(bind_tx.signed);
+        assert!(matches!(
+            OmniPayload::decode(&hex::decode(&bind_tx.payload_hex).unwrap()).unwrap(),
+            OmniPayload::AnyData { ref data } if data.len() == 38 && &data[..4] == b"MCQR"
+        ));
     }
 }

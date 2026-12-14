@@ -23,6 +23,10 @@ fn usage() {
            --proxy-key <key>                   Optional X-API-Key for mastercoin-proxy (or env MASTERCOIN_PROXY_KEY)\n\
            --shielded-addr <127.0.0.1:port>    Local mastercoin-shielded-wallet (default: 127.0.0.1:18710)\n\
            --shielded-token <64hex>            Bearer token for shielded wallet (or env MASTERCOIN_SHIELDED_TOKEN)\n\
+           --shielded-pad-ms <ms>              Min response duration for shielded_get_wallet (0 disables all shielded pads; default: 50)\n\
+           --shielded-sync-pad-ms <ms>         Min response duration for shielded_sync_pool (default: 100)\n\
+           --shielded-send-pad-ms <ms>         Min response duration for confirmed shielded_send_private (default: 1200)\n\
+           --shielded-tick-ms <ms>             Optional fixed-tick release grid for shielded relay calls (default: 0)\n\
            --sponsor-addr <127.0.0.1:port>     Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
            --wot-store <path>                  Optional local Private WOT store JSON (or env MASTERCOIN_WOT_STORE)\n\
            --wot-mirrors <m1,m2,...>           Optional comma-separated WOT mirrors (or env MASTERCOIN_WOT_MIRRORS)\n\
@@ -110,6 +114,43 @@ where
                         .ok_or_else(|| "missing value for --shielded-token".to_string())?,
                 );
             }
+            "--shielded-pad-ms" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --shielded-pad-ms".to_string())?;
+                let ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --shielded-pad-ms '{}'", v))?;
+                cfg.shielded_pad_ms = ms;
+                if ms == 0 {
+                    cfg.shielded_sync_pad_ms = 0;
+                    cfg.shielded_send_pad_ms = 0;
+                }
+            }
+            "--shielded-sync-pad-ms" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --shielded-sync-pad-ms".to_string())?;
+                cfg.shielded_sync_pad_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --shielded-sync-pad-ms '{}'", v))?;
+            }
+            "--shielded-send-pad-ms" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --shielded-send-pad-ms".to_string())?;
+                cfg.shielded_send_pad_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --shielded-send-pad-ms '{}'", v))?;
+            }
+            "--shielded-tick-ms" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --shielded-tick-ms".to_string())?;
+                cfg.shielded_tick_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --shielded-tick-ms '{}'", v))?;
+            }
             "--sponsor-addr" => {
                 let v = args
                     .next()
@@ -192,6 +233,47 @@ fn main() {
     cfg.rpc_pass = std::env::var("MASTERCOIN_RPC_PASS").ok();
     cfg.proxy_api_key = std::env::var("MASTERCOIN_PROXY_KEY").ok();
     cfg.shielded_token_hex = std::env::var("MASTERCOIN_SHIELDED_TOKEN").ok();
+    if let Ok(raw_pad) = std::env::var("MASTERCOIN_SHIELDED_PAD_MS") {
+        let t = raw_pad.trim();
+        if !t.is_empty() {
+            let ms = t.parse::<u64>().unwrap_or_else(|_| {
+                eprintln!("invalid MASTERCOIN_SHIELDED_PAD_MS '{}'", t);
+                std::process::exit(2);
+            });
+            cfg.shielded_pad_ms = ms;
+            if ms == 0 {
+                cfg.shielded_sync_pad_ms = 0;
+                cfg.shielded_send_pad_ms = 0;
+            }
+        }
+    }
+    if let Ok(raw_sync_pad) = std::env::var("MASTERCOIN_SHIELDED_SYNC_PAD_MS") {
+        let t = raw_sync_pad.trim();
+        if !t.is_empty() {
+            cfg.shielded_sync_pad_ms = t.parse::<u64>().unwrap_or_else(|_| {
+                eprintln!("invalid MASTERCOIN_SHIELDED_SYNC_PAD_MS '{}'", t);
+                std::process::exit(2);
+            });
+        }
+    }
+    if let Ok(raw_send_pad) = std::env::var("MASTERCOIN_SHIELDED_SEND_PAD_MS") {
+        let t = raw_send_pad.trim();
+        if !t.is_empty() {
+            cfg.shielded_send_pad_ms = t.parse::<u64>().unwrap_or_else(|_| {
+                eprintln!("invalid MASTERCOIN_SHIELDED_SEND_PAD_MS '{}'", t);
+                std::process::exit(2);
+            });
+        }
+    }
+    if let Ok(raw_tick) = std::env::var("MASTERCOIN_SHIELDED_TICK_MS") {
+        let t = raw_tick.trim();
+        if !t.is_empty() {
+            cfg.shielded_tick_ms = t.parse::<u64>().unwrap_or_else(|_| {
+                eprintln!("invalid MASTERCOIN_SHIELDED_TICK_MS '{}'", t);
+                std::process::exit(2);
+            });
+        }
+    }
     cfg.wot_store = std::env::var("MASTERCOIN_WOT_STORE")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -317,5 +399,46 @@ mod tests {
         }
         apply_cli_args(&mut many_cfg, many_args.into_iter()).unwrap();
         assert!(many_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn cli_wires_shielded_timing_flags() {
+        let mut cfg = McpConfig::default();
+        let raw = [
+            "--shielded-pad-ms",
+            "75",
+            "--shielded-sync-pad-ms",
+            "150",
+            "--shielded-send-pad-ms",
+            "1500",
+            "--shielded-tick-ms",
+            "25",
+        ]
+        .into_iter()
+        .map(String::from);
+        assert!(!apply_cli_args(&mut cfg, raw).unwrap());
+        assert_eq!(cfg.shielded_pad_ms, 75);
+        assert_eq!(cfg.shielded_sync_pad_ms, 150);
+        assert_eq!(cfg.shielded_send_pad_ms, 1500);
+        assert_eq!(cfg.shielded_tick_ms, 25);
+
+        // --shielded-pad-ms 0 disables all shielded pads cleanly
+        let mut off = McpConfig::default();
+        let raw_off = ["--shielded-pad-ms", "0"].into_iter().map(String::from);
+        assert!(!apply_cli_args(&mut off, raw_off).unwrap());
+        assert_eq!(off.shielded_pad_ms, 0);
+        assert_eq!(off.shielded_sync_pad_ms, 0);
+        assert_eq!(off.shielded_send_pad_ms, 0);
+
+        // Reject invalid numeric values
+        for bad in [
+            vec!["--shielded-pad-ms", "abc"],
+            vec!["--shielded-sync-pad-ms", "-5"],
+            vec!["--shielded-send-pad-ms", "nope"],
+            vec!["--shielded-tick-ms", "xyz"],
+        ] {
+            let mut c = McpConfig::default();
+            assert!(apply_cli_args(&mut c, bad.into_iter().map(String::from)).is_err());
+        }
     }
 }

@@ -5,12 +5,17 @@ use std::env;
 use std::process::ExitCode;
 
 use mastercoin_tx::{
-    build_class_c_tx, build_send_to_many, build_simple_send, sign_p2pkh_input,
+    audit_tx_quantum_exposure, build_class_c_tx, build_pq_recovery_bind_tx,
+    build_send_to_many_with_hygiene, build_simple_send_with_hygiene, sign_p2pkh_input,
     sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
-    BuildSendToManyRequest, BuildSimpleSendRequest, PrevOut, SecretKey, SendToManyRecipient,
-    SpendingKind, UtxoInput,
+    BuildSendToManyRequest, BuildSimpleSendRequest, PrevOut, QuantumHygienePolicy, SecretKey,
+    SendToManyRecipient, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
+use mastercoin_wire::pq_hash::{
+    mcqr_claim_digest_with_network_tag, verify_hash_merkle_signature, HashMerkleKeypair,
+    HashMerkleSignature, McqrBinding, McqrScheme, ZeroizingSeed,
+};
 use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script, p2tr_script_pubkey};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
 use mastercoin_wire::vote::{
@@ -35,11 +40,11 @@ Usage:
       --property <id> --amount <willets> --to <address> \\
       --utxo <txid:vout:sats:kind[:wif]> [--utxo ...] \\
       [--fee-utxo <txid:vout:sats:kind[:wif]>] \\
-      --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>]
+      --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>] [--quantum-safe-hygiene]
   mastercoin-tx build-send-to-many \\
       --property <id> --to <address:willets> [--to <address:willets> ...] \\
       --utxo <txid:vout:sats:kind[:wif]> [--fee-utxo <...>] \\
-      --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--allow-large-op-return]
+      --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--allow-large-op-return] [--quantum-safe-hygiene]
   mastercoin-tx build-add-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-remove-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-send-nft --property <id> --start <u64> --end <u64> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
@@ -48,6 +53,13 @@ Usage:
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-vote --proposal-id <64hex> --choice <0..16> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx pq-keygen (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>]
+  mastercoin-tx pq-sign (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --msg-hash <64hex>
+  mastercoin-tx pq-verify --root <64hex> --msg-hash <64hex> --sig <hex>
+  mastercoin-tx pq-sign-claim (--seed-file <path> | --seed-hex <64hex>) [--height <1..10>] --leaf <idx> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address>
+  mastercoin-tx pq-verify-claim --root <64hex> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address> --sig <hex>
+  mastercoin-tx build-pq-recovery-bind --pq-root <64hex> [--scheme <wots-merkle|slh-dsa|qsb-sha256>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx audit-quantum --tx <raw_tx_hex>
   mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh> [--sats <n>] --wif <wif>
   mastercoin-tx decode-tx <raw_tx_hex>
 "
@@ -249,6 +261,7 @@ fn cmd_build_send(args: &[String]) -> Result<(), String> {
     let mut rate: u64 = 10;
     let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
     let mut ref_sats: Option<u64> = None;
+    let mut hygiene_policy = QuantumHygienePolicy::Permissive;
 
     let mut i = 0;
     while i < args.len() {
@@ -314,6 +327,9 @@ fn cmd_build_send(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --ref-sats")?,
                 );
             }
+            "--quantum-safe-hygiene" => {
+                hygiene_policy = QuantumHygienePolicy::StrictAtRest;
+            }
             other => return Err(format!("unknown flag '{}'", other)),
         }
         i += 1;
@@ -333,7 +349,7 @@ fn cmd_build_send(args: &[String]) -> Result<(), String> {
         reference_amount_sats: ref_sats,
     };
 
-    let built = build_simple_send(&req)?;
+    let built = build_simple_send_with_hygiene(&req, hygiene_policy)?;
     let raw_hex = hex::encode(&built.tx.serialize());
     println!(
         "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"change_sats\":{},\"fee_sats\":{},\"modeled_vsize\":{},\"actual_vsize\":{},\"raw_tx_hex\":\"{}\"}}",
@@ -775,6 +791,7 @@ fn cmd_build_send_to_many(args: &[String]) -> Result<(), String> {
     let mut rate: u64 = 10;
     let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
     let mut allow_large_op_return = false;
+    let mut hygiene_policy = QuantumHygienePolicy::Permissive;
 
     let mut i = 0;
     while i < args.len() {
@@ -838,6 +855,9 @@ fn cmd_build_send_to_many(args: &[String]) -> Result<(), String> {
             "--allow-large-op-return" => {
                 allow_large_op_return = true;
             }
+            "--quantum-safe-hygiene" => {
+                hygiene_policy = QuantumHygienePolicy::StrictAtRest;
+            }
             other => return Err(format!("unknown flag '{}'", other)),
         }
         i += 1;
@@ -853,7 +873,7 @@ fn cmd_build_send_to_many(args: &[String]) -> Result<(), String> {
         min_relay_fee_sat_kvb: min_relay_kvb,
         allow_large_op_return,
     };
-    let built = build_send_to_many(&req)?;
+    let built = build_send_to_many_with_hygiene(&req, hygiene_policy)?;
     let raw_hex = hex::encode(&built.tx.serialize());
     println!(
         "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"recipients\":{},\"reference_sats\":{},\"change_sats\":{},\"fee_sats\":{},\"modeled_vsize\":{},\"actual_vsize\":{},\"raw_tx_hex\":\"{}\"}}",
@@ -1510,6 +1530,646 @@ fn cmd_build_proposal(args: &[String], is_create: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_mcqr_scheme_flag(s: &str) -> Result<McqrScheme, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "wots-merkle" | "hash-merkle" | "1" => Ok(McqrScheme::HashMerkleWotsSha256),
+        "slh-dsa" | "slh-dsa-sha2-128s" | "2" => Ok(McqrScheme::SlhDsaSha2_128s),
+        "qsb-sha256" | "qsb" | "3" => Ok(McqrScheme::QsbScriptSha256),
+        other => Err(format!(
+            "unknown --scheme '{}' (expected wots-merkle, slh-dsa, or qsb-sha256)",
+            other
+        )),
+    }
+}
+
+fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
+    let mut seed: Option<ZeroizingSeed> = None;
+    let mut saw_seed_flag = false;
+    let mut height: u8 = 6;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed-file" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-file")?;
+                if s.starts_with("--") {
+                    return Err("missing --seed-file path".to_string());
+                }
+                seed = Some(
+                    ZeroizingSeed::from_file(std::path::Path::new(s))
+                        .map_err(|e| format!("invalid --seed-file: {}", e))?,
+                );
+            }
+            "--seed-hex" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-hex")?;
+                seed = Some(
+                    ZeroizingSeed::from_hex_str(s)
+                        .map_err(|e| format!("invalid --seed-hex: {}", e))?,
+                );
+            }
+            "--height" => {
+                i += 1;
+                height = args
+                    .get(i)
+                    .ok_or("missing --height")?
+                    .parse()
+                    .map_err(|_| "invalid --height u8")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
+    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
+    drop(seed);
+    let binding = McqrBinding::new(McqrScheme::HashMerkleWotsSha256, kp.root())
+        .map_err(|e| e.to_string())?;
+    let payload_hex = hex::encode(&binding.to_omni_payload().map_err(|e| e.to_string())?.encode());
+    println!(
+        "{{\"scheme\":\"wots-merkle-sha256\",\"height\":{},\"max_signatures\":{},\"pq_root\":\"{}\",\"pub_seed\":\"{}\",\"mcqr_payload_hex\":\"{}\"}}",
+        kp.height(),
+        kp.max_signatures(),
+        hex::encode(&kp.root()),
+        hex::encode(&kp.pub_seed()),
+        payload_hex
+    );
+    Ok(())
+}
+
+fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
+    let mut seed: Option<ZeroizingSeed> = None;
+    let mut saw_seed_flag = false;
+    let mut height: u8 = 6;
+    let mut leaf: Option<u32> = None;
+    let mut msg_hash: Option<[u8; 32]> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed-file" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-file")?;
+                if s.starts_with("--") {
+                    return Err("missing --seed-file path".to_string());
+                }
+                seed = Some(
+                    ZeroizingSeed::from_file(std::path::Path::new(s))
+                        .map_err(|e| format!("invalid --seed-file: {}", e))?,
+                );
+            }
+            "--seed-hex" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-hex")?;
+                seed = Some(
+                    ZeroizingSeed::from_hex_str(s)
+                        .map_err(|e| format!("invalid --seed-hex: {}", e))?,
+                );
+            }
+            "--height" => {
+                i += 1;
+                height = args
+                    .get(i)
+                    .ok_or("missing --height")?
+                    .parse()
+                    .map_err(|_| "invalid --height u8")?;
+            }
+            "--leaf" => {
+                i += 1;
+                leaf = Some(
+                    args.get(i)
+                        .ok_or("missing --leaf")?
+                        .parse()
+                        .map_err(|_| "invalid --leaf u32")?,
+                );
+            }
+            "--msg-hash" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --msg-hash")?;
+                msg_hash = Some(parse_32_byte_hex_flag(s, "--msg-hash")?);
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
+    let leaf_idx = leaf.ok_or("--leaf is required")?;
+    let mh = msg_hash.ok_or("--msg-hash is required")?;
+    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
+    drop(seed);
+    let sig = kp.sign_at_leaf(leaf_idx, &mh).map_err(|e| e.to_string())?;
+    let sig_bytes = sig.to_bytes();
+    println!(
+        "{{\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\"}}",
+        hex::encode(&kp.root()),
+        kp.height(),
+        leaf_idx,
+        sig_bytes.len(),
+        hex::encode(&sig_bytes)
+    );
+    Ok(())
+}
+
+fn cmd_pq_verify(args: &[String]) -> Result<(), String> {
+    let mut root: Option<[u8; 32]> = None;
+    let mut msg_hash: Option<[u8; 32]> = None;
+    let mut sig_hex: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --root")?;
+                root = Some(parse_32_byte_hex_flag(s, "--root")?);
+            }
+            "--msg-hash" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --msg-hash")?;
+                msg_hash = Some(parse_32_byte_hex_flag(s, "--msg-hash")?);
+            }
+            "--sig" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --sig")?;
+                if s.starts_with("--") {
+                    return Err("missing --sig value".to_string());
+                }
+                sig_hex = Some(s.clone());
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let root = root.ok_or("--root is required")?;
+    let mh = msg_hash.ok_or("--msg-hash is required")?;
+    let sig_raw = hex::decode(&sig_hex.ok_or("--sig is required")?).map_err(|e| e.to_string())?;
+    let sig = HashMerkleSignature::from_bytes(&sig_raw).map_err(|e| e.to_string())?;
+    if !verify_hash_merkle_signature(&root, &mh, &sig) {
+        return Err("HashMerkle WOTS+-SHA256 signature verification FAILED".to_string());
+    }
+    println!(
+        "{{\"verified\":true,\"height\":{},\"leaf\":{},\"pq_root\":\"{}\"}}",
+        sig.height,
+        sig.leaf_index,
+        hex::encode(&root)
+    );
+    Ok(())
+}
+
+const MAX_CLI_PQ_CLAIM_SIG_HEX_LEN: usize = 8_192;
+const EXODUS_MAINNET_STR: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+const EXODUS_TESTNET_STR: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn validate_mcqr_claim_inputs<'a>(
+    raw_network: &'a str,
+    raw_sender: &'a str,
+    cutoff_height: u32,
+    raw_dest: &'a str,
+) -> Result<(&'static str, &'a str, &'a str, [u8; 32]), String> {
+    let net_trimmed = raw_network.trim();
+    if net_trimmed.is_empty() || net_trimmed.len() > 32 {
+        return Err("--network must be 1..=32 ASCII characters".to_string());
+    }
+    let canonical_net = match net_trimmed.to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => "mainnet",
+        "testnet" | "test" => "testnet",
+        "signet" => "signet",
+        "regtest" | "reg" => "regtest",
+        other => {
+            return Err(format!(
+                "unknown --network '{}' (expected mainnet, testnet, signet, or regtest)",
+                other
+            ))
+        }
+    };
+    let sender = raw_sender.trim();
+    if sender.is_empty() || sender.len() > 128 || !sender.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Err("--sender must be 1..=128 printable non-space ASCII characters".to_string());
+    }
+    if sender == EXODUS_MAINNET_STR || sender == EXODUS_TESTNET_STR {
+        return Err("Exodus burn address cannot submit MCQR recovery claims".to_string());
+    }
+    let dest = raw_dest.trim();
+    if dest.is_empty() || dest.len() > 256 || !dest.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(
+            "--destination must be 1..=256 printable non-space ASCII characters".to_string(),
+        );
+    }
+    let digest = mcqr_claim_digest_with_network_tag(canonical_net, sender, cutoff_height, dest)
+        .map_err(|e| e.to_string())?;
+    Ok((canonical_net, sender, dest, digest))
+}
+
+fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
+    let mut seed: Option<ZeroizingSeed> = None;
+    let mut saw_seed_flag = false;
+    let mut height: u8 = 6;
+    let mut leaf: Option<u32> = None;
+    let mut network: Option<String> = None;
+    let mut sender: Option<String> = None;
+    let mut cutoff_height: Option<u32> = None;
+    let mut destination: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed-file" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-file")?;
+                if s.starts_with("--") {
+                    return Err("missing --seed-file path".to_string());
+                }
+                seed = Some(
+                    ZeroizingSeed::from_file(std::path::Path::new(s))
+                        .map_err(|e| format!("invalid --seed-file: {}", e))?,
+                );
+            }
+            "--seed-hex" => {
+                if saw_seed_flag {
+                    return Err("specify only one of --seed-file or --seed-hex".to_string());
+                }
+                saw_seed_flag = true;
+                i += 1;
+                let s = args.get(i).ok_or("missing --seed-hex")?;
+                seed = Some(
+                    ZeroizingSeed::from_hex_str(s)
+                        .map_err(|e| format!("invalid --seed-hex: {}", e))?,
+                );
+            }
+            "--height" => {
+                i += 1;
+                height = args
+                    .get(i)
+                    .ok_or("missing --height")?
+                    .parse()
+                    .map_err(|_| "invalid --height u8")?;
+            }
+            "--leaf" => {
+                i += 1;
+                leaf = Some(
+                    args.get(i)
+                        .ok_or("missing --leaf")?
+                        .parse()
+                        .map_err(|_| "invalid --leaf u32")?,
+                );
+            }
+            "--network" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --network")?;
+                if s.starts_with("--") {
+                    return Err("missing --network value".to_string());
+                }
+                network = Some(s.clone());
+            }
+            "--sender" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --sender")?;
+                if s.starts_with("--") {
+                    return Err("missing --sender value".to_string());
+                }
+                sender = Some(s.clone());
+            }
+            "--cutoff-height" => {
+                i += 1;
+                cutoff_height = Some(
+                    args.get(i)
+                        .ok_or("missing --cutoff-height")?
+                        .parse()
+                        .map_err(|_| "invalid --cutoff-height u32")?,
+                );
+            }
+            "--destination" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --destination")?;
+                if s.starts_with("--") {
+                    return Err("missing --destination value".to_string());
+                }
+                destination = Some(s.clone());
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let seed = seed.ok_or("--seed-file or --seed-hex is required")?;
+    let leaf_idx = leaf.ok_or("--leaf is required")?;
+    let net_str = network.ok_or("--network is required")?;
+    let sender_str = sender.ok_or("--sender is required")?;
+    let cutoff = cutoff_height.ok_or("--cutoff-height is required")?;
+    let dest_str = destination.ok_or("--destination is required")?;
+
+    let (canonical_net, clean_sender, clean_dest, claim_digest) =
+        validate_mcqr_claim_inputs(&net_str, &sender_str, cutoff, &dest_str)?;
+    let kp = HashMerkleKeypair::from_zeroizing_seed(&seed, height).map_err(|e| e.to_string())?;
+    drop(seed);
+    let sig = kp
+        .sign_at_leaf(leaf_idx, &claim_digest)
+        .map_err(|e| e.to_string())?;
+    if !verify_hash_merkle_signature(&kp.root(), &claim_digest, &sig) {
+        return Err("internal self-verify failed on MCQR emergency claim signature".to_string());
+    }
+    let sig_bytes = sig.to_bytes();
+    let sig_hex = hex::encode(&sig_bytes);
+    let esc_sender = escape_json_str(clean_sender);
+    let esc_dest = escape_json_str(clean_dest);
+    Ok(format!(
+        "{{\"network\":\"{}\",\"sender\":\"{}\",\"cutoff_height\":{},\"destination\":\"{}\",\"claim_digest\":\"{}\",\"pq_root\":\"{}\",\"height\":{},\"leaf\":{},\"sig_bytes\":{},\"sig_hex\":\"{}\",\"rpc_method\":\"omni_verifypqclaim\",\"rpc_params\":[\"{}\",{},\"{}\",\"{}\",\"{}\"]}}",
+        canonical_net,
+        esc_sender,
+        cutoff,
+        esc_dest,
+        hex::encode(&claim_digest),
+        hex::encode(&kp.root()),
+        kp.height(),
+        leaf_idx,
+        sig_bytes.len(),
+        sig_hex,
+        esc_sender,
+        cutoff,
+        esc_dest,
+        sig_hex,
+        canonical_net,
+    ))
+}
+
+fn cmd_pq_sign_claim(args: &[String]) -> Result<(), String> {
+    let json = build_pq_sign_claim_json(args)?;
+    println!("{}", json);
+    Ok(())
+}
+
+fn build_pq_verify_claim_json(args: &[String]) -> Result<String, String> {
+    let mut root: Option<[u8; 32]> = None;
+    let mut network: Option<String> = None;
+    let mut sender: Option<String> = None;
+    let mut cutoff_height: Option<u32> = None;
+    let mut destination: Option<String> = None;
+    let mut sig_hex: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --root")?;
+                root = Some(parse_32_byte_hex_flag(s, "--root")?);
+            }
+            "--network" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --network")?;
+                if s.starts_with("--") {
+                    return Err("missing --network value".to_string());
+                }
+                network = Some(s.clone());
+            }
+            "--sender" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --sender")?;
+                if s.starts_with("--") {
+                    return Err("missing --sender value".to_string());
+                }
+                sender = Some(s.clone());
+            }
+            "--cutoff-height" => {
+                i += 1;
+                cutoff_height = Some(
+                    args.get(i)
+                        .ok_or("missing --cutoff-height")?
+                        .parse()
+                        .map_err(|_| "invalid --cutoff-height u32")?,
+                );
+            }
+            "--destination" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --destination")?;
+                if s.starts_with("--") {
+                    return Err("missing --destination value".to_string());
+                }
+                destination = Some(s.clone());
+            }
+            "--sig" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --sig")?;
+                if s.starts_with("--") {
+                    return Err("missing --sig value".to_string());
+                }
+                sig_hex = Some(s.clone());
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let root = root.ok_or("--root is required")?;
+    if root == [0u8; 32] {
+        return Err("--root must not be all-zero".to_string());
+    }
+    let net_str = network.ok_or("--network is required")?;
+    let sender_str = sender.ok_or("--sender is required")?;
+    let cutoff = cutoff_height.ok_or("--cutoff-height is required")?;
+    let dest_str = destination.ok_or("--destination is required")?;
+    let raw_sig_str = sig_hex.ok_or("--sig is required")?;
+    let sig_trimmed = raw_sig_str.trim();
+    if sig_trimmed.is_empty() || sig_trimmed.len() > MAX_CLI_PQ_CLAIM_SIG_HEX_LEN {
+        return Err(format!(
+            "--sig length must be in 1..={} hex chars",
+            MAX_CLI_PQ_CLAIM_SIG_HEX_LEN
+        ));
+    }
+    let sig_raw = hex::decode(sig_trimmed).map_err(|_| "--sig is not valid hexadecimal".to_string())?;
+    let (canonical_net, clean_sender, clean_dest, claim_digest) =
+        validate_mcqr_claim_inputs(&net_str, &sender_str, cutoff, &dest_str)?;
+    let sig = HashMerkleSignature::from_bytes(&sig_raw).map_err(|e| e.to_string())?;
+    if !verify_hash_merkle_signature(&root, &claim_digest, &sig) {
+        return Err("MCQR HashMerkle WOTS+-SHA256 claim signature verification FAILED".to_string());
+    }
+    Ok(format!(
+        "{{\"verified\":true,\"network\":\"{}\",\"sender\":\"{}\",\"cutoff_height\":{},\"destination\":\"{}\",\"claim_digest\":\"{}\",\"pq_root\":\"{}\",\"height\":{},\"leaf\":{}}}",
+        canonical_net,
+        escape_json_str(clean_sender),
+        cutoff,
+        escape_json_str(clean_dest),
+        hex::encode(&claim_digest),
+        hex::encode(&root),
+        sig.height,
+        sig.leaf_index,
+    ))
+}
+
+fn cmd_pq_verify_claim(args: &[String]) -> Result<(), String> {
+    let json = build_pq_verify_claim_json(args)?;
+    println!("{}", json);
+    Ok(())
+}
+
+fn cmd_build_pq_recovery_bind(args: &[String]) -> Result<(), String> {
+    let mut pq_root: Option<[u8; 32]> = None;
+    let mut scheme = McqrScheme::HashMerkleWotsSha256;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut rate: u64 = 10;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pq-root" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --pq-root")?;
+                pq_root = Some(parse_32_byte_hex_flag(s, "--pq-root")?);
+            }
+            "--scheme" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --scheme")?;
+                scheme = parse_mcqr_scheme_flag(s)?;
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate u64")?;
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb u64")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let root = pq_root.ok_or("--pq-root is required")?;
+    let binding = McqrBinding::new(scheme, root).map_err(|e| e.to_string())?;
+    let built = build_pq_recovery_bind_tx(
+        &binding,
+        sender_inputs,
+        fee_inputs,
+        change_addr.ok_or("--change is required")?,
+        rate,
+        min_relay_kvb,
+    )?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"pq_root\":\"{}\",\"payload_hex\":\"{}\",\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        hex::encode(&root),
+        built.payload_hex,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+fn cmd_audit_quantum(args: &[String]) -> Result<(), String> {
+    let mut tx_hex: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tx" => {
+                i += 1;
+                let s = args.get(i).ok_or("missing --tx")?;
+                if s.starts_with("--") {
+                    return Err("missing --tx value".to_string());
+                }
+                tx_hex = Some(s.clone());
+            }
+            other if i == 0 && !other.starts_with("--") => {
+                tx_hex = Some(other.to_string());
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let raw = hex::decode(&tx_hex.ok_or("--tx <raw_tx_hex> is required")?)
+        .map_err(|e| e.to_string())?;
+    let tx = Transaction::deserialize(&raw).map_err(|e| e.to_string())?;
+    let rep = audit_tx_quantum_exposure(&tx);
+    let postures_json: Vec<String> = rep
+        .output_postures
+        .iter()
+        .map(|p| format!("\"{}\"", p.as_str()))
+        .collect();
+    let mcqr_json = match rep.mcqr_binding {
+        Some((sc, root_hex)) => format!(
+            "{{\"scheme\":{},\"pq_root\":\"{}\"}}",
+            sc as u8, root_hex
+        ),
+        None => "null".to_string(),
+    };
+    println!(
+        "{{\"txid\":\"{}\",\"tier1_at_rest_clean\":{},\"exposed_key_at_rest_vouts\":{:?},\"reused_input_key_vouts\":{:?},\"taproot_keypath_vins\":{:?},\"qsb_hash_only_vouts\":{:?},\"output_postures\":[{}],\"mcqr_binding\":{}}}",
+        rep.txid,
+        rep.tier1_at_rest_clean,
+        rep.exposed_key_at_rest_vouts,
+        rep.reused_input_key_vouts,
+        rep.taproot_keypath_vins,
+        rep.qsb_hash_only_vouts,
+        postures_json.join(","),
+        mcqr_json
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -1530,6 +2190,13 @@ fn main() -> ExitCode {
         "build-activate-feature" => cmd_build_activate_feature(&args[2..]),
         "build-proposal-create" => cmd_build_proposal(&args[2..], true),
         "build-proposal-vote" => cmd_build_proposal(&args[2..], false),
+        "pq-keygen" => cmd_pq_keygen(&args[2..]),
+        "pq-sign" => cmd_pq_sign(&args[2..]),
+        "pq-verify" => cmd_pq_verify(&args[2..]),
+        "pq-sign-claim" => cmd_pq_sign_claim(&args[2..]),
+        "pq-verify-claim" => cmd_pq_verify_claim(&args[2..]),
+        "build-pq-recovery-bind" => cmd_build_pq_recovery_bind(&args[2..]),
+        "audit-quantum" => cmd_audit_quantum(&args[2..]),
         "sign-input" => cmd_sign_input(&args[2..]),
         "decode-tx" => cmd_decode_tx(&args[2..]),
         "-h" | "--help" | "help" => {
@@ -1702,5 +2369,242 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert!(compute_offchain_vote_digest_from_args(&bad_voter).is_err());
+    }
+
+    #[test]
+    fn test_pq_cli_subcommands_and_quantum_hygiene_flags() {
+        let sender_sk = SecretKey::from_bytes([0x21; 32], Network::Regtest).unwrap();
+        let change_sk = SecretKey::from_bytes([0x22; 32], Network::Regtest).unwrap();
+        let recip_sk = SecretKey::from_bytes([0x23; 32], Network::Regtest).unwrap();
+
+        let sender_addr =
+            Address::p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest).encode();
+        let fresh_change_addr =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest).encode();
+        let recip_p2tr_addr =
+            Address::p2tr_from_xonly(&recip_sk.taproot_output_xonly(), Network::Regtest).encode();
+        let utxo_spec = format!("{}:0:80000:p2wpkh:{}", "33".repeat(32), sender_sk.to_wif());
+
+        let seed_hex = "55".repeat(32);
+        let msg_hex = "aa".repeat(32);
+
+        // 1. pq-keygen + pq-sign + pq-verify roundtrip (both --seed-hex and --seed-file)
+        cmd_pq_keygen(&[
+            "--seed-hex".into(),
+            seed_hex.clone(),
+            "--height".into(),
+            "2".into(),
+        ])
+        .unwrap();
+
+        let seed_file = std::env::temp_dir().join(format!("mc_tx_cli_seed_{}.key", std::process::id()));
+        std::fs::write(&seed_file, [0x55u8; 32]).unwrap();
+        let seed_file_str = seed_file.to_string_lossy().into_owned();
+        cmd_pq_keygen(&[
+            "--seed-file".into(),
+            seed_file_str.clone(),
+            "--height".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        cmd_pq_sign(&[
+            "--seed-file".into(),
+            seed_file_str.clone(),
+            "--height".into(),
+            "2".into(),
+            "--leaf".into(),
+            "1".into(),
+            "--msg-hash".into(),
+            msg_hex.clone(),
+        ])
+        .unwrap();
+        // Passing both --seed-file and --seed-hex MUST fail closed
+        assert!(cmd_pq_keygen(&[
+            "--seed-file".into(),
+            seed_file_str,
+            "--seed-hex".into(),
+            seed_hex,
+        ])
+        .is_err());
+        let _ = std::fs::remove_file(&seed_file);
+
+        let kp = HashMerkleKeypair::from_seed([0x55; 32], 2).unwrap();
+        let root_hex = hex::encode(&kp.root());
+        let sig_hex = hex::encode(&kp.sign_at_leaf(1, &[0xaa; 32]).unwrap().to_bytes());
+
+        cmd_pq_verify(&[
+            "--root".into(),
+            root_hex.clone(),
+            "--msg-hash".into(),
+            msg_hex.clone(),
+            "--sig".into(),
+            sig_hex.clone(),
+        ])
+        .unwrap();
+
+        // Tampered msg_hash fails pq-verify
+        assert!(cmd_pq_verify(&[
+            "--root".into(),
+            root_hex.clone(),
+            "--msg-hash".into(),
+            "bb".repeat(32),
+            "--sig".into(),
+            sig_hex,
+        ])
+        .is_err());
+
+        // 2. build-pq-recovery-bind rejects reused sender change AND unsigned UTXOs, succeeds with fresh change
+        let unsigned_utxo_spec = format!("{}:0:80000:p2wpkh", "33".repeat(32));
+        assert!(cmd_build_pq_recovery_bind(&[
+            "--pq-root".into(),
+            root_hex.clone(),
+            "--utxo".into(),
+            unsigned_utxo_spec,
+            "--change".into(),
+            fresh_change_addr.clone(),
+            "--rate".into(),
+            "4".into(),
+        ])
+        .is_err());
+
+        assert!(cmd_build_pq_recovery_bind(&[
+            "--pq-root".into(),
+            root_hex.clone(),
+            "--utxo".into(),
+            utxo_spec.clone(),
+            "--change".into(),
+            sender_addr.clone(),
+            "--rate".into(),
+            "4".into(),
+        ])
+        .is_err());
+
+        cmd_build_pq_recovery_bind(&[
+            "--pq-root".into(),
+            root_hex,
+            "--utxo".into(),
+            utxo_spec.clone(),
+            "--change".into(),
+            fresh_change_addr.clone(),
+            "--rate".into(),
+            "4".into(),
+        ])
+        .unwrap();
+
+        // 3. build-send --quantum-safe-hygiene rejects P2TR recipient
+        assert!(cmd_build_send(&[
+            "--property".into(),
+            "1".into(),
+            "--amount".into(),
+            "50000".into(),
+            "--to".into(),
+            recip_p2tr_addr,
+            "--utxo".into(),
+            utxo_spec,
+            "--change".into(),
+            fresh_change_addr,
+            "--rate".into(),
+            "4".into(),
+            "--quantum-safe-hygiene".into(),
+        ])
+        .is_err());
+
+        // 4. pq-sign-claim & pq-verify-claim end-to-end offline emergency recovery claim flow
+        std::fs::write(&seed_file, format!("{}\n", "55".repeat(32))).unwrap();
+        let claim_json = build_pq_sign_claim_json(&[
+            "--seed-file".into(),
+            seed_file.to_string_lossy().into_owned(),
+            "--height".into(),
+            "2".into(),
+            "--leaf".into(),
+            "1".into(),
+            "--network".into(),
+            "signet".into(),
+            "--sender".into(),
+            sender_addr.clone(),
+            "--cutoff-height".into(),
+            "850000".into(),
+            "--destination".into(),
+            "qs1_emergency_vault_dest_01".into(),
+        ])
+        .unwrap();
+        let _ = std::fs::remove_file(&seed_file);
+        assert!(claim_json.contains("\"rpc_method\":\"omni_verifypqclaim\""));
+        assert!(claim_json.contains("\"network\":\"signet\""));
+
+        let extract_str = |key: &str| -> String {
+            let needle = format!("\"{}\":\"", key);
+            let start = claim_json.find(&needle).unwrap() + needle.len();
+            let end = claim_json[start..].find('"').unwrap() + start;
+            claim_json[start..end].to_string()
+        };
+        let claim_root = extract_str("pq_root");
+        let claim_sig = extract_str("sig_hex");
+
+        let ver_json = build_pq_verify_claim_json(&[
+            "--root".into(),
+            claim_root.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--sender".into(),
+            sender_addr.clone(),
+            "--cutoff-height".into(),
+            "850000".into(),
+            "--destination".into(),
+            "qs1_emergency_vault_dest_01".into(),
+            "--sig".into(),
+            claim_sig.clone(),
+        ])
+        .unwrap();
+        assert!(ver_json.contains("\"verified\":true"));
+
+        // Wrong network ("regtest" vs "signet"), wrong cutoff, Exodus sender, or oversized sig MUST fail
+        assert!(build_pq_verify_claim_json(&[
+            "--root".into(),
+            claim_root.clone(),
+            "--network".into(),
+            "regtest".into(),
+            "--sender".into(),
+            sender_addr.clone(),
+            "--cutoff-height".into(),
+            "850000".into(),
+            "--destination".into(),
+            "qs1_emergency_vault_dest_01".into(),
+            "--sig".into(),
+            claim_sig.clone(),
+        ])
+        .is_err());
+
+        assert!(build_pq_verify_claim_json(&[
+            "--root".into(),
+            claim_root.clone(),
+            "--network".into(),
+            "signet".into(),
+            "--sender".into(),
+            EXODUS_MAINNET_STR.into(),
+            "--cutoff-height".into(),
+            "850000".into(),
+            "--destination".into(),
+            "qs1_emergency_vault_dest_01".into(),
+            "--sig".into(),
+            claim_sig,
+        ])
+        .is_err());
+
+        assert!(build_pq_verify_claim_json(&[
+            "--root".into(),
+            claim_root,
+            "--network".into(),
+            "signet".into(),
+            "--sender".into(),
+            sender_addr,
+            "--cutoff-height".into(),
+            "850000".into(),
+            "--destination".into(),
+            "qs1_emergency_vault_dest_01".into(),
+            "--sig".into(),
+            "a".repeat(9_000),
+        ])
+        .is_err());
     }
 }

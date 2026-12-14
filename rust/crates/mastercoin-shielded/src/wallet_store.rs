@@ -95,7 +95,9 @@ fn compute_wallet_mac(
     buf.extend_from_slice(&rounds.to_be_bytes());
     buf.extend_from_slice(salt);
     buf.extend_from_slice(ct);
-    sha3_256(&buf)
+    let mac = sha3_256(&buf);
+    zeroize_bytes(&mut buf);
+    mac
 }
 
 /// Encrypt `(seed, pool_addr)` with `passphrase` into authenticated `MCW1` binary bytes.
@@ -230,7 +232,26 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
     })
 }
 
-/// Encrypt `(seed, pool_addr)` with `passphrase` and write atomically to `path` (`0600` perms).
+/// Flush the parent directory metadata after atomic file creation/rename on POSIX filesystems.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir_file) = fs::File::open(parent) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Encrypt `(seed, pool_addr)` with `passphrase` and write atomically to `path` (`0600` perms,
+/// unique CSPRNG temp filename, file `sync_all`, atomic rename, and POSIX parent-dir `fsync`).
 pub fn save_encrypted_wallet(
     path: &Path,
     seed: &[u8; 32],
@@ -240,9 +261,20 @@ pub fn save_encrypted_wallet(
 ) -> Result<(), String> {
     let file_bytes = encrypt_wallet_bytes(seed, pool_addr, passphrase, kdf_rounds)?;
 
-    let tmp_path = path.with_extension("mcw.tmp");
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create wallet dir {}: {e}", parent.display()))?;
+        }
+    }
+
+    let nonce = u64::from_le_bytes(read_os_random_16()[..8].try_into().unwrap());
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{:016x}", std::process::id(), nonce));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -251,12 +283,27 @@ pub fn save_encrypted_wallet(
     let mut f = opts
         .open(&tmp_path)
         .map_err(|e| format!("open {}: {e}", tmp_path.display()))?;
-    f.write_all(&file_bytes)
-        .and_then(|_| f.sync_all())
-        .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = f.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("chmod 0600 {}: {e}", tmp_path.display()));
+        }
+    }
+    if let Err(e) = f.write_all(&file_bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {e}", tmp_path.display()));
+    }
     drop(f);
 
-    fs::rename(&tmp_path, path).map_err(|e| format!("rename wallet file: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename wallet file: {e}"));
+    }
+    sync_parent_dir(path);
     Ok(())
 }
 
@@ -550,5 +597,41 @@ mod tests {
         assert!(decode_base64("abc", 1024).is_err());
         assert!(decode_base64("!!!!", 1024).is_err());
         assert!(decode_base64("QUFB", 2).is_err());
+    }
+
+    #[test]
+    fn save_encrypted_wallet_atomic_overwrite_leaves_no_temp_files_and_sets_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcw_atomic_test_{}_{}",
+            std::process::id(),
+            u64::from_le_bytes(read_os_random_16()[..8].try_into().unwrap())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wpath = dir.join("wallet.mcw");
+
+        let seed1 = [0x11u8; 32];
+        let seed2 = [0x22u8; 32];
+        save_encrypted_wallet(&wpath, &seed1, "127.0.0.1:18700", "correct-horse-1", 1_000).unwrap();
+        save_encrypted_wallet(&wpath, &seed2, "127.0.0.1:18701", "correct-horse-2", 1_000).unwrap();
+
+        let loaded = load_encrypted_wallet(&wpath, "correct-horse-2").unwrap();
+        assert_eq!(loaded.seed.as_bytes(), &seed2);
+        assert_eq!(loaded.pool_addr, "127.0.0.1:18701");
+
+        // Zero leftover .tmp.* files in directory
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["wallet.mcw".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&wpath).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "wallet file must have strict 0600 permissions");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -15,10 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use mastercoin_wire::hex;
 
 use crate::sha256::sha256;
+use crate::timing::{BridgeTimingPolicy, ResponsePacer};
 use crate::wal::decode_checkpoint_opreturn;
 use crate::wallet_daemon::{
     build_hybrid_pegin_note, connect_tcp_or_socks5, http_request, HybridShieldedAddress,
@@ -309,6 +311,9 @@ pub struct L1BridgeWatcher {
     pub pending_pegouts: Vec<PendingPegout>,
     /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
+    /// Optional outbound pacing / timing-equalization policy for scans and L1 peg-out broadcasts.
+    pub timing: BridgeTimingPolicy,
+    timing_origin: Instant,
 }
 
 const BRIDGE_STATE_SCHEMA: &str = "mastercoin-bridge-state-v1";
@@ -341,7 +346,15 @@ impl L1BridgeWatcher {
             minted_txids: BTreeSet::new(),
             pending_pegouts: Vec::new(),
             state_path: None,
+            timing: BridgeTimingPolicy::disabled(),
+            timing_origin: Instant::now(),
         }
+    }
+
+    /// Configure outbound scan / peg-out timing equalization on this bridge watcher.
+    pub fn with_timing_policy(mut self, timing: BridgeTimingPolicy) -> Self {
+        self.timing = timing;
+        self
     }
 
     /// Attach a durable crash-proof state file (`mastercoin-bridge-state-v1`).
@@ -377,14 +390,21 @@ impl L1BridgeWatcher {
             "{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n"
         );
 
+        let mut rand_bytes = [0u8; 8];
+        crate::secp256k1::fill_os_random(&mut rand_bytes);
+        let nonce = u64::from_le_bytes(rand_bytes);
         let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(format!(".tmp.{}", std::process::id()));
+        tmp_os.push(format!(".tmp.{}.{:016x}", std::process::id(), nonce));
         let tmp_path = PathBuf::from(tmp_os);
 
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&tmp_path)
             .map_err(|e| format!("open bridge state temp file: {e}"))?;
         #[cfg(unix)]
@@ -392,14 +412,27 @@ impl L1BridgeWatcher {
             use std::os::unix::fs::PermissionsExt;
             let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         }
-        f.write_all(envelope.as_bytes())
-            .map_err(|e| format!("write bridge state temp file: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("fsync bridge state temp file: {e}"))?;
+        if let Err(e) = f.write_all(envelope.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("write/fsync bridge state temp file: {e}"));
+        }
         drop(f);
 
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("atomic rename bridge state file: {e}"))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("atomic rename bridge state file: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if let Ok(dir_file) = fs::File::open(parent) {
+                let _ = dir_file.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -515,6 +548,18 @@ impl L1BridgeWatcher {
     /// Omni SimpleSend AND native Bitcoin/sBTC (`BTC_ASSET_ID = 0`) peg-in deposits into
     /// `ShieldedPoolServer` via `POST /v2/pegin`. Returns `(newly_minted_count, reorg_detected)`.
     pub fn scan_and_mint_pegins(&mut self, start_if_empty: u64) -> Result<(usize, bool), String> {
+        let started_at = Instant::now();
+        let res = self.scan_and_mint_pegins_inner(start_if_empty);
+        let pacer = ResponsePacer::new(
+            self.timing_origin,
+            self.timing.scan_pad_ms,
+            self.timing.tick_ms,
+        );
+        pacer.wait_from(started_at);
+        res
+    }
+
+    fn scan_and_mint_pegins_inner(&mut self, start_if_empty: u64) -> Result<(usize, bool), String> {
         let tip = self.rpc.get_block_count()?;
         let mut reorg_detected = false;
 
@@ -727,8 +772,14 @@ impl L1BridgeWatcher {
             }
         }
 
+        let pegout_pacer = ResponsePacer::new(
+            self.timing_origin,
+            self.timing.pegout_pace_ms,
+            self.timing.tick_ms,
+        );
         let mut sent = Vec::with_capacity(mature.len());
         for exit in mature {
+            let broadcast_start = Instant::now();
             let txid = if exit.asset_id == BTC_ASSET_ID {
                 self.rpc
                     .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
@@ -741,6 +792,7 @@ impl L1BridgeWatcher {
                 )?
             };
             sent.push(txid);
+            pegout_pacer.wait_from(broadcast_start);
         }
         Ok((sent, blocked))
     }

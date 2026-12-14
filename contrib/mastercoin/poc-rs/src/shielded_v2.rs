@@ -20,7 +20,7 @@ use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, mul_g, mul_g_ct, pedersen_commit_asset, point_add, point_sub,
+    asset_generator, mul_g_ct, pedersen_commit_asset, point_add, point_sub,
     random_scalar_from_urandom, scalar_mul, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
@@ -799,7 +799,7 @@ pub fn build_bench_transfer_v2(
 
     for i in 0..num_inputs {
         let sk = random_scalar_from_urandom();
-        let pk = mul_g(sk);
+        let pk = mul_g_ct(sk);
         // Use a >2^40 amount (e.g. 500,000.00000000 OMNI) to exercise full 64-bit range
         let amt = 50_000_000_000_000u64 + (i as u64) * 1_000_000_000;
         let bl = random_scalar_from_urandom();
@@ -820,7 +820,7 @@ pub fn build_bench_transfer_v2(
         let bl = random_scalar_from_urandom();
         ring.push((
             pedersen_commit_asset(10_000_000 + i as u64, bl, asset_id),
-            mul_g(sk),
+            mul_g_ct(sk),
         ));
     }
 
@@ -831,14 +831,14 @@ pub fn build_bench_transfer_v2(
             amount: pay,
             asset_id,
             blinding: random_scalar_from_urandom(),
-            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            note_pk: mul_g_ct(random_scalar_from_urandom()).to_bytes(),
             envelope_bytes: vec![0u8; 96],
         },
         OutputSpecV2 {
             amount: chg,
             asset_id,
             blinding: random_scalar_from_urandom(),
-            note_pk: mul_g(random_scalar_from_urandom()).to_bytes(),
+            note_pk: mul_g_ct(random_scalar_from_urandom()).to_bytes(),
             envelope_bytes: vec![0u8; 96],
         },
     ];

@@ -116,7 +116,8 @@ and no interpreter, bet logic, or RPC.
 Bitcoin L1 consensus. **Mode A1** oracle-blind Adaptor-Signature Discreet Log Contracts
 (`2-of-2` BIP-67 `P2SH-P2WSH` + multiplicative secp256k1 ECDSA adaptor signatures with
 Chaum-Pedersen DLEQ, abort-proof `nLockTime` refunds, and txid-invariant chained split-payout CETs)
-are **built & tested** in `mastercoin-tx::crypto` and `mastercoin-escrow::dlc` (#235 / PR #237;
+are **built & E2E-verified on regtest** in `mastercoin-tx::crypto`, `mastercoin-escrow::dlc`, the
+`mastercoin-dlc` CLI, and `contrib/mastercoin/tools/regtest_dlc_e2e.py` (#235 / PR #237, #270;
 spec #215 in [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)). Post-Taproot `P2TR`
 Schnorr DLCs, numeric price-curve CETs, and `mastercoin-shielded` conditional settlement remain
 specified for follow-up phases.)*
@@ -130,8 +131,9 @@ mainnet from block 0 via `AnyData` (type 200, `interpret_AnyData`, `MSC_ANYDATA_
 *(Current status on `main`: Oracle semantics are architected across both layers without a single
 centralized feed registry: on **L2**, `t`-of-`n` Schnorr oracle announcements
 (`Mastercoin:DLC:Outcome:v1`), anticipated outcome points, quorum attestation aggregation, and
-automatic cryptographic private-key extraction on equivocation are **built & tested** in
-`mastercoin-tx::crypto` and `mastercoin-escrow::dlc` (#235 / PR #237;
+automatic cryptographic private-key extraction on equivocation are **built & E2E-verified** in
+`mastercoin-tx::crypto`, `mastercoin-escrow::dlc`, `mastercoin-dlc`, and
+`contrib/mastercoin/tools/regtest_dlc_e2e.py` (#235 / PR #237, #270;
 [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) §3.1, §5), alongside opt-in verifiable
 `MSC` (`#1`) oracle bonds; on **L1**, `FEATURE_PEGGED` Types `61` (price attestation heartbeat) and
 `62` (timelocked oracle-set rotation) remain specified for Phase B pegs in

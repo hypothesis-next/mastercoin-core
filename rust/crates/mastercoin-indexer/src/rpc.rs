@@ -194,15 +194,51 @@ impl BitcoinRpcClient {
         block_hash: &str,
         network: Network,
     ) -> Result<(Option<String>, Vec<ParsedOmniTx>), String> {
-        let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
-        let prev = extract_top_level_json_raw(&resp, "result")
-            .and_then(|res| extract_top_level_json_str(res, "previousblockhash"));
-        let txs = parse_getblock_v3_omni_txs(&resp, network)?;
+        let (prev, _time, txs) = self.fetch_block_omni_txs_with_meta(block_hash, network)?;
         Ok((prev, txs))
+    }
+
+    /// Fetch block `block_hash` at verbosity 3 and return `(previousblockhash, block_time, txs)`.
+    pub fn fetch_block_omni_txs_with_meta(
+        &self,
+        block_hash: &str,
+        network: Network,
+    ) -> Result<(Option<String>, u64, Vec<ParsedOmniTx>), String> {
+        let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
+        let res_obj = extract_top_level_json_raw(&resp, "result")
+            .ok_or("missing result object in getblock response")?;
+        let prev = extract_top_level_json_str(res_obj, "previousblockhash");
+        let raw_time = extract_top_level_json_raw(res_obj, "time")
+            .ok_or("missing 'time' field in getblock response")?;
+        let token_end = raw_time
+            .find(|c: char| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n'))
+            .unwrap_or(raw_time.len());
+        let time_token = &raw_time[..token_end];
+        if time_token.is_empty() || !time_token.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("malformed block 'time' scalar '{}'", time_token));
+        }
+        let block_time = time_token
+            .parse::<u64>()
+            .map_err(|_| format!("block 'time' integer overflow '{}'", time_token))?;
+        if block_time == 0 {
+            return Err("block 'time' must be non-zero".to_string());
+        }
+        let txs = parse_getblock_v3_omni_txs(&resp, network)?;
+        Ok((prev, block_time, txs))
     }
 
     /// Query `omnicored`'s `omni_getbalance(address, property_id)` for differential verification.
     pub fn omni_get_balance(&self, address: &str, property_id: u32) -> Result<(String, String), String> {
+        let (bal, res, _frz) = self.omni_get_balance_full(address, property_id)?;
+        Ok((bal, res))
+    }
+
+    /// Query `omnicored`'s `omni_getbalance(address, property_id)` returning `(balance, reserved, frozen)`.
+    pub fn omni_get_balance_full(
+        &self,
+        address: &str,
+        property_id: u32,
+    ) -> Result<(String, String, String), String> {
         let resp = self.call(
             "omni_getbalance",
             &format!("[\"{}\",{}]", address, property_id),
@@ -213,7 +249,9 @@ impl BitcoinRpcClient {
             .ok_or("missing balance in omni_getbalance")?;
         let reserved =
             extract_top_level_json_str(res_obj, "reserved").unwrap_or_else(|| "0".to_string());
-        Ok((bal, reserved))
+        let frozen =
+            extract_top_level_json_str(res_obj, "frozen").unwrap_or_else(|| "0".to_string());
+        Ok((bal, reserved, frozen))
     }
 
     /// Query `omnicored`'s `omni_getallbalancesforid(property_id)` for bidirectional parity verification.

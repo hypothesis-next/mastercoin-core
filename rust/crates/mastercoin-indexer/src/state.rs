@@ -10,6 +10,7 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::{hex, BondWithdrawAction, Network, OmniPayload, PegConfig, PegMode};
 
 use crate::parse::{decode_omni_address_bytes, ParsedOmniTx};
+use crate::pq_recovery::PqRecoveryState;
 use crate::voting::VotingState;
 
 const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
@@ -56,6 +57,10 @@ pub struct CrowdsaleInfo {
     pub early_bonus: u8,
     pub issuer_percentage: u8,
     pub active: bool,
+    /// Cumulative tokens credited to investors (for `GetMissedIssuerBonus`, `sp.cpp:200-235`).
+    pub user_created: u64,
+    /// Cumulative tokens already credited to the issuer across purchases.
+    pub issuer_created: u64,
 }
 
 /// Contiguous inclusive range `[start..=end]` of non-fungible tokens (property_type == 5).
@@ -150,6 +155,8 @@ pub struct OmniState {
     pub block_txs: BTreeMap<u32, Vec<String>>,
     /// Tier 1 zero-consensus DAC voting query index (excluded from consensus `state_hash`).
     pub voting: VotingState,
+    /// L1 `MCQR` v1 quantum-emergency recovery query index (excluded from consensus `state_hash`).
+    pub pq_recovery: PqRecoveryState,
 }
 
 impl PartialEq for OmniState {
@@ -235,6 +242,7 @@ impl OmniState {
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
             voting: VotingState::new(),
+            pq_recovery: PqRecoveryState::new(),
         }
     }
 
@@ -408,6 +416,8 @@ impl OmniState {
             buf.push(cs.early_bonus);
             buf.push(cs.issuer_percentage);
             buf.push(u8::from(cs.active));
+            buf.extend_from_slice(&cs.user_created.to_be_bytes());
+            buf.extend_from_slice(&cs.issuer_created.to_be_bytes());
             buf.extend_from_slice(cs.issuer.as_bytes());
             buf.push(0);
         }
@@ -463,16 +473,30 @@ impl OmniState {
     /// Apply a single parsed Omni Class C transaction at `block_height`.
     /// Invalid transactions are recorded as invalid without mutating balances/properties.
     pub fn apply_tx(&mut self, tx: &ParsedOmniTx, block_height: u32) -> IndexedTxResult {
+        self.apply_tx_at(tx, block_height, 0)
+    }
+
+    /// Apply a single parsed Omni transaction at `(block_height, block_time)`.
+    /// Passing the real Bitcoin block timestamp enables exact crowdsale early-bird bonus
+    /// and deadline parity with `omnicored`'s `calculateFundraiser`.
+    pub fn apply_tx_at(
+        &mut self,
+        tx: &ParsedOmniTx,
+        block_height: u32,
+        block_time: u64,
+    ) -> IndexedTxResult {
         self.tx_count += 1;
         // Move ephemeral query-index maps out before cloning consensus state so apply_tx stays O(1).
         let mut tx_history = std::mem::take(&mut self.tx_history);
         let mut block_txs = std::mem::take(&mut self.block_txs);
         let mut voting = std::mem::take(&mut self.voting);
+        let mut pq_recovery = std::mem::take(&mut self.pq_recovery);
         let prev_main_id = self.next_main_property_id;
         let prev_test_id = self.next_test_property_id;
 
         let snapshot = self.clone();
-        let (valid, reason, prev_snapshot) = match self.apply_tx_inner(tx, block_height) {
+        let (valid, reason, prev_snapshot) =
+            match self.apply_tx_inner(tx, block_height, block_time) {
             Ok(()) => {
                 self.valid_tx_count += 1;
                 (true, None, Some(snapshot))
@@ -519,6 +543,13 @@ impl OmniState {
                     block_height,
                     position_in_block,
                 );
+                pq_recovery.process_anydata(
+                    &tx.txid,
+                    &tx.sender,
+                    &tx.payload,
+                    block_height,
+                    position_in_block,
+                );
             }
         }
         tx_history.insert(
@@ -542,6 +573,7 @@ impl OmniState {
         self.tx_history = tx_history;
         self.block_txs = block_txs;
         self.voting = voting;
+        self.pq_recovery = pq_recovery;
 
         IndexedTxResult {
             txid: tx.txid.clone(),
@@ -551,7 +583,12 @@ impl OmniState {
         }
     }
 
-    fn apply_tx_inner(&mut self, tx: &ParsedOmniTx, block_height: u32) -> Result<(), String> {
+    fn apply_tx_inner(
+        &mut self,
+        tx: &ParsedOmniTx,
+        block_height: u32,
+        block_time: u64,
+    ) -> Result<(), String> {
         match &tx.payload {
             OmniPayload::SimpleSend {
                 property_id,
@@ -576,6 +613,15 @@ impl OmniState {
                     .ok_or("SimpleSend missing reference output")?;
                 self.debit(&tx.sender, *property_id, *amount)?;
                 self.credit(recip, *property_id, *amount)?;
+                // Passive crowdsale participation (`logicHelper_CrowdsaleParticipation` in tx.cpp):
+                // if recipient runs an active crowdsale accepting `property_id`, mint investor + issuer tokens.
+                self.apply_crowdsale_participation(
+                    &tx.sender,
+                    recip,
+                    *property_id,
+                    *amount,
+                    block_time,
+                );
                 Ok(())
             }
             OmniPayload::SendAll { ecosystem } => {
@@ -788,6 +834,23 @@ impl OmniState {
                     }
                 }
                 self.credit(recip, *property_id, *amount)?;
+                // `src/omnicore/tx.cpp:2533-2536` + `rules.cpp:266,322,433`:
+                // While `FEATURE_GRANTEFFECTS` is not activated, Grant triggers passive crowdsale
+                // participation (`GRANTEFFECTS_FEATURE_BLOCK`: mainnet 394500, testnet 0, regtest never).
+                let grant_effects_disabled = match self.network {
+                    Network::Mainnet => block_height >= 394_500,
+                    Network::Testnet => true,
+                    Network::Regtest => false,
+                };
+                if !grant_effects_disabled && !is_nft {
+                    self.apply_crowdsale_participation(
+                        &tx.sender,
+                        recip,
+                        *property_id,
+                        *amount,
+                        block_time,
+                    );
+                }
                 Ok(())
             }
             OmniPayload::Revoke {
@@ -1162,8 +1225,13 @@ impl OmniState {
                 if *amount_per_unit == 0 || *amount_per_unit > MAX_INT_8_BYTES {
                     return Err("IssuanceVariable amount_per_unit out of range".to_string());
                 }
-                if *deadline == 0 || *issuer_percentage >= 100 {
-                    return Err("IssuanceVariable invalid deadline or issuer_percentage".to_string());
+                // `src/omnicore/tx.cpp:2262`: reject zero, > i64::MAX, or already-past deadlines;
+                // `issuer_percentage` is any `uint8_t` (0..=255) per `tx.cpp:2206-2300`.
+                if *deadline == 0
+                    || *deadline > MAX_INT_8_BYTES
+                    || (block_time > 0 && *deadline < block_time)
+                {
+                    return Err("IssuanceVariable invalid or past deadline".to_string());
                 }
                 let desired_prop = self
                     .properties
@@ -1211,22 +1279,38 @@ impl OmniState {
                         early_bonus: *early_bonus,
                         issuer_percentage: *issuer_percentage,
                         active: true,
+                        user_created: 0,
+                        issuer_created: 0,
                     },
                 );
                 Ok(())
             }
             OmniPayload::CloseCrowdsale { property_id } => {
-                let cs = self
-                    .crowdsales
-                    .get_mut(property_id)
-                    .ok_or_else(|| format!("crowdsale #{} does not exist", property_id))?;
-                if !cs.active {
-                    return Err(format!("crowdsale #{} is already closed", property_id));
-                }
-                if cs.issuer != tx.sender {
-                    return Err("CloseCrowdsale sender is not crowdsale issuer".to_string());
-                }
-                cs.active = false;
+                let (issuer, user_created, issuer_created, issuer_percentage) = {
+                    let cs = self
+                        .crowdsales
+                        .get(property_id)
+                        .ok_or_else(|| format!("crowdsale #{} does not exist", property_id))?;
+                    if !cs.active {
+                        return Err(format!("crowdsale #{} is already closed", property_id));
+                    }
+                    if cs.issuer != tx.sender {
+                        return Err("CloseCrowdsale sender is not crowdsale issuer".to_string());
+                    }
+                    (
+                        cs.issuer.clone(),
+                        cs.user_created,
+                        cs.issuer_created,
+                        cs.issuer_percentage,
+                    )
+                };
+                self.close_crowdsale_with_missed_bonus(
+                    *property_id,
+                    &issuer,
+                    user_created,
+                    issuer_created,
+                    issuer_percentage,
+                );
                 Ok(())
             }
             OmniPayload::SendNonFungible {
@@ -1694,6 +1778,20 @@ impl OmniState {
         if self.is_frozen(&tx.sender, prop_sale) {
             return Err("MetaDexTrade seller is frozen".to_string());
         }
+        // Mainnet consensus parity (`src/omnicore/rules.cpp:269`, `tx.cpp` `logicMath_MetaDExTrade`):
+        // trading non-OMNI/TOMNI pairs on mainnet requires `TRADEALLPAIRS_FEATURE_BLOCK = 438500`.
+        if self.network == Network::Mainnet
+            && block_height < 438_500
+            && prop_sale != 1
+            && prop_desired != 1
+            && prop_sale != 2
+            && prop_desired != 2
+        {
+            return Err(
+                "non-OMNI MetaDexTrade pair rejected on mainnet before TRADEALLPAIRS (438500)"
+                    .to_string(),
+            );
+        }
 
         // Move taker's offered tokens into MetaDEx reserve
         self.debit(&tx.sender, prop_sale, amt_sale)?;
@@ -1791,7 +1889,7 @@ impl OmniState {
     }
 
     /// Serialize the full deterministic `OmniState` into a portable binary snapshot
-    /// (`MSCSNAP2` header + little-endian canonical fields + trailing 32-byte SHA-256 checksum).
+    /// (`MSCSNAP4` header + little-endian canonical fields + trailing 32-byte SHA-256 checksum).
     pub fn to_snapshot_bytes(&self) -> Vec<u8> {
         fn write_str(out: &mut Vec<u8>, s: &str) {
             let bytes = s.as_bytes();
@@ -1800,7 +1898,7 @@ impl OmniState {
         }
 
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MSCSNAP2");
+        buf.extend_from_slice(b"MSCSNAP4");
         buf.push(match self.network {
             Network::Mainnet => 0,
             Network::Testnet => 1,
@@ -1848,6 +1946,8 @@ impl OmniState {
             buf.push(cs.early_bonus);
             buf.push(cs.issuer_percentage);
             buf.push(u8::from(cs.active));
+            buf.extend_from_slice(&cs.user_created.to_le_bytes());
+            buf.extend_from_slice(&cs.issuer_created.to_le_bytes());
         }
 
         buf.extend_from_slice(&(self.balances.len() as u32).to_le_bytes());
@@ -1928,15 +2028,39 @@ impl OmniState {
             }
         }
 
+        // MSCSNAP4 extension: L1 MCQR quantum-emergency recovery registry
+        buf.extend_from_slice(&self.pq_recovery.min_indexed_height.to_le_bytes());
+        let non_empty_pq_addrs: Vec<(&String, &Vec<crate::pq_recovery::IndexedMcqrBinding>)> = self
+            .pq_recovery
+            .bindings_by_address
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .collect();
+        buf.extend_from_slice(&(non_empty_pq_addrs.len() as u32).to_le_bytes());
+        for (addr, list) in non_empty_pq_addrs {
+            write_str(&mut buf, addr);
+            buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            for b in list {
+                buf.push(b.scheme as u8);
+                buf.extend_from_slice(&b.pq_root);
+                buf.extend_from_slice(&b.block_height.to_le_bytes());
+                let pos_u32 = u32::try_from(b.position_in_block).unwrap_or(u32::MAX);
+                buf.extend_from_slice(&pos_u32.to_le_bytes());
+                write_str(&mut buf, &b.txid);
+            }
+        }
+
         let digest = sha256(&buf);
         buf.extend_from_slice(&digest);
         buf
     }
 
-    /// Deserialize and SHA-256-verify a binary `MSCSNAP1` or `MSCSNAP2` snapshot.
+    /// Deserialize and SHA-256-verify a binary `MSCSNAP1`, `MSCSNAP2`, `MSCSNAP3`, or `MSCSNAP4` snapshot.
     pub fn from_snapshot_bytes(raw: &[u8]) -> Result<Self, String> {
         const MAGIC_V1: &[u8; 8] = b"MSCSNAP1";
         const MAGIC_V2: &[u8; 8] = b"MSCSNAP2";
+        const MAGIC_V3: &[u8; 8] = b"MSCSNAP3";
+        const MAGIC_V4: &[u8; 8] = b"MSCSNAP4";
         const MAX_STR_LEN: usize = 65_536;
 
         if raw.len() < 8 + 32 {
@@ -1946,8 +2070,15 @@ impl OmniState {
             1
         } else if &raw[..8] == MAGIC_V2 {
             2
+        } else if &raw[..8] == MAGIC_V3 {
+            3
+        } else if &raw[..8] == MAGIC_V4 {
+            4
         } else {
-            return Err("invalid snapshot magic (expected MSCSNAP1 or MSCSNAP2)".to_string());
+            return Err(
+                "invalid snapshot magic (expected MSCSNAP1, MSCSNAP2, MSCSNAP3, or MSCSNAP4)"
+                    .to_string(),
+            );
         };
         let body = &raw[..raw.len() - 32];
         let expected_hash = &raw[raw.len() - 32..];
@@ -2106,6 +2237,11 @@ impl OmniState {
             let early_bonus = r.read_u8()?;
             let issuer_percentage = r.read_u8()?;
             let active = r.read_bool()?;
+            let (user_created, issuer_created) = if version >= 3 {
+                (r.read_u64()?, r.read_u64()?)
+            } else {
+                (0, 0)
+            };
             if (ecosystem != 1 && ecosystem != 2)
                 || amount_per_unit == 0
                 || amount_per_unit > MAX_INT_8_BYTES
@@ -2125,6 +2261,8 @@ impl OmniState {
                         early_bonus,
                         issuer_percentage,
                         active,
+                        user_created,
+                        issuer_created,
                     },
                 )
                 .is_some()
@@ -2350,6 +2488,89 @@ impl OmniState {
             }
         }
 
+        let pq_recovery = if version >= 4 {
+            let pq_min_indexed_height = r.read_u32()?;
+            if pq_min_indexed_height > tip_height {
+                return Err(format!(
+                    "pq_recovery min_indexed_height {} > snapshot tip_height {}",
+                    pq_min_indexed_height, tip_height
+                ));
+            }
+            // Minimum bytes per address entry: 4B addr_len + 1B addr + 4B bind_count + 109B single binding = 118B
+            let addr_count = r.read_count(118)?;
+            let mut bindings_by_address = BTreeMap::new();
+            for _ in 0..addr_count {
+                let addr = r.read_str()?;
+                if addr.is_empty()
+                    || addr.len() > 128
+                    || !addr.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                    || crate::pq_recovery::is_exodus_str(&addr)
+                {
+                    return Err("invalid MCQR sender address in snapshot".to_string());
+                }
+                // Minimum bytes per binding: 1B scheme + 32B root + 4B height + 4B pos + 4B txid_len + 64B txid = 109B
+                let bind_count = r.read_count(109)?;
+                if bind_count == 0 {
+                    return Err("empty MCQR binding list for address in snapshot".to_string());
+                }
+                let mut list = Vec::with_capacity(bind_count.min(1024));
+                let mut prev_order: Option<(u32, usize)> = None;
+                for _ in 0..bind_count {
+                    let scheme_u8 = r.read_u8()?;
+                    let scheme = mastercoin_wire::pq_hash::McqrScheme::from_u8(scheme_u8)
+                        .map_err(|e| format!("invalid MCQR scheme in snapshot: {}", e))?;
+                    let root_slice = r.read_exact(32)?;
+                    let mut pq_root = [0u8; 32];
+                    pq_root.copy_from_slice(root_slice);
+                    if pq_root == [0u8; 32] {
+                        return Err("all-zero MCQR pq_root in snapshot".to_string());
+                    }
+                    let block_height = r.read_u32()?;
+                    if block_height < pq_min_indexed_height || block_height > tip_height {
+                        return Err(format!(
+                            "MCQR binding block_height {} outside {}..={} in snapshot",
+                            block_height, pq_min_indexed_height, tip_height
+                        ));
+                    }
+                    let position_in_block = r.read_u32()? as usize;
+                    if let Some(prev) = prev_order {
+                        if (block_height, position_in_block) <= prev {
+                            return Err(
+                                "non-monotonic MCQR (block_height, position_in_block) in snapshot"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    prev_order = Some((block_height, position_in_block));
+                    let txid = r.read_str()?;
+                    if txid.len() != 64
+                        || !txid
+                            .bytes()
+                            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+                    {
+                        return Err("non-canonical 64-hex MCQR txid in snapshot".to_string());
+                    }
+                    list.push(crate::pq_recovery::IndexedMcqrBinding {
+                        sender: addr.clone(),
+                        scheme,
+                        pq_root,
+                        block_height,
+                        position_in_block,
+                        txid,
+                    });
+                }
+                if bindings_by_address.insert(addr, list).is_some() {
+                    return Err("duplicate MCQR sender address in snapshot".to_string());
+                }
+            }
+            PqRecoveryState {
+                min_indexed_height: pq_min_indexed_height,
+                bindings_by_address,
+            }
+        } else {
+            PqRecoveryState::seed_from_snapshot(tip_height)
+        };
+
         if r.remaining() != 0 {
             return Err(format!(
                 "snapshot has {} unexpected trailing bytes",
@@ -2380,6 +2601,7 @@ impl OmniState {
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
             voting,
+            pq_recovery,
         })
     }
 }
@@ -2567,6 +2789,382 @@ where
     Ok(())
 }
 
+/// Minimal unsigned 256-bit big-integer mirroring Bitcoin Core's `arith_uint256`
+/// for bit-exact `calculateFundraiser` crowdsale math (`src/omnicore/sp.cpp:253-341`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct U256([u64; 4]); // big-endian limbs: [hi, mid_hi, mid_lo, lo]
+
+impl U256 {
+    const ZERO: Self = Self([0, 0, 0, 0]);
+
+    fn from_u64(v: u64) -> Self {
+        Self([0, 0, 0, v])
+    }
+
+    fn is_zero(self) -> bool {
+        self.0 == [0, 0, 0, 0]
+    }
+
+    fn to_u64_saturating(self) -> u64 {
+        if self.0[0] != 0 || self.0[1] != 0 || self.0[2] != 0 {
+            u64::MAX
+        } else {
+            self.0[3]
+        }
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in (0..4).rev() {
+            let sum = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        Self(out)
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u128;
+        for i in (0..4).rev() {
+            let a = self.0[i] as u128;
+            let b = (rhs.0[i] as u128) + borrow;
+            if a >= b {
+                out[i] = (a - b) as u64;
+                borrow = 0;
+            } else {
+                out[i] = ((1u128 << 64) + a - b) as u64;
+                borrow = 1;
+            }
+        }
+        Self(out)
+    }
+
+    fn mul_u64(self, rhs: u64) -> Self {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in (0..4).rev() {
+            let prod = (self.0[i] as u128) * (rhs as u128) + carry;
+            out[i] = prod as u64;
+            carry = prod >> 64;
+        }
+        Self(out)
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        let mut acc = [0u128; 4];
+        for i in (0..4).rev() {
+            for j in (0..4).rev() {
+                // Big-endian indices: limb i has weight 2^(64*(3-i)), limb j has 2^(64*(3-j)).
+                // Sum index k satisfies (3-k) = (3-i)+(3-j) => k = i + j - 3.
+                if i + j >= 3 {
+                    let k = i + j - 3;
+                    let prod = (self.0[i] as u128) * (rhs.0[j] as u128);
+                    let mut cur = k;
+                    let mut add_lo = prod & 0xFFFF_FFFF_FFFF_FFFF;
+                    let mut add_hi = prod >> 64;
+                    loop {
+                        let s = acc[cur] + add_lo;
+                        acc[cur] = s & 0xFFFF_FFFF_FFFF_FFFF;
+                        let carry = (s >> 64) + add_hi;
+                        if carry == 0 || cur == 0 {
+                            break;
+                        }
+                        cur -= 1;
+                        add_lo = carry & 0xFFFF_FFFF_FFFF_FFFF;
+                        add_hi = carry >> 64;
+                    }
+                }
+            }
+        }
+        Self([acc[0] as u64, acc[1] as u64, acc[2] as u64, acc[3] as u64])
+    }
+
+    fn bit(&self, bit_idx: usize) -> u64 {
+        let limb = 3 - (bit_idx / 64);
+        (self.0[limb] >> (bit_idx % 64)) & 1
+    }
+
+    fn set_bit(&mut self, bit_idx: usize) {
+        let limb = 3 - (bit_idx / 64);
+        self.0[limb] |= 1u64 << (bit_idx % 64);
+    }
+
+    fn shl1(self) -> Self {
+        Self([
+            (self.0[0] << 1) | (self.0[1] >> 63),
+            (self.0[1] << 1) | (self.0[2] >> 63),
+            (self.0[2] << 1) | (self.0[3] >> 63),
+            self.0[3] << 1,
+        ])
+    }
+
+    fn div_rem(self, divisor: Self) -> (Self, Self) {
+        assert!(!divisor.is_zero(), "U256 division by zero");
+        let mut q = Self::ZERO;
+        let mut r = Self::ZERO;
+        for bit_idx in (0..256).rev() {
+            r = r.shl1();
+            r.0[3] |= self.bit(bit_idx);
+            if r >= divisor {
+                r = r.sub(divisor);
+                q.set_bit(bit_idx);
+            }
+        }
+        (q, r)
+    }
+
+    fn div(self, divisor: Self) -> Self {
+        self.div_rem(divisor).0
+    }
+
+    fn rem(self, divisor: Self) -> Self {
+        self.div_rem(divisor).1
+    }
+}
+
+/// Bit-exact Rust port of `mastercore::calculateFundraiser` (`src/omnicore/sp.cpp:253-341`).
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_fundraiser(
+    inflate_amount: bool,
+    amt_transfer: u64,
+    bonus_perc: u8,
+    fundraiser_secs: u64,
+    current_secs: u64,
+    num_props: u64,
+    issuer_perc: u8,
+    total_tokens: u64,
+) -> (u64, u64, bool) {
+    let weeks_sec = U256::from_u64(604_800);
+    let precision = U256::from_u64(1_000_000_000_000);
+    let percentage_precision = U256::from_u64(100);
+    let satoshi_precision = U256::from_u64(100_000_000);
+    let max_int64 = U256::from_u64(MAX_INT_8_BYTES);
+
+    let bonus_seconds = if current_secs < fundraiser_secs {
+        U256::from_u64(fundraiser_secs - current_secs)
+    } else {
+        U256::ZERO
+    };
+
+    let weeks = bonus_seconds
+        .div(weeks_sec)
+        .mul(precision)
+        .add(bonus_seconds.rem(weeks_sec).mul(precision).div(weeks_sec));
+
+    let eb_percentage = weeks.mul_u64(bonus_perc as u64);
+    let bonus_percentage = precision
+        .mul(percentage_precision)
+        .add(eb_percentage)
+        .div(percentage_precision);
+
+    let issuer_percentage = U256::from_u64(issuer_perc as u64)
+        .mul(precision)
+        .div(percentage_precision);
+
+    let mut created_tokens = U256::from_u64(amt_transfer);
+    if inflate_amount {
+        created_tokens = created_tokens.mul(satoshi_precision);
+    }
+    created_tokens = created_tokens.mul_u64(num_props).mul(bonus_percentage);
+
+    let issuer_tokens = created_tokens
+        .div(satoshi_precision)
+        .div(precision)
+        .mul(issuer_percentage.div(percentage_precision))
+        .mul(precision);
+
+    let mut created_tokens_int = created_tokens.div(precision).div(satoshi_precision);
+    let mut issuer_tokens_int = issuer_tokens
+        .div(precision)
+        .div(satoshi_precision)
+        .div(percentage_precision);
+
+    let new_total_created = U256::from_u64(total_tokens)
+        .add(created_tokens_int)
+        .add(issuer_tokens_int);
+
+    let mut close_crowdsale = false;
+    if new_total_created > max_int64 {
+        if total_tokens >= MAX_INT_8_BYTES {
+            return (0, 0, true);
+        }
+        let max_creatable = max_int64.sub(U256::from_u64(total_tokens));
+        let created = created_tokens_int.add(issuer_tokens_int);
+        let ratio = created
+            .mul(precision)
+            .mul(satoshi_precision)
+            .div(max_creatable);
+        issuer_tokens_int = issuer_tokens_int
+            .mul(precision)
+            .mul(satoshi_precision)
+            .div(ratio);
+        created_tokens_int = max_creatable.sub(issuer_tokens_int);
+        close_crowdsale = true;
+    }
+
+    (
+        created_tokens_int.to_u64_saturating(),
+        issuer_tokens_int.to_u64_saturating(),
+        close_crowdsale,
+    )
+}
+
+/// Bit-exact Rust port of `mastercore::GetMissedIssuerBonus` (`src/omnicore/sp.cpp:200-235`).
+pub fn calculate_missed_issuer_bonus(
+    user_created: u64,
+    issuer_created: u64,
+    issuer_percentage: u8,
+) -> u64 {
+    let amount_credited_users = U256::from_u64(user_created);
+    let amount_already_issuer = U256::from_u64(issuer_created);
+    let amount_total = amount_credited_users.add(amount_already_issuer);
+    let max_int64 = U256::from_u64(MAX_INT_8_BYTES);
+    if amount_total >= max_int64 {
+        return 0;
+    }
+    let exact_bonus = amount_credited_users
+        .mul_u64(issuer_percentage as u64)
+        .div(U256::from_u64(100));
+    if exact_bonus <= amount_already_issuer {
+        return 0;
+    }
+    let mut amount_missing = exact_bonus.sub(amount_already_issuer);
+    let new_total = amount_total.add(amount_missing);
+    if new_total > max_int64 {
+        amount_missing = max_int64.sub(amount_total);
+    }
+    amount_missing.to_u64_saturating()
+}
+
+impl OmniState {
+    fn close_crowdsale_with_missed_bonus(
+        &mut self,
+        cs_pid: u32,
+        issuer: &str,
+        user_created: u64,
+        issuer_created: u64,
+        issuer_percentage: u8,
+    ) {
+        let missed = calculate_missed_issuer_bonus(user_created, issuer_created, issuer_percentage);
+        if missed > 0 && self.credit(issuer, cs_pid, missed).is_ok() {
+            if let Some(prop) = self.properties.get_mut(&cs_pid) {
+                prop.total_tokens = prop.total_tokens.saturating_add(missed);
+            }
+            if let Some(cs) = self.crowdsales.get_mut(&cs_pid) {
+                cs.issuer_created = cs.issuer_created.saturating_add(missed);
+            }
+        }
+        if let Some(cs) = self.crowdsales.get_mut(&cs_pid) {
+            cs.active = false;
+        }
+    }
+
+    /// Expire any active crowdsales whose deadline has strictly elapsed
+    /// (`eraseExpiredCrowdsale` in `src/omnicore/sp.cpp:430-457`: `blockTime > deadline`),
+    /// crediting `GetMissedIssuerBonus` to the issuer.
+    pub fn expire_crowdsales(&mut self, block_time: u64) {
+        if block_time == 0 {
+            return;
+        }
+        let expired: Vec<(u32, String, u64, u64, u8)> = self
+            .crowdsales
+            .values()
+            .filter(|cs| cs.active && block_time > cs.deadline)
+            .map(|cs| {
+                (
+                    cs.property_id,
+                    cs.issuer.clone(),
+                    cs.user_created,
+                    cs.issuer_created,
+                    cs.issuer_percentage,
+                )
+            })
+            .collect();
+        for (pid, issuer, u_created, i_created, i_perc) in expired {
+            self.close_crowdsale_with_missed_bonus(pid, &issuer, u_created, i_created, i_perc);
+        }
+    }
+
+    /// Passive crowdsale participation triggered by a valid `SimpleSend` (or pre-`FEATURE_GRANTEFFECTS`
+    /// `Grant`) to an active crowdsale issuer (`logicHelper_CrowdsaleParticipation` in `tx.cpp` +
+    /// `calculateFundraiser` in `sp.cpp`).
+    fn apply_crowdsale_participation(
+        &mut self,
+        sender: &str,
+        receiver: &str,
+        property_sent: u32,
+        amount_sent: u64,
+        block_time: u64,
+    ) {
+        let Some((cs_pid, amount_per_unit, deadline, early_bonus, issuer_percentage)) = self
+            .crowdsales
+            .values()
+            .find(|cs| {
+                cs.active
+                    && cs.issuer == receiver
+                    && cs.property_id_desired == property_sent
+                    && (block_time == 0 || block_time <= cs.deadline)
+            })
+            .map(|cs| {
+                (
+                    cs.property_id,
+                    cs.amount_per_unit,
+                    cs.deadline,
+                    cs.early_bonus,
+                    cs.issuer_percentage,
+                )
+            })
+        else {
+            return;
+        };
+
+        let inflate_amount = self
+            .properties
+            .get(&property_sent)
+            .map(|p| p.property_type != 2)
+            .unwrap_or(false);
+        let current_total = self
+            .properties
+            .get(&cs_pid)
+            .map(|p| p.total_tokens)
+            .unwrap_or(0);
+        let (user_tokens, issuer_tokens, close_crowdsale) = calculate_fundraiser(
+            inflate_amount,
+            amount_sent,
+            early_bonus,
+            deadline,
+            block_time,
+            amount_per_unit,
+            issuer_percentage,
+            current_total,
+        );
+        let mut minted_user = 0u64;
+        let mut minted_issuer = 0u64;
+        if user_tokens > 0 && self.credit(sender, cs_pid, user_tokens).is_ok() {
+            minted_user = user_tokens;
+        }
+        if issuer_tokens > 0 && self.credit(receiver, cs_pid, issuer_tokens).is_ok() {
+            minted_issuer = issuer_tokens;
+        }
+        if let Some(prop) = self.properties.get_mut(&cs_pid) {
+            prop.total_tokens = prop
+                .total_tokens
+                .saturating_add(minted_user)
+                .saturating_add(minted_issuer);
+        }
+        if let Some(cs) = self.crowdsales.get_mut(&cs_pid) {
+            cs.user_created = cs.user_created.saturating_add(minted_user);
+            cs.issuer_created = cs.issuer_created.saturating_add(minted_issuer);
+            if close_crowdsale {
+                // `eraseMaxedCrowdsale` closes without `GetMissedIssuerBonus` (sp.cpp:407-419)
+                cs.active = false;
+            }
+        }
+    }
+}
+
 /// Reorg-safe indexer wrapper maintaining a sliding window of recent block snapshots.
 #[derive(Debug, Clone)]
 pub struct ReorgSafeIndexer {
@@ -2595,6 +3193,17 @@ impl ReorgSafeIndexer {
         block_hash: String,
         txs: &[ParsedOmniTx],
     ) -> Vec<IndexedTxResult> {
+        self.connect_block_with_time(height, block_hash, 0, txs)
+    }
+
+    /// Connect a block of parsed Omni transactions at `(height, block_hash, block_time)`.
+    pub fn connect_block_with_time(
+        &mut self,
+        height: u32,
+        block_hash: String,
+        block_time: u64,
+        txs: &[ParsedOmniTx],
+    ) -> Vec<IndexedTxResult> {
         self.snapshots.insert(height, self.state.clone());
         while self.snapshots.len() > self.max_reorg_depth {
             if let Some(&oldest) = self.snapshots.keys().next() {
@@ -2602,9 +3211,12 @@ impl ReorgSafeIndexer {
             }
         }
 
+        // Expire any crowdsales whose deadline has elapsed prior to processing block transactions
+        self.state.expire_crowdsales(block_time);
+
         let mut results = Vec::with_capacity(txs.len());
         for tx in txs {
-            results.push(self.state.apply_tx(tx, height));
+            results.push(self.state.apply_tx_at(tx, height, block_time));
         }
         self.state.tip_height = height;
         self.state.tip_hash = block_hash;
