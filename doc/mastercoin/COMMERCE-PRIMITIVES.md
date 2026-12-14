@@ -82,7 +82,7 @@ already does, not against a generic layered protocol:
 Three key holders: **buyer**, **seller**, and **escrow agent** (a third
 party both counterparties chose *for this trade*). Funds sit at a
 **2-of-3 multisig address** created for the trade. The Omni asset
-(OMNI itself, or any property token) is sent to that address by an
+(MSC itself, or any property token) is sent to that address by an
 ordinary Simple Send; from that moment the asset is held by the
 address, spendable only by two of the three keys (grounding §1–2).
 

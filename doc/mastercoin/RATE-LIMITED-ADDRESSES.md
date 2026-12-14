@@ -58,7 +58,7 @@ Semantics:
   or lengthening the window takes effect immediately — tightening is
   always safe to apply at once.
 - The mark is per (address, property), never global per address: a user
-  may want OMNI uncapped and a volatile crowdsale token capped.
+  may want MSC uncapped and a volatile crowdsale token capped.
 
 ## 2. Rolling-window accounting
 
