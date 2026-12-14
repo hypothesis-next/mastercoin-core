@@ -312,7 +312,8 @@ impl MoneroWalletRpcClient {
     pub fn transfer(&self, dest_address: &str, amount_piconero: u64) -> Result<String, SwapError> {
         let params = format!(
             r#"{{"destinations":[{{"amount":{},"address":"{}"}}],"priority":1,"get_tx_key":true}}"#,
-            amount_piconero, dest_address
+            amount_piconero,
+            json_escape(dest_address)
         );
         let resp = self.call_raw("transfer", &params)?;
         extract_json_string(&resp, "tx_hash")
@@ -670,18 +671,33 @@ impl SwapLeg for MoneroAdapterLeg {
                 ))
             } else {
                 let lock_addr = self.lock_standard_address();
-                let spend_hex = hex::encode(&combined_sk_le);
-                let view_hex = hex::encode(&prov.view_sk_le);
-                self.rpc
-                    .generate_from_keys(
-                        &prov.wallet_filename,
-                        &lock_addr,
-                        &spend_hex,
-                        &view_hex,
-                        &prov.password,
-                        prov.restore_height,
-                    )
-                    .and_then(|()| self.rpc.refresh())
+                let mut spend_hex = hex::encode(&combined_sk_le);
+                let mut view_hex = hex::encode(&prov.view_sk_le);
+                let gen_res = self.rpc.generate_from_keys(
+                    &prov.wallet_filename,
+                    &lock_addr,
+                    &spend_hex,
+                    &view_hex,
+                    &prov.password,
+                    prov.restore_height,
+                );
+                // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
+                unsafe {
+                    zeroize_bytes(spend_hex.as_bytes_mut());
+                    zeroize_bytes(view_hex.as_bytes_mut());
+                }
+                let open_or_gen = match gen_res {
+                    Ok(()) => Ok(()),
+                    Err(gen_err) => self
+                        .rpc
+                        .open_wallet(&prov.wallet_filename, &prov.password)
+                        .map_err(|open_err| {
+                            SwapError::Rpc(format!(
+                                "generate_from_keys failed ({gen_err}) and open_wallet fallback failed ({open_err})"
+                            ))
+                        }),
+                };
+                open_or_gen.and_then(|()| self.rpc.refresh())
             }
         } else {
             Ok(())

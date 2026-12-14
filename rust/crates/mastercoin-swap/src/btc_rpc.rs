@@ -279,20 +279,46 @@ impl BitcoinRpcClient {
             .ok_or_else(|| SwapError::Rpc(format!("missing txid in sendtoaddress: {resp}")))
     }
 
-    /// Fetch raw serialized transaction hex (`getrawtransaction <txid> false`).
-    pub fn get_raw_transaction_hex(&self, txid: &str) -> Result<String, SwapError> {
-        let params = format!(r#"["{}",false]"#, json_escape(txid));
+    /// Fetch raw serialized transaction hex (`getrawtransaction <txid> false [blockhash]`).
+    /// Passing `Some(block_hash)` allows standard `bitcoind` nodes (`-txindex=0`) to serve
+    /// confirmed transactions without requiring a global transaction index.
+    pub fn get_raw_transaction_hex_in_block(
+        &self,
+        txid: &str,
+        block_hash: Option<&str>,
+    ) -> Result<String, SwapError> {
+        let params = match block_hash.filter(|s| !s.is_empty()) {
+            Some(bh) => format!(r#"["{}",false,"{}"]"#, json_escape(txid), json_escape(bh)),
+            None => format!(r#"["{}",false]"#, json_escape(txid)),
+        };
         let resp = self.call_raw("getrawtransaction", &params)?;
         extract_json_string(&resp, "result")
             .ok_or_else(|| SwapError::Rpc(format!("missing hex in getrawtransaction: {resp}")))
     }
 
-    /// Query confirmation count for a transaction (`getrawtransaction <txid> true`).
+    /// Fetch raw serialized transaction hex (`getrawtransaction <txid> false`).
+    pub fn get_raw_transaction_hex(&self, txid: &str) -> Result<String, SwapError> {
+        self.get_raw_transaction_hex_in_block(txid, None)
+    }
+
+    /// Query confirmation count for a transaction (`getrawtransaction <txid> true [blockhash]`).
     /// Returns `0` if the transaction is currently in the mempool (unconfirmed).
-    pub fn get_raw_transaction_confirmations(&self, txid: &str) -> Result<u64, SwapError> {
-        let params = format!(r#"["{}",true]"#, json_escape(txid));
+    pub fn get_raw_transaction_confirmations_in_block(
+        &self,
+        txid: &str,
+        block_hash: Option<&str>,
+    ) -> Result<u64, SwapError> {
+        let params = match block_hash.filter(|s| !s.is_empty()) {
+            Some(bh) => format!(r#"["{}",true,"{}"]"#, json_escape(txid), json_escape(bh)),
+            None => format!(r#"["{}",true]"#, json_escape(txid)),
+        };
         let resp = self.call_raw("getrawtransaction", &params)?;
         Ok(extract_json_u64(&resp, "confirmations").unwrap_or(0))
+    }
+
+    /// Query confirmation count for a transaction (`getrawtransaction <txid> true`).
+    pub fn get_raw_transaction_confirmations(&self, txid: &str) -> Result<u64, SwapError> {
+        self.get_raw_transaction_confirmations_in_block(txid, None)
     }
 
     /// Locate the `(vout, value_sats)` in `txid` matching `expected_spk` by deserializing the raw tx.
@@ -337,18 +363,21 @@ impl BitcoinRpcClient {
         Ok(extract_json_string_array(&resp, "result"))
     }
 
-    /// Scan mempool and blocks from `start_height..=tip` for a transaction spending `(funding_txid, funding_vout)`.
-    pub fn find_spending_txid(
+    /// Scan mempool and blocks from `start_height..=tip` for a transaction spending
+    /// `(funding_txid, funding_vout)`, returning `(spending_txid, confirming_block_hash)`.
+    /// Passes each candidate block's `block_hash` to `getrawtransaction` so standard `bitcoind`
+    /// nodes running with `-txindex=0` succeed without error.
+    pub fn find_spending_txid_with_block(
         &self,
         funding_txid: &str,
         funding_vout: u32,
         start_height: u64,
-    ) -> Result<Option<String>, SwapError> {
+    ) -> Result<Option<(String, Option<String>)>, SwapError> {
         let target_outpoint = mastercoin_wire::tx::OutPoint::from_display_hex(funding_txid, funding_vout)
             .map_err(|e| SwapError::InvalidProof(format!("invalid funding_txid: {e}")))?;
 
-        let check_txid = |txid: &str| -> bool {
-            let Ok(raw_hex) = self.get_raw_transaction_hex(txid) else {
+        let check_txid = |txid: &str, bhash: Option<&str>| -> bool {
+            let Ok(raw_hex) = self.get_raw_transaction_hex_in_block(txid, bhash) else {
                 return false;
             };
             let Ok(raw) = mastercoin_wire::hex::decode(&raw_hex) else {
@@ -364,8 +393,8 @@ impl BitcoinRpcClient {
 
         if let Ok(mempool) = self.get_raw_mempool() {
             for txid in mempool {
-                if check_txid(&txid) {
-                    return Ok(Some(txid));
+                if check_txid(&txid, None) {
+                    return Ok(Some((txid, None)));
                 }
             }
         }
@@ -374,12 +403,24 @@ impl BitcoinRpcClient {
         for h in (from..=tip).rev() {
             let bhash = self.get_block_hash(h)?;
             for txid in self.get_block_txids(&bhash)? {
-                if check_txid(&txid) {
-                    return Ok(Some(txid));
+                if check_txid(&txid, Some(&bhash)) {
+                    return Ok(Some((txid, Some(bhash))));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Scan mempool and blocks from `start_height..=tip` for a transaction spending `(funding_txid, funding_vout)`.
+    pub fn find_spending_txid(
+        &self,
+        funding_txid: &str,
+        funding_vout: u32,
+        start_height: u64,
+    ) -> Result<Option<String>, SwapError> {
+        Ok(self
+            .find_spending_txid_with_block(funding_txid, funding_vout, start_height)?
+            .map(|(txid, _)| txid))
     }
 
     /// Mine `blocks` on regtest (`generatetoaddress <blocks> <address>`).
