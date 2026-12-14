@@ -130,6 +130,8 @@ OKM = HMAC-SHA256(key = PRK, msg = "expand\x01")
 
 ### 4.2 Pinning `shielded v3` Strictly to Hash-Only Soundness
 
+> **Reference wire layer (Wave 5):** `rust/crates/mastercoin-wire/src/shielded_v3.rs` implements the hash-only primitives — HMAC-SHA256 nullifiers (`derive_nullifier_v3`, PRF seed domain-separated from WOTS+ keys), SHA-256 note-commitment Merkle frontier / sparse tree / 676-byte membership proofs, and `ShieldedV3Bundle` with network-bound sighash, `HashMerkle` (WOTS+) input authorization, conservation, double-spend and leaf-reuse rejection. It is wire/reference only: no activation, no `mastercoin-shielded` or consensus changes; STARK value proofs remain future work.
+
 To eliminate the Tier-2/Tier-3 Pedersen discrete-log forgery vector (`log_G(H_asset)`), the reserved `shielded v3` upgrade target ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §4.2) is pinned strictly to **hash-only assumptions** (dropping lattice `ML-DSA`):
 
 1. **Hash-Only Value & Asset Commitments:** Replace `C = v*H_asset + r*G` with `C = SHA256("Mastercoin:NoteCommit:v3" || asset_id_u32_be || amount_u64_be || blinding_32)` (`mastercoin-wire::pq_hash::hash_commit_256`), achieving collision-resistant computational binding against quantum adversaries alongside 256-bit hiding entropy.
