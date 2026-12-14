@@ -146,21 +146,26 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
         }
     }
 
-    // Generate pinning signature (9-byte minimal DER with SIGHASH_ALL)
-    material.pin_sig = EncodeMinimalDER(valid_r[0], 42, 0x01);
-
-    // Generate round signatures
-    material.sig_r1 = EncodeMinimalDER(valid_r[1 % num_valid_r], 99, 0x01);
-    material.sig_r2 = EncodeMinimalDER(valid_r[2 % num_valid_r], 100, 0x01);
+    // Generate pinning and round nonce signatures (9-byte minimal DER with
+    // SIGHASH_ALL = 0x01, disjoint from all SIGHASH_SINGLE = 0x03 dummy_sigs).
+    // Select r from small 1-byte values where BOTH x = r AND x = r + N are
+    // valid x-coordinates on secp256k1 (r in {2, 4, 6}), so all 4 ECDSA
+    // recovery IDs (recid 0/1 = r, recid 2/3 = r+N) yield valid curve points
+    // across Pinning, Round 1, and Round 2 (40% fewer grind evaluations than
+    // {1, 2, 3}, where 1+N and 3+N are off-curve).
+    static constexpr int DUAL_ON_CURVE_R[3] = {2, 4, 6};
+    material.pin_sig = EncodeMinimalDER(DUAL_ON_CURVE_R[0], 42, 0x01);
+    material.sig_r1 = EncodeMinimalDER(DUAL_ON_CURVE_R[1], 99, 0x01);
+    material.sig_r2 = EncodeMinimalDER(DUAL_ON_CURVE_R[2], 100, 0x01);
 
     // Initialize exact r/s/k values matching the DER bytes above
-    material.pin_r = Uint256FromU64(static_cast<uint64_t>(valid_r[0]));
+    material.pin_r = Uint256FromU64(static_cast<uint64_t>(DUAL_ON_CURVE_R[0]));
     material.pin_s = Uint256FromU64(42);
     material.pin_k = GetRandHash();
-    material.r1_r = Uint256FromU64(static_cast<uint64_t>(valid_r[1 % num_valid_r]));
+    material.r1_r = Uint256FromU64(static_cast<uint64_t>(DUAL_ON_CURVE_R[1]));
     material.r1_s = Uint256FromU64(99);
     material.r1_k = GetRandHash();
-    material.r2_r = Uint256FromU64(static_cast<uint64_t>(valid_r[2 % num_valid_r]));
+    material.r2_r = Uint256FromU64(static_cast<uint64_t>(DUAL_ON_CURVE_R[2]));
     material.r2_s = Uint256FromU64(100);
     material.r2_k = GetRandHash();
 

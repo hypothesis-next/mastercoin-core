@@ -185,24 +185,26 @@ public:
 
     /**
      * Low-level ECDSA recovery: given a sighash, DER signature, and recovery ID,
-     * recover the compressed public key.
+     * recover the public key (compressed 33-byte by default, or uncompressed 65-byte).
      */
     static bool RecoverPubkey(
         const uint256& sighash,
         const std::vector<unsigned char>& der_sig,
         int recid,
-        CPubKey& out_pubkey);
+        CPubKey& out_pubkey,
+        bool compressed = true);
 
     /**
-     * QSB-specific recovery: try r (recid 0/1) then r+N (via the 0..3
-     * recovery-ID range) and return the candidate whose puzzle hash —
-     * computed exactly the way the LOCK computes it for `hash_mode` —
-     * looks like valid DER (the QSB criterion).
+     * QSB-specific recovery: evaluate all 4 recovery IDs (recid 0/1 = r,
+     * recid 2/3 = r+N) across both compressed (33-byte) and uncompressed
+     * (65-byte) encodings — up to 8 puzzle tries per sighash with zero extra
+     * EC scalar multiplications for the uncompressed encoding — and return the
+     * first candidate whose puzzle hash is a valid BIP 66 low-S DER signature.
      *
      * @param[in]  sighash         The computed sighash
      * @param[in]  der_sig         The known DER signature
      * @param[in]  hash_mode       The lock's puzzle hash mode (RIPEMD160/SHA256)
-     * @param[out] out_key_nonce   The recovered compressed pubkey (key_nonce)
+     * @param[out] out_key_nonce   The recovered compressed or uncompressed pubkey (key_nonce)
      * @param[out] out_sig_puzzle  puzzle_hash(key_nonce) per hash_mode
      * @return true if a valid recovery was found
      */

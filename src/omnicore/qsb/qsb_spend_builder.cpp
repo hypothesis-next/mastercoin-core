@@ -129,7 +129,8 @@ bool QSBSpendBuilder::RecoverPubkey(
     const uint256& sighash,
     const std::vector<unsigned char>& der_sig,
     int recid,
-    CPubKey& out_pubkey)
+    CPubKey& out_pubkey,
+    bool compressed)
 {
     unsigned char r32[32], s32[32];
     if (!ParseDERtoRS(der_sig, r32, s32)) {
@@ -140,9 +141,26 @@ bool QSBSpendBuilder::RecoverPubkey(
         return false;
     }
 
-    std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
+    std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, compressed);
     return out_pubkey.RecoverCompact(sighash, compact) && out_pubkey.IsFullyValid();
 }
+
+namespace {
+
+std::vector<unsigned char> ComputePuzzleHashForPubkey(
+    const CPubKey& pubkey,
+    QSBHashMode hash_mode)
+{
+    std::vector<unsigned char> pub_bytes(pubkey.begin(), pubkey.end());
+    if (hash_mode == QSBHashMode::RIPEMD160) {
+        return ComputeRIPEMD160(pub_bytes);
+    }
+    unsigned char sha_buf[CSHA256::OUTPUT_SIZE];
+    CSHA256().Write(pub_bytes.data(), pub_bytes.size()).Finalize(sha_buf);
+    return std::vector<unsigned char>(sha_buf, sha_buf + sizeof(sha_buf));
+}
+
+} // anonymous namespace
 
 bool QSBSpendBuilder::RecoverQSBPubkey(
     const uint256& sighash,
@@ -159,31 +177,34 @@ bool QSBSpendBuilder::RecoverQSBPubkey(
         return false;
     }
 
-    // Explicitly evaluate ALL 4 recovery IDs (recid 0/1 = r with even/odd Y,
-    // recid 2/3 = r+N with even/odd Y) so odd-Y puzzle solutions are never skipped.
+    // Evaluate ALL 4 recovery IDs (recid 0/1 = r with even/odd Y, recid 2/3 =
+    // r+N with even/odd Y) AND both valid legacy SigVersion::BASE pubkey
+    // encodings (33-byte compressed 0x02/0x03 and 65-byte uncompressed 0x04).
+    // Decompress() reuses the already-recovered curve point (0 extra EC scalar
+    // multiplications), yielding up to 8 puzzle tries per sighash.
     for (int recid = 0; recid < 4; ++recid) {
-        CPubKey candidate;
+        CPubKey compressed_pk;
         std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
-        if (!candidate.RecoverCompact(sighash, compact) || !candidate.IsFullyValid()) {
+        if (!compressed_pk.RecoverCompact(sighash, compact) || !compressed_pk.IsFullyValid()) {
             continue;
         }
 
-        std::vector<unsigned char> pub_bytes(candidate.begin(), candidate.end());
-
-        // Puzzle hash exactly as the lock computes it for this mode.
-        std::vector<unsigned char> puzzle;
-        if (hash_mode == QSBHashMode::RIPEMD160) {
-            puzzle = ComputeRIPEMD160(pub_bytes);
-        } else {
-            unsigned char sha_buf[CSHA256::OUTPUT_SIZE];
-            CSHA256().Write(pub_bytes.data(), pub_bytes.size()).Finalize(sha_buf);
-            puzzle.assign(sha_buf, sha_buf + sizeof(sha_buf));
-        }
-
+        std::vector<unsigned char> puzzle = ComputePuzzleHashForPubkey(compressed_pk, hash_mode);
         if (IsValidDERSigPuzzle(puzzle)) {
-            out_key_nonce = candidate;
+            out_key_nonce = compressed_pk;
             out_sig_puzzle = std::move(puzzle);
             return true;
+        }
+
+        CPubKey uncompressed_pk = compressed_pk;
+        if (uncompressed_pk.Decompress() && uncompressed_pk.IsFullyValid()) {
+            std::vector<unsigned char> puzzle_uncomp =
+                ComputePuzzleHashForPubkey(uncompressed_pk, hash_mode);
+            if (IsValidDERSigPuzzle(puzzle_uncomp)) {
+                out_key_nonce = uncompressed_pk;
+                out_sig_puzzle = std::move(puzzle_uncomp);
+                return true;
+            }
         }
     }
     return false;
@@ -537,37 +558,65 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     uint256 pin_hash = ComputePinningSighash(
         ctx_tx, full_script, material.pin_sig, QSB_INPUT_INDEX);
 
+    auto recoverStageNonceAndPuzzle = [&](const uint256& stage_sighash,
+                                          const std::vector<unsigned char>& stage_sig,
+                                          std::vector<unsigned char>& out_kn,
+                                          std::vector<unsigned char>& out_kp,
+                                          std::vector<unsigned char>& out_sp) -> bool {
+        if (!QSBConfig::IsSingleHash(config.hash_mode)) {
+            return false;
+        }
+        for (int recid = 0; recid < 4; ++recid) {
+            CPubKey comp_pk;
+            if (!RecoverPubkey(stage_sighash, stage_sig, recid, comp_pk, /*compressed=*/true)) {
+                continue;
+            }
+            CPubKey encodings[2];
+            int num_enc = 0;
+            encodings[num_enc++] = comp_pk;
+            CPubKey uncomp_pk = comp_pk;
+            if (uncomp_pk.Decompress() && uncomp_pk.IsFullyValid()) {
+                encodings[num_enc++] = uncomp_pk;
+            }
+            for (int e = 0; e < num_enc; ++e) {
+                std::vector<unsigned char> cand_sp =
+                    ComputePuzzleHashForPubkey(encodings[e], config.hash_mode);
+                if (!IsValidDERSigPuzzle(cand_sp)) {
+                    continue;
+                }
+                CScript puzzle_sc(full_script);
+                CScript puzzle_pattern;
+                puzzle_pattern << cand_sp;
+                FindAndDelete(puzzle_sc, puzzle_pattern);
+
+                uint8_t sp_hashtype = cand_sp.back();
+                uint256 puzzle_sh = SignatureHash(puzzle_sc, ctx_tx, QSB_INPUT_INDEX,
+                                                  sp_hashtype, 0, SigVersion::BASE, nullptr);
+                CPubKey cand_kp;
+                for (int kp_recid = 0; kp_recid < 4; ++kp_recid) {
+                    if (RecoverPubkey(puzzle_sh, cand_sp, kp_recid, cand_kp, /*compressed=*/true)) {
+                        out_kn.assign(encodings[e].begin(), encodings[e].end());
+                        out_kp.assign(cand_kp.begin(), cand_kp.end());
+                        out_sp = std::move(cand_sp);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
     QSBSpendSolution solution;
     solution.locktime = params.locktime;
 
-    CPubKey pin_key_nonce;
-    bool pin_recovered = false;
-    if (RecoverQSBPubkey(pin_hash, material.pin_sig, config.hash_mode,
-                         pin_key_nonce, solution.pin_sig_puzzle)) {
-        solution.pin_key_nonce.assign(pin_key_nonce.begin(), pin_key_nonce.end());
-
-        CScript puzzle_sc(full_script);
-        CScript puzzle_pattern;
-        puzzle_pattern << solution.pin_sig_puzzle;
-        FindAndDelete(puzzle_sc, puzzle_pattern);
-
-        uint8_t sp_hashtype = solution.pin_sig_puzzle.back();
-        uint256 puzzle_hash = SignatureHash(puzzle_sc, ctx_tx, QSB_INPUT_INDEX,
-                                            sp_hashtype, 0, SigVersion::BASE, nullptr);
-
-        CPubKey pin_key_puzzle;
-        for (int recid = 0; recid < 4; recid++) {
-            if (RecoverPubkey(puzzle_hash, solution.pin_sig_puzzle, recid, pin_key_puzzle)) {
-                solution.pin_key_puzzle.assign(pin_key_puzzle.begin(), pin_key_puzzle.end());
-                pin_recovered = true;
-                break;
-            }
-        }
-    }
+    bool pin_recovered = recoverStageNonceAndPuzzle(
+        pin_hash, material.pin_sig,
+        solution.pin_key_nonce, solution.pin_key_puzzle, solution.pin_sig_puzzle);
     if (params.require_solved_puzzles && !pin_recovered) {
         return fail("QSB: pinning puzzle EC recovery failed (locktime/sequence does not produce a valid BIP 66 DER puzzle signature)");
     }
     if (!pin_recovered && solution.pin_key_nonce.empty()) {
+        CPubKey pin_key_nonce;
         for (int recid = 0; recid < 4; ++recid) {
             if (RecoverPubkey(pin_hash, material.pin_sig, recid, pin_key_nonce)) {
                 solution.pin_key_nonce.assign(pin_key_nonce.begin(), pin_key_nonce.end());
@@ -599,35 +648,15 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
             ctx_tx, full_script, sig_nonce,
             round_material.dummy_sigs, indices, QSB_INPUT_INDEX);
 
-        CPubKey round_key_nonce;
-        bool round_recovered = false;
-        if (RecoverQSBPubkey(round_hash, sig_nonce, config.hash_mode,
-                             round_key_nonce, rr.sig_puzzle)) {
-            rr.key_nonce.assign(round_key_nonce.begin(), round_key_nonce.end());
-
-            CScript rnd_puzzle_sc(full_script);
-            CScript rnd_puzzle_pattern;
-            rnd_puzzle_pattern << rr.sig_puzzle;
-            FindAndDelete(rnd_puzzle_sc, rnd_puzzle_pattern);
-
-            uint8_t rnd_sp_hashtype = rr.sig_puzzle.back();
-            uint256 rnd_puzzle_hash = SignatureHash(rnd_puzzle_sc, ctx_tx, QSB_INPUT_INDEX,
-                                                     rnd_sp_hashtype, 0, SigVersion::BASE, nullptr);
-
-            CPubKey round_key_puzzle;
-            for (int recid = 0; recid < 4; recid++) {
-                if (RecoverPubkey(rnd_puzzle_hash, rr.sig_puzzle, recid, round_key_puzzle)) {
-                    rr.key_puzzle.assign(round_key_puzzle.begin(), round_key_puzzle.end());
-                    round_recovered = true;
-                    break;
-                }
-            }
-        }
+        bool round_recovered = recoverStageNonceAndPuzzle(
+            round_hash, sig_nonce,
+            rr.key_nonce, rr.key_puzzle, rr.sig_puzzle);
         if (params.require_solved_puzzles && !round_recovered) {
             return fail("QSB: round " + std::to_string(ri + 1) +
                         " puzzle EC recovery failed (subset does not produce a valid BIP 66 DER puzzle signature)");
         }
         if (!round_recovered && rr.key_nonce.empty()) {
+            CPubKey round_key_nonce;
             for (int recid = 0; recid < 4; ++recid) {
                 if (RecoverPubkey(round_hash, sig_nonce, recid, round_key_nonce)) {
                     rr.key_nonce.assign(round_key_nonce.begin(), round_key_nonce.end());
