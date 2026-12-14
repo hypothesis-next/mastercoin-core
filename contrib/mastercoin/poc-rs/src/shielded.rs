@@ -9,9 +9,9 @@ use crate::bulletproofs::{
     prove_bulletproof_64, verify_bulletproof_64, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    compute_nullifier, generator_h, hash_point_for_nullifier, hash_scalar, mul_g, mul_g_ct,
-    mul_h, pedersen_commit, point_add, point_sub, random_scalar_from_urandom, scalar_mul,
-    scalar_mul_ct, AffinePoint, JacPoint, Scalar,
+    compute_nullifier, ct_select_scalar, generator_h, hash_point_for_nullifier, hash_scalar,
+    mul_g, mul_g_ct, mul_h, pedersen_commit, point_add, point_add_ct, point_sub,
+    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, JacPoint, Scalar,
 };
 use crate::sha256::Sha256;
 use std::collections::BTreeSet;
@@ -354,39 +354,40 @@ pub fn prove_range(value: u64, blinding: Scalar, context: &[u8]) -> Result<Range
         let c_i_minus_h = point_sub(c_i, h_pt);
         let idx_bytes = (i as u16).to_be_bytes();
 
-        let (c0, s0, s1) = if b_i == 0 {
-            let k0 = random_scalar_from_urandom();
-            // Secret nonce: constant-time ladder. (The branch on the secret
-            // bit b_i itself remains data-dependent — see secp256k1.rs header.)
-            let a0 = mul_g_ct(k0);
-            let c1 = hash_scalar(
-                b"Mastercoin:RangeBit0:v1",
-                &[context, &idx_bytes, &c_i_bytes, &a0.to_bytes()],
-            );
-            let s1 = random_scalar_from_urandom();
-            let a1 = point_add(mul_g(s1), scalar_mul(c1, c_i_minus_h));
-            let c0 = hash_scalar(
-                b"Mastercoin:RangeBit1:v1",
-                &[context, &idx_bytes, &c_i_bytes, &a1.to_bytes()],
-            );
-            let s0 = k0.sub(c0.mul(r_i));
-            (c0, s0, s1)
-        } else {
-            let k1 = random_scalar_from_urandom();
-            let a1 = mul_g_ct(k1);
-            let c0 = hash_scalar(
-                b"Mastercoin:RangeBit1:v1",
-                &[context, &idx_bytes, &c_i_bytes, &a1.to_bytes()],
-            );
-            let s0 = random_scalar_from_urandom();
-            let a0 = point_add(mul_g(s0), scalar_mul(c0, c_i));
-            let c1 = hash_scalar(
-                b"Mastercoin:RangeBit0:v1",
-                &[context, &idx_bytes, &c_i_bytes, &a0.to_bytes()],
-            );
-            let s1 = k1.sub(c1.mul(r_i));
-            (c0, s0, s1)
-        };
+        // Branchless OR-proof: compute both the b_i == 0 and b_i == 1 candidates
+        // unconditionally using CT ladders / complete additions, then select via
+        // ct_select_scalar so control flow does not depend on secret value bits.
+        let k0 = random_scalar_from_urandom();
+        let s1_0 = random_scalar_from_urandom();
+        let a0_0 = mul_g_ct(k0);
+        let c1_0 = hash_scalar(
+            b"Mastercoin:RangeBit0:v1",
+            &[context, &idx_bytes, &c_i_bytes, &a0_0.to_bytes()],
+        );
+        let a1_0 = point_add_ct(mul_g_ct(s1_0), scalar_mul_ct(c1_0, c_i_minus_h));
+        let c0_0 = hash_scalar(
+            b"Mastercoin:RangeBit1:v1",
+            &[context, &idx_bytes, &c_i_bytes, &a1_0.to_bytes()],
+        );
+        let s0_0 = k0.sub(c0_0.mul(r_i));
+
+        let k1 = random_scalar_from_urandom();
+        let s0_1 = random_scalar_from_urandom();
+        let a1_1 = mul_g_ct(k1);
+        let c0_1 = hash_scalar(
+            b"Mastercoin:RangeBit1:v1",
+            &[context, &idx_bytes, &c_i_bytes, &a1_1.to_bytes()],
+        );
+        let a0_1 = point_add_ct(mul_g_ct(s0_1), scalar_mul_ct(c0_1, c_i));
+        let c1_1 = hash_scalar(
+            b"Mastercoin:RangeBit0:v1",
+            &[context, &idx_bytes, &c_i_bytes, &a0_1.to_bytes()],
+        );
+        let s1_1 = k1.sub(c1_1.mul(r_i));
+
+        let c0 = ct_select_scalar(b_i, c0_1, c0_0);
+        let s0 = ct_select_scalar(b_i, s0_1, s0_0);
+        let s1 = ct_select_scalar(b_i, s1_1, s1_0);
 
         bits.push(BitProof {
             c_bit: c_i_bytes,

@@ -2,13 +2,13 @@
 //!
 //! Graduated from `contrib/mastercoin/poc-rs` under Phase 4 security gate **P4-F8**:
 //! - [`zeroize`]: volatile memory scrubbing (`Drop` zeroization) & constant-time comparison.
-//! - [`secp256k1`]: branchless constant-time field/scalar arithmetic, complete Jacobian
-//!   `add_ct` / `double_ct`, and fixed-256-bit `mul_g_ct` / `scalar_mul_ct` (pre-audit;
-//!   see module doc for exact constant-time boundaries).
+//! - [`secp256k1`]: field/scalar arithmetic, complete Jacobian `add_ct` / `double_ct`,
+//!   and fixed-256-bit `mul_g_ct` / `scalar_mul_ct` hardened toward constant time
+//!   (pre-audit; compiled machine code has not yet been formally verified — see module doc).
 //! - [`shielded_m2`]: single-nullifier Triptych-only (`P4-F7`) Blinded Confidential Asset
 //!   transfers with 64-bit Bulletproofs and 1-of-K Asset Surjection Proofs.
-//! - [`pq_kem`]: FIPS 203 ML-KEM-768 (division-free Barrett reduction & `compress`) +
-//!   RFC 7748 X25519 hybrid post-quantum note envelopes.
+//! - [`pq_kem`]: FIPS 203 ML-KEM-768 (division-free Barrett reduction & `compress`,
+//!   hardened toward constant time) + RFC 7748 X25519 hybrid post-quantum note envelopes.
 //! - [`wal`]: crash-safe checksummed WAL with torn-tail truncation (`recover_wal_truncate`)
 //!   and 48-byte pool-bound `MSC1` L1 checkpoint codec.
 //! - [`operator`]: production Rust federation operator signer HTTP daemon and M-of-N

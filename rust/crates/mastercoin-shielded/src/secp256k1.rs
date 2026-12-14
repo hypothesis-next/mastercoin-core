@@ -3,7 +3,8 @@
 //! PROTOTYPE — NOT FOR MAINNET KEY HANDLING (pending independent audit and
 //! assembly/statistical side-channel verification).
 //!
-//! Constant-time status:
+//! Hardening status (hardened toward constant time; NOT formally verified at
+//! machine-code level):
 //!   - Field arithmetic (`Fe::add`, `Fe::sub`, `Fe::neg`, `Fe::mul`, `Fe::sq`,
 //!     `Fe::inv` with fixed public exponent `P - 2`) and scalar arithmetic
 //!     (`Scalar::add`, `Scalar::sub`, `Scalar::mul`, `Scalar::from_be_bytes_mod_n`,
@@ -13,20 +14,19 @@
 //!   - Complete Jacobian point arithmetic (`JacPoint::add_ct`, `JacPoint::double_ct`,
 //!     `point_add_ct`) eliminates infinity / doubling / inverse branches.
 //!   - Secret-bearing prover scalar multiplications (`mul_g_ct`, `mul_h_ct`,
-//!     `scalar_mul_ct`) run fixed 256-step ladders with branchless selection.
+//!     `scalar_mul_ct`) and range-proof bit paths (`bulletproofs.rs`, `shielded.rs`)
+//!     run fixed-sequence ladders with branchless selection.
 //!   - Verifier paths operate on public data only and intentionally remain
 //!     variable-time (`mul_g`, `scalar_mul`, `msm` with zero-skip).
 //!
-//! What REMAINS variable-time or unverified at machine-code level, honestly:
-//!   - Compiler codegen has not yet been formally verified with `dudect` /
-//!     `ctgrind` / per-target disassembly inspection; pure-Rust `black_box`
-//!     barriers are best-effort until an audited constant-time backend or
-//!     assembly verification lands.
+//! What REMAINS unverified or variable-time, honestly:
+//!   - Compiled machine code has not yet been formally verified with `ctgrind` /
+//!     per-target disassembly audit; pure-Rust `black_box` barriers and Welch's
+//!     t-test smoke measurements (`tests/timing_harness.rs`) are empirical checks,
+//!     not a formal constant-time proof.
 //!   - `JacPoint::to_affine` checks `z == 0` once at the end of a multiplication.
 //!   - `hash_to_curve` is try-and-increment: its inputs here are public
 //!     (note public keys, generator derivation), but the loop count varies.
-//!   - `prove_range` (legacy v1 40-bit proof) branches on each secret value bit
-//!     to pick the simulated side of the OR-proof (retired in v2/M2 Bulletproofs).
 //!   - `random_scalar_from_urandom` reduces 256 CSPRNG bits mod N and retries
 //!     only if 0 (bias < 2^-128).
 //!   - The Python PoC (`contrib/mastercoin/poc/crypto.py`) has no constant-time
