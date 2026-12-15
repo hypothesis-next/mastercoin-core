@@ -1136,6 +1136,528 @@ impl ShieldedWallet {
         self.owned_notes[note_pos].spent = true;
         Ok(digest)
     }
+
+    /// Build, prove, and submit a dual-branch [`crate::swap_lock::ShieldedAdaptorLockM2`] to
+    /// `POST /v2/swap/lock` for **any** shielded asset (`0` = Shielded BTC, `1` = Shielded MSC,
+    /// `31` = Shielded USDT, or any issued Smart Property) and either a primary `msc1...`
+    /// Hybrid-PQ address or a Monero-style PQ `msc1...` subaddress.
+    pub fn lock_adaptor_swap(
+        &mut self,
+        taker_recipient: &ShieldedRecipient,
+        asset_id: u32,
+        amount: u64,
+        t_secp: &[u8; 33],
+        refund_epoch: u32,
+        memo: &[u8],
+    ) -> Result<crate::swap_lock::ShieldedAdaptorLockM2, String> {
+        if amount == 0 {
+            return Err("swap amount must be > 0".into());
+        }
+        let t_pt = AffinePoint::from_bytes(t_secp).map_err(|e| format!("invalid t_secp: {e}"))?;
+        if t_pt.infinity || !t_pt.is_on_curve() {
+            return Err("t_secp must be a valid non-infinity secp256k1 point".into());
+        }
+
+        let status_body = http_request_via(
+            &self.pool_addr,
+            self.socks5_proxy.as_deref(),
+            "GET",
+            "/v2/status",
+            None,
+            None,
+        )?;
+        let pool_id_hex = extract_json_str(&status_body, "pool_id")
+            .ok_or_else(|| "missing pool_id in /v2/status".to_string())?;
+        let pool_id: [u8; 32] = hex::decode(&pool_id_hex)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "pool_id not 32 bytes")?;
+        let raw_epoch = extract_json_u64(&status_body, "epoch")
+            .ok_or_else(|| "missing epoch in /v2/status".to_string())?;
+        let current_epoch =
+            u32::try_from(raw_epoch).map_err(|_| "pool epoch exceeds u32::MAX".to_string())?;
+        if refund_epoch <= current_epoch {
+            return Err(format!(
+                "refund_epoch ({refund_epoch}) must be after current pool epoch ({current_epoch})"
+            ));
+        }
+        let decoy_ring_size = extract_json_u64(&status_body, "decoy_ring_size")
+            .ok_or_else(|| "missing decoy_ring_size".to_string())?
+            as usize;
+        let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+
+        self.sync_from_pool()?;
+        let pool_len = self.cached_ring_points.len();
+        if pool_len < decoy_ring_size {
+            return Err(format!(
+                "pool has {} notes, need at least {} for decoy ring",
+                pool_len, decoy_ring_size
+            ));
+        }
+
+        let note_pos = self
+            .owned_notes
+            .iter()
+            .position(|n| !n.spent && n.asset_id == asset_id && n.amount >= amount)
+            .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
+
+        let real_idx = self.owned_notes[note_pos].pool_index;
+        let in_amount = self.owned_notes[note_pos].amount;
+        let mut in_blinding = *self.owned_notes[note_pos].total_blinding.expose_ref();
+        let mut in_sk = *self.owned_notes[note_pos].note_sk.expose_ref();
+        let note_subaddr = self.owned_notes[note_pos].subaddress;
+        let ring_pts = self.cached_ring_points.clone();
+
+        let scrub_specs = |specs: &mut [BlindedOutputSpecM2]| {
+            for sp in specs.iter_mut() {
+                if let Some(ra) = sp.r_a.as_mut() {
+                    zeroize_u64s(&mut ra.0);
+                }
+                if let Some(rv) = sp.r_v.as_mut() {
+                    zeroize_u64s(&mut rv.0);
+                }
+            }
+        };
+
+        let build_out = |target: &ShieldedRecipient,
+                         val: u64,
+                         m: &[u8]|
+         -> Result<BlindedOutputSpecM2, String> {
+            let r_a = random_scalar_from_urandom();
+            let r_v = random_scalar_from_urandom();
+            let mut total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
+            let enc_res = match target {
+                ShieldedRecipient::Primary(addr) => {
+                    encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)
+                }
+                ShieldedRecipient::Subaddress(sub) => {
+                    encrypt_subaddress_note_envelope(sub, asset_id, val, total_bl, m)
+                }
+            };
+            zeroize_u64s(&mut total_bl.0);
+            let (note_pk, env) = enc_res?;
+            Ok(BlindedOutputSpecM2 {
+                amount: val,
+                asset_id,
+                note_pk,
+                envelope_bytes: env,
+                r_a: Some(r_a),
+                r_v: Some(r_v),
+            })
+        };
+
+        let res = (|| -> Result<crate::swap_lock::ShieldedAdaptorLockM2, String> {
+            // 1. Claim branch: uniform 2 outputs (Taker + Maker change matching Taker's envelope version)
+            let (claim_ring, claim_pos) =
+                select_decoy_ring_recency_weighted(pool_len, real_idx, decoy_ring_size)?;
+            let claim_change_target = match taker_recipient {
+                ShieldedRecipient::Primary(_) => ShieldedRecipient::Primary(self.address()),
+                ShieldedRecipient::Subaddress(_) => {
+                    let change_sub = self
+                        .subaddresses
+                        .as_ref()
+                        .ok_or_else(|| "subaddress wallet unavailable".to_string())?
+                        .primary_subaddress()?;
+                    ShieldedRecipient::Subaddress(change_sub)
+                }
+            };
+            let mut claim_outputs = vec![
+                build_out(taker_recipient, amount, memo)?,
+                build_out(&claim_change_target, in_amount - amount, b"swap:change")?,
+            ];
+            let mut claim_witness = [DecoyInputWitnessM2 {
+                ring_indices: claim_ring,
+                secret_pos_in_ring: claim_pos,
+                amount: in_amount,
+                asset_id,
+                blinding: in_blinding,
+                note_sk: in_sk,
+            }];
+            let claim_prove_res = crate::swap_lock::prove_transfer_m2_adaptor(
+                &ring_pts,
+                pool_id,
+                &allowed_assets,
+                &claim_witness,
+                &claim_outputs,
+                &[],
+                t_pt,
+            );
+            zeroize_u64s(&mut claim_witness[0].blinding.0);
+            zeroize_u64s(&mut claim_witness[0].note_sk.0);
+            scrub_specs(&mut claim_outputs);
+            let (claim_tx_unsigned, presig, mut out_bls_claim) = claim_prove_res?;
+            for b in out_bls_claim.iter_mut() {
+                zeroize_u64s(&mut b.0);
+            }
+
+            // 2. Refund branch: independent decoy ring + uniform 2 outputs back to Maker
+            let (refund_ring, refund_pos) =
+                select_decoy_ring_recency_weighted(pool_len, real_idx, decoy_ring_size)?;
+            let maker_refund_target = if let Some(sub_idx) = note_subaddr {
+                let sub = self
+                    .subaddresses
+                    .as_mut()
+                    .ok_or_else(|| "subaddress wallet unavailable".to_string())?
+                    .subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
+                ShieldedRecipient::Subaddress(sub)
+            } else {
+                ShieldedRecipient::Primary(self.address())
+            };
+            let mut refund_outputs = vec![
+                build_out(&maker_refund_target, in_amount, b"swap:refund")?,
+                build_out(&maker_refund_target, 0, b"swap:dummy")?,
+            ];
+            let mut refund_witness = [DecoyInputWitnessM2 {
+                ring_indices: refund_ring,
+                secret_pos_in_ring: refund_pos,
+                amount: in_amount,
+                asset_id,
+                blinding: in_blinding,
+                note_sk: in_sk,
+            }];
+            let refund_prove_res = prove_transfer_m2(
+                &ring_pts,
+                pool_id,
+                &allowed_assets,
+                &refund_witness,
+                &refund_outputs,
+                &[],
+            );
+            zeroize_u64s(&mut refund_witness[0].blinding.0);
+            zeroize_u64s(&mut refund_witness[0].note_sk.0);
+            scrub_specs(&mut refund_outputs);
+            let (refund_tx, mut out_bls_refund) = refund_prove_res?;
+            for b in out_bls_refund.iter_mut() {
+                zeroize_u64s(&mut b.0);
+            }
+
+            let lock = crate::swap_lock::ShieldedAdaptorLockM2::new(
+                &ring_pts,
+                *t_secp,
+                refund_epoch,
+                presig,
+                claim_tx_unsigned,
+                refund_tx,
+            )?;
+            let lock_hex = hex::encode(&lock.serialize());
+            let body = format!(r#"{{"lock_hex":"{lock_hex}"}}"#);
+            let resp = http_request_via(
+                &self.pool_addr,
+                self.socks5_proxy.as_deref(),
+                "POST",
+                "/v2/swap/lock",
+                None,
+                Some(&body),
+            )?;
+            let returned_id = extract_json_str(&resp, "swap_id")
+                .ok_or_else(|| format!("pool rejected swap lock: {resp}"))?;
+            if returned_id != hex::encode(&lock.swap_id) {
+                return Err("pool returned mismatched swap_id".into());
+            }
+            Ok(lock)
+        })();
+
+        zeroize_u64s(&mut in_blinding.0);
+        zeroize_u64s(&mut in_sk.0);
+        let lock = res?;
+        self.owned_notes[note_pos].spent = true;
+        Ok(lock)
+    }
+
+    /// Zero-trust Taker verification of a locked [`crate::swap_lock::ShieldedAdaptorLockM2`]:
+    /// decrypts Taker's Hybrid-PQ primary (`env_version = 2`) or subaddress (`env_version = 3`)
+    /// output envelope inside `lock.claim_tx_unsigned` and verifies that its Pedersen commitment
+    /// commits to `(expected_asset_id, expected_amount)`.
+    pub fn verify_locked_swap_output(
+        &mut self,
+        lock: &crate::swap_lock::ShieldedAdaptorLockM2,
+        expected_asset_id: u32,
+        expected_amount: u64,
+    ) -> bool {
+        if expected_amount == 0 {
+            return false;
+        }
+        self.decrypt_and_verify_expected_output(
+            &lock.claim_tx_unsigned.outputs,
+            expected_asset_id,
+            expected_amount,
+        )
+    }
+
+    fn decrypt_and_verify_expected_output(
+        &mut self,
+        outputs: &[crate::shielded_m2::BlindedOutputM2],
+        expected_asset_id: u32,
+        expected_amount: u64,
+    ) -> bool {
+        if expected_amount == 0 {
+            return false;
+        }
+        let empty_spent = BTreeSet::new();
+        for out in outputs {
+            if out.envelope_bytes.first().copied() == Some(ENV_VERSION_SUBADDR_V3) {
+                if let Some(sub_w) = self.subaddresses.as_mut() {
+                    if let Some(owned) = sub_w.scan_pool_note(
+                        0,
+                        &out.commitment,
+                        &out.note_pk,
+                        &out.envelope_bytes,
+                        &empty_spent,
+                    ) {
+                        if owned.asset_id == expected_asset_id && owned.amount == expected_amount {
+                            return true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some((dec, _tweak)) = decrypt_hybrid_envelope_inner(
+                &self.spend_pk,
+                &self.pq_kp,
+                &out.note_pk,
+                &out.envelope_bytes,
+            ) {
+                if dec.asset_id == expected_asset_id && dec.amount == expected_amount {
+                    if let Some(mut bl) = Scalar::from_be_bytes_exact(&dec.total_blinding) {
+                        let expected_c =
+                            pedersen_commit_asset(dec.amount, bl, dec.asset_id).to_bytes();
+                        zeroize_u64s(&mut bl.0);
+                        if ct_eq_bytes(&expected_c, &out.commitment) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Decrypt and verify that a counterparty's [`crate::swap_lock::DexPartyPublicHalfM2`] outputs
+    /// pay this wallet at least one valid blinded note committing to `(expected_asset_id, expected_amount)`,
+    /// returning an unforgeable [`crate::swap_lock::DexCounterpartyPayoutVerified`] token required
+    /// by [`crate::swap_lock::dex_party_round2_sign`].
+    pub fn verify_dex_counterparty_payout(
+        &mut self,
+        counterparty_half: &crate::swap_lock::DexPartyPublicHalfM2,
+        expected_asset_id: u32,
+        expected_amount: u64,
+    ) -> Result<crate::swap_lock::DexCounterpartyPayoutVerified, String> {
+        if expected_amount == 0 {
+            return Err("expected DEX incoming amount must be > 0".into());
+        }
+        if !self.decrypt_and_verify_expected_output(
+            &counterparty_half.outputs,
+            expected_asset_id,
+            expected_amount,
+        ) {
+            return Err(format!(
+                "counterparty DEX public half does not contain a valid encrypted note paying asset_id={} amount={}",
+                expected_asset_id, expected_amount
+            ));
+        }
+        Ok(crate::swap_lock::DexCounterpartyPayoutVerified {
+            counterparty_nullifier: counterparty_half.input_shell.nullifier,
+            counterparty_outputs_hash: crate::swap_lock::hash_dex_party_outputs(
+                &counterparty_half.outputs,
+            ),
+            verified_asset_id: expected_asset_id,
+            verified_amount: expected_amount,
+        })
+    }
+
+    /// Fetch `/v2/status` + sync `/v2/notes`, then select an unspent note of `send_asset_id`
+    /// (`>= send_amount`) and build the witness + output specs for a 2-party in-pool DEX swap.
+    pub fn prepare_dex_swap_inputs_and_outputs(
+        &mut self,
+        counterparty: &ShieldedRecipient,
+        send_asset_id: u32,
+        send_amount: u64,
+        memo: &[u8],
+    ) -> Result<
+        (
+            [u8; 32],
+            Vec<u32>,
+            usize,
+            Vec<(AffinePoint, AffinePoint)>,
+            usize,
+            [u8; 33],
+            DecoyInputWitnessM2,
+            Vec<BlindedOutputSpecM2>,
+        ),
+        String,
+    > {
+        let status_body = http_request_via(
+            &self.pool_addr,
+            self.socks5_proxy.as_deref(),
+            "GET",
+            "/v2/status",
+            None,
+            None,
+        )?;
+        let pool_id_hex = extract_json_str(&status_body, "pool_id")
+            .ok_or_else(|| "missing pool_id in /v2/status".to_string())?;
+        let pool_id: [u8; 32] = hex::decode(&pool_id_hex)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "pool_id not 32 bytes")?;
+        let decoy_ring_size = extract_json_u64(&status_body, "decoy_ring_size")
+            .ok_or_else(|| "missing decoy_ring_size".to_string())?
+            as usize;
+        let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+
+        self.sync_from_pool()?;
+        let ring_pts = self.cached_ring_points.clone();
+        let (note_pos, nf, witness, out_specs) = self.prepare_dex_swap_on_snapshot(
+            pool_id,
+            &allowed_assets,
+            decoy_ring_size,
+            &ring_pts,
+            counterparty,
+            send_asset_id,
+            send_amount,
+            memo,
+        )?;
+        Ok((
+            pool_id,
+            allowed_assets,
+            decoy_ring_size,
+            ring_pts,
+            note_pos,
+            nf,
+            witness,
+            out_specs,
+        ))
+    }
+
+    /// Sync wallet notes and build a 2-party DEX swap witness + output specs pinned against an
+    /// agreed pool snapshot `(expected_pool_id, expected_allowed_assets, decoy_ring_size, snapshot_ring_pts)`
+    /// so concurrent pool arrivals between Maker's sync and Taker's sync can never cause out-of-bounds
+    /// decoy ring indices.
+    pub fn prepare_dex_swap_on_snapshot(
+        &mut self,
+        expected_pool_id: [u8; 32],
+        expected_allowed_assets: &[u32],
+        decoy_ring_size: usize,
+        snapshot_ring_pts: &[(AffinePoint, AffinePoint)],
+        counterparty: &ShieldedRecipient,
+        send_asset_id: u32,
+        send_amount: u64,
+        memo: &[u8],
+    ) -> Result<(usize, [u8; 33], DecoyInputWitnessM2, Vec<BlindedOutputSpecM2>), String> {
+        if send_amount == 0 {
+            return Err("send_amount must be > 0".into());
+        }
+        let status_body = http_request_via(
+            &self.pool_addr,
+            self.socks5_proxy.as_deref(),
+            "GET",
+            "/v2/status",
+            None,
+            None,
+        )?;
+        let pool_id_hex = extract_json_str(&status_body, "pool_id")
+            .ok_or_else(|| "missing pool_id in /v2/status".to_string())?;
+        let pool_id: [u8; 32] = hex::decode(&pool_id_hex)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "pool_id not 32 bytes")?;
+        let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+        if pool_id != expected_pool_id || allowed_assets != expected_allowed_assets {
+            return Err("wallet connected to mismatched shielded pool_id or allowed_assets".into());
+        }
+
+        self.sync_from_pool()?;
+        let snapshot_len = snapshot_ring_pts.len();
+        if snapshot_len < decoy_ring_size {
+            return Err(format!(
+                "pool snapshot has {} notes, need at least {} for decoy ring",
+                snapshot_len, decoy_ring_size
+            ));
+        }
+        if self.cached_ring_points.len() < snapshot_len
+            || &self.cached_ring_points[..snapshot_len] != snapshot_ring_pts
+        {
+            return Err("pool note prefix does not match agreed DEX snapshot".into());
+        }
+
+        let note_pos = self
+            .owned_notes
+            .iter()
+            .position(|n| {
+                !n.spent
+                    && n.pool_index < snapshot_len
+                    && n.asset_id == send_asset_id
+                    && n.amount >= send_amount
+            })
+            .ok_or_else(|| format!("insufficient unspent balance for asset {send_asset_id}"))?;
+
+        let real_idx = self.owned_notes[note_pos].pool_index;
+        let in_amount = self.owned_notes[note_pos].amount;
+        let in_blinding = *self.owned_notes[note_pos].total_blinding.expose_ref();
+        let in_sk = *self.owned_notes[note_pos].note_sk.expose_ref();
+        let nf = self.owned_notes[note_pos].nullifier;
+        let (ring_indices, secret_pos_in_ring) =
+            select_decoy_ring_recency_weighted(snapshot_len, real_idx, decoy_ring_size)?;
+
+        let build_out = |target: &ShieldedRecipient,
+                         val: u64,
+                         m: &[u8]|
+         -> Result<BlindedOutputSpecM2, String> {
+            let r_a = random_scalar_from_urandom();
+            let r_v = random_scalar_from_urandom();
+            let mut total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
+            let enc_res = match target {
+                ShieldedRecipient::Primary(addr) => {
+                    encrypt_hybrid_note_envelope(addr, send_asset_id, val, total_bl, m)
+                }
+                ShieldedRecipient::Subaddress(sub) => {
+                    encrypt_subaddress_note_envelope(sub, send_asset_id, val, total_bl, m)
+                }
+            };
+            zeroize_u64s(&mut total_bl.0);
+            let (note_pk, env) = enc_res?;
+            Ok(BlindedOutputSpecM2 {
+                amount: val,
+                asset_id: send_asset_id,
+                note_pk,
+                envelope_bytes: env,
+                r_a: Some(r_a),
+                r_v: Some(r_v),
+            })
+        };
+
+        let change_target = match counterparty {
+            ShieldedRecipient::Primary(_) => ShieldedRecipient::Primary(self.address()),
+            ShieldedRecipient::Subaddress(_) => {
+                let change_sub = self
+                    .subaddresses
+                    .as_ref()
+                    .ok_or_else(|| "subaddress wallet unavailable".to_string())?
+                    .primary_subaddress()?;
+                ShieldedRecipient::Subaddress(change_sub)
+            }
+        };
+        let out_specs = vec![
+            build_out(counterparty, send_amount, memo)?,
+            build_out(&change_target, in_amount - send_amount, b"dex:change")?,
+        ];
+        let witness = DecoyInputWitnessM2 {
+            ring_indices,
+            secret_pos_in_ring,
+            amount: in_amount,
+            asset_id: send_asset_id,
+            blinding: in_blinding,
+            note_sk: in_sk,
+        };
+        Ok((note_pos, nf, witness, out_specs))
+    }
+
+    /// Mark an owned note as spent after a 2-party atomic DEX swap confirms on the pool.
+    pub fn mark_note_spent(&mut self, owned_note_pos: usize) {
+        if let Some(n) = self.owned_notes.get_mut(owned_note_pos) {
+            n.spent = true;
+        }
+    }
 }
 
 /// Running localhost Bearer-authenticated Rust Shielded Wallet HTTP Daemon.
@@ -2436,10 +2958,18 @@ pub fn http_request_via(
         .write_all(req.as_bytes())
         .map_err(|e| format!("write: {e}"))?;
 
+    const MAX_HTTP_CLIENT_RESP_BYTES: u64 = 32 * 1024 * 1024;
     let mut resp = Vec::new();
     stream
+        .take(MAX_HTTP_CLIENT_RESP_BYTES + 1)
         .read_to_end(&mut resp)
         .map_err(|e| format!("read: {e}"))?;
+    if (resp.len() as u64) > MAX_HTTP_CLIENT_RESP_BYTES {
+        return Err(format!(
+            "HTTP response exceeded maximum size limit ({} bytes)",
+            MAX_HTTP_CLIENT_RESP_BYTES
+        ));
+    }
     let resp_str = String::from_utf8(resp).map_err(|e| format!("utf8: {e}"))?;
     let (headers, resp_body) = resp_str
         .split_once("\r\n\r\n")

@@ -20,10 +20,15 @@ use mastercoin_wire::hex;
 
 use crate::merkle::{hash_note_leaf, IncrementalMerkleTree};
 use crate::operator::{QuorumCheckpoint, QuorumCoordinator};
-use crate::secp256k1::AffinePoint;
+use crate::secp256k1::{AffinePoint, Scalar};
 use crate::sha256::Sha256;
+use crate::shielded::SchnorrProof;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
 use crate::shielded_v2::triptych_depth;
+use crate::swap_lock::{
+    extract_adaptor_balance_secret, verify_shielded_adaptor_lock, ShieldedAdaptorLockM2,
+    ShieldedPoolSwapRecord, ShieldedSwapStatus,
+};
 use crate::timing::{
     drain_and_shed_overload, next_grid_tick, read_http_request_with_deadline,
     write_http_json_graceful, ConcurrencyCap, HttpReadOutcome, PoolTimingPolicy, ResponsePacer,
@@ -38,6 +43,9 @@ use crate::zeroize::{ct_eq_bytes, SecretBytes};
 const WAL_REC_PEGIN: u8 = 0x01;
 const WAL_REC_TRANSFER_M2: u8 = 0x02;
 const WAL_REC_EPOCH: u8 = 0x03;
+const WAL_REC_SWAP_LOCK: u8 = 0x04;
+const WAL_REC_SWAP_CLAIM: u8 = 0x05;
+const WAL_REC_SWAP_REFUND: u8 = 0x06;
 
 const SCHNORR_PROOF_LEN: usize = 65;
 
@@ -194,6 +202,8 @@ pub struct ShieldedPoolState {
     /// Queued M2 transfers awaiting Fisher-Yates shuffled batch commit on `flush_epoch`.
     pub pending_epoch_txs: Vec<Vec<u8>>,
     pending_nullifiers: BTreeSet<[u8; 33]>,
+    /// Active and settled zero-knowledge adaptor swap locks indexed by `swap_id`.
+    pub swaps: BTreeMap<[u8; 32], ShieldedPoolSwapRecord>,
 }
 
 impl ShieldedPoolState {
@@ -224,11 +234,13 @@ impl ShieldedPoolState {
             wal_path,
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
+            swaps: BTreeMap::new(),
         })
     }
 
     /// Compute the deterministic pool state root committing to `pool_id`,
-    /// incremental note Merkle root, and sorted nullifier set.
+    /// incremental note Merkle root, sorted nullifier set, and (when present)
+    /// active/settled zero-knowledge swap locks.
     pub fn state_root(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"Mastercoin:PoolRoot:M2:Rust");
@@ -237,6 +249,35 @@ impl ShieldedPoolState {
         h.update(&(self.nullifiers.len() as u64).to_be_bytes());
         for nf in &self.nullifiers {
             h.update(nf);
+        }
+        if !self.swaps.is_empty() {
+            h.update(b"Mastercoin:SwapsRoot:v1");
+            h.update(&(self.swaps.len() as u64).to_be_bytes());
+            for (swap_id, rec) in &self.swaps {
+                h.update(swap_id);
+                h.update(&rec.lock.t_secp);
+                h.update(&rec.lock.refund_epoch.to_be_bytes());
+                h.update(&rec.claim_digest);
+                h.update(&rec.refund_digest);
+                match &rec.status {
+                    ShieldedSwapStatus::Locked => {
+                        h.update(&[0x00]);
+                    }
+                    ShieldedSwapStatus::Claimed {
+                        completed_sig,
+                        claim_tx_digest,
+                    } => {
+                        h.update(&[0x01]);
+                        h.update(claim_tx_digest);
+                        h.update(&completed_sig.r_point);
+                        h.update(&completed_sig.s.to_be_bytes());
+                    }
+                    ShieldedSwapStatus::Refunded { refund_tx_digest } => {
+                        h.update(&[0x02]);
+                        h.update(refund_tx_digest);
+                    }
+                }
+            }
         }
         h.finalize()
     }
@@ -296,6 +337,7 @@ impl ShieldedPoolState {
     }
 
     /// Verify and commit a single-nullifier Triptych M2 shielded transfer immediately.
+    /// Rejects nullifiers already spent OR already reserved in the pending epoch queue.
     pub fn submit_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
         self.apply_transfer_m2_inner(tx_bytes, true)
     }
@@ -358,7 +400,7 @@ impl ShieldedPoolState {
                 let mut rec = Vec::with_capacity(1 + tx_bytes.len());
                 rec.push(WAL_REC_TRANSFER_M2);
                 rec.extend_from_slice(tx_bytes);
-                append_wal_record(path, &rec)?;
+                append_wal_record(path, &rec).map_err(|e| format!("wal: {e}"))?;
             }
         }
 
@@ -418,6 +460,7 @@ impl ShieldedPoolState {
             wal_path: None,
             pending_epoch_txs: Vec::new(),
             pending_nullifiers: BTreeSet::new(),
+            swaps: self.swaps.clone(),
         };
         for tx_bytes in &batch {
             staged.apply_transfer_m2_inner(tx_bytes, false)?;
@@ -453,6 +496,222 @@ impl ShieldedPoolState {
         Ok((cp, opreturn))
     }
 
+    /// Verify and atomically lock a dual-branch [`ShieldedAdaptorLockM2`], immediately reserving
+    /// all input nullifiers so Maker cannot front-run or double-spend while the counterparty leg locks.
+    pub fn lock_adaptor_swap(&mut self, lock_bytes: &[u8]) -> Result<[u8; 32], String> {
+        self.apply_swap_lock_inner(lock_bytes, true)
+    }
+
+    fn apply_swap_lock_inner(
+        &mut self,
+        lock_bytes: &[u8],
+        write_wal: bool,
+    ) -> Result<[u8; 32], String> {
+        const MAX_POOL_SWAP_RECORDS: usize = 1024;
+
+        let lock = ShieldedAdaptorLockM2::deserialize(lock_bytes)?;
+        if self.swaps.contains_key(&lock.swap_id) {
+            return Err("swap_id already exists".into());
+        }
+        let evict_key = if self.swaps.len() >= MAX_POOL_SWAP_RECORDS {
+            // Deterministically select one settled swap record (preferring Refunded, then Claimed)
+            // in canonical BTreeMap key order, but do NOT mutate `self.swaps` until all ZK checks
+            // and WAL persistence succeed so invalid requests never mutate live `state_root()`.
+            let candidate = self
+                .swaps
+                .iter()
+                .find(|(_, r)| matches!(r.status, ShieldedSwapStatus::Refunded { .. }))
+                .or_else(|| {
+                    self.swaps
+                        .iter()
+                        .find(|(_, r)| matches!(r.status, ShieldedSwapStatus::Claimed { .. }))
+                })
+                .map(|(k, _)| *k);
+            match candidate {
+                Some(k) => Some(k),
+                None => return Err("pool active locked swap capacity reached".into()),
+            }
+        } else {
+            None
+        };
+        if lock.refund_epoch <= self.epoch {
+            return Err(format!(
+                "refund_epoch ({}) must be strictly after current pool epoch ({})",
+                lock.refund_epoch, self.epoch
+            ));
+        }
+        for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            if self.nullifiers.contains(&inp.nullifier)
+                || self.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap input {} nullifier already spent or queued",
+                    i
+                ));
+            }
+        }
+        let ring_pts = self.ring_points()?;
+        let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
+            &ring_pts,
+            &self.pool_id,
+            &self.allowed_assets,
+            self.decoy_ring_size,
+            &lock,
+        )?;
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut rec = Vec::with_capacity(1 + lock_bytes.len());
+                rec.push(WAL_REC_SWAP_LOCK);
+                rec.extend_from_slice(lock_bytes);
+                append_wal_record(path, &rec)?;
+            }
+        }
+
+        if let Some(k) = evict_key {
+            self.swaps.remove(&k);
+        }
+        let swap_id = lock.swap_id;
+        for inp in &lock.claim_tx_unsigned.inputs {
+            self.nullifiers.insert(inp.nullifier);
+        }
+        self.swaps.insert(
+            swap_id,
+            ShieldedPoolSwapRecord {
+                lock,
+                claim_digest,
+                refund_digest,
+                claim_balance_pt,
+                status: ShieldedSwapStatus::Locked,
+            },
+        );
+        Ok(swap_id)
+    }
+
+    /// Settle the claim branch of a locked swap using `completed_sig` (strictly before `refund_epoch`),
+    /// minting Taker's shielded output(s) and recording `completed_sig` so Maker extracts `t`.
+    pub fn claim_adaptor_swap(
+        &mut self,
+        swap_id: &[u8; 32],
+        completed_sig: SchnorrProof,
+    ) -> Result<[u8; 32], String> {
+        self.apply_swap_claim_inner(swap_id, completed_sig, true)
+    }
+
+    fn apply_swap_claim_inner(
+        &mut self,
+        swap_id: &[u8; 32],
+        completed_sig: SchnorrProof,
+        write_wal: bool,
+    ) -> Result<[u8; 32], String> {
+        let current_epoch = self.epoch;
+        let rec = self
+            .swaps
+            .get(swap_id)
+            .ok_or_else(|| "unknown swap_id".to_string())?;
+        if !matches!(rec.status, ShieldedSwapStatus::Locked) {
+            return Err("swap already settled".into());
+        }
+        if current_epoch >= rec.lock.refund_epoch {
+            return Err(format!(
+                "swap claim window expired at epoch {} (current={})",
+                rec.lock.refund_epoch, current_epoch
+            ));
+        }
+        // Verify completed balance signature AND valid adaptor secret extraction against T_secp
+        let _secret_check = extract_adaptor_balance_secret(
+            &rec.lock.presig,
+            &completed_sig,
+            rec.claim_balance_pt,
+            &rec.claim_digest,
+            &rec.lock.t_secp,
+        )?;
+        let claim_digest = rec.claim_digest;
+        let outputs = rec.lock.claim_tx_unsigned.outputs.clone();
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut wal_rec = Vec::with_capacity(1 + 32 + 33 + 32);
+                wal_rec.push(WAL_REC_SWAP_CLAIM);
+                wal_rec.extend_from_slice(swap_id);
+                wal_rec.extend_from_slice(&completed_sig.r_point);
+                wal_rec.extend_from_slice(&completed_sig.s.to_be_bytes());
+                append_wal_record(path, &wal_rec)?;
+            }
+        }
+
+        for out in &outputs {
+            self.note_tree
+                .append(hash_note_leaf(&out.commitment, &out.note_pk));
+            self.notes.push(PoolNoteRecord {
+                commitment: out.commitment,
+                note_pk: out.note_pk,
+                envelope_bytes: out.envelope_bytes.clone(),
+            });
+        }
+        if let Some(r) = self.swaps.get_mut(swap_id) {
+            r.status = ShieldedSwapStatus::Claimed {
+                completed_sig,
+                claim_tx_digest: claim_digest,
+            };
+        }
+        Ok(claim_digest)
+    }
+
+    /// Settle the timeout refund branch of a locked swap once `self.epoch >= refund_epoch`,
+    /// minting Maker's fresh blinded Hybrid-PQ refund note(s) and permanently voiding `claim`.
+    pub fn refund_adaptor_swap(&mut self, swap_id: &[u8; 32]) -> Result<[u8; 32], String> {
+        self.apply_swap_refund_inner(swap_id, true)
+    }
+
+    fn apply_swap_refund_inner(
+        &mut self,
+        swap_id: &[u8; 32],
+        write_wal: bool,
+    ) -> Result<[u8; 32], String> {
+        let current_epoch = self.epoch;
+        let rec = self
+            .swaps
+            .get(swap_id)
+            .ok_or_else(|| "unknown swap_id".to_string())?;
+        if !matches!(rec.status, ShieldedSwapStatus::Locked) {
+            return Err("swap already settled".into());
+        }
+        if current_epoch < rec.lock.refund_epoch {
+            return Err(format!(
+                "swap refund locked until epoch {} (current={})",
+                rec.lock.refund_epoch, current_epoch
+            ));
+        }
+        let refund_digest = rec.refund_digest;
+        let outputs = rec.lock.refund_tx.outputs.clone();
+
+        if write_wal {
+            if let Some(ref path) = self.wal_path {
+                let mut wal_rec = [0u8; 33];
+                wal_rec[0] = WAL_REC_SWAP_REFUND;
+                wal_rec[1..33].copy_from_slice(swap_id);
+                append_wal_record(path, &wal_rec)?;
+            }
+        }
+
+        for out in &outputs {
+            self.note_tree
+                .append(hash_note_leaf(&out.commitment, &out.note_pk));
+            self.notes.push(PoolNoteRecord {
+                commitment: out.commitment,
+                note_pk: out.note_pk,
+                envelope_bytes: out.envelope_bytes.clone(),
+            });
+        }
+        if let Some(r) = self.swaps.get_mut(swap_id) {
+            r.status = ShieldedSwapStatus::Refunded {
+                refund_tx_digest: refund_digest,
+            };
+        }
+        Ok(refund_digest)
+    }
+
     /// Reconstruct pool state deterministically from a WAL file (truncating any torn crash tail).
     pub fn replay_from_wal(
         pool_id: [u8; 32],
@@ -486,6 +745,27 @@ impl ShieldedPoolState {
                 }
                 WAL_REC_TRANSFER_M2 => {
                     state.apply_transfer_m2_inner(&rec[1..], false)?;
+                }
+                WAL_REC_SWAP_LOCK => {
+                    state.apply_swap_lock_inner(&rec[1..], false)?;
+                }
+                WAL_REC_SWAP_CLAIM => {
+                    if rec.len() != 1 + 32 + 33 + 32 {
+                        return Err("WAL swap claim length mismatch".to_string());
+                    }
+                    let swap_id: [u8; 32] = rec[1..33].try_into().unwrap();
+                    let r_point: [u8; 33] = rec[33..66].try_into().unwrap();
+                    let s_bytes: [u8; 32] = rec[66..98].try_into().unwrap();
+                    let s = Scalar::from_be_bytes_exact(&s_bytes)
+                        .ok_or_else(|| "WAL swap claim scalar >= N".to_string())?;
+                    state.apply_swap_claim_inner(&swap_id, SchnorrProof { r_point, s }, false)?;
+                }
+                WAL_REC_SWAP_REFUND => {
+                    if rec.len() != 1 + 32 {
+                        return Err("WAL swap refund length mismatch".to_string());
+                    }
+                    let swap_id: [u8; 32] = rec[1..33].try_into().unwrap();
+                    state.apply_swap_refund_inner(&swap_id, false)?;
                 }
                 WAL_REC_EPOCH => {
                     let (batch, cp) = decode_wal_epoch_record(&rec, state.pool_id)?;
@@ -931,7 +1211,213 @@ fn handle_pool_http(
         return;
     }
 
+    if req_line.starts_with("POST /v2/swap/lock ") {
+        let (status, resp) = process_swap_lock(&body, state);
+        transfer_pacer.wait_from(started_at);
+        write_json(stream, status, &resp);
+        return;
+    }
+
+    if req_line.starts_with("POST /v2/swap/claim ") {
+        let (status, resp) = process_swap_claim(&body, state);
+        transfer_pacer.wait_from(started_at);
+        write_json(stream, status, &resp);
+        return;
+    }
+
+    if req_line.starts_with("POST /v2/swap/refund ") {
+        let (status, resp) = process_swap_refund(&body, state);
+        transfer_pacer.wait_from(started_at);
+        write_json(stream, status, &resp);
+        return;
+    }
+
+    if req_line.starts_with("GET /v2/swap/") {
+        let target = req_line.split_whitespace().nth(1).unwrap_or("");
+        let id_hex = target.strip_prefix("/v2/swap/").unwrap_or("");
+        let (status, resp) = process_swap_get(id_hex, state);
+        write_json(stream, status, &resp);
+        return;
+    }
+
     write_json(stream, "404 Not Found", r#"{"error":"not found"}"#);
+}
+
+fn json_escape_err(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn process_swap_lock(
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Some(lock_hex) = extract_json_str(body, "lock_hex") else {
+        return ("400 Bad Request", r#"{"error":"missing lock_hex"}"#.to_string());
+    };
+    let Ok(lock_bytes) = hex::decode(&lock_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid lock_hex"}"#.to_string());
+    };
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.lock_adaptor_swap(&lock_bytes) {
+        Ok(swap_id) => {
+            let resp = format!(
+                r#"{{"ok":true,"swap_id":"{}","epoch":{},"state_root":"{}"}}"#,
+                hex::encode(&swap_id),
+                st.epoch,
+                hex::encode(&st.state_root())
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        ),
+    }
+}
+
+fn process_swap_claim(
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let (Some(id_hex), Some(r_hex), Some(s_hex)) = (
+        extract_json_str(body, "swap_id"),
+        extract_json_str(body, "r_point"),
+        extract_json_str(body, "s"),
+    ) else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"missing swap_id, r_point, or s"}"#.to_string(),
+        );
+    };
+    let (Ok(id_v), Ok(r_v), Ok(s_v)) = (
+        hex::decode(&id_hex),
+        hex::decode(&r_hex),
+        hex::decode(&s_hex),
+    ) else {
+        return ("400 Bad Request", r#"{"error":"invalid hex"}"#.to_string());
+    };
+    if id_v.len() != 32 || r_v.len() != 33 || s_v.len() != 32 {
+        return (
+            "400 Bad Request",
+            r#"{"error":"invalid field lengths"}"#.to_string(),
+        );
+    }
+    let swap_id: [u8; 32] = id_v.try_into().unwrap();
+    let r_point: [u8; 33] = r_v.try_into().unwrap();
+    let s_arr: [u8; 32] = s_v.try_into().unwrap();
+    let Some(s) = Scalar::from_be_bytes_exact(&s_arr) else {
+        return ("400 Bad Request", r#"{"error":"s >= secp256k1 order N"}"#.to_string());
+    };
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.claim_adaptor_swap(&swap_id, SchnorrProof { r_point, s }) {
+        Ok(digest) => {
+            let resp = format!(
+                r#"{{"ok":true,"swap_id":"{}","claim_tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
+                hex::encode(&swap_id),
+                hex::encode(&digest),
+                st.notes.len(),
+                hex::encode(&st.state_root())
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        ),
+    }
+}
+
+fn process_swap_refund(
+    body: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Some(id_hex) = extract_json_str(body, "swap_id") else {
+        return ("400 Bad Request", r#"{"error":"missing swap_id"}"#.to_string());
+    };
+    let Ok(id_v) = hex::decode(&id_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid swap_id hex"}"#.to_string());
+    };
+    if id_v.len() != 32 {
+        return ("400 Bad Request", r#"{"error":"swap_id must be 32 bytes"}"#.to_string());
+    }
+    let swap_id: [u8; 32] = id_v.try_into().unwrap();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    match st.refund_adaptor_swap(&swap_id) {
+        Ok(digest) => {
+            let resp = format!(
+                r#"{{"ok":true,"swap_id":"{}","refund_tx_digest":"{}","note_count":{},"state_root":"{}"}}"#,
+                hex::encode(&swap_id),
+                hex::encode(&digest),
+                st.notes.len(),
+                hex::encode(&st.state_root())
+            );
+            ("200 OK", resp)
+        }
+        Err(e) => (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        ),
+    }
+}
+
+fn process_swap_get(
+    id_hex: &str,
+    state: &Arc<Mutex<ShieldedPoolState>>,
+) -> (&'static str, String) {
+    let Ok(id_v) = hex::decode(id_hex) else {
+        return ("400 Bad Request", r#"{"error":"invalid swap_id hex"}"#.to_string());
+    };
+    if id_v.len() != 32 {
+        return ("400 Bad Request", r#"{"error":"swap_id must be 32 bytes"}"#.to_string());
+    }
+    let swap_id: [u8; 32] = id_v.try_into().unwrap();
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rec) = st.swaps.get(&swap_id) else {
+        return ("404 Not Found", r#"{"error":"unknown swap_id"}"#.to_string());
+    };
+    let lock_hex = hex::encode(&rec.lock.serialize());
+    let base = format!(
+        r#""swap_id":"{}","current_epoch":{},"refund_epoch":{},"t_secp":"{}","r_nonce":"{}","r_total":"{}","s_hat":"{}","claim_digest":"{}","claim_balance_pt":"{}","lock_hex":"{}""#,
+        hex::encode(&swap_id),
+        st.epoch,
+        rec.lock.refund_epoch,
+        hex::encode(&rec.lock.t_secp),
+        hex::encode(&rec.lock.presig.r_nonce),
+        hex::encode(&rec.lock.presig.r_total),
+        hex::encode(&rec.lock.presig.s_hat.to_be_bytes()),
+        hex::encode(&rec.claim_digest),
+        hex::encode(&rec.claim_balance_pt.to_bytes()),
+        lock_hex
+    );
+    let resp = match &rec.status {
+        ShieldedSwapStatus::Locked => format!(r#"{{{base},"status":"locked"}}"#),
+        ShieldedSwapStatus::Claimed {
+            completed_sig,
+            claim_tx_digest,
+        } => format!(
+            r#"{{{base},"status":"claimed","completed_r_point":"{}","completed_s":"{}","claim_tx_digest":"{}"}}"#,
+            hex::encode(&completed_sig.r_point),
+            hex::encode(&completed_sig.s.to_be_bytes()),
+            hex::encode(claim_tx_digest)
+        ),
+        ShieldedSwapStatus::Refunded { refund_tx_digest } => format!(
+            r#"{{{base},"status":"refunded","refund_tx_digest":"{}"}}"#,
+            hex::encode(refund_tx_digest)
+        ),
+    };
+    ("200 OK", resp)
 }
 
 fn process_pegin(

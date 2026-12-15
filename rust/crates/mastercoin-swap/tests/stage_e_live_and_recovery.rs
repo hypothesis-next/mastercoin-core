@@ -354,6 +354,8 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         xmr_restore_height: Some(2_271_340),
         xmr_claim_dest_address: Some("5TakerDestAddress".to_string()),
         xmr_sweep_txid: None,
+        omni_property: None,
+        shielded_swap: None,
         secrets: SwapJournalSecrets {
             adaptor_secret_be: None,
             btc_internal_sk_be: None,
@@ -927,6 +929,8 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         xmr_restore_height: xmr_funding.as_ref().map(|f| f.restore_height),
         xmr_claim_dest_address: xmr_primary_addr.clone(),
         xmr_sweep_txid: None,
+        omni_property: None,
+        shielded_swap: None,
         secrets: SwapJournalSecrets {
             adaptor_secret_be: None,
             btc_internal_sk_be: None,
@@ -1327,6 +1331,8 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         xmr_restore_height: Some(100),
         xmr_claim_dest_address: Some("5dest".to_string()),
         xmr_sweep_txid: None,
+        omni_property: None,
+        shielded_swap: None,
         secrets: SwapJournalSecrets {
             adaptor_secret_be: None,
             btc_internal_sk_be: Some(internal_sk.to_be_bytes()),

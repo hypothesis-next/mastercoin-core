@@ -814,6 +814,45 @@ pub fn extract_cross_curve_scalar(
     })
 }
 
+/// Convert a canonical 32-byte big-endian secp256k1 adaptor scalar `t_secp` into its matching
+/// cross-curve Ed25519 scalar modulo `ED_L`, accurately mapping negative cross-curve DLEQ
+/// witnesses `t_secp = N_secp - u` (`0 < u < 2^250 + 2^192`) to `ED_L - u` instead of
+/// `(N_secp - u) mod ED_L`.
+pub fn map_secp_adaptor_secret_to_ed_scalar(adaptor_secret_be: &[u8; 32]) -> Option<U256> {
+    let mut t_secp = Scalar::from_be_bytes_exact(adaptor_secret_be)?;
+    if t_secp.is_zero() {
+        return None;
+    }
+    let mut t_bytes = t_secp.to_be_bytes();
+    t_secp.zeroize();
+    let t_u256 = U256::from_be_bytes(&t_bytes);
+    zeroize_bytes(&mut t_bytes);
+
+    let (max_s, _) = DLEQ_NONCE_LIMIT.add(ADAPTOR_SECRET_LIMIT);
+    let ed_scalar = if t_u256 < max_s {
+        ed_reduce_mod_l(t_u256)
+    } else {
+        let (u, borrow) = U256(SECP_N).sub(t_u256);
+        if !borrow && !u.is_zero() && u < max_s {
+            let u_mod_l = ed_reduce_mod_l(u);
+            if u_mod_l.is_zero() {
+                return None;
+            }
+            let (ed_neg, ed_borrow) = ED_L.sub(u_mod_l);
+            if ed_borrow {
+                return None;
+            }
+            ed_neg
+        } else {
+            ed_reduce_mod_l(t_u256)
+        }
+    };
+    if ed_scalar.is_zero() {
+        return None;
+    }
+    Some(ed_scalar)
+}
+
 fn random_nonce_250() -> U256 {
     let mut b = [0u8; 32];
     fill_os_random(&mut b);
