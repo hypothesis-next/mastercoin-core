@@ -183,6 +183,19 @@ def parse_activation_map(cpp_text):
     return mapping
 
 
+# Gates that are NEVER_ACTIVATED_BLOCK in the mainnet constructor but were
+# activated on mainnet by an on-chain feature-activation transaction
+# (ActivateFeature() applies it at runtime and it is replayed from the chain).
+# The constructor value is only the pre-activation default; the real mainnet
+# height is the one recorded here. FEATURE_FREEDEX (15): any property can be
+# offered for BTC on the legacy Type 20 DEx, live since block 627250 (April 2020).
+MAINNET_ONCHAIN_ACTIVATIONS = {
+    "FREEDEX_FEATURE_BLOCK": {
+        "block": 627250,
+        "rationale": "Activated on mainnet by on-chain feature activation (April 2020); the NEVER default is only pre-activation.",
+    },
+}
+
 # Phase 1 disposition registry for mainnet NEVER_ACTIVATED_BLOCK gates.
 # Every gate whose mainnet height is NEVER_ACTIVATED_BLOCK must carry an
 # explicit disposition ("PLANNED" or "RETIRED"), target, and rationale so no
@@ -202,11 +215,6 @@ MAINNET_NEVER_DISPOSITIONS = {
         "status": "RETIRED",
         "target": "Never (retired)",
         "rationale": "Permanently off on mainnet by protocol principle: no protocol trade tax (doc/mastercoin/REVIVAL-ROADMAP.md).",
-    },
-    "FREEDEX_FEATURE_BLOCK": {
-        "status": "PLANNED",
-        "target": "Phase 3/5",
-        "rationale": "Allow DEx BTC-pair trading of any token rather than MSC only.",
     },
     "FREEZENOTICE_FEATURE_BLOCK": {
         "status": "PLANNED",
@@ -312,6 +320,14 @@ def build_inventory(repo_root, dispositions=None):
                 "target": f"block {mainnet_h['value']}",
                 "rationale": "Live on mainnet.",
             }
+        elif param in MAINNET_ONCHAIN_ACTIVATIONS:
+            onchain = MAINNET_ONCHAIN_ACTIVATIONS[param]
+            entry["onchain_activation"] = {"block": onchain["block"]}
+            entry["disposition"] = {
+                "status": "ACTIVE",
+                "target": f"block {onchain['block']}, on-chain activation",
+                "rationale": onchain["rationale"],
+            }
         elif param in dispositions:
             entry["disposition"] = dict(dispositions[param])
         else:
@@ -350,6 +366,13 @@ def _height_cell(h):
     if h["never"]:
         return "NEVER (INT_MAX)"
     return str(h["value"])
+
+
+def _mainnet_cell(g):
+    cell = _height_cell(g["heights"]["mainnet"])
+    if g.get("onchain_activation"):
+        return f"{cell} default; active from {g['onchain_activation']['block']} (on-chain activation)"
+    return cell
 
 
 def _disposition_cell(d):
@@ -457,6 +480,8 @@ def _mainnet_height(gate):
     h = gate["heights"]["mainnet"]
     if h is None:
         return None
+    if gate.get("onchain_activation"):
+        return gate["onchain_activation"]["block"]
     return "NEVER" if h["never"] else h["value"]
 
 
@@ -584,7 +609,10 @@ def render_markdown(inv):
     )
     out.append("`NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:")
     out.append("the feature cannot activate at any real block height there unless a feature-")
-    out.append("activation transaction (or a code change) sets a real height.")
+    out.append("activation transaction (or a code change) sets a real height. A gate marked")
+    out.append("`default; active from N (on-chain activation)` was activated on mainnet by such a")
+    out.append("transaction at block N: its constructor value is only the pre-activation default")
+    out.append("(see `MAINNET_ONCHAIN_ACTIVATIONS` in the inventory tool).")
     out.append("")
     out.append("| Gate (activation parameter) | Feature | Mainnet | Testnet | Regtest | Mainnet Disposition | Source |")
     out.append("|---|---|---|---|---|---|---|")
@@ -594,7 +622,7 @@ def render_markdown(inv):
             feat = f"{g['feature']['constant']} ({g['feature']['id']})"
         out.append("| {p} | {f} | {a} | {b} | {c} | {d} | {s} |".format(
             p=g["parameter"], f=feat,
-            a=_height_cell(g["heights"]["mainnet"]),
+            a=_mainnet_cell(g),
             b=_height_cell(g["heights"]["testnet"]),
             c=_height_cell(g["heights"]["regtest"]),
             d=_disposition_cell(g["disposition"]),

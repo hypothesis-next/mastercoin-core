@@ -44,7 +44,9 @@ accepts (type 22) — `interpret_TradeOffer` (src/omnicore/tx.cpp:410), `interpr
 gated by `MSC_METADEX_BLOCK = 400000` (rules.cpp:255); RPC `omni_sendtrade` (rpctx.cpp:1505);
 functional tests `test/functional/omni_metadexphase3.py`, `omni_metadexprices.py`,
 `omni_dexversionsspec.py`, `omni_freedexspec.py`. Note: the "free DEx" feature allowing any token
-on BTC DEx (`FREEDEX_FEATURE_BLOCK`, rules.cpp:271) remains gated at `NEVER_ACTIVATED_BLOCK` on mainnet.
+on the BTC DEx (`FEATURE_FREEDEX`) is active on mainnet: it was activated by an on-chain feature activation
+and has been live since block 627250. `FREEDEX_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK` in the mainnet constructor
+(rules.cpp:279) is only the pre-activation default.
 
 *(Current status on `main`: Extended on L2 with a live 128-bit MetaDEx quote simulator and 2-phase
 gasless Type 25 swap relay in `mastercoin-sponsor` + `mastercoin-desktop`, pair-agnostic

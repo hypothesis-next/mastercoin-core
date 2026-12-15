@@ -6,10 +6,13 @@ regenerate with `--markdown`, and verify with `--check` (the drift-detection
 half of the operator-config inventory pattern adopted from Ductor PR #189 —
 see doc/mastercoin/DUCTOR-ADOPTION.md).
 
-Gate count: 33 (mainnet: 17 active, 14 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
+Gate count: 33 (mainnet: 18 active, 13 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
 `NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:
 the feature cannot activate at any real block height there unless a feature-
-activation transaction (or a code change) sets a real height.
+activation transaction (or a code change) sets a real height. A gate marked
+`default; active from N (on-chain activation)` was activated on mainnet by such a
+transaction at block N: its constructor value is only the pre-activation default
+(see `MAINNET_ONCHAIN_ACTIVATIONS` in the inventory tool).
 
 | Gate (activation parameter) | Feature | Mainnet | Testnet | Regtest | Mainnet Disposition | Source |
 |---|---|---|---|---|---|---|
@@ -17,7 +20,7 @@ activation transaction (or a code change) sets a real height.
 | AUTHORITY_ROTATION_BLOCK | — | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3 prereq) | src/omnicore/rules.h:202 |
 | DEXMATH_FEATURE_BLOCK | FEATURE_DEXMATH (5) | 395000 | 0 | NEVER (INT_MAX) | ACTIVE (block 395000) | src/omnicore/rules.h:178 |
 | FEES_FEATURE_BLOCK | FEATURE_FEES (9) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | RETIRED (Never (retired)) | src/omnicore/rules.h:184 |
-| FREEDEX_FEATURE_BLOCK | FEATURE_FREEDEX (15) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 3/5) | src/omnicore/rules.h:188 |
+| FREEDEX_FEATURE_BLOCK | FEATURE_FREEDEX (15) | NEVER (INT_MAX) default; active from 627250 (on-chain activation) | 0 | NEVER (INT_MAX) | ACTIVE (block 627250, on-chain activation) | src/omnicore/rules.h:188 |
 | FREEZENOTICE_FEATURE_BLOCK | FEATURE_FREEZENOTICE (14) | NEVER (INT_MAX) | 0 | NEVER (INT_MAX) | PLANNED (Phase 5) | src/omnicore/rules.h:186 |
 | GRANTEFFECTS_FEATURE_BLOCK | FEATURE_GRANTEFFECTS (4) | 394500 | 0 | NEVER (INT_MAX) | ACTIVE (block 394500) | src/omnicore/rules.h:176 |
 | MSC_ALERT_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:145 |
@@ -54,7 +57,7 @@ activation transaction (or a code change) sets a real height.
 | AMOUNTBOUNDS_FEATURE_BLOCK | PLANNED | Phase 3 prereq | Reject amounts > INT64_MAX in DEx sell offers and Send-to-Many (prereq for STM mainnet activation). |
 | AUTHORITY_ROTATION_BLOCK | PLANNED | Phase 3 prereq | Height-gated rotation from legacy Omni Foundation multisigs to fork steward sets (doc/mastercoin/authority-rotation.md). |
 | FEES_FEATURE_BLOCK | RETIRED | Never (retired) | Permanently off on mainnet by protocol principle: no protocol trade tax (doc/mastercoin/REVIVAL-ROADMAP.md). |
-| FREEDEX_FEATURE_BLOCK | PLANNED | Phase 3/5 | Allow DEx BTC-pair trading of any token rather than MSC only. |
+| FREEDEX_FEATURE_BLOCK | ACTIVE | block 627250, on-chain activation | Activated on mainnet by on-chain feature activation (April 2020); the NEVER default is only pre-activation. |
 | FREEZENOTICE_FEATURE_BLOCK | PLANNED | Phase 5 | 4,096-block (~4 week) notice period before issuers can freeze managed-property addresses. |
 | MSC_BET_BLOCK | RETIRED | Never (retired) | Abandoned 2014 betting stub (NEVER on all networks; unimplemented). |
 | MSC_DELEGATED_ISSUANCE_BLOCK | PLANNED | Phase 3 | Delegated issuance (Tx 73/74), approved 11 Dec 2026. |
