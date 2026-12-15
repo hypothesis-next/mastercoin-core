@@ -1,6 +1,7 @@
 # PQB as a Business Use-Case of the Mastercoin Quantum-Safe Layer
 
 **Author:** David Johnston (PQB)
+**Credits:** PQB designed by David Johnston; implemented and executed by Bernardo Johnston. Grind Credits framed by Antony Vo with Muse (analysis), building on David Johnston’s step-asset conclusion of April 2026.
 **Status of this document:** use-case publication accompanying two operating guides (provider, vault-owner). Status of the thing itself: a working regtest-stage demo: two separate vaults funded, ground on rented GPUs across a real network boundary, with the spends broadcast and confirmed on-chain. The Grind Credits structure described here is being designed; nothing in this repository implements it yet.
 
 **Layering, stated once and kept explicit:** the quantum-safe spend authorization this document builds on is **QSB**, the protocol feature merged into this repository (TX_QSB_BARE recognition, `QSB_BLOCK`, HORS commitments as first-class outputs). **PQB is an independent implementation on top of that layer** — a different configuration of the same ideas (hybrid hash-based one-time signature plus ECDSA co-signature, legacy script, FindAndDelete), built outside this repository. This document describes what a business built on the QSB layer looks like.
@@ -33,14 +34,16 @@ The exported packet says so itself: every packet carries a `contains_no_secret` 
 
 ## 3. The payment rail: Grind Credits
 
-**Grind Credits are a Mastercoin-layer asset priced in MSC.** Providers buy or earn Credits; owners redeem Credits against verified grind work. The flow:
+**Grind Credits are a Mastercoin-layer asset.** Providers buy or earn Credits; owners redeem Credits against verified grind work. The flow:
 
 1. An owner funds a vault and exports a packet.
 2. A provider accepts the job, staking or spending Credits per unit of search.
 3. The provider returns hits; the owner verifies each locally (about 1 ms per hit).
 4. Verified work releases Credits to the provider; unverified work releases nothing.
 
-The design intent: Credits store **payment and a claim on capacity**, never secret material. There is no secret in the work being paid for, so there is no secret to escrow. Honest status: the asset structure — issuance, pricing, redemption mechanics — is still being designed, and section 5 explains the design question that决定s its shape. A working regtest-stage demo exists; the credit rail does not yet.
+The design intent: Credits store **payment and a claim on capacity**, never secret material. There is no secret in the work being paid for, so there is no secret to escrow. Honest status: the asset structure — issuance, pricing, redemption mechanics — is still being designed, and section 5 explains the design question that decides its shape. A working regtest-stage demo exists; the credit rail does not yet. The arrangement is non-custodial throughout: no party takes custody of user funds, and nothing in it is a fee-charging privacy relay.
+
+**A note on asset types.** The Mastercoin layer holds more than one kind of asset, and the words are not interchangeable. **MSC** is the base token of the Mastercoin layer (property #1) — the layer’s own money. A **Mastercoin-layer asset** is any other property issued on the layer, under its own rules; Grind Credits are one, a pegged stablecoin would be another. **Shielded BTC** is a Mastercoin-layer asset: bitcoin deposited into the shielded pool, held as a private note on the layer, with ordinary authorization. **Quantum BTC** is the exception: a QSB vault is a Bitcoin-layer UTXO under hash-based, quantum-safe authorization — the Mastercoin layer recognizes and parses it, but the bitcoin never becomes a layer property. **Quantum shielded BTC** is a Mastercoin-layer asset again: a shielded pool note whose spend authorization is hash-based — shielded and quantum-safe at once, the end state the conversion work produces. Grind Credits are a Mastercoin-layer asset: a credit stores payment and a claim on grind capacity, never secret material and never a claim on precomputed work. What credits are priced in is a separate question, open from day one — MSC, a layer stablecoin, shielded BTC, or any asset the market settles on. Allowing MSC to convert into the asset is an available design option that would pull utility into MSC; it is not a requirement and not the assumed starting point.
 
 ## 4. The two roles, as the guides document them
 
@@ -79,7 +82,7 @@ A secondary consequence worth stating: because round stages are serially depende
 
 ## 7. Companion documents in this pull request
 
-- `doc/mastercoin/pqb-provider-guide.md` — the provider's side, cleaned of demo-specific values.
-- `doc/mastercoin/pqb-vault-owner-guide.md` — the owner's side, likewise cleaned.
+- `doc/mastercoin/PQB-PROVIDER-GUIDE.md` — the provider's side, cleaned of demo-specific values.
+- `doc/mastercoin/PQB-VAULT-OWNER-GUIDE.md` — the owner's side, likewise cleaned.
 
 Docs only. No code changes; no consensus changes. The QSB feature this use-case builds on is already merged.
