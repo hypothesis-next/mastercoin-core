@@ -12,6 +12,14 @@ values are reported explicitly as NEVER (INT_MAX).
 Anything the parser cannot read confidently is listed under UNPARSED
 with its source location instead of being guessed.
 
+One class of gate the parser cannot see in the constructors: a gate whose
+static mainnet default is NEVER_ACTIVATED_BLOCK may nevertheless be live
+on mainnet, because a feature-activation transaction (type 65534) set a
+real height at runtime. Those gates are recorded in the
+DYNAMIC_ACTIVATIONS registry below (each entry cites a primary source)
+and are reported with an ACTIVE disposition; their parsed heights still
+show the static code default, honestly labelled as such.
+
 Usage:
     feature_gate_inventory.py [--repo-root DIR]            # JSON to stdout
     feature_gate_inventory.py --markdown                   # FEATURE-GATES.md
@@ -203,11 +211,6 @@ MAINNET_NEVER_DISPOSITIONS = {
         "target": "Never (retired)",
         "rationale": "Permanently off on mainnet by protocol principle: no protocol trade tax (doc/mastercoin/REVIVAL-ROADMAP.md).",
     },
-    "FREEDEX_FEATURE_BLOCK": {
-        "status": "PLANNED",
-        "target": "Phase 3/5",
-        "rationale": "Allow DEx BTC-pair trading of any token rather than MSC only.",
-    },
     "FREEZENOTICE_FEATURE_BLOCK": {
         "status": "PLANNED",
         "target": "Phase 5",
@@ -217,11 +220,6 @@ MAINNET_NEVER_DISPOSITIONS = {
         "status": "RETIRED",
         "target": "Never (retired)",
         "rationale": "Abandoned 2014 betting stub (NEVER on all networks; unimplemented).",
-    },
-    "MSC_DELEGATED_ISSUANCE_BLOCK": {
-        "status": "PLANNED",
-        "target": "Phase 3",
-        "rationale": "Delegated issuance (Tx 73/74), approved 11 Dec 2026.",
     },
     "MSC_NFT_BLOCK": {
         "status": "PLANNED",
@@ -271,6 +269,42 @@ MAINNET_NEVER_DISPOSITIONS = {
 }
 
 
+# Dynamic activations: gates whose mainnet constructor default is
+# NEVER_ACTIVATED_BLOCK but which were activated on mainnet anyway, by an
+# on-chain feature-activation transaction (type 65534) that set a real
+# height at runtime. The static code default stays NEVER — that is what
+# rules.cpp says, and the inventory's height columns keep showing it —
+# but the activation transaction is the historical record, so these gates
+# are ACTIVE, not PLANNED. Consulted before MAINNET_NEVER_DISPOSITIONS.
+#
+# Every entry must cite a primary source: an Omni Foundation announcement
+# or incident record, or the activation transaction itself. A gate without
+# one stays in MAINNET_NEVER_DISPOSITIONS until it is confirmed to that
+# standard. (FEATURE_NONFUNGIBLE / MSC_NONFUNGIBLE_BLOCK is deliberately
+# absent: block 711,500 is the activation target in the coordinator's
+# plan and the Stage 0 replay passed that height, but no primary-source
+# confirmation has been found yet — follow-up check, see the PR for #319.)
+DYNAMIC_ACTIVATIONS = {
+    "FREEDEX_FEATURE_BLOCK": {
+        "block": 627250,
+        "date": "April 2020",
+        "source": "Omni Foundation announcement: \"Beginning with Bitcoin block 627250 ... "
+                  "it will be possible to trade any token for bitcoins\" (blog.mastercoin.org); "
+                  "Omni Core incident report, 27 Apr 2020: feature ID 15 upgrade "
+                  "\"proceeded successfully\" (omnifoundation.wordpress.com)",
+    },
+    "MSC_DELEGATED_ISSUANCE_BLOCK": {
+        "block": 702250,
+        "date": "September 2021",
+        "source": "Omni Foundation announcement: \"Beginning with Bitcoin block 702250 ... "
+                  "Feature Activation 17 (Delegated issuance of tokens) will go live\" "
+                  "(blog.mastercoin.org); Omni Core v0.11.0 release notes: \"The delegation "
+                  "of token management will go live with block 702250\" "
+                  "(github.com/OmniLayer/omnicore/releases/tag/v0.11.0)",
+    },
+}
+
+
 def build_inventory(repo_root, dispositions=None):
     if dispositions is None:
         dispositions = MAINNET_NEVER_DISPOSITIONS
@@ -312,6 +346,17 @@ def build_inventory(repo_root, dispositions=None):
                 "target": f"block {mainnet_h['value']}",
                 "rationale": "Live on mainnet.",
             }
+        elif param in DYNAMIC_ACTIVATIONS:
+            dyn = DYNAMIC_ACTIVATIONS[param]
+            entry["dynamic_activation"] = dict(dyn)
+            entry["disposition"] = {
+                "status": "ACTIVE",
+                "target": f"block {dyn['block']}, dynamic activation",
+                "rationale": (
+                    f"Activated on mainnet at block {dyn['block']} ({dyn['date']}) by a "
+                    f"feature-activation transaction (type 65534); the static code default "
+                    f"remains NEVER_ACTIVATED_BLOCK. Source: {dyn['source']}."),
+            }
         elif param in dispositions:
             entry["disposition"] = dict(dispositions[param])
         else:
@@ -338,6 +383,7 @@ def build_inventory(repo_root, dispositions=None):
         "generated_by": "contrib/mastercoin/tools/feature_gate_inventory.py",
         "sources": ["src/omnicore/rules.h", "src/omnicore/rules.cpp"],
         "never_sentinel": "NEVER_ACTIVATED_BLOCK = std::numeric_limits<int>::max() (INT_MAX)",
+        "dynamic_activations": DYNAMIC_ACTIVATIONS,
         "gate_count": len(gates),
         "gates": gates,
         "unparsed": unparsed,
@@ -585,6 +631,13 @@ def render_markdown(inv):
     out.append("`NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:")
     out.append("the feature cannot activate at any real block height there unless a feature-")
     out.append("activation transaction (or a code change) sets a real height.")
+    out.append("")
+    out.append("That exception is not hypothetical: a gate whose static default reads")
+    out.append("`NEVER (INT_MAX)` may already be live on mainnet because an activation")
+    out.append("transaction set a real height at runtime (dynamic activation). Such gates")
+    out.append("keep `NEVER (INT_MAX)` in the Mainnet column — that is the code default —")
+    out.append("but carry an `ACTIVE (block …, dynamic activation)` disposition, recorded")
+    out.append("in the generator's DYNAMIC_ACTIVATIONS registry with its primary source.")
     out.append("")
     out.append("| Gate (activation parameter) | Feature | Mainnet | Testnet | Regtest | Mainnet Disposition | Source |")
     out.append("|---|---|---|---|---|---|---|")
