@@ -1,5 +1,8 @@
 #include <omnicore/createpayload.h>
+#include <omnicore/dbspinfo.h>
 #include <omnicore/nftdb.h>
+#include <omnicore/parse_string.h>
+#include <omnicore/peg.h>
 #include <omnicore/rpcvalues.h>
 #include <omnicore/rpcrequirements.h>
 #include <omnicore/omnicore.h>
@@ -793,6 +796,341 @@ static UniValue omni_createpayload_anydata(const JSONRPCRequest& request)
     return HexStr(payload.begin(), payload.end());
 }
 
+static bool isBondPropertyDivisibleForPeg(uint32_t peggedPropertyId)
+{
+    CMPSPInfo::Entry sp;
+    if (pDbSpInfo != nullptr && pDbSpInfo->getSP(peggedPropertyId, sp) && sp.peg_flag && sp.bond_property > 0) {
+        return isPropertyDivisible(sp.bond_property);
+    }
+    return true;
+}
+
+static int64_t ParsePegAmountAllowZero(const UniValue& value, bool isDivisible)
+{
+    const std::string& s = value.get_str();
+    if (s.empty()) {
+        throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+    }
+    int64_t amount = mastercore::StrToInt64(s, isDivisible);
+    if (amount < 0) {
+        throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+    }
+    if (amount == 0) {
+        // Distinguish explicit zero ("0", "0.0", "0.00000000") from StrToInt64 parse failure
+        bool hasDigit = false;
+        int dots = 0;
+        for (char c : s) {
+            if (c == '0') {
+                hasDigit = true;
+            } else if (c == '.' && isDivisible && dots == 0) {
+                ++dots;
+            } else {
+                throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+            }
+        }
+        if (!hasDigit) {
+            throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount");
+        }
+    }
+    return amount;
+}
+
+static std::vector<std::string> ParsePegOraclesArray(const UniValue& value)
+{
+    if (!value.isArray()) {
+        throw JSONRPCError(RPC_TYPE_ERROR, "Oracles must be a JSON array of addresses");
+    }
+    if (value.size() > PEG_MAX_ORACLES) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Too many oracle addresses (maximum 15)");
+    }
+    std::vector<std::string> oracles;
+    oracles.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        std::string addr = ParseAddress(value[i]);
+        for (const auto& existing : oracles) {
+            if (existing == addr) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Duplicate oracle address");
+            }
+        }
+        oracles.push_back(std::move(addr));
+    }
+    return oracles;
+}
+
+static UniValue omni_createpayload_issuancepegged(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_issuancepegged",
+       "\nCreates the Type 54 payload with trailing peg configuration block for a new pegged property (FEATURE_PEGGED).\n",
+       {
+           {"ecosystem", RPCArg::Type::NUM, RPCArg::Optional::NO, "the ecosystem to create the tokens in (1 for main ecosystem, 2 for test ecosystem)\n"},
+           {"type", RPCArg::Type::NUM, RPCArg::Optional::NO, "the type of the tokens to create: (1 for indivisible tokens, 2 for divisible tokens)\n"},
+           {"previousid", RPCArg::Type::NUM, RPCArg::Optional::NO, "an identifier of a predecessor token (use 0 for new tokens)\n"},
+           {"category", RPCArg::Type::STR, RPCArg::Optional::NO, "a category for the new tokens (can be \"\")\n"},
+           {"subcategory", RPCArg::Type::STR, RPCArg::Optional::NO, "a subcategory for the new tokens (can be \"\")\n"},
+           {"name", RPCArg::Type::STR, RPCArg::Optional::NO, "the name of the new tokens to create\n"},
+           {"url", RPCArg::Type::STR, RPCArg::Optional::NO, "a URL for further information about the new tokens (can be \"\")\n"},
+           {"data", RPCArg::Type::STR, RPCArg::Optional::NO, "a description for the new tokens (can be \"\")\n"},
+           {"pegmode", RPCArg::Type::NUM, RPCArg::Optional::NO, "peg mode: 1 for Phase A (in-kind ratio), 2 for Phase B (USD parity via t-of-n oracles)\n"},
+           {"bondpropertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the collateral bond property identifier\n"},
+           {"rationum", RPCArg::Type::NUM, RPCArg::Optional::NO, "Phase A fixed ratio numerator (0 for Phase B)\n"},
+           {"ratioden", RPCArg::Type::NUM, RPCArg::Optional::NO, "Phase A fixed ratio denominator (0 for Phase B)\n"},
+           {"coveragebufferbps", RPCArg::Type::NUM, RPCArg::Optional::NO, "Phase B coverage buffer in basis points (>= 10000, e.g. 12000; 0 for Phase A)\n"},
+           {"epochblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "settlement epoch length in blocks (> 0, e.g. 6)\n"},
+           {"minredeem", RPCArg::Type::STR, RPCArg::Optional::NO, "minimum redemption request size in pegged property units\n"},
+           {"withdrawdelayblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "timelock delay in blocks for excess bond withdrawals (> 0, e.g. 144)\n"},
+           {"oraclethreshold", RPCArg::Type::NUM, RPCArg::Optional::NO, "Phase B t-of-n oracle threshold (0 for Phase A)\n"},
+           {"oracles", RPCArg::Type::ARR, RPCArg::Optional::NO, "Phase B oracle addresses ([] for Phase A)",
+               {
+                   {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "an oracle Bitcoin address"},
+               }},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_issuancepegged", "1 2 0 \"Finance\" \"InKind\" \"BondedOMNI\" \"\" \"\" 1 1 1 1 0 6 \"1.0\" 144 0 \"[]\"")
+           + HelpExampleRpc("omni_createpayload_issuancepegged", "1, 2, 0, \"Finance\", \"InKind\", \"BondedOMNI\", \"\", \"\", 1, 1, 1, 1, 0, 6, \"1.0\", 144, 0, []")
+       }
+    }.Check(request);
+
+    uint8_t ecosystem = ParseEcosystem(request.params[0]);
+    uint16_t type = ParsePropertyType(request.params[1]);
+    uint32_t previousId = ParsePreviousPropertyId(request.params[2]);
+    std::string category = ParseText(request.params[3]);
+    std::string subcategory = ParseText(request.params[4]);
+    std::string name = ParseText(request.params[5]);
+    std::string url = ParseText(request.params[6]);
+    std::string data = ParseText(request.params[7]);
+
+    RequirePropertyName(name);
+
+    int64_t pegModeRaw = request.params[8].getInt<int64_t>();
+    if (pegModeRaw != PEG_MODE_PHASE_A && pegModeRaw != PEG_MODE_PHASE_B) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Peg mode must be 1 (Phase A in-kind) or 2 (Phase B USD parity)");
+    }
+    uint8_t pegMode = static_cast<uint8_t>(pegModeRaw);
+    uint32_t bondPropertyId = ParsePropertyId(request.params[9]);
+
+    int64_t ratioNumRaw = request.params[10].getInt<int64_t>();
+    int64_t ratioDenRaw = request.params[11].getInt<int64_t>();
+    int64_t covBufRaw = request.params[12].getInt<int64_t>();
+    int64_t epochBlocksRaw = request.params[13].getInt<int64_t>();
+    int64_t minRedeem = ParseAmount(request.params[14], static_cast<int>(type));
+    int64_t withdrawDelayRaw = request.params[15].getInt<int64_t>();
+    int64_t thresholdRaw = request.params[16].getInt<int64_t>();
+    std::vector<std::string> oracles = ParsePegOraclesArray(request.params[17]);
+
+    if (ratioNumRaw < 0 || ratioDenRaw < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Ratio numerator and denominator must be non-negative");
+    }
+    if (covBufRaw < 0 || covBufRaw > 65535 || epochBlocksRaw < 1 || epochBlocksRaw > 65535 ||
+        withdrawDelayRaw < 1 || withdrawDelayRaw > 65535) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Coverage buffer, epoch blocks, or withdraw delay out of uint16 range");
+    }
+    if (thresholdRaw < 0 || thresholdRaw > PEG_MAX_ORACLES) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Oracle threshold out of range (0..15)");
+    }
+    if (pegMode == PEG_MODE_PHASE_A) {
+        if (ratioNumRaw == 0 || ratioDenRaw == 0 || covBufRaw != 0 || thresholdRaw != 0 || !oracles.empty()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Phase A requires non-zero ratio and zero coveragebufferbps/oracles");
+        }
+    } else {
+        if (ratioNumRaw != 0 || ratioDenRaw != 0 || covBufRaw < PEG_MIN_COVERAGE_BUFFER_BPS ||
+            thresholdRaw < 1 || static_cast<size_t>(thresholdRaw) > oracles.size()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Phase B requires zero ratio, coveragebufferbps >= 10000, and 1 <= threshold <= oracles.size()");
+        }
+    }
+
+    std::vector<unsigned char> payload = CreatePayload_IssuancePegged(
+        ecosystem,
+        type,
+        previousId,
+        category,
+        subcategory,
+        name,
+        url,
+        data,
+        pegMode,
+        bondPropertyId,
+        static_cast<uint64_t>(ratioNumRaw),
+        static_cast<uint64_t>(ratioDenRaw),
+        static_cast<uint16_t>(covBufRaw),
+        static_cast<uint16_t>(epochBlocksRaw),
+        static_cast<uint64_t>(minRedeem),
+        static_cast<uint16_t>(withdrawDelayRaw),
+        static_cast<uint8_t>(thresholdRaw),
+        oracles);
+
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_bonddeposit(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_bonddeposit",
+       "\nCreates the Type 57 payload to deposit bond collateral into a pegged property's BOND_RESERVE.\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the pegged property identifier\n"},
+           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount of bond collateral to deposit (in bond property units)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_bonddeposit", "3 \"100.0\"")
+           + HelpExampleRpc("omni_createpayload_bonddeposit", "3, \"100.0\"")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t amount = ParseAmount(request.params[1], isBondPropertyDivisibleForPeg(propertyId));
+
+    std::vector<unsigned char> payload = CreatePayload_BondDeposit(propertyId, static_cast<uint64_t>(amount));
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_issueagainstbond(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_issueagainstbond",
+       "\nCreates the Type 58 payload to issue pegged units against bonded collateral.\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the pegged property identifier\n"},
+           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount of pegged tokens to issue\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_issueagainstbond", "3 \"50.0\"")
+           + HelpExampleRpc("omni_createpayload_issueagainstbond", "3, \"50.0\"")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t amount = ParseAmount(request.params[1], isPropertyDivisible(propertyId));
+
+    std::vector<unsigned char> payload = CreatePayload_IssueAgainstBond(propertyId, static_cast<uint64_t>(amount));
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_redeemrequest(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_redeemrequest",
+       "\nCreates the Type 59 payload to queue pegged units in REDEEM_RESERVE for epoch settlement.\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the pegged property identifier\n"},
+           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount of pegged tokens to queue for redemption (\"0\" cancels queued requests)\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_redeemrequest", "3 \"25.0\"")
+           + HelpExampleRpc("omni_createpayload_redeemrequest", "3, \"25.0\"")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t amount = ParsePegAmountAllowZero(request.params[1], isPropertyDivisible(propertyId));
+
+    std::vector<unsigned char> payload = CreatePayload_RedeemRequest(propertyId, static_cast<uint64_t>(amount));
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_bondwithdraw(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_bondwithdraw",
+       "\nCreates the Type 60 payload to request (0), execute (1), or cancel (2) a timelocked excess bond withdrawal.\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the pegged property identifier\n"},
+           {"amount", RPCArg::Type::STR, RPCArg::Optional::NO, "the amount of excess bond collateral to withdraw (\"0\" allowed for execute/cancel)\n"},
+           {"action", RPCArg::Type::NUM, RPCArg::Optional::NO, "withdrawal action: 0 = request, 1 = execute, 2 = cancel\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_bondwithdraw", "3 \"10.0\" 0")
+           + HelpExampleRpc("omni_createpayload_bondwithdraw", "3, \"10.0\", 0")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t actionRaw = request.params[2].getInt<int64_t>();
+    if (actionRaw < 0 || actionRaw > 2) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Bond withdraw action must be 0 (request), 1 (execute), or 2 (cancel)");
+    }
+    bool bondDivisible = isBondPropertyDivisibleForPeg(propertyId);
+    int64_t amount = (actionRaw == 0)
+        ? ParseAmount(request.params[1], bondDivisible)
+        : ParsePegAmountAllowZero(request.params[1], bondDivisible);
+
+    std::vector<unsigned char> payload = CreatePayload_BondWithdraw(
+        propertyId, static_cast<uint64_t>(amount), static_cast<uint8_t>(actionRaw));
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_priceattestation(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_priceattestation",
+       "\nCreates the Type 61 payload for an oracle USD price and optional bridge backed-supply attestation.\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the Phase B pegged property identifier\n"},
+           {"price", RPCArg::Type::STR, RPCArg::Optional::NO, "USD price per whole bond unit with up to 8 decimals (scaled to 10^8)\n"},
+           {"backedsupply", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "attested backing supply for bridge bonds in bond units (default: \"0\")\n"},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_priceattestation", "3 \"65000.0\"")
+           + HelpExampleRpc("omni_createpayload_priceattestation", "3, \"65000.0\"")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t price1e8 = ParseAmount(request.params[1], true);
+    int64_t backedSupply = (request.params.size() > 2 && !request.params[2].isNull())
+        ? ParsePegAmountAllowZero(request.params[2], isBondPropertyDivisibleForPeg(propertyId))
+        : 0;
+
+    std::vector<unsigned char> payload = CreatePayload_PriceAttestation(
+        propertyId, static_cast<uint64_t>(price1e8), static_cast<uint64_t>(backedSupply));
+    return HexStr(payload.begin(), payload.end());
+}
+
+static UniValue omni_createpayload_oraclesetupdate(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_createpayload_oraclesetupdate",
+       "\nCreates the Type 62 payload to schedule a timelocked t-of-n oracle set rotation.\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::NO, "the Phase B pegged property identifier\n"},
+           {"oraclethreshold", RPCArg::Type::NUM, RPCArg::Optional::NO, "new t-of-n threshold (1..15)\n"},
+           {"oracles", RPCArg::Type::ARR, RPCArg::Optional::NO, "new oracle Bitcoin addresses (1..15 distinct addresses)",
+               {
+                   {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "an oracle Bitcoin address"},
+               }},
+       },
+       RPCResult{
+           RPCResult::Type::STR_HEX, "payload", "the hex-encoded payload",
+       },
+       RPCExamples{
+           HelpExampleCli("omni_createpayload_oraclesetupdate", "3 2 \"[\\\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\\\",\\\"1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh\\\"]\"")
+           + HelpExampleRpc("omni_createpayload_oraclesetupdate", "3, 2, [\"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P\", \"1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh\"]")
+       }
+    }.Check(request);
+
+    uint32_t propertyId = ParsePropertyId(request.params[0]);
+    int64_t thresholdRaw = request.params[1].getInt<int64_t>();
+    std::vector<std::string> oracles = ParsePegOraclesArray(request.params[2]);
+    if (thresholdRaw < 1 || thresholdRaw > PEG_MAX_ORACLES || static_cast<size_t>(thresholdRaw) > oracles.size()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Oracle threshold must satisfy 1 <= threshold <= oracles.size() <= 15");
+    }
+
+    std::vector<unsigned char> payload = CreatePayload_OracleSetUpdate(
+        propertyId, static_cast<uint8_t>(thresholdRaw), oracles);
+    return HexStr(payload.begin(), payload.end());
+}
+
 static const CRPCCommand commands[] =
 { //  category                         name                                      actor (function)                         okSafeMode
   //  -------------------------------- ----------------------------------------- ---------------------------------------- ----------
@@ -802,13 +1140,14 @@ static const CRPCCommand commands[] =
     { "omni layer (payload creation)", "omni_createpayload_dexsell",             &omni_createpayload_dexsell,             {"propertyidforsale", "amountforsale", "amountdesired", "paymentwindow", "minacceptfee", "action"} },
     { "omni layer (payload creation)", "omni_createpayload_dexaccept",           &omni_createpayload_dexaccept,           {"propertyid", "amount"} },
     { "omni layer (payload creation)", "omni_createpayload_sto",                 &omni_createpayload_sto,                 {"propertyid", "amount", "distributionproperty"} },
-    { "omni layer (payload creation)", "omni_createpayload_grant",               &omni_createpayload_grant,               {"propertyid", "amount", "memo"} },
+    { "omni layer (payload creation)", "omni_createpayload_grant",               &omni_createpayload_grant,               {"propertyid", "amount", "grantdata"} },
     { "omni layer (payload creation)", "omni_createpayload_revoke",              &omni_createpayload_revoke,              {"propertyid", "amount", "memo"} },
     { "omni layer (payload creation)", "omni_createpayload_changeissuer",        &omni_createpayload_changeissuer,        {"propertyid"} },
     { "omni layer (payload creation)", "omni_createpayload_trade",               &omni_createpayload_trade,               {"propertyidforsale", "amountforsale", "propertiddesired", "amountdesired"} },
     { "omni layer (payload creation)", "omni_createpayload_issuancefixed",       &omni_createpayload_issuancefixed,       {"ecosystem", "type", "previousid", "category", "subcategory", "name", "url", "data", "amount"} },
     { "omni layer (payload creation)", "omni_createpayload_issuancecrowdsale",   &omni_createpayload_issuancecrowdsale,   {"ecosystem", "type", "previousid", "category", "subcategory", "name", "url", "data", "propertyiddesired", "tokensperunit", "deadline", "earlybonus", "issuerpercentage"} },
     { "omni layer (payload creation)", "omni_createpayload_issuancemanaged",     &omni_createpayload_issuancemanaged,     {"ecosystem", "type", "previousid", "category", "subcategory", "name", "url", "data"} },
+    { "omni layer (payload creation)", "omni_createpayload_issuancepegged",      &omni_createpayload_issuancepegged,      {"ecosystem", "type", "previousid", "category", "subcategory", "name", "url", "data", "pegmode", "bondpropertyid", "rationum", "ratioden", "coveragebufferbps", "epochblocks", "minredeem", "withdrawdelayblocks", "oraclethreshold", "oracles"} },
     { "omni layer (payload creation)", "omni_createpayload_closecrowdsale",      &omni_createpayload_closecrowdsale,      {"propertyid"} },
     { "omni layer (payload creation)", "omni_createpayload_canceltradesbyprice", &omni_createpayload_canceltradesbyprice, {"propertyidforsale", "amountforsale", "propertiddesired", "amountdesired"} },
     { "omni layer (payload creation)", "omni_createpayload_canceltradesbypair",  &omni_createpayload_canceltradesbypair,  {"propertyidforsale", "propertiddesired"} },
@@ -822,6 +1161,12 @@ static const CRPCCommand commands[] =
     { "omni layer (payload creation)", "omni_createpayload_anydata",             &omni_createpayload_anydata,             {"data"} },
     { "omni layer (payload creation)", "omni_createpayload_sendnonfungible",     &omni_createpayload_sendnonfungible,     {"propertyid", "tokenstart", "tokenend"} },
     { "omni layer (payload creation)", "omni_createpayload_setnonfungibledata",  &omni_createpayload_setnonfungibledata,  {"propertyid", "tokenstart", "tokenend", "issuer", "data"} },
+    { "omni layer (payload creation)", "omni_createpayload_bonddeposit",         &omni_createpayload_bonddeposit,         {"propertyid", "amount"} },
+    { "omni layer (payload creation)", "omni_createpayload_issueagainstbond",    &omni_createpayload_issueagainstbond,    {"propertyid", "amount"} },
+    { "omni layer (payload creation)", "omni_createpayload_redeemrequest",       &omni_createpayload_redeemrequest,       {"propertyid", "amount"} },
+    { "omni layer (payload creation)", "omni_createpayload_bondwithdraw",        &omni_createpayload_bondwithdraw,        {"propertyid", "amount", "action"} },
+    { "omni layer (payload creation)", "omni_createpayload_priceattestation",    &omni_createpayload_priceattestation,    {"propertyid", "price", "backedsupply"} },
+    { "omni layer (payload creation)", "omni_createpayload_oraclesetupdate",     &omni_createpayload_oraclesetupdate,     {"propertyid", "oraclethreshold", "oracles"} },
 };
 
 void RegisterOmniPayloadCreationRPCCommands(CRPCTable &tableRPC)

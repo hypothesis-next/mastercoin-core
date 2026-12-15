@@ -384,6 +384,48 @@ std::vector<unsigned char> CreatePayload_IssuanceManaged(uint8_t ecosystem, uint
     return payload;
 }
 
+std::vector<unsigned char> CreatePayload_IssuancePegged(uint8_t ecosystem, uint16_t propertyType, uint32_t previousPropertyId, std::string category,
+                                                        std::string subcategory, std::string name, std::string url, std::string data,
+                                                        uint8_t pegMode, uint32_t bondPropertyId, uint64_t ratioNum, uint64_t ratioDen,
+                                                        uint16_t coverageBufferBps, uint16_t epochBlocks, uint64_t minRedeem,
+                                                        uint16_t withdrawDelayBlocks, uint8_t oracleThreshold,
+                                                        const std::vector<std::string>& oracles)
+{
+    std::vector<unsigned char> payload = CreatePayload_IssuanceManaged(
+        ecosystem, propertyType, previousPropertyId, category, subcategory, name, url, data);
+
+    uint8_t pegFlag = 1;
+    SwapByteOrder32(bondPropertyId);
+    SwapByteOrder64(ratioNum);
+    SwapByteOrder64(ratioDen);
+    SwapByteOrder16(coverageBufferBps);
+    SwapByteOrder16(epochBlocks);
+    SwapByteOrder64(minRedeem);
+    SwapByteOrder16(withdrawDelayBlocks);
+
+    PUSH_BACK_BYTES(payload, pegFlag);
+    PUSH_BACK_BYTES(payload, pegMode);
+    PUSH_BACK_BYTES(payload, bondPropertyId);
+    PUSH_BACK_BYTES(payload, ratioNum);
+    PUSH_BACK_BYTES(payload, ratioDen);
+    PUSH_BACK_BYTES(payload, coverageBufferBps);
+    PUSH_BACK_BYTES(payload, epochBlocks);
+    PUSH_BACK_BYTES(payload, minRedeem);
+    PUSH_BACK_BYTES(payload, withdrawDelayBlocks);
+    PUSH_BACK_BYTES(payload, oracleThreshold);
+
+    uint8_t count = static_cast<uint8_t>(oracles.size() > 15 ? 15 : oracles.size());
+    PUSH_BACK_BYTES(payload, count);
+    for (size_t i = 0; i < count; ++i) {
+        std::string addr = oracles[i];
+        if (addr.size() > 255) addr = addr.substr(0, 255);
+        payload.insert(payload.end(), addr.begin(), addr.end());
+        payload.push_back('\0');
+    }
+
+    return payload;
+}
+
 std::vector<unsigned char> CreatePayload_CloseCrowdsale(uint32_t propertyId)
 {
     std::vector<unsigned char> payload;
@@ -440,6 +482,117 @@ std::vector<unsigned char> CreatePayload_Revoke(uint32_t propertyId, uint64_t am
     payload.insert(payload.end(), memo.begin(), memo.end());
     payload.push_back('\0');
 
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_BondDeposit(uint32_t propertyId, uint64_t amount)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 57;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_IssueAgainstBond(uint32_t propertyId, uint64_t amount)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 58;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_RedeemRequest(uint32_t propertyId, uint64_t amount)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 59;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_BondWithdraw(uint32_t propertyId, uint64_t amount, uint8_t action)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 60;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(amount);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, amount);
+    PUSH_BACK_BYTES(payload, action);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_PriceAttestation(uint32_t propertyId, uint64_t price, uint64_t backedSupply)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 61;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+    SwapByteOrder64(price);
+    SwapByteOrder64(backedSupply);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, price);
+    PUSH_BACK_BYTES(payload, backedSupply);
+    return payload;
+}
+
+std::vector<unsigned char> CreatePayload_OracleSetUpdate(uint32_t propertyId, uint8_t oracleThreshold, const std::vector<std::string>& oracles)
+{
+    std::vector<unsigned char> payload;
+    uint16_t messageVer = 0;
+    uint16_t messageType = 62;
+    SwapByteOrder16(messageVer);
+    SwapByteOrder16(messageType);
+    SwapByteOrder32(propertyId);
+
+    PUSH_BACK_BYTES(payload, messageVer);
+    PUSH_BACK_BYTES(payload, messageType);
+    PUSH_BACK_BYTES(payload, propertyId);
+    PUSH_BACK_BYTES(payload, oracleThreshold);
+    uint8_t count = static_cast<uint8_t>(oracles.size() > 15 ? 15 : oracles.size());
+    PUSH_BACK_BYTES(payload, count);
+    for (size_t i = 0; i < count; ++i) {
+        const std::string& addr = oracles[i];
+        payload.insert(payload.end(), addr.begin(), addr.end());
+        payload.push_back('\0');
+    }
     return payload;
 }
 

@@ -16,12 +16,14 @@ BOOST_AUTO_TEST_CASE(empty_tally)
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, ACCEPT_RESERVE));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, PENDING));
     BOOST_CHECK_EQUAL(0, tally.getMoney(0, METADEX_RESERVE));
+    BOOST_CHECK_EQUAL(0, tally.getMoney(0, BOND_RESERVE));
+    BOOST_CHECK_EQUAL(0, tally.getMoney(0, REDEEM_RESERVE));
     // TallyType out of range:
-    BOOST_CHECK_EQUAL(0, tally.getMoney(0, static_cast<TallyType>(5)));
-    BOOST_CHECK_EQUAL(0, tally.getMoney(0, static_cast<TallyType>(6)));
+    BOOST_CHECK_EQUAL(0, tally.getMoney(0, TALLY_TYPE_COUNT));
+    BOOST_CHECK_EQUAL(0, tally.getMoney(0, static_cast<TallyType>(TALLY_TYPE_COUNT + 1)));
     // TallyType out of range:
-    BOOST_CHECK(!tally.updateMoney(0, 1, static_cast<TallyType>(5)));
-    BOOST_CHECK(!tally.updateMoney(0, 1, static_cast<TallyType>(6)));
+    BOOST_CHECK(!tally.updateMoney(0, 1, TALLY_TYPE_COUNT));
+    BOOST_CHECK(!tally.updateMoney(0, 1, static_cast<TallyType>(TALLY_TYPE_COUNT + 1)));
 
     BOOST_CHECK_EQUAL(0, tally.init());
     BOOST_CHECK_EQUAL(0, tally.next());

@@ -13,6 +13,7 @@
 
 #include <map>
 #include <string>
+#include <type_traits>
 
 /** LevelDB based storage for currencies, smart properties and tokens.
  *
@@ -93,6 +94,39 @@ public:
         //   (block, idx) -> delegate
         std::map<std::pair<int, int>, std::string > historicalDelegates;
 
+        // Pegged currency fields (PEG-DESIGN.md §3, §8, §9.2; gated by FEATURE_PEGGED)
+        bool peg_flag;
+        int32_t last_grant_block; // Last block height of a Type 55 grant on this property (Rule 6 re-baseline guard)
+        int32_t peg_creation_block;
+        uint8_t peg_mode; // 0=none, 1=Phase A (in-kind), 2=Phase B (USD parity)
+        uint32_t bond_property;
+        uint64_t ratio_num;
+        uint64_t ratio_den;
+        uint16_t coverage_buffer_bps;
+        uint16_t epoch_blocks;
+        uint64_t min_redeem;
+        uint16_t withdraw_delay_blocks;
+        int64_t bond_total;
+        int64_t bond_supply_at_deposit;
+        int64_t rounding_dust_bound;
+        int64_t sunk_windfall_bond;
+        uint64_t last_price;
+        int32_t last_attestation_block;
+        uint64_t pending_price;
+        int32_t pending_block;
+        uint64_t next_pending_price;
+        int32_t next_pending_block;
+        uint64_t active_backed_supply;
+        bool is_bridge_bond;
+        bool issuance_breaker_active;
+        uint64_t breaker_candidate_price;
+        int32_t breaker_trigger_block;
+        uint8_t oracle_threshold;
+        std::vector<std::string> oracles;
+        uint8_t pending_oracle_threshold;
+        std::vector<std::string> pending_oracles;
+        int32_t pending_oracle_effective_block;
+
         Entry();
 
         SERIALIZE_METHODS(Entry, obj) {
@@ -124,8 +158,62 @@ public:
             READWRITE(obj.historicalData);
             READWRITE(obj.historicalIssuers);
             READWRITE(obj.historicalDelegates);
+            if constexpr (std::is_same_v<Operation, CSerActionUnserialize>) {
+                // Legacy MP_spinfo records written prior to FEATURE_PEGGED end after
+                // historicalDelegates. Guard peg_flag and optional last_grant_block
+                // deserialization so existing DBs deserialize cleanly without EOF.
+                if (!s.empty()) {
+                    READWRITE(obj.peg_flag);
+                } else {
+                    obj.peg_flag = false;
+                }
+                if (!obj.peg_flag) {
+                    obj.resetPegFields();
+                    if (!s.empty()) {
+                        READWRITE(obj.last_grant_block);
+                    }
+                }
+            } else {
+                READWRITE(obj.peg_flag);
+                if (!obj.peg_flag && obj.last_grant_block != 0) {
+                    READWRITE(obj.last_grant_block);
+                }
+            }
+            if (obj.peg_flag) {
+                READWRITE(obj.last_grant_block);
+                READWRITE(obj.peg_creation_block);
+                READWRITE(obj.peg_mode);
+                READWRITE(VARINT(obj.bond_property));
+                READWRITE(obj.ratio_num);
+                READWRITE(obj.ratio_den);
+                READWRITE(obj.coverage_buffer_bps);
+                READWRITE(obj.epoch_blocks);
+                READWRITE(obj.min_redeem);
+                READWRITE(obj.withdraw_delay_blocks);
+                READWRITE(obj.bond_total);
+                READWRITE(obj.bond_supply_at_deposit);
+                READWRITE(obj.rounding_dust_bound);
+                READWRITE(obj.sunk_windfall_bond);
+                READWRITE(obj.last_price);
+                READWRITE(obj.last_attestation_block);
+                READWRITE(obj.pending_price);
+                READWRITE(obj.pending_block);
+                READWRITE(obj.next_pending_price);
+                READWRITE(obj.next_pending_block);
+                READWRITE(obj.active_backed_supply);
+                READWRITE(obj.is_bridge_bond);
+                READWRITE(obj.issuance_breaker_active);
+                READWRITE(obj.breaker_candidate_price);
+                READWRITE(obj.breaker_trigger_block);
+                READWRITE(obj.oracle_threshold);
+                READWRITE(obj.oracles);
+                READWRITE(obj.pending_oracle_threshold);
+                READWRITE(obj.pending_oracles);
+                READWRITE(obj.pending_oracle_effective_block);
+            }
         }
 
+        void resetPegFields();
         bool isDivisible() const;
         void print() const;
 

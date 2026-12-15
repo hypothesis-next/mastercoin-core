@@ -55,6 +55,8 @@ const uint16_t FEATURE_SEND_TO_MANY = 19;
 const uint16_t FEATURE_NFTS = 20;
 //! Feature identifier to reject token amounts above the signed 64-bit range in DEx sell offers and send-to-many transactions
 const uint16_t FEATURE_AMOUNTBOUNDS = 21;
+//! Feature identifier to enable protocol-level pegged currencies (PEG-DESIGN.md, types 57-62 & type 54 peg flag)
+const uint16_t FEATURE_PEGGED = 22;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
@@ -188,6 +190,10 @@ public:
     int NONFUNGIBLETOKEN_ISSUER_DATA;
     //! Block to reject token amounts above the signed 64-bit range in DEx sell offers and send-to-many transactions
     int AMOUNTBOUNDS_FEATURE_BLOCK;
+    //! Block to enable protocol-level pegged currencies (types 57-62 & type 54 peg flag).
+    //! Default-initialized to NEVER_ACTIVATED_BLOCK (INT_MAX) so derived consensus params
+    //! (including CSigNetConsensusParams) stay inert unless explicitly activated.
+    int PEGGED_FEATURE_BLOCK{std::numeric_limits<int>::max()};
 
     //! Block at which the authorized sender sets for feature activation,
     //! deactivation and alerts rotate from the legacy (Omni Foundation) sets

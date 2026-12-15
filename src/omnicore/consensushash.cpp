@@ -10,7 +10,10 @@
 #include <omnicore/mdex.h>
 #include <omnicore/log.h>
 #include <omnicore/parse_string.h>
+#include <omnicore/peg.h>
+#include <omnicore/rules.h>
 #include <omnicore/sp.h>
+#include <omnicore/utilsbitcoin.h>
 
 #include <arith_uint256.h>
 #include <uint256.h>
@@ -41,18 +44,44 @@ bool ShouldConsensusHashBlock(int block) {
 }
 
 // Generates a consensus string for hashing based on a tally object
-std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string& address, const uint32_t propertyId)
+std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string& address, const uint32_t propertyId, bool includePegReserves)
 {
     int64_t balance = tallyObj.getMoney(propertyId, BALANCE);
     int64_t sellOfferReserve = tallyObj.getMoney(propertyId, SELLOFFER_RESERVE);
     int64_t acceptReserve = tallyObj.getMoney(propertyId, ACCEPT_RESERVE);
     int64_t metaDExReserve = tallyObj.getMoney(propertyId, METADEX_RESERVE);
 
+    if (includePegReserves) {
+        int64_t bondReserve = tallyObj.getMoney(propertyId, BOND_RESERVE);
+        int64_t redeemReserve = tallyObj.getMoney(propertyId, REDEEM_RESERVE);
+        if (!balance && !sellOfferReserve && !acceptReserve && !metaDExReserve && !bondReserve && !redeemReserve) return "";
+        return strprintf("%s|%d|%d|%d|%d|%d|%d|%d",
+                address, propertyId, balance, sellOfferReserve, acceptReserve, metaDExReserve, bondReserve, redeemReserve);
+    }
+
     // return a blank string if all balances are empty
     if (!balance && !sellOfferReserve && !acceptReserve && !metaDExReserve) return "";
 
     return strprintf("%s|%d|%d|%d|%d|%d",
             address, propertyId, balance, sellOfferReserve, acceptReserve, metaDExReserve);
+}
+
+std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string& address, const uint32_t propertyId)
+{
+    return GenerateConsensusString(tallyObj, address, propertyId, false);
+}
+
+// Generates a Stage 7 consensus string for a flagged pegged property (PEG-DESIGN.md §6.2)
+std::string GeneratePegPropertyConsensusString(const uint32_t propertyId, const CMPSPInfo::Entry& sp)
+{
+    return strprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+            propertyId, sp.bond_total, sp.bond_supply_at_deposit,
+            sp.rounding_dust_bound, sp.sunk_windfall_bond,
+            sp.last_price, sp.last_attestation_block,
+            sp.pending_price, sp.pending_block,
+            sp.next_pending_price, sp.next_pending_block,
+            sp.active_backed_supply, sp.is_bridge_bond ? 1 : 0,
+            sp.issuance_breaker_active ? 1 : 0, sp.breaker_trigger_block);
 }
 
 // Generates a consensus string for hashing based on a DEx sell offer object
@@ -150,6 +179,8 @@ uint256 GetConsensusHash()
 
     if (msc_debug_consensus_hash) PrintToLog("Beginning generation of current consensus hash...\n");
 
+    const bool includePeg = IsFeatureActivated(FEATURE_PEGGED, GetHeight());
+
     // Balances - loop through the tally map, updating the sha context with the data from each balance and tally type
     // Placeholders:  "address|propertyid|balance|selloffer_reserve|accept_reserve|metadex_reserve"
     // Sort alphabetically first
@@ -163,7 +194,7 @@ uint256 GetConsensusHash()
         tally.init();
         uint32_t propertyId = 0;
         while (0 != (propertyId = (tally.next()))) {
-            std::string dataStr = GenerateConsensusString(tally, address, propertyId);
+            std::string dataStr = GenerateConsensusString(tally, address, propertyId, includePeg);
             if (dataStr.empty()) continue; // skip empty balances
             if (msc_debug_consensus_hash) PrintToLog("Adding balance data to consensus hash: %s\n", dataStr);
             hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
@@ -262,6 +293,43 @@ uint256 GetConsensusHash()
         }
     }
 
+    // Stage 7 (PEG-DESIGN.md §6.2, gated by FEATURE_PEGGED): flagged property bond & price state
+    if (includePeg) {
+        for (uint8_t ecosystem = 1; ecosystem <= 2; ecosystem++) {
+            uint32_t startPropertyId = (ecosystem == 1) ? 1 : TEST_ECO_PROPERTY_1;
+            for (uint32_t propertyId = startPropertyId; propertyId < pDbSpInfo->peekNextSPID(ecosystem); propertyId++) {
+                CMPSPInfo::Entry sp;
+                if (!pDbSpInfo->getSP(propertyId, sp) || !sp.peg_flag) continue;
+                std::string dataStr = GeneratePegPropertyConsensusString(propertyId, sp);
+                if (msc_debug_consensus_hash) PrintToLog("Adding pegged property state to consensus hash: %s\n", dataStr);
+                hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+            }
+        }
+        for (const auto& kv : g_peg_bond_tranches) {
+            if (kv.second <= 0) continue;
+            std::string dataStr = strprintf("T|%d|%s|%d", kv.first.first, kv.first.second, kv.second);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+        for (const auto& kv : g_peg_redeem_queue) {
+            if (kv.second <= 0) continue;
+            std::string dataStr = strprintf("R|%d|%d|%s|%d", kv.first.property_id, kv.first.epoch, kv.first.address, kv.second);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+        for (const auto& kv : g_peg_withdraw_queue) {
+            if (kv.second.amount <= 0) continue;
+            std::string dataStr = strprintf("W|%d|%s|%d|%d", kv.first.first, kv.first.second, kv.second.amount, kv.second.executable_block);
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+        for (const auto& kv : g_peg_oracle_rounds) {
+            if (kv.second.attestations.empty()) continue;
+            std::string dataStr = strprintf("O|%d|%d|%d|%d", kv.first, kv.second.first_block, kv.second.wrote_slot1 ? 1 : 0, kv.second.wrote_slot2 ? 1 : 0);
+            for (const auto& att : kv.second.attestations) {
+                dataStr += strprintf("|%s:%d:%d", att.first, att.second.first, att.second.second);
+            }
+            hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());
+        }
+    }
+
     // extract the final result and return the hash
     uint256 consensusHash;
     hasher.Finalize(consensusHash.begin());
@@ -313,6 +381,7 @@ uint256 GetBalancesHash(const uint32_t hashPropertyId)
     for (std::unordered_map<std::string, CMPTally>::iterator uoit = mp_tally_map.begin(); uoit != mp_tally_map.end(); ++uoit) {
         tallyMapSorted.emplace(uoit->first, uoit->second);
     }
+    const bool includePeg = IsFeatureActivated(FEATURE_PEGGED, GetHeight());
     for (std::map<std::string, CMPTally>::iterator my_it = tallyMapSorted.begin(); my_it != tallyMapSorted.end(); ++my_it) {
         const std::string& address = my_it->first;
         CMPTally& tally = my_it->second;
@@ -320,7 +389,7 @@ uint256 GetBalancesHash(const uint32_t hashPropertyId)
         uint32_t propertyId = 0;
         while (0 != (propertyId = (tally.next()))) {
             if (propertyId != hashPropertyId) continue;
-            std::string dataStr = GenerateConsensusString(tally, address, propertyId);
+            std::string dataStr = GenerateConsensusString(tally, address, propertyId, includePeg);
             if (dataStr.empty()) continue;
             if (msc_debug_consensus_hash) PrintToLog("Adding data to balances hash: %s\n", dataStr);
             hasher.Write((unsigned char*)dataStr.c_str(), dataStr.length());

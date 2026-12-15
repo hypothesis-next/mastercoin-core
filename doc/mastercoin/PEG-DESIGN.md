@@ -252,7 +252,10 @@ moves from the sender's `BALANCE` to the sender's `BOND_RESERVE` (§6);
 deposit time (an oracle-set-style change of the bond property's issuer to
 the flagged issuer after flagging makes further deposits invalid; existing
 bond is not confiscated — it stays redeemable-against, which only helps
-holders).
+holders). To bound per-depositor tranche bloat in `g_peg_bond_tranches`, a
+deposit must meet the property's bond-equivalent dust floor: at least the
+par bond amount corresponding to `Entry.min_redeem` (under the fixed ratio
+in Phase A, or at the conservative price in Phase B once a price exists).
 
 ### Type 58 — Issue against bond
 
@@ -661,13 +664,23 @@ signatures the rest of the protocol uses. No oracle key can move funds.
   after the round completes**: at the first epoch boundary at or after
   `pending_block + epoch_blocks`, `last_price := pending_price`,
   `Entry.last_attestation_block := pending_block`, and the pending fields
-  clear. Settlement (§7.2) and issuance (§7.3) always use the **active**
-  price, never the pending one. A newer round completing while a price is
-  pending replaces the pending price and restarts its one-epoch delay.
-  This structurally guarantees every redeemer a **full epoch of cancel
-  window at a known price**: any price that will settle an epoch was
-  public — as pending — for the whole preceding epoch, so a holder who
-  dislikes it can cancel under §5 before it can settle anything of theirs.
+  clear. **Settlement (§7.2)** always uses the **active** `last_price`,
+  never the pending one — structurally guaranteeing every redeemer a **full
+  epoch of cancel window at a known price**: any price that will settle an
+  epoch was public — as pending — for the whole preceding epoch, so a holder
+  who dislikes it can cancel under §5 before it can settle anything of
+  theirs. **Issuance (type 58, §7.3) and bond withdrawal execution (type 60,
+  §5)** use the **conservative price** `min(last_price, pending_price,
+  next_pending_price)` across active and scheduled slots: on a pending drop,
+  issuance and withdrawal tighten immediately (closing the 1-epoch issuer
+  front-running window on 10–49% crashes below the 50% breaker); on a
+  pending rise, they still wait the full epoch for `pending_price` to
+  promote. A newer round completing while Slot 1 (`pending_*`) is already
+  scheduled stages into Slot 2 (`next_pending_*`) so continuous heartbeats
+  never starve Slot 1's promotion; if a third distinct round completes before
+  Slot 1 promotes, Slot 2 retains `min(next_pending_price, median)` without
+  advancing `next_pending_block` so an adverse mid-epoch price cannot be
+  overwritten upward.
   This resolves the deferral cancel-window problem raised in the #38
   round-2 comment (2026-12-12); §8.3's deferral text is amended to match.
 - Median, not mean: a single wild attestation inside a round moves the
@@ -944,36 +957,49 @@ document states the required wording for any user-facing material:
 9. **Upgrade cost.** The DB format bump (§9.2) charges every node a
    reindex. There is no way to add Entry state without it in this
    codebase's serialisation scheme; the cost is accepted and disclosed.
-10. **STALE_EXIT's clawback bound (Item 1).** The escalation trades a
-   100% hostage problem for a bounded one. A colluding issuer and
-   `n − t + 1` oracles who cut the feed ahead of a crash and play dead
-   for 1440 blocks can salvage at most `(C_last − 1) / C_last` of the
-   fund — 16.7% at the decided 12000 bps buffer, 0% whenever the peg was
-   already at or below 100% — by settling panicked holders at the stale
-   par and reviving the feed afterwards to reclaim the concentrated
-   buffer. The bound is public and shrinks with the buffer; it is not
-   zero, and it is disclosed rather than latched away, because the latch
-   (permanent forfeiture of type 60/62 at the bound) ruins an *honest*
-   issuer who suffers a long operational outage and is trivially bypassed
-   by a dishonest one holding peg supply. **Mitigation direction
-   (maintainer-approved, 12 Dec 2026; full spec text is a follow-up):**
-   the *windfall sink* — at STALE_EXIT entry, snapshot the issuer's
-   withdrawable excess; type 60 withdrawals after the episode against the
-   pre-episode tranche are capped at that snapshot permanently, so
-   concentration created by the episode can never be withdrawn as profit.
+10. **STALE_EXIT's clawback bound & property-level windfall sink (Item 1).**
+    The escalation trades a 100% hostage problem for a bounded one. A
+    colluding issuer and `n − t + 1` oracles who cut the feed ahead of a
+    crash and play dead for 1440 blocks would otherwise salvage up to
+    `(C_last − 1) / C_last` of the fund — 16.7% at the decided 12000 bps
+    buffer, 0% whenever the peg was already at or below 100% — by settling
+    panicked holders at the stale par and reviving the feed afterwards to
+    reclaim the concentrated buffer. **Normative mitigation — the
+    property-level windfall sink (`sunk_windfall_bond`):** whenever an epoch
+    settles under STALE_EXIT, compute pre-settlement excess `pre_excess =
+    max(0, bond_before − required_bond(supply_before, last_price))` and
+    post-settlement excess `post_excess = max(0, bond_after −
+    required_bond(supply_after, last_price))` (or `bond_after` if
+    `supply_after == 0`), and monotonically increment `Entry.sunk_windfall_bond
+    += max(0, post_excess − pre_excess)`. Both **Type 58 issuance** and
+    **Type 60 withdrawal** evaluate against `effective_bond = max(0,
+    bond_total − sunk_windfall_bond)` (while Type 59 redemptions still draw
+    from full `bond_total`). Concentrated haircut windfall therefore stays
+    permanently locked as backing — blocking both direct Type 60 withdrawal
+    and Type 58 mint-and-redeem extraction by the issuer or any confederate
+    depositor — while genuine pre-episode excess and fresh Type 57 deposits
+    remain honestly withdrawable so an honest issuer hit by a real outage
+    is not ruined.
 11. **Bridge backing is attested, not measured (Item 4).** §8.5 routes
-   the backing fact through t-of-n attestation: a colluding t-of-n plus
-   the bridge issuer can sign a false `backed_supply`. Two bounds keep
-   this honest-adjacent: unlike a price lie, a `backed_supply` lie is a
-   permanently recorded, objectively falsifiable integer — watchers
-   holding the bridge's transaction graph can prove it false from public
-   data — and issuance routed through it inherits Phase B's existing
-   t-of-n assumption rather than adding a new one. The accepted liveness
-   cost is the Busy-Bridge stutter: an honest third-party peg-in raises
-   supply immediately but raises `backed_supply` only at the next round,
-   pausing type 58 for the gap (bounded by the attestation cadence,
-   ≤ `attest_window_blocks` plus round completion). Batching bridge
-   mints to the attestation cadence removes most of it operationally.
+    the backing fact through t-of-n attestation: a colluding t-of-n plus
+    the bridge issuer can sign a false `backed_supply`. Two bounds keep
+    this honest-adjacent: unlike a price lie, a `backed_supply` lie is a
+    permanently recorded, objectively falsifiable integer — watchers
+    holding the bridge's transaction graph can prove it false from public
+    data — and issuance routed through it inherits Phase B's existing
+    t-of-n assumption rather than adding a new one. **Busy-Bridge stutter
+    & attest-before-mint ordering:** if a bridge mints wrapped tokens
+    before oracles attest the new vault, honest or adversarial small
+    peg-ins can momentarily push `getTotalTokens(bond_property)` above
+    `active_backed_supply` and pause Type 58 for up to one attestation
+    window (≤ `attest_window_blocks`). Because BitVM2 vaults confirm on L1
+    *before* the bridge emits the Omni Type 55 grant, bridge operators and
+    watchers should follow **attest-before-mint**: include newly confirmed
+    L1 vaults in `backed_supply` before (or in the same block as) emitting
+    the corresponding Type 55 grant so `backed_supply` leads supply and
+    honest or flooded peg-ins never trip Type 58. Where a bridge cannot
+    enforce attest-before-mint, fixed-denomination vault minimums plus
+    epoch-batched minting bound the stutter to at most one window per batch.
 
 ## 12. Implementation checklist (for the follow-up code change)
 

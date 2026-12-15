@@ -159,6 +159,8 @@ int64_t CMPTally::getMoneyReserved(uint32_t propertyId) const
         money += record.balance[SELLOFFER_RESERVE];
         money += record.balance[ACCEPT_RESERVE];
         money += record.balance[METADEX_RESERVE];
+        money += record.balance[BOND_RESERVE];
+        money += record.balance[REDEEM_RESERVE];
     }
 
     return money;

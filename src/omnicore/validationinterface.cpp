@@ -24,6 +24,7 @@
 #include <omnicore/log.h>
 #include <omnicore/notifications.h>
 #include <omnicore/mempool.h>
+#include <omnicore/peg.h>
 #include <omnicore/pending.h>
 #include <omnicore/rules.h>
 #include <omnicore/seedblocks.h>
@@ -318,6 +319,9 @@ void COmniValidationInterface::BeginProcessTx(const CBlockIndex* pindex)
     // handle any features that go live with this block
     CheckLiveActivations(pindex->nHeight);
     eraseExpiredCrowdsale(pindex);
+    if (IsFeatureActivated(FEATURE_PEGGED, pindex->nHeight)) {
+        ProcessPegEpochSettlement(pindex->nHeight, pindex->GetBlockHash());
+    }
 }
 
 // it performs cleanup and other functions

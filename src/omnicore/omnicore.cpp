@@ -29,6 +29,7 @@
 #include <omnicore/mempool.h>
 #include <omnicore/notifications.h>
 #include <omnicore/parsing.h>
+#include <omnicore/peg.h>
 #include <omnicore/pending.h>
 #include <omnicore/persistence.h>
 #include <omnicore/qsb/qsb_wallet.h>
@@ -392,6 +393,12 @@ bool mastercore::isFreezingEnabled(uint32_t propertyId, int block)
 {
     auto it = setFreezingEnabledProperties.lower_bound(std::make_pair(propertyId, 0));
     return it != setFreezingEnabledProperties.end() && it->first == propertyId && block >= it->second;
+}
+
+bool mastercore::isFreezingEnabledOrPending(uint32_t propertyId)
+{
+    auto it = setFreezingEnabledProperties.lower_bound(std::make_pair(propertyId, 0));
+    return it != setFreezingEnabledProperties.end() && it->first == propertyId;
 }
 
 void mastercore::freezeAddress(const std::string& address, uint32_t propertyId)
@@ -1402,6 +1409,7 @@ void clear_all_state()
     ClearActivations();
     ClearAlerts();
     ClearFreezeState();
+    ClearPegRuntimeState();
 
     // LevelDB based storage
     pDbSpInfo->Clear();

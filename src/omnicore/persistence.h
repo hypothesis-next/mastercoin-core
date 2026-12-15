@@ -5,6 +5,17 @@
 
 class CBlockIndex;
 
+enum FILETYPES {
+    FILETYPE_BALANCES = 0,
+    FILETYPE_OFFERS,
+    FILETYPE_ACCEPTS,
+    FILETYPE_GLOBALS,
+    FILETYPE_CROWDSALES,
+    FILETYPE_MDEXORDERS,
+    FILETYPE_PEGSTATE,
+    NUM_FILETYPES
+};
+
 /** Indicates whether persistence is enabled and the state is stored. */
 bool IsPersistenceEnabled(int blockHeight);
 

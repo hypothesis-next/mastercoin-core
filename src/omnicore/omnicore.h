@@ -35,7 +35,7 @@ int const DONT_STORE_MAINNET_STATE_UNTIL = 770000;
 #define TEST_ECO_PROPERTY_1 (0x80000003UL)
 
 // increment this value to force a refresh of the state (similar to --startclean)
-#define DB_VERSION 9
+#define DB_VERSION 10
 
 // could probably also use: int64_t maxInt64 = std::numeric_limits<int64_t>::max();
 // maximum numeric values from the spec:
@@ -76,6 +76,12 @@ enum TransactionType {
   MSC_TYPE_CREATE_PROPERTY_MANUAL     = 54,
   MSC_TYPE_GRANT_PROPERTY_TOKENS      = 55,
   MSC_TYPE_REVOKE_PROPERTY_TOKENS     = 56,
+  MSC_TYPE_BOND_DEPOSIT               = 57,
+  MSC_TYPE_ISSUE_AGAINST_BOND         = 58,
+  MSC_TYPE_REDEEM_REQUEST             = 59,
+  MSC_TYPE_BOND_WITHDRAW              = 60,
+  MSC_TYPE_PRICE_ATTESTATION          = 61,
+  MSC_TYPE_ORACLE_SET_UPDATE          = 62,
   MSC_TYPE_CHANGE_ISSUER_ADDRESS      = 70,
   MSC_TYPE_ENABLE_FREEZING            = 71,
   MSC_TYPE_DISABLE_FREEZING           = 72,
@@ -243,6 +249,7 @@ void enableFreezing(uint32_t propertyId, int liveBlock);
 void disableFreezing(uint32_t propertyId);
 /** Checks whether a property has freezing enabled **/
 bool isFreezingEnabled(uint32_t propertyId, int block);
+bool isFreezingEnabledOrPending(uint32_t propertyId);
 /** Clears the freeze state in the event of a reorg **/
 void ClearFreezeState();
 /** Prints the freeze state **/

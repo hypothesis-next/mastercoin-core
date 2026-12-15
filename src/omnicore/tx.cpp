@@ -14,6 +14,7 @@
 #include <omnicore/notifications.h>
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
+#include <omnicore/peg.h>
 #include <omnicore/rules.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
@@ -65,6 +66,12 @@ std::string mastercore::strTransactionType(uint16_t txType)
         case MSC_TYPE_CREATE_PROPERTY_MANUAL: return "Create Property - Manual";
         case MSC_TYPE_GRANT_PROPERTY_TOKENS: return "Grant Property Tokens";
         case MSC_TYPE_REVOKE_PROPERTY_TOKENS: return "Revoke Property Tokens";
+        case MSC_TYPE_BOND_DEPOSIT: return "Bond Deposit";
+        case MSC_TYPE_ISSUE_AGAINST_BOND: return "Issue Against Bond";
+        case MSC_TYPE_REDEEM_REQUEST: return "Redeem Request";
+        case MSC_TYPE_BOND_WITHDRAW: return "Bond Withdraw";
+        case MSC_TYPE_PRICE_ATTESTATION: return "Price Attestation";
+        case MSC_TYPE_ORACLE_SET_UPDATE: return "Oracle Set Update";
         case MSC_TYPE_CHANGE_ISSUER_ADDRESS: return "Change Issuer Address";
         case MSC_TYPE_ENABLE_FREEZING: return "Enable Freezing";
         case MSC_TYPE_DISABLE_FREEZING: return "Disable Freezing";
@@ -197,6 +204,24 @@ bool CMPTransaction::interpret_Transaction()
 
         case MSC_TYPE_REVOKE_PROPERTY_TOKENS:
             return interpret_RevokeTokens();
+
+        case MSC_TYPE_BOND_DEPOSIT:
+            return interpret_BondDeposit();
+
+        case MSC_TYPE_ISSUE_AGAINST_BOND:
+            return interpret_IssueAgainstBond();
+
+        case MSC_TYPE_REDEEM_REQUEST:
+            return interpret_RedeemRequest();
+
+        case MSC_TYPE_BOND_WITHDRAW:
+            return interpret_BondWithdraw();
+
+        case MSC_TYPE_PRICE_ATTESTATION:
+            return interpret_PriceAttestation();
+
+        case MSC_TYPE_ORACLE_SET_UPDATE:
+            return interpret_OracleSetUpdate();
 
         case MSC_TYPE_CHANGE_ISSUER_ADDRESS:
             return interpret_ChangeIssuer();
@@ -760,6 +785,115 @@ bool CMPTransaction::interpret_CreatePropertyManaged()
         return false;
     }
 
+    // Optional trailing peg block (PEG-DESIGN.md §3): present iff bytes remain after the 5th string.
+    // Historical mainnet Class B Type 54 transactions (including USDT #31) carry 30-byte multisig
+    // zero-padding after the 5th NUL string, so trailing bytes MUST be ignored until FEATURE_PEGGED
+    // is activated at `block`.
+    if (IsFeatureActivated(FEATURE_PEGGED, block)) {
+        const size_t offset = static_cast<size_t>(p - reinterpret_cast<const char*>(&pkt[0]));
+        if (offset < static_cast<size_t>(pkt_size)) {
+            // Minimum trailing block is 38 bytes: flag(1)+mode(1)+bond(4)+rnum(8)+rden(8)+buf(2)+epoch(2)+min_redeem(8)+delay(2)+t(1)+n(1)
+            if (static_cast<size_t>(pkt_size) - offset < 38) {
+                return false;
+            }
+            size_t pos = offset;
+            const uint8_t flag = pkt[pos++];
+            if (flag != 1) {
+                return false;
+            }
+            peg_flag = true;
+            peg_mode = pkt[pos++];
+            if (peg_mode != PEG_MODE_PHASE_A && peg_mode != PEG_MODE_PHASE_B) {
+                return false;
+            }
+            memcpy(&peg_bond_property, &pkt[pos], 4);
+            SwapByteOrder32(peg_bond_property);
+            pos += 4;
+            memcpy(&peg_ratio_num, &pkt[pos], 8);
+            SwapByteOrder64(peg_ratio_num);
+            pos += 8;
+            memcpy(&peg_ratio_den, &pkt[pos], 8);
+            SwapByteOrder64(peg_ratio_den);
+            pos += 8;
+            memcpy(&peg_coverage_buffer_bps, &pkt[pos], 2);
+            SwapByteOrder16(peg_coverage_buffer_bps);
+            pos += 2;
+            memcpy(&peg_epoch_blocks, &pkt[pos], 2);
+            SwapByteOrder16(peg_epoch_blocks);
+            pos += 2;
+            memcpy(&peg_min_redeem, &pkt[pos], 8);
+            SwapByteOrder64(peg_min_redeem);
+            pos += 8;
+            memcpy(&peg_withdraw_delay_blocks, &pkt[pos], 2);
+            SwapByteOrder16(peg_withdraw_delay_blocks);
+            pos += 2;
+            peg_oracle_threshold = pkt[pos++];
+            const uint8_t oracle_count = pkt[pos++];
+
+            if (peg_epoch_blocks == 0 || peg_min_redeem == 0 || peg_withdraw_delay_blocks == 0) {
+                peg_flag = false;
+                return false;
+            }
+            if (peg_min_redeem > static_cast<uint64_t>(MAX_INT_8_BYTES)) {
+                peg_flag = false;
+                return false;
+            }
+            if (peg_mode == PEG_MODE_PHASE_A) {
+                if (peg_epoch_blocks < 2) { peg_flag = false; return false; }
+                if (peg_ratio_num == 0 || peg_ratio_den == 0) { peg_flag = false; return false; }
+                if (peg_ratio_num > static_cast<uint64_t>(MAX_INT_8_BYTES) ||
+                    peg_ratio_den > static_cast<uint64_t>(MAX_INT_8_BYTES)) {
+                    peg_flag = false;
+                    return false;
+                }
+                if (peg_coverage_buffer_bps != 0 || peg_oracle_threshold != 0 || oracle_count != 0) {
+                    peg_flag = false;
+                    return false;
+                }
+            } else {
+                if (peg_epoch_blocks < 3 || peg_epoch_blocks > PEG_DEFAULT_STALENESS_BLOCKS) {
+                    peg_flag = false;
+                    return false;
+                }
+                if (peg_ratio_num != 0 || peg_ratio_den != 0) { peg_flag = false; return false; }
+                if (peg_coverage_buffer_bps < PEG_MIN_COVERAGE_BUFFER_BPS) { peg_flag = false; return false; }
+                if (peg_oracle_threshold == 0 || oracle_count < peg_oracle_threshold || oracle_count > PEG_MAX_ORACLES) {
+                    peg_flag = false;
+                    return false;
+                }
+            }
+
+            peg_oracles.clear();
+            for (uint8_t oi = 0; oi < oracle_count; ++oi) {
+                if (pos >= static_cast<size_t>(pkt_size)) return false;
+                const char* start = reinterpret_cast<const char*>(&pkt[pos]);
+                const char* end = reinterpret_cast<const char*>(&pkt[pkt_size]);
+                const char* nul = static_cast<const char*>(memchr(start, '\0', static_cast<size_t>(end - start)));
+                if (nul == nullptr || nul == start) return false;
+                const size_t len = static_cast<size_t>(nul - start);
+                if (len >= SP_STRING_FIELD_LEN) return false;
+                std::string addr(start, len);
+                for (unsigned char ch : addr) {
+                    if (ch < 0x21 || ch > 0x7e || ch == ',' || ch == '|') {
+                        peg_oracles.clear();
+                        return false;
+                    }
+                }
+                if (std::find(peg_oracles.begin(), peg_oracles.end(), addr) != peg_oracles.end()) {
+                    peg_oracles.clear();
+                    return false;
+                }
+                peg_oracles.push_back(std::move(addr));
+                pos = static_cast<size_t>(nul - reinterpret_cast<const char*>(&pkt[0])) + 1;
+            }
+            // Strict: no trailing garbage beyond the oracle list
+            if (pos != static_cast<size_t>(pkt_size)) {
+                peg_oracles.clear();
+                return false;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -811,6 +945,138 @@ bool CMPTransaction::interpret_RevokeTokens()
         PrintToLog("\t           value: %s\n", FormatMP(property, nValue));
     }
 
+    return true;
+}
+
+/** Tx 57 — Bond deposit (PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_BondDeposit()
+{
+    if (pkt_size != 16) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    return true;
+}
+
+/** Tx 58 — Issue against bond (PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_IssueAgainstBond()
+{
+    if (pkt_size != 16) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    return true;
+}
+
+/** Tx 59 — Redeem request (amount == 0 cancels; PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_RedeemRequest()
+{
+    if (pkt_size != 16) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    return true;
+}
+
+/** Tx 60 — Bond withdraw (action: 0=request, 1=execute, 2=cancel; PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_BondWithdraw()
+{
+    if (pkt_size != 17) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&nValue, &pkt[8], 8);
+    SwapByteOrder64(nValue);
+    nNewValue = nValue;
+    peg_withdraw_action = pkt[16];
+    if (peg_withdraw_action > 2) {
+        return false;
+    }
+    return true;
+}
+
+/** Tx 61 — Price attestation (Phase B heartbeat; PEG-DESIGN.md §5 & §8.5) */
+bool CMPTransaction::interpret_PriceAttestation()
+{
+    if (pkt_size != 24) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    memcpy(&peg_price, &pkt[8], 8);
+    SwapByteOrder64(peg_price);
+    memcpy(&peg_backed_supply, &pkt[16], 8);
+    SwapByteOrder64(peg_backed_supply);
+    if (peg_price > static_cast<uint64_t>(MAX_INT_8_BYTES) ||
+        peg_backed_supply > static_cast<uint64_t>(MAX_INT_8_BYTES)) {
+        return false;
+    }
+    return true;
+}
+
+/** Tx 62 — Oracle-set update (Phase B; PEG-DESIGN.md §5) */
+bool CMPTransaction::interpret_OracleSetUpdate()
+{
+    if (pkt_size < 10) {
+        return false;
+    }
+    memcpy(&property, &pkt[4], 4);
+    SwapByteOrder32(property);
+    peg_oracle_threshold = pkt[8];
+    const uint8_t oracle_count = pkt[9];
+    if (oracle_count == 0 || oracle_count > 15) {
+        return false;
+    }
+    if (peg_oracle_threshold == 0 || peg_oracle_threshold > oracle_count) {
+        return false;
+    }
+    peg_oracles.clear();
+    int offset = 10;
+    for (uint8_t i = 0; i < oracle_count; ++i) {
+        const int start = offset;
+        while (offset < pkt_size && pkt[offset] != '\0') {
+            ++offset;
+        }
+        if (offset >= pkt_size) {
+            peg_oracles.clear();
+            return false;
+        }
+        const int len = offset - start;
+        if (len == 0 || len >= SP_STRING_FIELD_LEN) {
+            peg_oracles.clear();
+            return false;
+        }
+        std::string addr(reinterpret_cast<const char*>(&pkt[start]), static_cast<size_t>(len));
+        for (unsigned char ch : addr) {
+            if (ch < 0x21 || ch > 0x7e || ch == ',' || ch == '|') {
+                peg_oracles.clear();
+                return false;
+            }
+        }
+        if (std::find(peg_oracles.begin(), peg_oracles.end(), addr) != peg_oracles.end()) {
+            peg_oracles.clear();
+            return false;
+        }
+        peg_oracles.push_back(std::move(addr));
+        ++offset; // consume NUL terminator
+    }
+    if (offset != pkt_size) {
+        peg_oracles.clear();
+        return false;
+    }
     return true;
 }
 
@@ -1217,6 +1483,24 @@ int CMPTransaction::interpretPacket()
 
         case MSC_TYPE_REVOKE_PROPERTY_TOKENS:
             return logicMath_RevokeTokens();
+
+        case MSC_TYPE_BOND_DEPOSIT:
+            return logicMath_BondDeposit();
+
+        case MSC_TYPE_ISSUE_AGAINST_BOND:
+            return logicMath_IssueAgainstBond();
+
+        case MSC_TYPE_REDEEM_REQUEST:
+            return logicMath_RedeemRequest();
+
+        case MSC_TYPE_BOND_WITHDRAW:
+            return logicMath_BondWithdraw();
+
+        case MSC_TYPE_PRICE_ATTESTATION:
+            return logicMath_PriceAttestation();
+
+        case MSC_TYPE_ORACLE_SET_UPDATE:
+            return logicMath_OracleSetUpdate();
 
         case MSC_TYPE_CHANGE_ISSUER_ADDRESS:
             return logicMath_ChangeIssuer();
@@ -2404,6 +2688,54 @@ int CMPTransaction::logicMath_CreatePropertyManaged()
         return (PKT_ERROR_SP -37);
     }
 
+    if (peg_flag) {
+        if (!IsFeatureActivated(FEATURE_PEGGED, block)) {
+            PrintToLog("%s(): rejected: peg flag not permitted before FEATURE_PEGGED activation\n", __func__);
+            return (PKT_ERROR_SP -22);
+        }
+        if (MSC_PROPERTY_TYPE_NONFUNGIBLE == prop_type) {
+            PrintToLog("%s(): rejected: pegged property cannot be non-fungible\n", __func__);
+            return (PKT_ERROR_SP -36);
+        }
+        if (!IsPropertyIdValid(peg_bond_property)) {
+            PrintToLog("%s(): rejected: bond property %u does not exist\n", __func__, peg_bond_property);
+            return (PKT_ERROR_SP -24);
+        }
+        if ((ecosystem == OMNI_PROPERTY_TMSC) != isTestEcosystemProperty(peg_bond_property)) {
+            PrintToLog("%s(): rejected: bond property %u ecosystem mismatch\n", __func__, peg_bond_property);
+            return (PKT_ERROR_SP -48);
+        }
+        CMPSPInfo::Entry bondSP;
+        if (!pDbSpInfo->getSP(peg_bond_property, bondSP)) {
+            return (PKT_ERROR_SP -24);
+        }
+        // §4.2 rule 2: bond cannot itself be a pegged property
+        if (bondSP.peg_flag) {
+            PrintToLog("%s(): rejected: recursive peg bond property %u\n", __func__, peg_bond_property);
+            return (PKT_ERROR_SP -48);
+        }
+        // §4.2 rule 3: fixed-supply (including native OMNI/TOMNI #1/#2) or managed by a different issuer/delegate
+        const bool isNativeOmniBond = (peg_bond_property == OMNI_PROPERTY_MSC || peg_bond_property == OMNI_PROPERTY_TMSC);
+        if (!bondSP.fixed && !isNativeOmniBond) {
+            if (!bondSP.manual || bondSP.getIssuer(block) == sender ||
+                (!bondSP.getDelegate(block).empty() && bondSP.getDelegate(block) == sender)) {
+                PrintToLog("%s(): rejected: ineligible or self-bonded property %u (§4.2)\n", __func__, peg_bond_property);
+                return (PKT_ERROR_SP -48);
+            }
+        }
+        // §4.2 rule 5: freezing-enabled (or pending-freeze) bond is ineligible
+        if (isFreezingEnabledOrPending(peg_bond_property)) {
+            PrintToLog("%s(): rejected: freezing-enabled/pending bond property %u is ineligible (§4.2)\n", __func__, peg_bond_property);
+            return (PKT_ERROR_SP -48);
+        }
+        // §4.2 rule 7: Phase A divisibility match
+        const bool newDivisible = (prop_type == MSC_PROPERTY_TYPE_DIVISIBLE);
+        if (peg_mode == PEG_MODE_PHASE_A && bondSP.isDivisible() != newDivisible) {
+            PrintToLog("%s(): rejected: Phase A bond/peg divisibility mismatch (§4.2)\n", __func__);
+            return (PKT_ERROR_SP -48);
+        }
+    }
+
     // ------------------------------------------
 
     CMPSPInfo::Entry newSP;
@@ -2425,6 +2757,21 @@ int CMPTransaction::logicMath_CreatePropertyManaged()
     newSP.manual = true;
     newSP.creation_block = blockHash;
     newSP.update_block = newSP.creation_block;
+
+    if (peg_flag) {
+        newSP.peg_flag = true;
+        newSP.peg_creation_block = block;
+        newSP.peg_mode = peg_mode;
+        newSP.bond_property = peg_bond_property;
+        newSP.ratio_num = peg_ratio_num;
+        newSP.ratio_den = peg_ratio_den;
+        newSP.coverage_buffer_bps = peg_coverage_buffer_bps;
+        newSP.epoch_blocks = peg_epoch_blocks;
+        newSP.min_redeem = peg_min_redeem;
+        newSP.withdraw_delay_blocks = peg_withdraw_delay_blocks;
+        newSP.oracle_threshold = peg_oracle_threshold;
+        newSP.oracles = peg_oracles;
+    }
 
     uint32_t propertyId = pDbSpInfo->putSP(ecosystem, newSP, block);
     assert(propertyId > 0);
@@ -2475,6 +2822,11 @@ int CMPTransaction::logicMath_GrantTokens()
         return (PKT_ERROR_TOKENS -42);
     }
 
+    if (sp.peg_flag) {
+        PrintToLog("%s(): rejected: type 55 grant is forbidden on pegged property %d (use type 58)\n", __func__, property);
+        return (PKT_ERROR_TOKENS -48);
+    }
+
     bool authorized = true;
     // check, if there is a delegate and whether the sender is the delegate
     if (!sp.getDelegate(block).empty()) {
@@ -2511,6 +2863,7 @@ int CMPTransaction::logicMath_GrantTokens()
     dataPt.push_back(0);
     sp.historicalData.insert(std::make_pair(txid, dataPt));
     sp.update_block = blockHash;
+    sp.last_grant_block = block;
 
     // Persist the number of granted tokens
     assert(pDbSpInfo->updateSP(property, sp, block));
@@ -2582,6 +2935,11 @@ int CMPTransaction::logicMath_RevokeTokens()
         return (PKT_ERROR_TOKENS -42);
     }
 
+    if (sp.peg_flag && sender != sp.getIssuer(block)) {
+        PrintToLog("%s(): rejected: type 56 revoke on pegged property %d is restricted to issuer (§4.1)\n", __func__, property);
+        return (PKT_ERROR_TOKENS -43);
+    }
+
     int64_t nBalance = GetTokenBalance(sender, property, BALANCE);
     if (nBalance < (int64_t) nValue) {
         PrintToLog("%s(): rejected: sender %s has insufficient balance of property %d [%s < %s]\n",
@@ -2600,6 +2958,13 @@ int CMPTransaction::logicMath_RevokeTokens()
     dataPt.push_back(nValue);
     sp.historicalData.insert(std::make_pair(txid, dataPt));
     sp.update_block = blockHash;
+    if (sp.peg_flag) {
+        if (sp.num_tokens >= static_cast<int64_t>(nValue)) {
+            sp.num_tokens -= static_cast<int64_t>(nValue);
+        } else {
+            sp.num_tokens = 0;
+        }
+    }
 
     assert(update_tally_map(sender, property, -nValue, BALANCE));
     assert(pDbSpInfo->updateSP(property, sp, block));
@@ -2646,6 +3011,16 @@ int CMPTransaction::logicMath_ChangeIssuer()
         return (PKT_ERROR_TOKENS -43);
     }
 
+    if (sp.peg_flag) {
+        const int64_t liveBond = (sp.bond_total > sp.rounding_dust_bound + sp.sunk_windfall_bond)
+            ? (sp.bond_total - sp.rounding_dust_bound - sp.sunk_windfall_bond) : 0;
+        if (getTotalTokens(property) > 0 || liveBond > 0) {
+            PrintToLog("%s(): rejected: cannot change issuer of live pegged property %d (supply=%d, bond=%d)\n",
+                    __func__, property, getTotalTokens(property), sp.bond_total);
+            return (PKT_ERROR_TOKENS -48);
+        }
+    }
+
     if (nullptr != getCrowd(sender)) {
         PrintToLog("%s(): rejected: sender %s has an active crowdsale\n", __func__, sender);
         return (PKT_ERROR_TOKENS -39);
@@ -2667,6 +3042,17 @@ int CMPTransaction::logicMath_ChangeIssuer()
 
     sp.issuer = receiver;
     sp.update_block = blockHash;
+
+    if (sp.peg_flag) {
+        // §4.1 & §5 (Type 60): issuer change cancels all pending bond withdrawal requests
+        for (auto it = g_peg_withdraw_queue.begin(); it != g_peg_withdraw_queue.end(); ) {
+            if (it->first.first == property) {
+                it = g_peg_withdraw_queue.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     assert(pDbSpInfo->updateSP(property, sp, block));
 
@@ -2702,6 +3088,11 @@ int CMPTransaction::logicMath_EnableFreezing()
     if (!sp.manual) {
         PrintToLog("%s(): rejected: property %d is not managed\n", __func__, property);
         return (PKT_ERROR_TOKENS -42);
+    }
+
+    if (sp.peg_flag) {
+        PrintToLog("%s(): rejected: freezing cannot be enabled on pegged property %d\n", __func__, property);
+        return (PKT_ERROR_TOKENS -48);
     }
 
     if (sender != sp.getIssuer(block)) {
@@ -2933,6 +3324,15 @@ int CMPTransaction::logicMath_AddDelegate()
         return (PKT_ERROR_TOKENS -42);
     }
 
+    if (sp.peg_flag) {
+        const int64_t liveBond = (sp.bond_total > sp.rounding_dust_bound + sp.sunk_windfall_bond)
+            ? (sp.bond_total - sp.rounding_dust_bound - sp.sunk_windfall_bond) : 0;
+        if (getTotalTokens(property) > 0 || liveBond > 0) {
+            PrintToLog("%s(): rejected: cannot modify delegate of live pegged property %d\n", __func__, property);
+            return (PKT_ERROR_TOKENS -48);
+        }
+    }
+
     if (sender != sp.getIssuer(block)) {
         PrintToLog("%s(): rejected: sender %s is not issuer of property %d [issuer=%s]\n", __func__, sender, property, sp.getIssuer(block));
         return (PKT_ERROR_TOKENS -43);
@@ -2985,6 +3385,15 @@ int CMPTransaction::logicMath_RemoveDelegate()
     if (!sp.manual) {
         PrintToLog("%s(): rejected: property %d is not managed\n", __func__, property);
         return (PKT_ERROR_TOKENS -42);
+    }
+
+    if (sp.peg_flag) {
+        const int64_t liveBond = (sp.bond_total > sp.rounding_dust_bound + sp.sunk_windfall_bond)
+            ? (sp.bond_total - sp.rounding_dust_bound - sp.sunk_windfall_bond) : 0;
+        if (getTotalTokens(property) > 0 || liveBond > 0) {
+            PrintToLog("%s(): rejected: cannot modify delegate of live pegged property %d\n", __func__, property);
+            return (PKT_ERROR_TOKENS -48);
+        }
     }
 
     if (sender != sp.getIssuer(block) && sender != sp.getDelegate(block)) {
@@ -3234,3 +3643,463 @@ int CMPTransaction::logicMath_Alert()
 
     return 0;
 }
+
+/** Tx 57 — Bond deposit (PEG-DESIGN.md §5) */
+int CMPTransaction::logicMath_BondDeposit()
+{
+    if (pindex == nullptr) return (PKT_ERROR_SP - 20);
+    if (!IsFeatureActivated(FEATURE_PEGGED, block)) return (PKT_ERROR_TOKENS - 22);
+    if (!IsTransactionTypeAllowed(block, property, type, version)) return (PKT_ERROR_TOKENS - 22);
+    if (nValue == 0 || nValue > static_cast<uint64_t>(MAX_INT_8_BYTES)) return (PKT_ERROR_TOKENS - 23);
+    if (!IsPropertyIdValid(property)) return (PKT_ERROR_TOKENS - 24);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(property, sp) || !sp.peg_flag) return (PKT_ERROR_TOKENS - 48);
+
+    CMPSPInfo::Entry bondSP;
+    if (!pDbSpInfo->getSP(sp.bond_property, bondSP)) return (PKT_ERROR_TOKENS - 24);
+    if (bondSP.peg_flag) return (PKT_ERROR_TOKENS - 48);
+    const bool isNativeOmniBond = (sp.bond_property == OMNI_PROPERTY_MSC || sp.bond_property == OMNI_PROPERTY_TMSC);
+    if (!bondSP.fixed && !isNativeOmniBond) {
+        const std::string pegIssuer = sp.getIssuer(block);
+        const std::string pegDelegate = sp.getDelegate(block);
+        const std::string bondIssuer = bondSP.getIssuer(block);
+        const std::string bondDelegate = bondSP.getDelegate(block);
+        const bool issuerMatch = (bondIssuer == pegIssuer) ||
+                                 (!bondDelegate.empty() && bondDelegate == pegIssuer);
+        const bool delegateMatch = !pegDelegate.empty() &&
+                                   (bondIssuer == pegDelegate ||
+                                    (!bondDelegate.empty() && bondDelegate == pegDelegate));
+        if (!bondSP.manual || issuerMatch || delegateMatch) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+    }
+    if (isFreezingEnabledOrPending(sp.bond_property)) return (PKT_ERROR_TOKENS - 48);
+
+    const int64_t amount = static_cast<int64_t>(nValue);
+    if (sp.min_redeem > 0 && sp.min_redeem <= static_cast<uint64_t>(MAX_INT_8_BYTES)) {
+        int64_t minBondDeposit = 0;
+        bool hasFloor = false;
+        if (sp.peg_mode == PEG_MODE_PHASE_A) {
+            hasFloor = PegPhaseAPar(static_cast<int64_t>(sp.min_redeem), sp.ratio_num, sp.ratio_den, minBondDeposit);
+        } else if (sp.peg_mode == PEG_MODE_PHASE_B) {
+            const uint64_t consPrice = PegConservativePrice(
+                sp.last_price, sp.pending_price, sp.pending_block,
+                sp.next_pending_price, sp.next_pending_block);
+            if (consPrice > 0) {
+                hasFloor = PegPhaseBPar(
+                    static_cast<int64_t>(sp.min_redeem), sp.isDivisible(),
+                    consPrice, bondSP.isDivisible(), minBondDeposit);
+            }
+        }
+        if (hasFloor && minBondDeposit > 0 && minBondDeposit < INT64_MAX && amount < minBondDeposit) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+    }
+    if (GetTokenBalance(sender, sp.bond_property, BALANCE) < amount) return (PKT_ERROR_TOKENS - 25);
+    if (sp.bond_total > MAX_INT_8_BYTES - amount) return (PKT_ERROR_TOKENS - 23);
+
+    const int64_t currentBondSupply = getTotalTokens(sp.bond_property);
+    if (sp.bond_supply_at_deposit == 0) {
+        sp.bond_supply_at_deposit = currentBondSupply;
+    } else if (currentBondSupply > sp.bond_supply_at_deposit) {
+        // §4.2 rule 6 re-baseline guard: Phase B requires a completed price round
+        // strictly after the bond property's last dilution grant block so a same-block
+        // post-attestation Type 55 grant cannot be rubber-stamped by that block's pre-grant round.
+        if (sp.peg_mode == PEG_MODE_PHASE_A ||
+            (sp.last_attestation_block > 0 && sp.last_attestation_block > bondSP.last_grant_block)) {
+            sp.bond_supply_at_deposit = currentBondSupply;
+        }
+    }
+
+    assert(update_tally_map(sender, sp.bond_property, -amount, BALANCE));
+    assert(update_tally_map(sender, sp.bond_property, amount, BOND_RESERVE));
+    g_peg_bond_tranches[std::make_pair(property, sender)] += amount;
+    sp.bond_total += amount;
+    sp.update_block = pindex->GetBlockHash();
+    assert(pDbSpInfo->updateSP(property, sp, block));
+    return 0;
+}
+
+/** Tx 58 — Issue against bond (PEG-DESIGN.md §5, §7.3, §8.3, §8.5) */
+int CMPTransaction::logicMath_IssueAgainstBond()
+{
+    if (pindex == nullptr) return (PKT_ERROR_SP - 20);
+    if (!IsFeatureActivated(FEATURE_PEGGED, block)) return (PKT_ERROR_TOKENS - 22);
+    if (!IsTransactionTypeAllowed(block, property, type, version)) return (PKT_ERROR_TOKENS - 22);
+    if (nValue == 0 || nValue > static_cast<uint64_t>(MAX_INT_8_BYTES)) return (PKT_ERROR_TOKENS - 23);
+    if (!IsPropertyIdValid(property)) return (PKT_ERROR_TOKENS - 24);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(property, sp) || !sp.peg_flag) return (PKT_ERROR_TOKENS - 48);
+
+    // Authorized: issuer OR delegate (§5)
+    const std::string pegDelegate = sp.getDelegate(block);
+    const bool authorized = (sender == sp.getIssuer(block)) ||
+                            (!pegDelegate.empty() && sender == pegDelegate);
+    if (!authorized) return (PKT_ERROR_TOKENS - 43);
+
+    CMPSPInfo::Entry bondSP;
+    if (!pDbSpInfo->getSP(sp.bond_property, bondSP)) return (PKT_ERROR_TOKENS - 24);
+    if (bondSP.peg_flag) return (PKT_ERROR_TOKENS - 48);
+    // §4.2 rule 3: re-verify non-self-bonding at issuance time so post-deposit Type 70/73
+    // transfers of a managed bond property to the peg issuer/delegate cannot bypass Rule 3.
+    const bool isNativeOmniBond = (sp.bond_property == OMNI_PROPERTY_MSC || sp.bond_property == OMNI_PROPERTY_TMSC);
+    if (!bondSP.fixed && !isNativeOmniBond) {
+        const std::string pegIssuer = sp.getIssuer(block);
+        const std::string bondIssuer = bondSP.getIssuer(block);
+        const std::string bondDelegate = bondSP.getDelegate(block);
+        const bool issuerMatch = (bondIssuer == pegIssuer) ||
+                                 (!bondDelegate.empty() && bondDelegate == pegIssuer);
+        const bool delegateMatch = !pegDelegate.empty() &&
+                                   (bondIssuer == pegDelegate ||
+                                    (!bondDelegate.empty() && bondDelegate == pegDelegate));
+        if (!bondSP.manual || issuerMatch || delegateMatch) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+    }
+    if (isFreezingEnabledOrPending(sp.bond_property)) return (PKT_ERROR_TOKENS - 48);
+
+    const int64_t currentBondSupply = getTotalTokens(sp.bond_property);
+    // §4.2 rule 6 & rule 8: strict recorded-supply dilution freeze applies to non-bridge bonds
+    // (and unconditionally in Phase A); Phase B bridge bonds are governed by §8.5 backed_supply.
+    if ((sp.peg_mode == PEG_MODE_PHASE_A || !sp.is_bridge_bond) &&
+        sp.bond_supply_at_deposit > 0 && currentBondSupply > sp.bond_supply_at_deposit) {
+        return (PKT_ERROR_TOKENS - 48);
+    }
+
+    const int64_t preSupply = getTotalTokens(property);
+    const int64_t delta = static_cast<int64_t>(nValue);
+    if (preSupply > MAX_INT_8_BYTES - delta) return (PKT_ERROR_TOKENS - 23);
+
+    // §11.10 property-level STALE_EXIT windfall sink: exclude sunk windfall bond from
+    // issuance capacity so windfall cannot be extracted via Type 58 mint-and-redeem.
+    const int64_t effectiveBond = (sp.bond_total > sp.sunk_windfall_bond)
+        ? (sp.bond_total - sp.sunk_windfall_bond) : 0;
+
+    if (sp.peg_mode == PEG_MODE_PHASE_A) {
+        if (!PegCheckPhaseAFullBacking(effectiveBond, preSupply, delta, sp.ratio_num, sp.ratio_den)) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+    } else if (sp.peg_mode == PEG_MODE_PHASE_B) {
+        // §8.3 freshness + §8.2 circuit breaker + §8.5 backed_supply tripwire
+        if (sp.last_price == 0 || sp.last_attestation_block == 0) return (PKT_ERROR_TOKENS - 48);
+        if (block - sp.last_attestation_block > PEG_DEFAULT_STALENESS_BLOCKS) return (PKT_ERROR_TOKENS - 48);
+        if (sp.issuance_breaker_active) return (PKT_ERROR_TOKENS - 48);
+        if (!PegCheckBackedSupplyTripwire(currentBondSupply, sp.active_backed_supply, sp.is_bridge_bond)) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+        // §8.2 conservative OSM valuation across active + pending + next_pending slots
+        const uint64_t evalPrice = PegConservativePrice(
+            sp.last_price, sp.pending_price, sp.pending_block,
+            sp.next_pending_price, sp.next_pending_block);
+        if (!PegCheckPhaseBGraduatedIssuance(
+                effectiveBond, bondSP.isDivisible(), evalPrice,
+                preSupply, delta, sp.isDivisible(), sp.coverage_buffer_bps)) {
+            return (PKT_ERROR_TOKENS - 48);
+        }
+    } else {
+        return (PKT_ERROR_TOKENS - 48);
+    }
+
+    assert(update_tally_map(sender, property, delta, BALANCE));
+    sp.num_tokens = preSupply + delta;
+    sp.update_block = pindex->GetBlockHash();
+    assert(pDbSpInfo->updateSP(property, sp, block));
+    return 0;
+}
+
+/** Tx 59 — Redeem request / cancel (PEG-DESIGN.md §5, §7.1, §7.4, §8.3) */
+int CMPTransaction::logicMath_RedeemRequest()
+{
+    if (pindex == nullptr) return (PKT_ERROR_SP - 20);
+    if (!IsFeatureActivated(FEATURE_PEGGED, block)) return (PKT_ERROR_TOKENS - 22);
+    if (!IsTransactionTypeAllowed(block, property, type, version)) return (PKT_ERROR_TOKENS - 22);
+    if (nValue > static_cast<uint64_t>(MAX_INT_8_BYTES)) return (PKT_ERROR_TOKENS - 23);
+    if (!IsPropertyIdValid(property)) return (PKT_ERROR_TOKENS - 24);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(property, sp) || !sp.peg_flag || sp.epoch_blocks == 0) return (PKT_ERROR_TOKENS - 48);
+    if (block < sp.peg_creation_block) return (PKT_ERROR_TOKENS - 48);
+
+    const uint64_t blocksSinceCreation = static_cast<uint64_t>(block - sp.peg_creation_block);
+    const uint64_t currentEpoch = blocksSinceCreation / sp.epoch_blocks;
+    const uint64_t posInEpoch = blocksSinceCreation % sp.epoch_blocks;
+    PegRedeemKey key{property, currentEpoch, sender};
+
+    // amount == 0 cancels queued requests (including deferred prior-epoch requests per §8.3)
+    // before the final block of the epoch (§5).
+    if (nValue == 0) {
+        if (posInEpoch + 1 >= sp.epoch_blocks) return (PKT_ERROR_TOKENS - 48);
+        int64_t totalQueued = 0;
+        std::vector<PegRedeemKey> cancelKeys;
+        for (const auto& kv : g_peg_redeem_queue) {
+            if (kv.first.property_id == property && kv.first.address == sender &&
+                kv.first.epoch <= currentEpoch && kv.second > 0) {
+                cancelKeys.push_back(kv.first);
+                totalQueued += kv.second;
+            }
+        }
+        if (totalQueued <= 0) return (PKT_ERROR_TOKENS - 25);
+        for (const auto& ck : cancelKeys) {
+            g_peg_redeem_queue.erase(ck);
+        }
+        assert(update_tally_map(sender, property, -totalQueued, REDEEM_RESERVE));
+        assert(update_tally_map(sender, property, totalQueued, BALANCE));
+        return 0;
+    }
+
+    const int64_t amount = static_cast<int64_t>(nValue);
+    const int64_t avail = GetTokenBalance(sender, property, BALANCE);
+    if (avail < amount) return (PKT_ERROR_TOKENS - 25);
+    // Dust rule (§5, §7.4): amount >= min_redeem OR sender's entire total holdings
+    // (including DEx/redeem reserves so parking tokens in DEx cannot bypass min_redeem).
+    const int64_t totalHolderUnits = avail +
+        GetTokenBalance(sender, property, SELLOFFER_RESERVE) +
+        GetTokenBalance(sender, property, ACCEPT_RESERVE) +
+        GetTokenBalance(sender, property, METADEX_RESERVE) +
+        GetTokenBalance(sender, property, REDEEM_RESERVE);
+    if (static_cast<uint64_t>(amount) < sp.min_redeem && amount != totalHolderUnits) {
+        return (PKT_ERROR_TOKENS - 48);
+    }
+
+    assert(update_tally_map(sender, property, -amount, BALANCE));
+    assert(update_tally_map(sender, property, amount, REDEEM_RESERVE));
+    g_peg_redeem_queue[key] += amount;
+    return 0;
+}
+
+/** Tx 60 — Bond withdraw request / execute / cancel (PEG-DESIGN.md §5, §6.1) */
+int CMPTransaction::logicMath_BondWithdraw()
+{
+    if (pindex == nullptr) return (PKT_ERROR_SP - 20);
+    if (!IsFeatureActivated(FEATURE_PEGGED, block)) return (PKT_ERROR_TOKENS - 22);
+    if (!IsTransactionTypeAllowed(block, property, type, version)) return (PKT_ERROR_TOKENS - 22);
+    if (nValue > static_cast<uint64_t>(MAX_INT_8_BYTES)) return (PKT_ERROR_TOKENS - 23);
+    if (!IsPropertyIdValid(property)) return (PKT_ERROR_TOKENS - 24);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(property, sp) || !sp.peg_flag) return (PKT_ERROR_TOKENS - 48);
+
+    const auto key = std::make_pair(property, sender);
+    if (peg_withdraw_action == 2) {
+        // Cancel
+        g_peg_withdraw_queue.erase(key);
+        return 0;
+    }
+    if (peg_withdraw_action == 0) {
+        // Request (replaces and re-timelocks any existing request)
+        const int64_t amount = static_cast<int64_t>(nValue);
+        if (amount <= 0) return (PKT_ERROR_TOKENS - 23);
+        if (GetPegBondTranche(property, sender) < amount) return (PKT_ERROR_TOKENS - 25);
+        g_peg_withdraw_queue[key] = PegWithdrawRequest{amount, block + static_cast<int32_t>(sp.withdraw_delay_blocks)};
+        return 0;
+    }
+    if (peg_withdraw_action == 1) {
+        // Execute
+        auto it = g_peg_withdraw_queue.find(key);
+        if (it == g_peg_withdraw_queue.end()) return (PKT_ERROR_TOKENS - 25);
+        if (block < it->second.executable_block) return (PKT_ERROR_TOKENS - 48);
+
+        // Forbidden while any redemption requests are queued for this property
+        for (const auto& q : g_peg_redeem_queue) {
+            if (q.first.property_id == property && q.second > 0) return (PKT_ERROR_TOKENS - 48);
+        }
+
+        const int64_t supply = getTotalTokens(property);
+        int64_t requiredBond = 0;
+        if (supply == 0) {
+            requiredBond = 0;
+        } else if (sp.peg_mode == PEG_MODE_PHASE_A) {
+            // Need effective_bond - w >= ceil(ratio_num * supply / ratio_den)
+            unsigned __int128 num = static_cast<unsigned __int128>(sp.ratio_num) *
+                                    static_cast<unsigned __int128>(static_cast<uint64_t>(supply));
+            unsigned __int128 req = (num + sp.ratio_den - 1) / sp.ratio_den;
+            if (req > static_cast<unsigned __int128>(MAX_INT_8_BYTES)) return (PKT_ERROR_TOKENS - 48);
+            requiredBond = static_cast<int64_t>(req);
+        } else {
+            // Phase B: fresh heartbeat required, circuit breaker clear, and post-withdrawal
+            // coverage >= coverage_buffer_bps at conservative price across OSM slots.
+            if (sp.last_price == 0 || sp.last_attestation_block == 0 ||
+                block - sp.last_attestation_block > PEG_DEFAULT_STALENESS_BLOCKS ||
+                sp.issuance_breaker_active) {
+                return (PKT_ERROR_TOKENS - 48);
+            }
+            CMPSPInfo::Entry bondSP;
+            if (!pDbSpInfo->getSP(sp.bond_property, bondSP)) return (PKT_ERROR_TOKENS - 24);
+            const uint64_t evalPrice = PegConservativePrice(
+                sp.last_price, sp.pending_price, sp.pending_block,
+                sp.next_pending_price, sp.next_pending_block);
+            if (!PegComputePhaseBRequiredBond(
+                    supply, sp.isDivisible(), sp.coverage_buffer_bps,
+                    evalPrice, bondSP.isDivisible(), requiredBond)) {
+                return (PKT_ERROR_TOKENS - 48);
+            }
+        }
+
+        // §6.1 rule 6 (unspendable rounding dust, enforced at all supply levels including supply==1)
+        // + §11.10 property-level STALE_EXIT windfall sink (sunk_windfall_bond permanently locked).
+        const int64_t effectiveBond = (sp.bond_total > sp.sunk_windfall_bond + sp.rounding_dust_bound)
+            ? (sp.bond_total - sp.sunk_windfall_bond - sp.rounding_dust_bound) : 0;
+        const int64_t excess = (effectiveBond > requiredBond) ? (effectiveBond - requiredBond) : 0;
+        const int64_t senderReserve = GetPegBondTranche(property, sender);
+        const int64_t payout = std::min({it->second.amount, excess, senderReserve});
+        // Reject before mutating state so failed executions do not erase the request
+        if (payout <= 0) return (PKT_ERROR_TOKENS - 48);
+        g_peg_withdraw_queue.erase(it);
+
+        auto trancheIt = g_peg_bond_tranches.find(std::make_pair(property, sender));
+        assert(trancheIt != g_peg_bond_tranches.end() && trancheIt->second >= payout);
+        trancheIt->second -= payout;
+        if (trancheIt->second == 0) {
+            g_peg_bond_tranches.erase(trancheIt);
+        }
+        assert(update_tally_map(sender, sp.bond_property, -payout, BOND_RESERVE));
+        assert(update_tally_map(sender, sp.bond_property, payout, BALANCE));
+        sp.bond_total -= payout;
+        sp.update_block = pindex->GetBlockHash();
+        assert(pDbSpInfo->updateSP(property, sp, block));
+        return 0;
+    }
+
+    return (PKT_ERROR_TOKENS - 48);
+}
+
+/** Tx 61 — Price attestation (Phase B heartbeat, PEG-DESIGN.md §8.2, §8.5) */
+int CMPTransaction::logicMath_PriceAttestation()
+{
+    if (pindex == nullptr) return (PKT_ERROR_SP - 20);
+    if (!IsFeatureActivated(FEATURE_PEGGED, block)) return (PKT_ERROR_TOKENS - 22);
+    if (!IsTransactionTypeAllowed(block, property, type, version)) return (PKT_ERROR_TOKENS - 22);
+    if (peg_price == 0 || peg_price > static_cast<uint64_t>(MAX_INT_8_BYTES)) return (PKT_ERROR_TOKENS - 23);
+    if (peg_backed_supply > static_cast<uint64_t>(MAX_INT_8_BYTES)) return (PKT_ERROR_TOKENS - 23);
+    if (!IsPropertyIdValid(property)) return (PKT_ERROR_TOKENS - 24);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(property, sp) || !sp.peg_flag || sp.peg_mode != PEG_MODE_PHASE_B) {
+        return (PKT_ERROR_TOKENS - 48);
+    }
+
+    if (std::find(sp.oracles.begin(), sp.oracles.end(), sender) == sp.oracles.end()) {
+        return (PKT_ERROR_TOKENS - 43);
+    }
+
+    CMPSPInfo::Entry bondSP;
+    const bool hasBondSP = pDbSpInfo->getSP(sp.bond_property, bondSP);
+    // Reject rogue backed_supply > 0 on fixed-supply bonds (only managed bonds can be bridge assets)
+    if (peg_backed_supply > 0 && (!hasBondSP || !bondSP.manual)) {
+        return (PKT_ERROR_TOKENS - 48);
+    }
+
+    // Keep round open for the entire attest_window_blocks window so all >= t distinct
+    // oracles contribute to the median (prevents ceil(t/2) sub-threshold quorum hijack).
+    PegOracleRound& round = g_peg_oracle_rounds[property];
+    if (round.attestations.empty() || block - round.first_block >= PEG_DEFAULT_ATTEST_WINDOW_BLOCKS) {
+        round.first_block = block;
+        round.wrote_slot1 = false;
+        round.wrote_slot2 = false;
+        round.attestations.clear();
+    }
+    round.attestations[sender] = std::make_pair(peg_price, peg_backed_supply);
+
+    if (round.attestations.size() >= sp.oracle_threshold) {
+        std::vector<uint64_t> prices;
+        std::vector<uint64_t> backed;
+        prices.reserve(round.attestations.size());
+        backed.reserve(round.attestations.size());
+        for (const auto& kv : round.attestations) {
+            prices.push_back(kv.second.first);
+            backed.push_back(kv.second.second);
+        }
+        const uint64_t medianPrice = PegComputeMedian(prices);
+        const uint64_t medianBacked = PegComputeMedian(backed);
+
+        // §8.5: backed_supply activates immediately on round completion for managed bridge bonds only
+        if (medianBacked > 0 && hasBondSP && bondSP.manual) {
+            sp.is_bridge_bond = true;
+        }
+        if (sp.is_bridge_bond) {
+            sp.active_backed_supply = medianBacked;
+        } else {
+            sp.active_backed_supply = 0;
+        }
+
+        // §8.2: >50% deviation circuit breaker on issuance, cleared once a post-breaker price
+        // has promoted to active last_price (last_attestation_block >= breaker_trigger_block)
+        // and a subsequent round confirms within 10% of active last_price (no deadlock).
+        const uint64_t refPrice = (sp.last_price > 0) ? sp.last_price : sp.pending_price;
+        if (sp.issuance_breaker_active) {
+            if (sp.last_attestation_block >= sp.breaker_trigger_block &&
+                sp.last_price > 0 &&
+                PegWithinConfirmation10Pct(sp.last_price, medianPrice)) {
+                sp.issuance_breaker_active = false;
+                sp.breaker_candidate_price = 0;
+                sp.breaker_trigger_block = 0;
+            } else if (!PegWithinConfirmation10Pct(sp.breaker_candidate_price, medianPrice)) {
+                sp.breaker_candidate_price = medianPrice;
+                sp.breaker_trigger_block = block;
+            }
+        } else if (refPrice > 0 && PegExceedsBreaker50Pct(refPrice, medianPrice)) {
+            sp.issuance_breaker_active = true;
+            sp.breaker_candidate_price = medianPrice;
+            sp.breaker_trigger_block = block;
+        }
+
+        // §8.2: Two-slot MakerDAO OSM pipeline:
+        // - If Slot 1 (pending_*) is empty, schedule Slot 1.
+        // - If this attestation belongs to the same open round that wrote Slot 1, update Slot 1's
+        //   median price in-place without advancing pending_block.
+        // - Otherwise (new round while Slot 1 is already scheduled), stage into Slot 2 (next_pending_*)
+        //   so continuous heartbeats never starve Slot 1's promotion.
+        // - If a 3rd+ distinct round completes while Slot 2 is already occupied, keep the conservative
+        //   minimum in Slot 2 without advancing next_pending_block so an adverse mid-epoch price
+        //   cannot be overwritten upward before promotion.
+        if (sp.pending_block == 0) {
+            sp.pending_price = medianPrice;
+            sp.pending_block = block;
+            round.wrote_slot1 = true;
+        } else if (round.wrote_slot1) {
+            sp.pending_price = medianPrice;
+        } else if (sp.next_pending_block == 0) {
+            sp.next_pending_price = medianPrice;
+            sp.next_pending_block = block;
+            round.wrote_slot2 = true;
+        } else if (round.wrote_slot2) {
+            sp.next_pending_price = medianPrice;
+        } else {
+            sp.next_pending_price = std::min(sp.next_pending_price, medianPrice);
+        }
+
+        sp.update_block = pindex->GetBlockHash();
+        assert(pDbSpInfo->updateSP(property, sp, block));
+    }
+    return 0;
+}
+
+/** Tx 62 — Timelocked oracle-set update (Phase B, PEG-DESIGN.md §5, §8.1) */
+int CMPTransaction::logicMath_OracleSetUpdate()
+{
+    if (pindex == nullptr) return (PKT_ERROR_SP - 20);
+    if (!IsFeatureActivated(FEATURE_PEGGED, block)) return (PKT_ERROR_TOKENS - 22);
+    if (!IsTransactionTypeAllowed(block, property, type, version)) return (PKT_ERROR_TOKENS - 22);
+    if (!IsPropertyIdValid(property)) return (PKT_ERROR_TOKENS - 24);
+
+    CMPSPInfo::Entry sp;
+    if (!pDbSpInfo->getSP(property, sp) || !sp.peg_flag || sp.peg_mode != PEG_MODE_PHASE_B) {
+        return (PKT_ERROR_TOKENS - 48);
+    }
+
+    // Authorized: issuer OR delegate (§5)
+    const std::string pegDelegate = sp.getDelegate(block);
+    const bool authorized = (sender == sp.getIssuer(block)) ||
+                            (!pegDelegate.empty() && sender == pegDelegate);
+    if (!authorized) return (PKT_ERROR_TOKENS - 43);
+
+    sp.pending_oracle_threshold = peg_oracle_threshold;
+    sp.pending_oracles = peg_oracles;
+    sp.pending_oracle_effective_block = block + static_cast<int32_t>(sp.withdraw_delay_blocks);
+    sp.update_block = pindex->GetBlockHash();
+    assert(pDbSpInfo->updateSP(property, sp, block));
+    return 0;
+}
+
