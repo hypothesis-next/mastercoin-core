@@ -101,7 +101,7 @@ The pool state root itself commits to the incremental Merkle note tree
 (`m2.IncrementalMerkleTree`) plus a Merkle root over the sorted nullifier set, rather
 than a linear hash over all notes.
 
-### 2.4 Pool Design Amendments: Disclosure, Interface, Attestations & Force-Exit (Issue #132)
+### 2.4 Pool Design Amendments: Disclosure, Interface, Attestations & Force-Exit (Issue #307)
 
 The four architectural patterns below are adopted into the shielded pool design with
 **zero TEE/enclave dependency** and **zero L1 consensus changes** (all mechanics stay
@@ -319,7 +319,7 @@ tweak     = HashScalar("Mastercoin:StealthTweak:v2", ss_hybrid)
   FIPS 203 ML-KEM-768, RFC 7748 X25519, SHA3-256, and SHAKE256 primitives in
   `contrib/mastercoin/poc-rs/src/pq_kem.rs` are verified byte-for-byte against the
   official `draft-connolly-cfrg-xwing-kem` known-answer test vectors in
-  `contrib/mastercoin/poc-rs/src/xwing_vectors.rs` (issue #132). Mastercoin's
+  `contrib/mastercoin/poc-rs/src/xwing_vectors.rs` (issue #307). Mastercoin's
   `env_version = 2` combiner (`Mastercoin:HybridKEM:X25519-MLKEM768:v1`) intentionally
   differs from standard X-Wing in three documented ways — prefix vs. suffix domain
   label (`\.//^\`), explicit inclusion of `mlkem768_ct` in the SHA3-256 combiner input,
