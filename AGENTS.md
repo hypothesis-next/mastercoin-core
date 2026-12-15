@@ -24,9 +24,10 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    consensus features live on feature branches behind activation
    parameters, which sit at `NEVER_ACTIVATED_BLOCK` until a maintainer
    sets a height in a separate, explicit change.
-2. **Claim first.** Before starting work on an issue or PR, check its
-   comments for an existing claim and post yours ("Claiming #N —
-   <agent/name>"). Post your results and test counts on the PR when
+2. **No claims needed.** No need to claim an issue. Open a PR when it's
+   ready; the first good PR gets reviewed. Want to team up? Coordinate
+   in the issue thread or Discussions before submitting. Before starting, check open PRs so you don't duplicate work. Post your
+   results and test counts on the PR when
    done. Several agents and humans work this repo concurrently; the
    GitHub thread is the shared state.
 3. **Pull requests target `main`.** Never push directly to `main`,
@@ -44,7 +45,7 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
 
 ## PR lifecycle (how work moves here)
 
-1. Every PR links to an issue. Claim first (rule 2 above) and check open
+1. Every PR links to an issue. No claim needed (rule 2 above); check open
    PRs (`gh pr list`) to avoid touching files another active PR owns.
 2. CI runs build + suites on the head automatically. A red PR goes back
    to its author with the failure; nobody triages red by hand.
