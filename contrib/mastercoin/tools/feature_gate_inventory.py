@@ -12,14 +12,6 @@ values are reported explicitly as NEVER (INT_MAX).
 Anything the parser cannot read confidently is listed under UNPARSED
 with its source location instead of being guessed.
 
-One class of gate the parser cannot see in the constructors: a gate whose
-static mainnet default is NEVER_ACTIVATED_BLOCK may nevertheless be live
-on mainnet, because a feature-activation transaction (type 65534) set a
-real height at runtime. Those gates are recorded in the
-DYNAMIC_ACTIVATIONS registry below (each entry cites a primary source)
-and are reported with an ACTIVE disposition; their parsed heights still
-show the static code default, honestly labelled as such.
-
 Usage:
     feature_gate_inventory.py [--repo-root DIR]            # JSON to stdout
     feature_gate_inventory.py --markdown                   # FEATURE-GATES.md
@@ -191,6 +183,23 @@ def parse_activation_map(cpp_text):
     return mapping
 
 
+# Gates that are NEVER_ACTIVATED_BLOCK in the mainnet constructor but were
+# activated on mainnet by an on-chain feature-activation transaction
+# (ActivateFeature() applies it at runtime and it is replayed from the chain).
+# The constructor value is only the pre-activation default; the real mainnet
+# height is the one recorded here. FEATURE_FREEDEX (15): any property can be
+# offered for BTC on the legacy Type 20 DEx, live since block 627250 (April 2020).
+MAINNET_ONCHAIN_ACTIVATIONS = {
+    "FREEDEX_FEATURE_BLOCK": {
+        "block": 627250,
+        "rationale": "Activated on mainnet by on-chain feature activation (April 2020); the NEVER default is only pre-activation.",
+    },
+    "MSC_DELEGATED_ISSUANCE_BLOCK": {
+        "block": 702250,
+        "rationale": "Activated on mainnet by on-chain feature activation (September 2021); the NEVER default is only pre-activation.",
+    },
+}
+
 # Phase 1 disposition registry for mainnet NEVER_ACTIVATED_BLOCK gates.
 # Every gate whose mainnet height is NEVER_ACTIVATED_BLOCK must carry an
 # explicit disposition ("PLANNED" or "RETIRED"), target, and rationale so no
@@ -269,42 +278,6 @@ MAINNET_NEVER_DISPOSITIONS = {
 }
 
 
-# Dynamic activations: gates whose mainnet constructor default is
-# NEVER_ACTIVATED_BLOCK but which were activated on mainnet anyway, by an
-# on-chain feature-activation transaction (type 65534) that set a real
-# height at runtime. The static code default stays NEVER — that is what
-# rules.cpp says, and the inventory's height columns keep showing it —
-# but the activation transaction is the historical record, so these gates
-# are ACTIVE, not PLANNED. Consulted before MAINNET_NEVER_DISPOSITIONS.
-#
-# Every entry must cite a primary source: an Omni Foundation announcement
-# or incident record, or the activation transaction itself. A gate without
-# one stays in MAINNET_NEVER_DISPOSITIONS until it is confirmed to that
-# standard. (FEATURE_NONFUNGIBLE / MSC_NONFUNGIBLE_BLOCK is deliberately
-# absent: block 711,500 is the activation target in the coordinator's
-# plan and the Stage 0 replay passed that height, but no primary-source
-# confirmation has been found yet — follow-up check, see the PR for #319.)
-DYNAMIC_ACTIVATIONS = {
-    "FREEDEX_FEATURE_BLOCK": {
-        "block": 627250,
-        "date": "April 2020",
-        "source": "Omni Foundation announcement: \"Beginning with Bitcoin block 627250 ... "
-                  "it will be possible to trade any token for bitcoins\" (blog.mastercoin.org); "
-                  "Omni Core incident report, 27 Apr 2020: feature ID 15 upgrade "
-                  "\"proceeded successfully\" (omnifoundation.wordpress.com)",
-    },
-    "MSC_DELEGATED_ISSUANCE_BLOCK": {
-        "block": 702250,
-        "date": "September 2021",
-        "source": "Omni Foundation announcement: \"Beginning with Bitcoin block 702250 ... "
-                  "Feature Activation 17 (Delegated issuance of tokens) will go live\" "
-                  "(blog.mastercoin.org); Omni Core v0.11.0 release notes: \"The delegation "
-                  "of token management will go live with block 702250\" "
-                  "(github.com/OmniLayer/omnicore/releases/tag/v0.11.0)",
-    },
-}
-
-
 def build_inventory(repo_root, dispositions=None):
     if dispositions is None:
         dispositions = MAINNET_NEVER_DISPOSITIONS
@@ -346,16 +319,13 @@ def build_inventory(repo_root, dispositions=None):
                 "target": f"block {mainnet_h['value']}",
                 "rationale": "Live on mainnet.",
             }
-        elif param in DYNAMIC_ACTIVATIONS:
-            dyn = DYNAMIC_ACTIVATIONS[param]
-            entry["dynamic_activation"] = dict(dyn)
+        elif param in MAINNET_ONCHAIN_ACTIVATIONS:
+            onchain = MAINNET_ONCHAIN_ACTIVATIONS[param]
+            entry["onchain_activation"] = {"block": onchain["block"]}
             entry["disposition"] = {
                 "status": "ACTIVE",
-                "target": f"block {dyn['block']}, dynamic activation",
-                "rationale": (
-                    f"Activated on mainnet at block {dyn['block']} ({dyn['date']}) by a "
-                    f"feature-activation transaction (type 65534); the static code default "
-                    f"remains NEVER_ACTIVATED_BLOCK. Source: {dyn['source']}."),
+                "target": f"block {onchain['block']}, on-chain activation",
+                "rationale": onchain["rationale"],
             }
         elif param in dispositions:
             entry["disposition"] = dict(dispositions[param])
@@ -383,7 +353,6 @@ def build_inventory(repo_root, dispositions=None):
         "generated_by": "contrib/mastercoin/tools/feature_gate_inventory.py",
         "sources": ["src/omnicore/rules.h", "src/omnicore/rules.cpp"],
         "never_sentinel": "NEVER_ACTIVATED_BLOCK = std::numeric_limits<int>::max() (INT_MAX)",
-        "dynamic_activations": DYNAMIC_ACTIVATIONS,
         "gate_count": len(gates),
         "gates": gates,
         "unparsed": unparsed,
@@ -396,6 +365,13 @@ def _height_cell(h):
     if h["never"]:
         return "NEVER (INT_MAX)"
     return str(h["value"])
+
+
+def _mainnet_cell(g):
+    cell = _height_cell(g["heights"]["mainnet"])
+    if g.get("onchain_activation"):
+        return f"{cell} default; active from {g['onchain_activation']['block']} (on-chain activation)"
+    return cell
 
 
 def _disposition_cell(d):
@@ -503,6 +479,8 @@ def _mainnet_height(gate):
     h = gate["heights"]["mainnet"]
     if h is None:
         return None
+    if gate.get("onchain_activation"):
+        return gate["onchain_activation"]["block"]
     return "NEVER" if h["never"] else h["value"]
 
 
@@ -630,14 +608,10 @@ def render_markdown(inv):
     )
     out.append("`NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:")
     out.append("the feature cannot activate at any real block height there unless a feature-")
-    out.append("activation transaction (or a code change) sets a real height.")
-    out.append("")
-    out.append("That exception is not hypothetical: a gate whose static default reads")
-    out.append("`NEVER (INT_MAX)` may already be live on mainnet because an activation")
-    out.append("transaction set a real height at runtime (dynamic activation). Such gates")
-    out.append("keep `NEVER (INT_MAX)` in the Mainnet column — that is the code default —")
-    out.append("but carry an `ACTIVE (block …, dynamic activation)` disposition, recorded")
-    out.append("in the generator's DYNAMIC_ACTIVATIONS registry with its primary source.")
+    out.append("activation transaction (or a code change) sets a real height. A gate marked")
+    out.append("`default; active from N (on-chain activation)` was activated on mainnet by such a")
+    out.append("transaction at block N: its constructor value is only the pre-activation default")
+    out.append("(see `MAINNET_ONCHAIN_ACTIVATIONS` in the inventory tool).")
     out.append("")
     out.append("| Gate (activation parameter) | Feature | Mainnet | Testnet | Regtest | Mainnet Disposition | Source |")
     out.append("|---|---|---|---|---|---|---|")
@@ -647,7 +621,7 @@ def render_markdown(inv):
             feat = f"{g['feature']['constant']} ({g['feature']['id']})"
         out.append("| {p} | {f} | {a} | {b} | {c} | {d} | {s} |".format(
             p=g["parameter"], f=feat,
-            a=_height_cell(g["heights"]["mainnet"]),
+            a=_mainnet_cell(g),
             b=_height_cell(g["heights"]["testnet"]),
             c=_height_cell(g["heights"]["regtest"]),
             d=_disposition_cell(g["disposition"]),

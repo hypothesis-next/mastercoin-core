@@ -40,7 +40,7 @@ transactions, and is not touched by the rotation.
 ## Why rotate
 
 The legacy holders are largely inactive. That makes the dormant
-multisigs a locked door — no parked feature (FREEDEX, AMOUNTBOUNDS, or
+multisigs a locked door — no parked feature (FREEZENOTICE, AMOUNTBOUNDS, or
 any other) could ever be activated again — and a live liability: the
 whitelists are honored by every running node today, so if any of the
 stale keys were ever compromised, whoever held them could activate or

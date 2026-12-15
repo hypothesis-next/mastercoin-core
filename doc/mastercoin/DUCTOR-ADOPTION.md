@@ -607,10 +607,10 @@ python3 -m unittest discover -v -s contrib/mastercoin/tools/tests
 
 ### Current baseline on `main`
 
-- **Inventoried gates:** **33 gates** (`17` active on mainnet, `14` planned
+- **Inventoried gates:** **33 gates** (`18` active on mainnet, `13` planned
   behind `NEVER_ACTIVATED_BLOCK` — including `AUTHORITY_ROTATION_BLOCK`,
   `QSB_BLOCK`, `QSB_ID_V2_BLOCK`, `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`,
-  `AMOUNTBOUNDS_FEATURE_BLOCK`, `FREEDEX_FEATURE_BLOCK`, and
+  `AMOUNTBOUNDS_FEATURE_BLOCK`, and
   `FREEZENOTICE_FEATURE_BLOCK` — and `2` permanently retired:
   `FEES_FEATURE_BLOCK` and `MSC_BET_BLOCK`).
 - **Unparsed / undecided items:** **0 `UNPARSED`** — see
