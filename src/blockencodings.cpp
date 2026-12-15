@@ -174,7 +174,8 @@ bool PartiallyDownloadedBlock::IsTxAvailable(size_t index) const {
 }
 
 ReadStatus PartiallyDownloadedBlock::FillBlock(CBlock& block, const std::vector<CTransactionRef>& vtx_missing) {
-    assert(!header.IsNull());
+    if (header.IsNull())
+        return READ_STATUS_INVALID;
     uint256 hash = header.GetHash();
     block = header;
     block.vtx.resize(txn_available.size());
