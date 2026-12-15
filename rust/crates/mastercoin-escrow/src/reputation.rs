@@ -392,7 +392,7 @@ fn escape_json(s: &str) -> String {
 }
 
 /// Default recommended trade-size cap as a fraction of an operator's unencumbered MSC (`#1`)
-/// bond (`2500 bps` = 25% of bonded MSC; `REVIVAL-ROADMAP.md` lines 78–83).
+/// bond (`2500 bps` = 25% of bonded MSC; `REVIVAL-ROADMAP.md`, "Why: the value proposition").
 pub const DEFAULT_BOND_CAPACITY_BPS: u16 = 2_500;
 
 /// Mandatory honesty disclosure (`COMMERCE-PRIMITIVES.md` §1.5): operator bonds are
