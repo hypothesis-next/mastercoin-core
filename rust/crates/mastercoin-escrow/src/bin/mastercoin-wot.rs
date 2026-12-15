@@ -16,9 +16,10 @@ use mastercoin_escrow::{
     broadcast_artifact_to_mirrors, export_passport_bundle_json, ingest_bundle_or_artifact_json,
     load_or_new_mirror_cursors, load_or_new_wot_graph, parse_pq_wot_artifact_json,
     parse_verified_artifact_json, save_mirror_cursors, save_wot_graph, sync_mirrors_into_graph,
-    AnonymousReview, AttestationKind, BlindReviewToken, BlindedTradeProof, BondDelegationProof,
-    BondRevocationProof, IdentityCard, MirrorCursorBook, PostAlgebraicMode, PqIdentityBinding,
-    PqWotAttestation, ReceiptOutcome, WotAttestation, WotMirrorClient, WotMirrorServer, WotRole,
+    AnonymousReview, AttestationKind, BlindReviewToken, BlindedTradeProof, BondCapacityLedger,
+    BondDelegationProof, BondRevocationProof, IdentityCard, MirrorCursorBook, PostAlgebraicMode,
+    PqIdentityBinding, PqWotArtifact, PqWotAttestation, ReceiptOutcome, WotAttestation,
+    WotMirrorClient, WotMirrorServer, WotRole,
     MAX_BUNDLE_BYTES, MAX_PQ_ARTIFACT_JSON_BYTES,
 };
 use mastercoin_tx::crypto::SecretKey;
@@ -59,6 +60,7 @@ fn main() {
         "pq-revoke" => cmd_pq_revoke(rest),
         "bond-delegate" => cmd_bond_delegate(rest),
         "bond-revoke" => cmd_bond_revoke(rest),
+        "bond-credit" => cmd_bond_credit(rest),
         "pq-verify" => cmd_pq_verify(rest),
         _ => Err(format!("unknown subcommand '{}' (run --help)", cmd)),
     };
@@ -125,6 +127,11 @@ fn print_usage() {
          \x20             [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
          \x20             --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
          \x20             --operator <66hex> --role <role> [--timestamp <u64>]\n\
+         \x20 bond-credit --file <delegation.json> [--revocation-file <revocation.json>]\n\
+         \x20             --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
+         \x20             --operator <66hex> --role <role> --confirmed-willets <u64>\n\
+         \x20             [--alpha-bps <u32>] [--timestamp <u64>] [--mode <hybrid|hash-only>]\n\
+         \x20             [--mcqr-root <64hex>]\n\
          \x20 pq-verify --file <artifact.json> [--mode <hybrid|hash-only>]\n\
          \x20           [--expected-pq-root <64hex> | --mcqr-root <64hex>]"
     );
@@ -1318,6 +1325,127 @@ fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
         revoked_at,
     )?;
     println!("{}", rev.to_json());
+    Ok(())
+}
+
+
+fn cmd_bond_credit(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(
+        args,
+        &[
+            "--file",
+            "--revocation-file",
+            "--network",
+            "--bond-address",
+            "--operator",
+            "--role",
+            "--confirmed-willets",
+            "--alpha-bps",
+            "--timestamp",
+            "--mode",
+            "--mcqr-root",
+        ],
+    )?;
+    let (mode, mode_label) = match flags
+        .get("--mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("hybrid") | Some("hybrid-dual") => (PostAlgebraicMode::HybridDual, "hybrid"),
+        Some("hash-only") | Some("emergency") => {
+            (PostAlgebraicMode::HashOnlyEmergency, "hash-only")
+        }
+        Some(other) => {
+            return Err(format!(
+                "unsupported --mode '{}' (use hybrid or hash-only)",
+                other
+            ))
+        }
+    };
+    let mcqr_root = match flags.get("--mcqr-root") {
+        Some(s) => Some(parse_bytes_32(s, "--mcqr-root")?),
+        None => None,
+    };
+    if mode == PostAlgebraicMode::HashOnlyEmergency && mcqr_root.is_none() {
+        return Err(
+            "'--mode hash-only' bond-credit requires '--mcqr-root <64hex>' to anchor the bond signer's PQ root"
+                .to_string(),
+        );
+    }
+    let raw = read_capped_utf8(
+        Path::new(req_flag(&flags, "--file")?),
+        MAX_PQ_ARTIFACT_JSON_BYTES,
+    )?;
+    let delegation = match parse_pq_wot_artifact_json(&raw)? {
+        PqWotArtifact::BondDelegation(d) => d,
+        other => {
+            return Err(format!(
+                "--file must contain a bond_delegation artifact, got '{}'",
+                other.kind_str()
+            ))
+        }
+    };
+    let now = parse_timestamp(&flags)?;
+    let mut ledger = BondCapacityLedger::new();
+    ledger.ingest_delegation(delegation, now, mode, mcqr_root.as_ref())?;
+    if let Some(rev_path) = flags.get("--revocation-file") {
+        let raw_rev = read_capped_utf8(Path::new(rev_path), MAX_PQ_ARTIFACT_JSON_BYTES)?;
+        let rev = match parse_pq_wot_artifact_json(&raw_rev)? {
+            PqWotArtifact::BondRevocation(r) => r,
+            other => {
+                return Err(format!(
+                    "--revocation-file must contain a bond_revocation artifact, got '{}'",
+                    other.kind_str()
+                ))
+            }
+        };
+        ledger.ingest_revocation(rev, mode, mcqr_root.as_ref())?;
+    }
+    let network = req_flag(&flags, "--network")?;
+    let bond_addr = req_flag(&flags, "--bond-address")?;
+    let operator_pk = parse_pubkey_33(req_flag(&flags, "--operator")?, "--operator")?;
+    let role = WotRole::parse(req_flag(&flags, "--role")?)?;
+    let confirmed = parse_strict_cli_u64(
+        req_flag(&flags, "--confirmed-willets")?,
+        "--confirmed-willets",
+    )?;
+    let credited = ledger.credited_bond_willets(
+        network,
+        bond_addr,
+        &operator_pk,
+        role,
+        confirmed,
+        now,
+        mcqr_root.as_ref(),
+    );
+    match flags.get("--alpha-bps") {
+        Some(s) => {
+            let alpha_raw = parse_strict_cli_u64(s, "--alpha-bps")?;
+            let alpha_bps: u32 = alpha_raw
+                .try_into()
+                .map_err(|_| "invalid --alpha-bps (u32 overflow)".to_string())?;
+            let max_trade = ledger.max_trade_exposure_willets(
+                network,
+                bond_addr,
+                &operator_pk,
+                role,
+                confirmed,
+                alpha_bps,
+                now,
+                mcqr_root.as_ref(),
+            );
+            println!(
+                "{{\"credited_willets\":{},\"max_trade_willets\":{},\"alpha_bps\":{},\"mode\":\"{}\"}}",
+                credited, max_trade, alpha_bps, mode_label
+            );
+        }
+        None => {
+            println!(
+                "{{\"credited_willets\":{},\"mode\":\"{}\"}}",
+                credited, mode_label
+            );
+        }
+    }
     Ok(())
 }
 
