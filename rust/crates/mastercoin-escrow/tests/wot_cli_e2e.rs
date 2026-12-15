@@ -819,3 +819,200 @@ fn wot_cli_post_algebraic_pq_overlay_and_og_bond_delegation_lifecycle() {
         0
     );
 }
+
+#[test]
+fn wot_cli_bond_credit_reports_share_then_revocation_zeroes() {
+    // Wave 3B: `bond-credit` CLI subcommand — ingests a BondDelegationProof
+    // (plus an optional BondRevocationProof) into a BondCapacityLedger and
+    // prints the verified credited bond willets for (operator, role).
+    use mastercoin_tx::crypto::SecretKey;
+    use mastercoin_wire::{Address, Network};
+
+    let dir = TempDir::new("bond_credit");
+
+    let og_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let og_wif = json_str_field(&og_kg, "wif");
+    let og_sk = SecretKey::from_wif(&og_wif).unwrap();
+    let bond_addr =
+        Address::p2wpkh_from_pubkey(&og_sk.compressed_pubkey(), Network::Regtest).encode();
+
+    let op_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let op_pk_hex = json_str_field(&op_kg, "pubkey");
+
+    let og_wif_file = dir.0.join("og.wif");
+    fs::write(&og_wif_file, format!("{}\n", og_wif)).unwrap();
+
+    // Delegate 60% (6000 bps) of the OG bond to the operator.
+    let del_json = run_ok(&[
+        "bond-delegate",
+        "--wif-file",
+        og_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--bond-address",
+        &bond_addr,
+        "--operator",
+        &op_pk_hex,
+        "--role",
+        "pool_operator",
+        "--share-bps",
+        "6000",
+        "--timestamp",
+        "1700000500",
+        "--expires-at",
+        "1700010000",
+    ]);
+    let del_path = dir.0.join("bond_del.json");
+    fs::write(&del_path, &del_json).unwrap();
+
+    // 60% of 50_000_000_000 confirmed willets = 30_000_000_000 credited;
+    // alpha 2500 bps caps per-trade exposure at 7_500_000_000.
+    let credit = run_ok(&[
+        "bond-credit",
+        "--file",
+        del_path.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--bond-address",
+        &bond_addr,
+        "--operator",
+        &op_pk_hex,
+        "--role",
+        "pool_operator",
+        "--confirmed-willets",
+        "50000000000",
+        "--alpha-bps",
+        "2500",
+        "--timestamp",
+        "1700000550",
+    ]);
+    assert!(
+        credit.contains("\"credited_willets\":30000000000"),
+        "credit: {credit}"
+    );
+    assert!(
+        credit.contains("\"max_trade_willets\":7500000000"),
+        "credit: {credit}"
+    );
+
+    // An operator with no delegation gets zero credit (no self-assertion).
+    let stranger_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let stranger_pk_hex = json_str_field(&stranger_kg, "pubkey");
+    let no_credit = run_ok(&[
+        "bond-credit",
+        "--file",
+        del_path.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--bond-address",
+        &bond_addr,
+        "--operator",
+        &stranger_pk_hex,
+        "--role",
+        "pool_operator",
+        "--confirmed-willets",
+        "50000000000",
+        "--timestamp",
+        "1700000550",
+    ]);
+    assert!(
+        no_credit.contains("\"credited_willets\":0"),
+        "no_credit: {no_credit}"
+    );
+
+    // Revoking the delegation zeroes the credit.
+    let rev_json = run_ok(&[
+        "bond-revoke",
+        "--wif-file",
+        og_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--bond-address",
+        &bond_addr,
+        "--operator",
+        &op_pk_hex,
+        "--role",
+        "pool_operator",
+        "--timestamp",
+        "1700000600",
+    ]);
+    let rev_path = dir.0.join("bond_rev.json");
+    fs::write(&rev_path, &rev_json).unwrap();
+    let revoked = run_ok(&[
+        "bond-credit",
+        "--file",
+        del_path.to_str().unwrap(),
+        "--revocation-file",
+        rev_path.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--bond-address",
+        &bond_addr,
+        "--operator",
+        &op_pk_hex,
+        "--role",
+        "pool_operator",
+        "--confirmed-willets",
+        "50000000000",
+        "--timestamp",
+        "1700000650",
+    ]);
+    assert!(
+        revoked.contains("\"credited_willets\":0"),
+        "revoked: {revoked}"
+    );
+
+    // Negative: a corrupted delegation artifact (unknown field injected)
+    // must fail closed, never be coerced into credit.
+    let corrupt = del_json.replacen('{', "{\"extra\":1,", 1);
+    let corrupt_path = dir.0.join("bond_del_corrupt.json");
+    fs::write(&corrupt_path, &corrupt).unwrap();
+    let out = Command::new(bin())
+        .args([
+            "bond-credit",
+            "--file",
+            corrupt_path.to_str().unwrap(),
+            "--network",
+            "regtest",
+            "--bond-address",
+            &bond_addr,
+            "--operator",
+            &op_pk_hex,
+            "--role",
+            "pool_operator",
+            "--confirmed-willets",
+            "50000000000",
+            "--timestamp",
+            "1700000550",
+        ])
+        .output()
+        .expect("spawn mastercoin-wot");
+    assert!(
+        !out.status.success(),
+        "corrupt delegation must be rejected, stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Negative: wrong artifact kind in --file (revocation, not delegation).
+    let out2 = Command::new(bin())
+        .args([
+            "bond-credit",
+            "--file",
+            rev_path.to_str().unwrap(),
+            "--network",
+            "regtest",
+            "--bond-address",
+            &bond_addr,
+            "--operator",
+            &op_pk_hex,
+            "--role",
+            "pool_operator",
+            "--confirmed-willets",
+            "50000000000",
+            "--timestamp",
+            "1700000550",
+        ])
+        .output()
+        .expect("spawn mastercoin-wot");
+    assert!(!out2.status.success(), "revocation as --file must fail");
+}

@@ -3435,5 +3435,65 @@ mod tests {
         assert!(parse_pq_wot_artifact_json(&with_dup).is_err());
         let huge = " ".repeat(MAX_PQ_ARTIFACT_JSON_BYTES + 1);
         assert!(parse_pq_wot_artifact_json(&huge).is_err());
+
+        // Wave 3B: per-parser strict negatives for EVERY type, not only the
+        // unified parser / PqIdentityBinding path above. Each parser must
+        // fail closed on unknown fields, duplicate keys, and malformed hashes.
+        fn corrupt_hex_after(json: &str, key: &str) -> String {
+            let pat = format!("\"{}\":\"", key);
+            let start = json.find(&pat).expect("key present") + pat.len();
+            let mut out = json.to_string();
+            out.replace_range(start..start + 1, "z");
+            out
+        }
+        // PqWotAttestation
+        let att_json = att_vouch.to_json();
+        assert!(PqWotAttestation::from_json(
+            &att_json.replacen('{', "{\"extra\":1,", 1)
+        )
+        .is_err());
+        assert!(PqWotAttestation::from_json(
+            &att_json.replacen('{', "{\"kind\":\"pq_wot_attestation\",", 1)
+        )
+        .is_err());
+        assert!(
+            PqWotAttestation::from_json(&corrupt_hex_after(&att_json, "issuer_pq_root")).is_err()
+        );
+        // BondDelegationProof
+        let del_json = del.to_json();
+        assert!(BondDelegationProof::from_json(
+            &del_json.replacen('{', "{\"extra\":1,", 1)
+        )
+        .is_err());
+        assert!(BondDelegationProof::from_json(
+            &del_json.replacen('{', "{\"kind\":\"bond_delegation\",", 1)
+        )
+        .is_err());
+        assert!(
+            BondDelegationProof::from_json(&corrupt_hex_after(&del_json, "bond_pq_root")).is_err()
+        );
+        // share_bps above the 10,000 cap must be rejected, never coerced
+        assert!(BondDelegationProof::from_json(
+            &del_json.replacen("\"share_bps\":7500", "\"share_bps\":10001", 1)
+        )
+        .is_err());
+        // BondRevocationProof
+        let rev_json = rev.to_json();
+        assert!(BondRevocationProof::from_json(
+            &rev_json.replacen('{', "{\"extra\":1,", 1)
+        )
+        .is_err());
+        assert!(BondRevocationProof::from_json(
+            &rev_json.replacen('{', "{\"kind\":\"bond_revocation\",", 1)
+        )
+        .is_err());
+        assert!(
+            BondRevocationProof::from_json(&corrupt_hex_after(&rev_json, "bond_pubkey")).is_err()
+        );
+        // PqIdentityBinding via its own from_json (not only the unified parser)
+        let bind_json = b_init.to_json();
+        assert!(
+            PqIdentityBinding::from_json(&corrupt_hex_after(&bind_json, "pq_root")).is_err()
+        );
     }
 }
