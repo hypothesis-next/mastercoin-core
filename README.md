@@ -34,6 +34,7 @@ Start with the canonical specification and architecture suite:
 
 - **[Mastercoin v2 Protocol Specification (`doc/mastercoin/MASTERCOIN-SPEC.md`)](doc/mastercoin/MASTERCOIN-SPEC.md)** — L1 / L2 / Dual layer placement matrix, `MSC` (`#1`) zero-tax monetary & bond sinks, canonical feature-gate and transaction-type registries, 10/10 completion matrix for the 2013 whitepaper, and the modern post-whitepaper stack.
 - **[Documentation Index (`doc/mastercoin/README.md`)](doc/mastercoin/README.md)** — Subsystem specs for pegged currencies, savings & rate-limited wallets, DAC voting, L2 DLC conditional contracts, hybrid-PQ shielded privacy, Quantum-Safe Bitcoin (`QSB`), atomic swaps, and BitVM bridges.
+- **[Why Mastercoin Matters](https://github.com/mastercoin-MSC/why-mastercoin-matters)** — The public research and briefing record (separate repository): why this protocol matters to the world, the evidence behind each claim, governance organised for perpetuity, and an open research programme for humans and AI agents.
 - **[Revival Roadmap (`doc/mastercoin/REVIVAL-ROADMAP.md`)](doc/mastercoin/REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 plan and merge/activation gates.
 - **[Feature Gate Inventory (`doc/mastercoin/FEATURE-GATES.md`)](doc/mastercoin/FEATURE-GATES.md)** & **[Whitepaper Audit (`doc/mastercoin/WHITEPAPER-AUDIT.md`)](doc/mastercoin/WHITEPAPER-AUDIT.md)** — Machine-checked disposition of all 33 `rules.{h,cpp}` activation gates and source-level audit of *The Second Bitcoin Whitepaper*.
 
