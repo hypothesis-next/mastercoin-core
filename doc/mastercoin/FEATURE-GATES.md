@@ -54,7 +54,7 @@ activation transaction (or a code change) sets a real height.
 | AMOUNTBOUNDS_FEATURE_BLOCK | PLANNED | Phase 3 prereq | Reject amounts > INT64_MAX in DEx sell offers and Send-to-Many (prereq for STM mainnet activation). |
 | AUTHORITY_ROTATION_BLOCK | PLANNED | Phase 3 prereq | Height-gated rotation from legacy Omni Foundation multisigs to fork steward sets (doc/mastercoin/authority-rotation.md). |
 | FEES_FEATURE_BLOCK | RETIRED | Never (retired) | Permanently off on mainnet by protocol principle: no protocol trade tax (doc/mastercoin/REVIVAL-ROADMAP.md). |
-| FREEDEX_FEATURE_BLOCK | PLANNED | Phase 3/5 | Allow DEx BTC-pair trading of any token rather than OMNI only. |
+| FREEDEX_FEATURE_BLOCK | PLANNED | Phase 3/5 | Allow DEx BTC-pair trading of any token rather than MSC only. |
 | FREEZENOTICE_FEATURE_BLOCK | PLANNED | Phase 5 | 4,096-block (~4 week) notice period before issuers can freeze managed-property addresses. |
 | MSC_BET_BLOCK | RETIRED | Never (retired) | Abandoned 2014 betting stub (NEVER on all networks; unimplemented). |
 | MSC_DELEGATED_ISSUANCE_BLOCK | PLANNED | Phase 3 | Delegated issuance (Tx 73/74), approved 11 Dec 2026. |
