@@ -24,6 +24,11 @@ The short version
 5. **Show your test evidence:** Include exact unit/functional/cargo test counts
    in your PR description.
 
+New here? Follow
+[`doc/mastercoin/FIRST-PR.md`](doc/mastercoin/FIRST-PR.md) — *Your first PR in
+30 minutes* — from clone to open pull request on the Rust workspace, without
+building the C++ daemon.
+
 Where to start & codebase layout
 --------------------------------
 
@@ -31,11 +36,11 @@ You do **not** need to build the full C++ daemon if you are working purely on
 the Rust workspace, tooling, or documentation:
 
 - **`rust/crates/` (`std`-only Rust workspace — fastest newcomer entry):**
-  11 crates with **zero external `crates.io` dependencies** (`mastercoin-wire`,
+  12 crates with **zero external `crates.io` dependencies** (`mastercoin-wire`,
   `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`,
   `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`,
   `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`,
-  `mastercoin-mcp`). Builds and tests offline in seconds with standard `cargo`.
+  `mastercoin-mcp`, `mastercoin-mobile-ffi`). Builds and tests offline in seconds with standard `cargo`.
 - **`contrib/mastercoin/`:** Hybrid-PQ shielded proof-of-concept (`poc/`,
   `poc-rs/`), QSB GPU grinders (`qsb/`), Web UI assets (`ui/`), and
   verification tools (`tools/regtest_rust_e2e.py`,
@@ -184,6 +189,42 @@ Pull request flow & review classes
      maintainer review and approval. Bug fixes should include a regression test
      that fails before the fix and passes after it.
 
+AI-assisted contributions
+-------------------------
+
+AI agents and coding tools are welcome. Pull requests made with their help
+follow the same rules as any other PR, plus:
+
+1. **Disclose the tool:** Say in the PR description which agent or tool was
+   used (for example an AI coding agent), and how much of the change it wrote.
+2. **A named human is responsible:** A named human contributor takes
+   responsibility for the PR, answers review questions, and signs off the
+   commits. An agent alone cannot be the responsible author.
+3. **DCO sign-off required:** Every commit carries a `Signed-off-by:` line
+   (`git commit -s`) from the responsible human, as for any contribution.
+4. **No unreviewed bulk PRs:** Do not open large or batched PRs that nobody
+   has read. Review and understand every change before submitting it, keep
+   each PR to one logical change, and expect unreviewed bulk PRs to be closed.
+
+Stalled PRs and claims
+----------------------
+
+- **After a reviewer requests changes,** the author has 24 hours to reply.
+  Replying "need more time" gets one extension.
+- **After 24 hours of silence,** the PR is labeled `up for grabs`, and anyone
+  may open a follow-up PR that keeps the original commits or adds a
+  `Co-authored-by:` trailer so the original author keeps credit.
+- **A claim on an issue with no PR after 48 hours** lapses, and the issue
+  returns to the pool for anyone to pick up.
+
+Review club & dev calls
+-----------------------
+
+- **Monthly PR review club:** a monthly thread in GitHub Discussions where
+  contributors review open PRs together and learn the review process.
+- **Dev calls:** short developer calls will start once there are regular
+  outside contributors; they will be announced in Discussions.
+
 Where to ask
 ------------
 
@@ -199,6 +240,13 @@ Discord, or mailing list for this repository):
   [`SECURITY.md`](SECURITY.md) — use GitHub private vulnerability reporting on
   this repository or email `antonyvo [at] mastercoin.org` (PGP key in
   `SECURITY.md`). Coordinated disclosure is standard here.
+
+Community standards
+-------------------
+
+Participation is governed by the
+[Code of Conduct](CODE_OF_CONDUCT.md). This project does not give financial
+advice or promote any token.
 
 Attribution & maintainer
 ------------------------

@@ -72,7 +72,7 @@ Every consensus constant and design reservation across `src/omnicore/rules.h`, `
 | `19` | `FEATURE_SEND_TO_MANY` (`MSC_SEND_TO_MANY_BLOCK`) | `NEVER` | **BUILT (Gated)** | Type 7 batched sends; gated on `FEATURE_AMOUNTBOUNDS` (`rules.h:53`) |
 | `20` | `FEATURE_NFTS` (`MSC_NFT_BLOCK`) | `NEVER` | **BUILT (Gated)** | Companion NFT activation gate (`rules.h:55`, Regtest active) |
 | `21` | `FEATURE_AMOUNTBOUNDS` | `NEVER` | **BUILT (Gated)** | Reject `> INT64_MAX` amounts in DEx & STM (`rules.h:57`) |
-| `22` | `FEATURE_PEGGED` (`PEGGED_FEATURE_BLOCK`) | `NEVER` | **SPECIFIED** | Bonded redemption pegged currencies ([PEG-DESIGN.md](PEG-DESIGN.md), Draft PR #79) |
+| `22` | `FEATURE_PEGGED` (`PEGGED_FEATURE_BLOCK`) | `NEVER` | **BUILT (Gated)** | Bonded redemption pegged currencies ([PEG-DESIGN.md](PEG-DESIGN.md), C++ merged in PR #79, gated) |
 | `23` | `FEATURE_SAVINGS` (`MSC_SAVINGS_BLOCK`) | `NEVER` | **SPECIFIED** | L1 Savings & Reversible Sends ([design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)) |
 | `24` | `FEATURE_RATELIMIT` (`MSC_RATELIMIT_BLOCK`) | `NEVER` | **SPECIFIED** | L1 Rolling-Window Rate-Limited Addresses ([design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)) |
 | `25` | `FEATURE_VOTING` (`MSC_VOTING_BLOCK`) | `NEVER` | **SPECIFIED** | Optional Tier 2 binding DAC governance ([DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
@@ -97,7 +97,7 @@ Every consensus constant and design reservation across `src/omnicore/rules.h`, `
 | `40` | `MSC_TYPE_OFFER_ACCEPT_A_BET` | **RETIRED** | Permanently retired stub; replaced on L2 by [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) |
 | `50`, `51`, `53` | `CREATE_PROPERTY_FIXED`, `VARIABLE`, `CLOSE_CROWDSALE` | **LIVE** (`297110`) | Fixed-supply issuance & crowdsales |
 | `54`, `55`, `56` | `CREATE_PROPERTY_MANUAL`, `GRANT`, `REVOKE` | **LIVE** (`323230`) | Managed-supply issuance, minting, and burning |
-| `57–62` | Bond deposit/issue/redeem/withdraw & Phase B oracle (`61/62`) | **SPECIFIED** | Protocol-level pegged currencies (`FEATURE_PEGGED = 22`, [PEG-DESIGN.md](PEG-DESIGN.md)) |
+| `57–62` | Bond deposit/issue/redeem/withdraw & Phase B oracle (`61/62`) | **BUILT (Gated)** | Protocol-level pegged currencies (`FEATURE_PEGGED = 22`, [PEG-DESIGN.md](PEG-DESIGN.md)) |
 | `70–72`, `185–186` | `CHANGE_ISSUER`, `ENABLE/DISABLE_FREEZING`, `FREEZE/UNFREEZE` | **LIVE** (`323230`) | Managed issuer rotation and compliance freezing |
 | `73`, `74` | `MSC_TYPE_ADD_DELEGATE`, `REMOVE_DELEGATE` | **BUILT (Gated)** | Delegated managed minting (`FEATURE_DELEGATEDISSUANCE = 17`) |
 | `80–82` | `PROPOSAL_CREATE`, `PROPOSAL_VOTE`, `PROPOSAL_EXECUTE` | **SPECIFIED** | Optional Tier 2 binding DAC governance (`FEATURE_VOTING = 25`, [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
@@ -130,7 +130,7 @@ Every capability promised in J.R. Willett's *The Second Bitcoin Whitepaper* (aud
 | **2** | **Savings / Guardian-Reversible Sends** | Dual (L1 + L2) | **SPECIFIED** (L1) + **PoC BUILT** (L2) | L1 Types `10/11` & `0 v1` ([design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)); L2 Shielded Guardian Vaults (`contrib/mastercoin/poc/vault.py`) |
 | **3** | **Rate-Limited Addresses** | Dual (L1 + L2) | **SPECIFIED** (L1) + **PoC BUILT** (L2) | L1 Types `12/14` rolling-window caps ([design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)); L2 per-epoch vault limits (`vault.py`) |
 | **4** | **User Currencies & Managed Tokens** | L1 (+ L2 circulation) | **LIVE** (L1) + **BUILT** (`mastercoin-issuer`) | L1 Types `50`, `54–56`, `70–74`, `185–186`; non-custodial CLI & compliance desk in `mastercoin-issuer` |
-| **5** | **Protocol-Level Pegged Currencies** | L1 (+ L2 circulation) | **SPECIFIED** (Draft PR #79) | Bonded redemption fund with pro-rata failure rule, Phase A in-kind & Phase B oracle-priced (`FEATURE_PEGGED = 22`, Types `57–62`, [PEG-DESIGN.md](PEG-DESIGN.md), [PEG-REDTEAM.md](PEG-REDTEAM.md)) |
+| **5** | **Protocol-Level Pegged Currencies** | L1 (+ L2 circulation) | **BUILT (Gated)** (PR #79 merged 15 Dec 2026) | Bonded redemption fund with pro-rata failure rule, Phase A in-kind & Phase B oracle-priced (`FEATURE_PEGGED = 22`, Types `57–62`, [PEG-DESIGN.md](PEG-DESIGN.md), [PEG-REDTEAM.md](PEG-REDTEAM.md)) |
 | **6** | **Smart Property & Crowdsales** | L1 | **LIVE** (`297110`) | Variable-supply crowdsales (Types `51`, `53`) & pro-rata `Send To Owners` dividends (Type `3`, block `342650`) |
 | **7** | **Conditional Contracts, Bets & CFDs** | **L2 Only** | **SPECIFIED** (L1 Type 40 retired) | Oracle-blind Adaptor-Signature DLCs (`P2SH-P2WSH` ECDSA on mainnet `v0.12.0.1` today; `P2TR` BIP-340 Schnorr post-Taproot) + Shielded conditional settlement ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)) |
 | **8** | **Data Feeds / Oracles** | Dual (L1 + L2) | **LIVE** (`AnyData`) + **SPECIFIED** (Quorums) | L1 `AnyData` Type `200` anchors + `FEATURE_PEGGED` Types `61/62` `t`-of-`n` price heartbeats ([PEG-DESIGN.md](PEG-DESIGN.md) §8) + L2 equivocation-slashing Schnorr DLC announcements ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) §3.1, §5) |

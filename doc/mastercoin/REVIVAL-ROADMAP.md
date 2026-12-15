@@ -231,9 +231,10 @@ maintainer height decision. Activation sequence:
     `doc/mastercoin/WHITEPAPER-AUDIT.md` (3 exists / 2 partial / 5
     missing). Active design & implementation tracks:
     - **Protocol-level pegged currencies (`FEATURE_PEGGED`, issue #38,
-      draft PR #79):** reserve accounting, 128-bit math, Types 57–62,
+      PR #79, merged 15 Dec 2026; gated):** reserve accounting, 128-bit math, Types 57–62,
       epoch settlement, and RPCs.
-    - **Reversible sends & rate-limited addresses (draft PR #95):**
+    - **Reversible sends & rate-limited addresses (PR #95, specs merged
+      13 Dec 2026; not yet implemented):**
       L1 guardian-reversible savings and rate-limited wallet safety.
     - **Cross-property STO v1 (`FEATURE_STOV1` [10]), freeze notice
       (`FEATURE_FREEZENOTICE` [14]), and FreeDEx (`FEATURE_FREEDEX`

@@ -23,7 +23,7 @@
 | 2 | Savings / reversible sends | **MISSING** (enum only) | Dual (L1 + L2) | **SPECIFIED (L1) + PoC BUILT (L2)** | L1 `FEATURE_SAVINGS = 23`, Types `10/11`, `0 v1` ([design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)); L2 [`vault.py`](../../contrib/mastercoin/poc/vault.py) |
 | 3 | Rate-limited addresses | **MISSING** (type 12 enum) | Dual (L1 + L2) | **SPECIFIED (L1) + PoC BUILT (L2)** | L1 `FEATURE_RATELIMIT = 24`, Types `12/14` ([design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)); L2 [`vault.py`](../../contrib/mastercoin/poc/vault.py) |
 | 4 | User currencies | **EXISTS** (Mainnet) | L1 (+ L2 circulation) | **LIVE (L1) + BUILT (`mastercoin-issuer`)** | L1 Types `50`, `54–56`, `70–74`, `185–186`; CLI & compliance desk in `mastercoin-issuer` |
-| 5 | Pegged currencies | **MISSING** | L1 (+ L2 circulation) | **SPECIFIED** (Draft PR #79) | `FEATURE_PEGGED = 22`, Types `57–62` bonded redemption fund ([PEG-DESIGN.md](PEG-DESIGN.md), [PEG-REDTEAM.md](PEG-REDTEAM.md)) |
+| 5 | Pegged currencies | **MISSING** | L1 (+ L2 circulation) | **BUILT (gated)** (PR #79 merged 15 Dec 2026) | `FEATURE_PEGGED = 22`, Types `57–62` bonded redemption fund ([PEG-DESIGN.md](PEG-DESIGN.md), [PEG-REDTEAM.md](PEG-REDTEAM.md)) |
 | 6 | Smart property & crowdsales | **EXISTS** (Mainnet) | L1 | **LIVE** (Mainnet) | L1 Types `51`, `53` (`MSC_SP_BLOCK = 297110`) + Type `3` STO dividends (`342650`) |
 | 7 | Bets / CFDs & prediction markets | **MISSING** (stub) | **L2 Only** (L1 retired) | **BUILT (Mode A1 L2 DLCs)** | L1 Type `40` permanently retired ([FEATURE-GATES.md](FEATURE-GATES.md)); Mode A1 `P2SH-P2WSH` ECDSA adaptor DLCs built in `mastercoin-tx::crypto` + `mastercoin-escrow::dlc` (#235); shielded settlement specified ([L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)) |
 | 8 | Data feeds / oracles | **PARTIAL** (`AnyData` only) | Dual (L1 + L2) | **LIVE (`AnyData`) + BUILT (L2 Quorums)** | L1 Type `200` + Peg Types `61/62` ([PEG-DESIGN.md](PEG-DESIGN.md) §8) + L2 `t`-of-`n` Schnorr oracle announcements, attestations & equivocation key extraction built in `mastercoin-escrow::dlc` (#235) |
@@ -87,7 +87,7 @@ non-custodial CLI issuance, grant/revoke, freeze/unfreeze, and compliance report
 L2 circulation in `mastercoin-shielded` with auditor view-key disclosure and programmable,
 time-boxed disclosure rules specified in [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4.)*
 
-### 5. Pegged currencies — Baseline MISSING -> SPECIFIED (L1 Bonded Redemption Fund, Draft PR #79)
+### 5. Pegged currencies — Baseline MISSING -> BUILT, gated (L1 Bonded Redemption Fund, PR #79 merged 15 Dec 2026)
 In `v0.12.0.1`, the 2012 paper's currency-stabilization/peg machinery was unimplemented: the string
 `pegged` appeared nowhere in `src/omnicore/`, and pegged assets existed only as ordinary off-chain
 managed properties (e.g. USDT, property `#31`).
@@ -96,7 +96,8 @@ managed properties (e.g. USDT, property `#31`).
 [PEG-REDTEAM.md](PEG-REDTEAM.md) and surveyed in [PEG-PRIOR-ART.md](PEG-PRIOR-ART.md) — behind
 `FEATURE_PEGGED = 22` (`PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK`) using Types `57–62`
 (bonded redemption fund with pro-rata failure rule: Phase A in-kind backing, Phase B `t`-of-`n`
-oracle-priced backing). C++ implementation is staged in Draft PR #79 (issue #38), and read-only
+oracle-priced backing). C++ implementation is merged in PR #79 (issue #38, 15 Dec 2026) and parked at
+`NEVER_ACTIVATED_BLOCK` on mainnet, and read-only
 `omni_getpegstatus` support is wired into `mastercoin-proxy`, `mastercoin-desktop`, and
 `mastercoin-mcp`.)*
 
@@ -194,6 +195,8 @@ never assigned enum entries: address lists (types 32/33), child currencies (type
    - **Send To Many (Type 7)** — Class C size-limit fix (PR #28), `omni_sendtomany_limit.py`, and
      `FEATURE_AMOUNTBOUNDS` (`21`) are all merged on `main`; sequenced behind authority rotation and
      `FEATURE_AMOUNTBOUNDS`.
+   - **Pegged currencies (§5, Types 57–62)** — C++ implementation merged in PR #79
+     (15 Dec 2026); parked at `NEVER_ACTIVATED_BLOCK` on mainnet.
    - **Non-fungible tokens (Types 5, 201)** and **Delegated issuance (Types 73, 74)** — complete
      interpreters and functional tests on `main`; mainnet activation height is the remaining gate.
 2. **Shipped without L1 consensus changes:**
@@ -207,7 +210,7 @@ never assigned enum entries: address lists (types 32/33), child currencies (type
      `2-of-2` BIP-67 `P2SH-P2WSH` + ECDSA adaptor signatures (Chaum-Pedersen DLEQ) and automatic
      oracle equivocation key extraction.
 3. **Specified and ready for staged implementation:**
-   - **Pegged currencies (§5, Draft PR #79)**, **Savings / reversible sends (§2)**, **Rate-limited
+   - **Savings / reversible sends (§2)**, **Rate-limited
      addresses (§3)**, **Shielded DLC settlement & numeric price-curve CETs (§7)**, **L1 peg
      oracle quorums (§8)**, and **Tier 2 binding DAC voting (§10)** all have complete
      specifications in `doc/mastercoin/` and are indexed in [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md).
