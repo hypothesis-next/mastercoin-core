@@ -36,8 +36,8 @@ use crate::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use crate::subaddress::{
-    encrypt_subaddress_note_envelope, ShieldedSubaddress, SubaddressIndex, SubaddressViewKey,
-    SubaddressWallet, ENV_VERSION_SUBADDR_V3,
+    encrypt_subaddress_note_envelope, ShieldedNetwork, ShieldedSubaddress, SubaddressIndex,
+    SubaddressViewKey, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
 };
 use crate::timing::{
     drain_and_shed_overload, read_http_request_with_deadline, write_http_json_graceful,
@@ -69,12 +69,36 @@ pub enum ShieldedRecipient {
 }
 
 impl ShieldedRecipient {
-    /// Decode either a version-2 PQ subaddress `msc1...` or a version-1 primary `msc1...`.
+    /// Decode either a version-2 PQ subaddress `msc1...` or a version-1 primary `msc1...` (mainnet).
     pub fn decode_unified(raw: &str) -> Result<Self, String> {
-        match ShieldedSubaddress::decode_unified(raw) {
-            Ok(sub) => Ok(Self::Subaddress(sub)),
-            Err(v2_err) => match HybridShieldedAddress::decode_unified(raw) {
-                Ok(prim) => Ok(Self::Primary(prim)),
+        Self::decode_unified_for_network(raw, ShieldedNetwork::Mainnet)
+    }
+
+    /// Decode either a v2 subaddress or v1 primary address for `expected` network,
+    /// rejecting addresses belonging to a different network.
+    pub fn decode_unified_for_network(
+        raw: &str,
+        expected: ShieldedNetwork,
+    ) -> Result<Self, String> {
+        let (detected, recipient) = Self::decode_unified_any(raw)?;
+        if !expected.hrp_matches(detected) {
+            return Err(format!(
+                "shielded address network mismatch: expected '{}...' ({}) but got '{}...' ({})",
+                expected.prefix(),
+                expected.as_str(),
+                detected.prefix(),
+                detected.as_str()
+            ));
+        }
+        Ok(recipient)
+    }
+
+    /// Decode either a v2 subaddress or v1 primary address for any known network (`msc1`, `tmsc1`, `rmsc1`).
+    pub fn decode_unified_any(raw: &str) -> Result<(ShieldedNetwork, Self), String> {
+        match ShieldedSubaddress::decode_unified_any(raw) {
+            Ok((net, sub)) => Ok((net, Self::Subaddress(sub))),
+            Err(v2_err) => match HybridShieldedAddress::decode_unified_any(raw) {
+                Ok((net, prim)) => Ok((net, Self::Primary(prim))),
                 Err(v1_err) => {
                     if (v1_err.contains("decoded length") && !v2_err.contains("decoded length"))
                         || v2_err.contains("checksum mismatch")
@@ -98,9 +122,14 @@ const SHIELDED_ADDR_DOMAIN: &[u8] = b"Mastercoin:ShieldedAddr:v1:";
 const MLKEM768_EK_BYTES: usize = 1184;
 const SHIELDED_ADDR_PAYLOAD_BYTES: usize = 1 + 33 + 32 + MLKEM768_EK_BYTES; // 1250
 
-fn shielded_addr_checksum(payload: &[u8]) -> [u8; 4] {
-    let mut pre = Vec::with_capacity(SHIELDED_ADDR_DOMAIN.len() + payload.len());
+fn shielded_addr_checksum_for_hrp(payload: &[u8], hrp: &str) -> [u8; 4] {
+    let extra = if hrp == SHIELDED_ADDR_HRP { 0 } else { hrp.len() + 1 };
+    let mut pre = Vec::with_capacity(SHIELDED_ADDR_DOMAIN.len() + extra + payload.len());
     pre.extend_from_slice(SHIELDED_ADDR_DOMAIN);
+    if hrp != SHIELDED_ADDR_HRP {
+        pre.extend_from_slice(hrp.as_bytes());
+        pre.push(b':');
+    }
     pre.extend_from_slice(payload);
     let h1 = crate::sha256::sha256(&pre);
     let h2 = crate::sha256::sha256(&h1);
@@ -154,8 +183,13 @@ fn decode_bech32_alphabet_bytes(data: &str) -> Result<Vec<u8>, String> {
 }
 
 impl HybridShieldedAddress {
-    /// Encode this Hybrid PQ receiving address as a single checksummed `msc1...` string (zero JSON).
+    /// Encode this Hybrid PQ receiving address as a single checksummed mainnet `msc1...` string (zero JSON).
     pub fn encode_unified(&self) -> Result<String, String> {
+        self.encode_unified_for_network(ShieldedNetwork::Mainnet)
+    }
+
+    /// Encode this Hybrid PQ receiving address for a specific network (`msc1...` mainnet, `tmsc1...` signet/testnet, `rmsc1...` regtest).
+    pub fn encode_unified_for_network(&self, network: ShieldedNetwork) -> Result<String, String> {
         if self.spend_pk[0] != 0x02 && self.spend_pk[0] != 0x03 {
             return Err("spend_pk must be a 33-byte compressed secp256k1 point".into());
         }
@@ -170,18 +204,43 @@ impl HybridShieldedAddress {
                 MLKEM768_EK_BYTES
             ));
         }
+        let hrp = network.hrp();
         let mut wire = Vec::with_capacity(SHIELDED_ADDR_PAYLOAD_BYTES + 4);
         wire.push(SHIELDED_ADDR_VERSION);
         wire.extend_from_slice(&self.spend_pk);
         wire.extend_from_slice(&self.x25519_pk);
         wire.extend_from_slice(&self.mlkem768_ek);
-        let cksum = shielded_addr_checksum(&wire);
+        let cksum = shielded_addr_checksum_for_hrp(&wire, hrp);
         wire.extend_from_slice(&cksum);
-        Ok(format!("{SHIELDED_ADDR_HRP}1{}", encode_bech32_alphabet_bytes(&wire)))
+        Ok(format!("{hrp}1{}", encode_bech32_alphabet_bytes(&wire)))
     }
 
-    /// Decode and verify a checksummed `msc1...` unified Hybrid PQ shielded address.
+    /// Decode and verify a checksummed mainnet `msc1...` unified Hybrid PQ shielded address.
     pub fn decode_unified(raw: &str) -> Result<Self, String> {
+        Self::decode_unified_for_network(raw, ShieldedNetwork::Mainnet)
+    }
+
+    /// Decode and verify a checksummed unified Hybrid PQ shielded address for `expected` network,
+    /// rejecting addresses belonging to a different network.
+    pub fn decode_unified_for_network(
+        raw: &str,
+        expected: ShieldedNetwork,
+    ) -> Result<Self, String> {
+        let (detected, addr) = Self::decode_unified_any(raw)?;
+        if !expected.hrp_matches(detected) {
+            return Err(format!(
+                "shielded address network mismatch: expected '{}...' ({}) but got '{}...' ({})",
+                expected.prefix(),
+                expected.as_str(),
+                detected.prefix(),
+                detected.as_str()
+            ));
+        }
+        Ok(addr)
+    }
+
+    /// Decode and verify a checksummed unified Hybrid PQ shielded address for any known network (`msc1`, `tmsc1`, `rmsc1`).
+    pub fn decode_unified_any(raw: &str) -> Result<(ShieldedNetwork, Self), String> {
         let s = raw.trim();
         if s.len() > 2200 {
             return Err("shielded address exceeds maximum length".into());
@@ -192,8 +251,8 @@ impl HybridShieldedAddress {
             return Err("shielded address must not mix uppercase and lowercase".into());
         }
         let lower = s.to_ascii_lowercase();
-        let Some(data_part) = lower.strip_prefix("msc1") else {
-            return Err("shielded address must start with 'msc1'".into());
+        let Some((network, data_part)) = ShieldedNetwork::split_prefix(&lower) else {
+            return Err("shielded address must start with 'msc1', 'tmsc1', or 'rmsc1'".into());
         };
         let wire = decode_bech32_alphabet_bytes(data_part)?;
         if wire.len() != SHIELDED_ADDR_PAYLOAD_BYTES + 4 {
@@ -204,7 +263,7 @@ impl HybridShieldedAddress {
             ));
         }
         let (payload, cksum) = wire.split_at(SHIELDED_ADDR_PAYLOAD_BYTES);
-        let expected = shielded_addr_checksum(payload);
+        let expected = shielded_addr_checksum_for_hrp(payload, network.hrp());
         if !ct_eq_bytes(cksum, &expected) {
             return Err("shielded address checksum mismatch (corrupted or mistyped)".into());
         }
@@ -225,11 +284,14 @@ impl HybridShieldedAddress {
         if mlkem768_ek.iter().all(|&b| b == 0) {
             return Err("mlkem768_ek cannot be all zeros".into());
         }
-        Ok(Self {
-            spend_pk,
-            x25519_pk,
-            mlkem768_ek,
-        })
+        Ok((
+            network,
+            Self {
+                spend_pk,
+                x25519_pk,
+                mlkem768_ek,
+            },
+        ))
     }
 }
 
@@ -445,6 +507,8 @@ pub struct ShieldedWallet {
     subaddresses: Option<SubaddressWallet>,
     issued_subaddresses: Vec<(SubaddressIndex, String)>,
     pub pool_addr: String,
+    /// Active network determining the shielded address HRP (`msc1` mainnet, `tmsc1` signet/testnet, `rmsc1` regtest).
+    pub network: ShieldedNetwork,
     /// Optional path to the encrypted `MCW1` wallet file backing this daemon (None = ephemeral).
     persistent_path: Option<std::path::PathBuf>,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
@@ -485,6 +549,7 @@ impl ShieldedWallet {
             subaddresses,
             issued_subaddresses: Vec::new(),
             pool_addr: pool_addr.into(),
+            network: ShieldedNetwork::Mainnet,
             persistent_path: None,
             socks5_proxy: None,
             owned_notes: Vec::new(),
@@ -495,6 +560,11 @@ impl ShieldedWallet {
 
     pub fn with_wallet_file(mut self, path: std::path::PathBuf) -> Self {
         self.persistent_path = Some(path);
+        self
+    }
+
+    pub fn with_network(mut self, network: ShieldedNetwork) -> Self {
+        self.network = network;
         self
     }
 
@@ -571,12 +641,13 @@ impl ShieldedWallet {
 
     /// Derive and register a specific PQ-safe Monero-style subaddress `(major, minor)`.
     pub fn subaddress(&mut self, index: SubaddressIndex) -> Result<ShieldedSubaddress, String> {
+        let net = self.network;
         let sub_w = self
             .subaddresses
             .as_mut()
             .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
         let addr = sub_w.subaddress(index)?;
-        let encoded = addr.encode_unified()?;
+        let encoded = addr.encode_unified_for_network(net)?;
         self.record_issued_subaddress(index, encoded);
         Ok(addr)
     }
@@ -587,12 +658,13 @@ impl ShieldedWallet {
         &mut self,
         account: u32,
     ) -> Result<(SubaddressIndex, ShieldedSubaddress), String> {
+        let net = self.network;
         let sub_w = self
             .subaddresses
             .as_mut()
             .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
         let (idx, addr) = sub_w.next_receiving_subaddress(account)?;
-        let encoded = addr.encode_unified()?;
+        let encoded = addr.encode_unified_for_network(net)?;
         self.record_issued_subaddress(idx, encoded);
         Ok((idx, addr))
     }
@@ -1318,10 +1390,11 @@ fn dispatch_wallet_http_inner(
             return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
         };
         let addr = w.address();
-        let unified = addr.encode_unified().unwrap_or_default();
+        let unified = addr.encode_unified_for_network(w.network).unwrap_or_default();
         let resp = format!(
-            r#"{{"address":"{}","spend_pk":"{}","x25519_pk":"{}","mlkem768_ek":"{}"}}"#,
+            r#"{{"address":"{}","network":"{}","spend_pk":"{}","x25519_pk":"{}","mlkem768_ek":"{}"}}"#,
             unified,
+            w.network.as_str(),
             hex::encode(&addr.spend_pk),
             hex::encode(&addr.x25519_pk),
             hex::encode(&addr.mlkem768_ek)
@@ -1375,10 +1448,11 @@ fn dispatch_wallet_http_inner(
             None => w.next_receiving_subaddress(account),
         };
         return match derived {
-            Ok((idx, addr)) => match addr.encode_unified() {
+            Ok((idx, addr)) => match addr.encode_unified_for_network(w.network) {
                 Ok(unified) => {
                     let resp = format!(
-                        r#"{{"ok":true,"version":2,"account":{},"index":{},"address":"{}","spend_pk":"{}","view_pk":"{}"}}"#,
+                        r#"{{"ok":true,"version":2,"network":"{}","account":{},"index":{},"address":"{}","spend_pk":"{}","view_pk":"{}"}}"#,
+                        w.network.as_str(),
                         idx.major,
                         idx.minor,
                         unified,
@@ -1534,8 +1608,12 @@ fn dispatch_wallet_http_inner(
         let memo_str = extract_json_str(body, "memo").unwrap_or_default();
         let batched = extract_json_bool(body, "batched").unwrap_or(false);
 
+        let expected_net = {
+            let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+            w.network
+        };
         let recipient = if let Some(addr_str) = extract_json_str(body, "address") {
-            match ShieldedRecipient::decode_unified(&addr_str) {
+            match ShieldedRecipient::decode_unified_for_network(&addr_str, expected_net) {
                 Ok(r) => r,
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
@@ -1679,7 +1757,11 @@ fn dispatch_wallet_http_inner(
                     return ("400 Bad Request", wallet_error_json(&e), false, 0);
                 }
             };
-            match ShieldedRecipient::decode_unified(&addr_str) {
+            let expected_net = {
+                let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                w.network
+            };
+            match ShieldedRecipient::decode_unified_for_network(&addr_str, expected_net) {
                 Ok(ShieldedRecipient::Primary(addr)) => {
                     encrypt_hybrid_note_envelope(&addr, aid_u32, amt, bl, memo_str.as_bytes())
                 }
@@ -1755,14 +1837,16 @@ fn dispatch_wallet_http_inner(
             return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
         };
         let addr = w.address();
-        let unified = addr.encode_unified().unwrap_or_default();
+        let unified = addr.encode_unified_for_network(w.network).unwrap_or_default();
         let wf = w
             .persistent_path()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let resp = format!(
-            r#"{{"persistent":{},"wallet_file":"{}","pool_addr":"{}","address":"{}","seed_fingerprint":"{}","owned_note_count":{},"synced_note_count":{}}}"#,
+            r#"{{"persistent":{},"network":"{}","address_prefix":"{}","wallet_file":"{}","pool_addr":"{}","address":"{}","seed_fingerprint":"{}","owned_note_count":{},"synced_note_count":{}}}"#,
             w.is_persistent(),
+            w.network.as_str(),
+            w.network.prefix(),
             json_escape_str(&wf),
             json_escape_str(&w.pool_addr),
             json_escape_str(&unified),
@@ -1934,10 +2018,14 @@ fn dispatch_wallet_http_inner(
             persisted_to_disk = true;
         }
 
-        let unified = w.address().encode_unified().unwrap_or_default();
+        let unified = w
+            .address()
+            .encode_unified_for_network(w.network)
+            .unwrap_or_default();
         let fp = w.seed_fingerprint();
         let resp = format!(
-            r#"{{"ok":true,"address":"{}","seed_fingerprint":"{fp}","persistent":{},"persisted_to_disk":{persisted_to_disk}}}"#,
+            r#"{{"ok":true,"network":"{}","address":"{}","seed_fingerprint":"{fp}","persistent":{},"persisted_to_disk":{persisted_to_disk}}}"#,
+            w.network.as_str(),
             json_escape_str(&unified),
             w.is_persistent()
         );
@@ -2799,5 +2887,117 @@ mod unified_addr_tests {
         srv1.stop();
         srv2.stop();
         srv3.stop();
+    }
+
+    #[test]
+    fn test_network_scoped_hrps_and_cross_network_rejection() {
+        let w_main = ShieldedWallet::from_seed(&[0x55u8; 32], "127.0.0.1:18700")
+            .with_network(ShieldedNetwork::Mainnet);
+        let w_signet = ShieldedWallet::from_seed(&[0x55u8; 32], "127.0.0.1:18700")
+            .with_network(ShieldedNetwork::Signet);
+        let w_regtest = ShieldedWallet::from_seed(&[0x55u8; 32], "127.0.0.1:18700")
+            .with_network(ShieldedNetwork::Regtest);
+
+        let a_main = w_main
+            .address()
+            .encode_unified_for_network(ShieldedNetwork::Mainnet)
+            .unwrap();
+        let a_signet = w_signet
+            .address()
+            .encode_unified_for_network(ShieldedNetwork::Signet)
+            .unwrap();
+        let a_testnet = w_signet
+            .address()
+            .encode_unified_for_network(ShieldedNetwork::Testnet)
+            .unwrap();
+        let a_regtest = w_regtest
+            .address()
+            .encode_unified_for_network(ShieldedNetwork::Regtest)
+            .unwrap();
+
+        assert!(a_main.starts_with("msc1"));
+        assert!(a_signet.starts_with("tmsc1"));
+        assert_eq!(a_signet, a_testnet);
+        assert!(a_regtest.starts_with("rmsc1"));
+
+        // Same-network decode passes
+        assert_eq!(
+            HybridShieldedAddress::decode_unified_for_network(&a_main, ShieldedNetwork::Mainnet)
+                .unwrap(),
+            w_main.address()
+        );
+        assert_eq!(
+            HybridShieldedAddress::decode_unified_for_network(&a_signet, ShieldedNetwork::Signet)
+                .unwrap(),
+            w_signet.address()
+        );
+        assert_eq!(
+            HybridShieldedAddress::decode_unified_for_network(&a_signet, ShieldedNetwork::Testnet)
+                .unwrap(),
+            w_signet.address()
+        );
+        assert_eq!(
+            HybridShieldedAddress::decode_unified_for_network(&a_regtest, ShieldedNetwork::Regtest)
+                .unwrap(),
+            w_regtest.address()
+        );
+
+        // Cross-network decode MUST fail
+        assert!(
+            HybridShieldedAddress::decode_unified_for_network(&a_signet, ShieldedNetwork::Mainnet)
+                .is_err()
+        );
+        assert!(
+            HybridShieldedAddress::decode_unified_for_network(&a_main, ShieldedNetwork::Signet)
+                .is_err()
+        );
+        assert!(
+            HybridShieldedAddress::decode_unified_for_network(&a_regtest, ShieldedNetwork::Signet)
+                .is_err()
+        );
+        // Stripping 't' from tmsc1... MUST fail mainnet checksum (HRP-bound domain)
+        assert!(
+            HybridShieldedAddress::decode_unified_for_network(
+                &a_signet[1..],
+                ShieldedNetwork::Mainnet
+            )
+            .is_err()
+        );
+
+        // HTTP server on Signet emits tmsc1... for primary + subaddress and rejects msc1... on send
+        let token = [0x99u8; 32];
+        let tok_hex = hex::encode(&token);
+        let mut srv = ShieldedWalletServer::start("127.0.0.1:0", w_signet, token).unwrap();
+        let addr_resp =
+            http_request(&srv.bind_addr, "GET", "/wallet/address", Some(&tok_hex), None).unwrap();
+        assert!(addr_resp.contains("\"network\":\"signet\""), "got: {addr_resp}");
+        assert!(addr_resp.contains(&a_signet), "got: {addr_resp}");
+
+        let sub_resp = http_request(
+            &srv.bind_addr,
+            "POST",
+            "/wallet/subaddress",
+            Some(&tok_hex),
+            Some(r#"{"account":0,"index":1}"#),
+        )
+        .unwrap();
+        assert!(sub_resp.contains("\"network\":\"signet\""), "got: {sub_resp}");
+        assert!(sub_resp.contains("\"address\":\"tmsc1"), "got: {sub_resp}");
+
+        // Sending to a mainnet msc1... address from a Signet wallet MUST fail with 400
+        let cross_send = format!(
+            r#"{{"address":"{a_main}","asset_id":1,"amount":100,"batched":true}}"#
+        );
+        let err = http_request(
+            &srv.bind_addr,
+            "POST",
+            "/wallet/send",
+            Some(&tok_hex),
+            Some(&cross_send),
+        )
+        .unwrap_err();
+        assert!(err.contains("network mismatch"), "expected network mismatch, got: {err}");
+
+        srv.stop();
     }
 }

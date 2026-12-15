@@ -47,6 +47,7 @@ const BACKEND_TIMEOUT_SECS: u64 = 15;
 #[derive(Debug, Clone)]
 pub struct DesktopConfig {
     pub listen_addr: SocketAddr,
+    pub network: String,
     pub proxy_addr: SocketAddr,
     pub proxy_api_key: Option<String>,
     pub shielded_addr: SocketAddr,
@@ -68,6 +69,7 @@ impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             listen_addr: "127.0.0.1:8080".parse().unwrap(),
+            network: "mainnet".to_string(),
             proxy_addr: "127.0.0.1:8338".parse().unwrap(),
             proxy_api_key: None,
             shielded_addr: "127.0.0.1:18710".parse().unwrap(),
@@ -103,6 +105,7 @@ impl DesktopConfig {
                 self.listen_addr
             ));
         }
+        normalize_desktop_network(&self.network)?;
         if !is_loopback_addr(&self.proxy_addr) {
             return Err(format!(
                 "refusing non-loopback --proxy-addr {}",
@@ -468,10 +471,14 @@ fn handle_connection(
         ("POST", "/api/v1/shielded/sync") => {
             proxy_shielded(&mut stream, cfg, "POST", "/wallet/sync", Some("{}"))
         }
-        ("POST", "/api/v1/shielded/send") => match normalize_shielded_send_body(body) {
-            Ok(patched) => proxy_shielded(&mut stream, cfg, "POST", "/wallet/send", Some(&patched)),
-            Err(e) => write_json_error(&mut stream, 400, &e),
-        },
+        ("POST", "/api/v1/shielded/send") => {
+            match normalize_shielded_send_body_for_network(body, &cfg.network) {
+                Ok(patched) => {
+                    proxy_shielded(&mut stream, cfg, "POST", "/wallet/send", Some(&patched))
+                }
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
         ("POST", "/api/v1/shielded/cover") => match validate_cover_body(body) {
             Ok(norm) => proxy_shielded(&mut stream, cfg, "POST", "/wallet/cover", Some(&norm)),
             Err(e) => write_json_error(&mut stream, 400, &e),
@@ -1610,44 +1617,85 @@ fn raw_field_value<'a>(fields: &'a [JsonField<'a>], key: &str) -> Option<&'a str
         .and_then(|f| f.raw_entry.split_once(':').map(|(_, v)| v.trim()))
 }
 
-fn is_shielded_unified_addr(raw: &str) -> bool {
-    let s = raw.trim();
-    (s.starts_with("msc1") || s.starts_with("MSC1"))
-        && !s.starts_with("msc1:")
-        && !s.starts_with("MSC1:")
+pub fn normalize_desktop_network(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mainnet" | "main" => Ok("mainnet"),
+        "signet" => Ok("signet"),
+        "testnet" | "test" | "testnet3" => Ok("testnet"),
+        "regtest" => Ok("regtest"),
+        other => Err(format!(
+            "invalid --network '{}' (expected mainnet, signet, testnet, or regtest)",
+            other
+        )),
+    }
 }
 
-fn validate_msc1_syntax(raw: &str) -> Result<(), String> {
+fn expected_shielded_prefix_for_network(network: &str) -> &'static str {
+    match network.trim().to_ascii_lowercase().as_str() {
+        "signet" | "testnet" | "test" | "testnet3" => "tmsc1",
+        "regtest" => "rmsc1",
+        _ => "msc1",
+    }
+}
+
+fn split_shielded_prefix(lower: &str) -> Option<(&'static str, &str)> {
+    if let Some(rest) = lower.strip_prefix("msc1") {
+        Some(("msc1", rest))
+    } else if let Some(rest) = lower.strip_prefix("tmsc1") {
+        Some(("tmsc1", rest))
+    } else if let Some(rest) = lower.strip_prefix("rmsc1") {
+        Some(("rmsc1", rest))
+    } else {
+        None
+    }
+}
+
+fn is_shielded_unified_addr(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.starts_with("msc1:") || s.starts_with("MSC1:") {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    split_shielded_prefix(&lower).is_some()
+}
+
+fn validate_msc1_syntax(raw: &str) -> Result<&'static str, String> {
     let s = raw.trim();
     if s.starts_with("msc1:") || s.starts_with("MSC1:") {
         return Err(
-            "legacy desktop 'msc1:' format is no longer supported; use the universal checksummed 'msc1...' unified address"
+            "legacy desktop 'msc1:' format is no longer supported; use the universal checksummed 'msc1...'/'tmsc1...'/'rmsc1...' unified address"
                 .to_string(),
         );
     }
     if s.starts_with("mscs1") || s.starts_with("MSCS1") {
         return Err(
-            "legacy 'mscs1...' prefix is deprecated; use the universal checksummed 'msc1...' unified address"
+            "legacy 'mscs1...' prefix is deprecated; use the universal checksummed 'msc1...'/'tmsc1...'/'rmsc1...' unified address"
                 .to_string(),
         );
     }
-    if s.len() <= 4 || s.len() > 2200 {
-        return Err("msc1... shielded address has invalid length".to_string());
+    if s.len() <= 5 || s.len() > 2200 {
+        return Err("shielded address has invalid length".to_string());
     }
     let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
     let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
     if has_lower && has_upper {
-        return Err("msc1... shielded address must not mix uppercase and lowercase".to_string());
+        return Err("shielded address must not mix uppercase and lowercase".to_string());
     }
     let lower = s.to_ascii_lowercase();
-    let Some(data) = lower.strip_prefix("msc1") else {
-        return Err("shielded unified address must start with 'msc1'".to_string());
+    let Some((prefix, data)) = split_shielded_prefix(&lower) else {
+        return Err(
+            "shielded unified address must start with 'msc1' (mainnet), 'tmsc1' (signet/testnet), or 'rmsc1' (regtest)"
+                .to_string(),
+        );
     };
+    if data.is_empty() {
+        return Err("shielded address has empty payload".to_string());
+    }
     const BECH32_CHARS: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     if !data.bytes().all(|b| BECH32_CHARS.contains(&b)) {
-        return Err("msc1... shielded address contains invalid Bech32 characters".to_string());
+        return Err("shielded address contains invalid Bech32 characters".to_string());
     }
-    Ok(())
+    Ok(prefix)
 }
 
 fn handle_shielded_address(stream: &mut TcpStream, cfg: &DesktopConfig) -> Result<(), String> {
@@ -1687,6 +1735,15 @@ fn handle_shielded_address(stream: &mut TcpStream, cfg: &DesktopConfig) -> Resul
 /// `"address":"msc1..."` (or `"recipient":"msc1..."`) OR direct `{spend_pk, x25519_pk, mlkem768_ek}`
 /// fields, and preserves shuffled epoch batching (`batched: true`).
 pub fn normalize_shielded_send_body(body: &str) -> Result<String, String> {
+    normalize_shielded_send_body_for_network(body, "mainnet")
+}
+
+/// Network-scoped variant of [`normalize_shielded_send_body`] that rejects cross-network
+/// recipient addresses (e.g. `msc1...` on Signet or `tmsc1...` on mainnet).
+pub fn normalize_shielded_send_body_for_network(
+    body: &str,
+    network: &str,
+) -> Result<String, String> {
     let fields = parse_top_level_json_object(body)?;
     let single_addr = take_unique_str(&fields, "address")?
         .or(take_unique_str(&fields, "recipient")?);
@@ -1706,7 +1763,14 @@ pub fn normalize_shielded_send_body(body: &str) -> Result<String, String> {
             },
             None => true,
         };
-        validate_msc1_syntax(trimmed)?;
+        let got_prefix = validate_msc1_syntax(trimmed)?;
+        let expected_prefix = expected_shielded_prefix_for_network(network);
+        if got_prefix != expected_prefix {
+            return Err(format!(
+                "shielded address network mismatch: active network '{}' expects '{}...' but got '{}...'",
+                network, expected_prefix, got_prefix
+            ));
+        }
         return Ok(format!(
             "{{\"address\":\"{}\",\"asset_id\":{},\"amount\":{},\"memo\":\"{}\",\"batched\":{}}}",
             crate::ux::escape_json(trimmed),
@@ -4698,6 +4762,60 @@ mod tests {
         assert!(q_body.contains("\"ok\":true"));
 
         srv.stop();
+    }
+
+    #[test]
+    fn test_desktop_network_scoped_shielded_address_validation() {
+        let main_addr = "msc1qypzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3";
+        let signet_addr = "tmsc1qypzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3";
+        let regtest_addr = "rmsc1qypzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3";
+
+        assert!(is_shielded_unified_addr(main_addr));
+        assert!(is_shielded_unified_addr(signet_addr));
+        assert!(is_shielded_unified_addr(regtest_addr));
+        assert!(!is_shielded_unified_addr("msc1:legacy"));
+
+        // Matching network passes
+        assert!(normalize_shielded_send_body_for_network(
+            &format!(r#"{{"address":"{main_addr}","asset_id":1,"amount":100}}"#),
+            "mainnet"
+        )
+        .is_ok());
+        assert!(normalize_shielded_send_body_for_network(
+            &format!(r#"{{"address":"{signet_addr}","asset_id":1,"amount":100}}"#),
+            "signet"
+        )
+        .is_ok());
+        assert!(normalize_shielded_send_body_for_network(
+            &format!(r#"{{"address":"{signet_addr}","asset_id":1,"amount":100}}"#),
+            "testnet"
+        )
+        .is_ok());
+        assert!(normalize_shielded_send_body_for_network(
+            &format!(r#"{{"address":"{regtest_addr}","asset_id":1,"amount":100}}"#),
+            "regtest"
+        )
+        .is_ok());
+
+        // Cross-network MUST be rejected
+        assert!(normalize_shielded_send_body_for_network(
+            &format!(r#"{{"address":"{main_addr}","asset_id":1,"amount":100}}"#),
+            "signet"
+        )
+        .unwrap_err()
+        .contains("network mismatch"));
+        assert!(normalize_shielded_send_body_for_network(
+            &format!(r#"{{"address":"{signet_addr}","asset_id":1,"amount":100}}"#),
+            "mainnet"
+        )
+        .unwrap_err()
+        .contains("network mismatch"));
+        assert!(normalize_shielded_send_body_for_network(
+            &format!(r#"{{"address":"{regtest_addr}","asset_id":1,"amount":100}}"#),
+            "signet"
+        )
+        .unwrap_err()
+        .contains("network mismatch"));
     }
 }
 

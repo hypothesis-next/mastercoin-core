@@ -40,23 +40,26 @@ public:
 
     /**
      * Encodes a Hybrid PQ shielded address (33B spend_pk, 32B x25519_pk, 1184B mlkem768_ek)
-     * into a single checksummed, JSON-free `msc1...` unified address string.
+     * into a single checksummed, JSON-free unified address string (`msc1...` mainnet,
+     * `tmsc1...` signet/testnet, `rmsc1...` regtest).
      */
     static bool encodeUnifiedAddress(const QString& spendPkHex,
                                      const QString& x25519PkHex,
                                      const QString& mlkem768EkHex,
                                      QString& unifiedAddrOut,
-                                     QString& errOut);
+                                     QString& errOut,
+                                     const QString& hrp = QStringLiteral("msc"));
 
     /**
-     * Decodes a recipient shielded address (either the checksummed `msc1...` unified
-     * string or backward-compatible legacy JSON) into validated hex key components.
+     * Decodes a recipient shielded address (either the checksummed `msc1...`/`tmsc1...`/`rmsc1...`
+     * unified string matching expectedHrp or backward-compatible legacy JSON) into validated hex key components.
      */
     static bool decodeRecipientAddress(const QString& input,
                                        QString& spendPkHexOut,
                                        QString& x25519PkHexOut,
                                        QString& mlkem768EkHexOut,
-                                       QString& errOut);
+                                       QString& errOut,
+                                       const QString& expectedHrp = QStringLiteral("msc"));
 
 private Q_SLOTS:
     void onToggleDaemonClicked();

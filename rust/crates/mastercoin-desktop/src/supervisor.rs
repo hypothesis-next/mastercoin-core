@@ -143,6 +143,8 @@ impl ManagedDaemons {
                     pool_addr.trim(),
                     "--token-hex",
                     tok,
+                    "--network",
+                    &cfg.network,
                 ]);
                 if let Some(ref wf) = cfg.shielded_wallet_file {
                     let pass = cfg

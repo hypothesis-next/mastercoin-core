@@ -585,14 +585,22 @@ pub fn validate_address_impl(raw: &str) -> Result<String, String> {
         );
     }
 
-    // 1. Universal Shielded Hybrid-PQ unified address (msc1... v1)
-    if HybridShieldedAddress::decode_unified(trimmed).is_ok() {
-        return Ok(r#"{"ok":true,"valid":true,"kind":"shielded_msc1_v1","recommended_rail":"shielded_pq","private":true,"quantum_safe":true,"label":"Shielded Hybrid-PQ Unified Address (msc1...)"}"#.to_string());
+    // 1. Universal Shielded Hybrid-PQ unified address (msc1... / tmsc1... / rmsc1... v1)
+    if let Ok((net, _)) = HybridShieldedAddress::decode_unified_any(trimmed) {
+        return Ok(format!(
+            r#"{{"ok":true,"valid":true,"kind":"shielded_msc1_v1","network":"{}","recommended_rail":"shielded_pq","private":true,"quantum_safe":true,"label":"Shielded Hybrid-PQ Unified Address ({}...)"}}"#,
+            net.as_str(),
+            net.prefix()
+        ));
     }
 
-    // 2. PQ-safe Monero-style Shielded Subaddress (msc1... v2)
-    if ShieldedSubaddress::decode_unified(trimmed).is_ok() {
-        return Ok(r#"{"ok":true,"valid":true,"kind":"shielded_subaddress_v2","recommended_rail":"shielded_pq","private":true,"quantum_safe":true,"label":"Shielded PQ Subaddress (msc1... v2)"}"#.to_string());
+    // 2. PQ-safe Monero-style Shielded Subaddress (msc1... / tmsc1... / rmsc1... v2)
+    if let Ok((net, _)) = ShieldedSubaddress::decode_unified_any(trimmed) {
+        return Ok(format!(
+            r#"{{"ok":true,"valid":true,"kind":"shielded_subaddress_v2","network":"{}","recommended_rail":"shielded_pq","private":true,"quantum_safe":true,"label":"Shielded PQ Subaddress ({}... v2)"}}"#,
+            net.as_str(),
+            net.prefix()
+        ));
     }
 
     // 3. QSB Config A short address (qs1... / qst1...)

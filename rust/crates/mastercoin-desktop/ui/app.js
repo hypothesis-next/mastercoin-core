@@ -178,12 +178,14 @@
 
   function isShieldedAddr(s) {
     const t = (s || "").trim();
-    return (t.startsWith("msc1") || t.startsWith("MSC1")) && !t.startsWith("msc1:") && !t.startsWith("MSC1:");
+    if (t.startsWith("msc1:") || t.startsWith("MSC1:")) return false;
+    const low = t.toLowerCase();
+    return low.startsWith("msc1") || low.startsWith("tmsc1") || low.startsWith("rmsc1");
   }
 
   function buildShieldedSendPayload(destText, assetId, amount, memo, batched) {
     const trimmed = (destText || "").trim();
-    if (!trimmed) return { error: "Enter a recipient msc1... Shielded address (zero JSON)." };
+    if (!trimmed) return { error: "Enter a recipient shielded address (msc1... / tmsc1... / rmsc1..., zero JSON)." };
     if (isShieldedAddr(trimmed)) {
       return {
         payload: {

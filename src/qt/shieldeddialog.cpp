@@ -4,6 +4,7 @@
 
 #include <qt/shieldeddialog.h>
 
+#include <chainparams.h>
 #include <hash.h>
 #include <qt/guiutil.h>
 #include <util/strencodings.h>
@@ -57,15 +58,42 @@ constexpr size_t kMlkem768EkBytes = 1184;
 constexpr size_t kShieldedPayloadBytes = 1 + kSpendPkBytes + kX25519PkBytes + kMlkem768EkBytes; // 1250
 constexpr size_t kMaxShieldedAddrChars = 2200;
 
-std::array<unsigned char, 4> computeShieldedAddrChecksum(const std::vector<unsigned char>& payload)
+std::array<unsigned char, 4> computeShieldedAddrChecksum(const std::vector<unsigned char>& payload,
+                                                         const std::string& hrp = "msc")
 {
     static constexpr char kDomain[] = "Mastercoin:ShieldedAddr:v1:";
     CHash256 hasher;
     hasher.Write(MakeUCharSpan(std::string(kDomain)));
+    if (hrp != "msc") {
+        hasher.Write(MakeUCharSpan(hrp));
+        const unsigned char sep = ':';
+        hasher.Write(Span<const unsigned char>(&sep, 1));
+    }
     hasher.Write(payload);
     unsigned char digest[CHash256::OUTPUT_SIZE];
     hasher.Finalize(digest);
     return {digest[0], digest[1], digest[2], digest[3]};
+}
+
+QString activeShieldedNetworkName()
+{
+    const std::string net = Params().NetworkIDString();
+    if (net == CBaseChainParams::SIGNET) return QStringLiteral("signet");
+    if (net == CBaseChainParams::TESTNET) return QStringLiteral("testnet");
+    if (net == CBaseChainParams::REGTEST) return QStringLiteral("regtest");
+    return QStringLiteral("mainnet");
+}
+
+QString activeShieldedHrp()
+{
+    const std::string net = Params().NetworkIDString();
+    if (net == CBaseChainParams::SIGNET || net == CBaseChainParams::TESTNET) {
+        return QStringLiteral("tmsc");
+    }
+    if (net == CBaseChainParams::REGTEST) {
+        return QStringLiteral("rmsc");
+    }
+    return QStringLiteral("msc");
 }
 
 bool parseExactHexBytes(const QString& hexStr, size_t expectedBytes, std::vector<unsigned char>& out)
@@ -135,8 +163,14 @@ bool ShieldedDialog::encodeUnifiedAddress(const QString& spendPkHex,
                                           const QString& x25519PkHex,
                                           const QString& mlkem768EkHex,
                                           QString& unifiedAddrOut,
-                                          QString& errOut)
+                                          QString& errOut,
+                                          const QString& hrp)
 {
+    const std::string hrpStd = hrp.trimmed().toLower().toStdString();
+    if (hrpStd != "msc" && hrpStd != "tmsc" && hrpStd != "rmsc") {
+        errOut = QObject::tr("Unsupported shielded address HRP (expected msc, tmsc, or rmsc).");
+        return false;
+    }
     std::vector<unsigned char> sp, xp, ek;
     if (!parseExactHexBytes(spendPkHex, kSpendPkBytes, sp) || (sp[0] != 0x02 && sp[0] != 0x03)) {
         errOut = QObject::tr("spend_pk must be a 33-byte compressed secp256k1 pubkey hex.");
@@ -158,14 +192,14 @@ bool ShieldedDialog::encodeUnifiedAddress(const QString& spendPkHex,
     payload.insert(payload.end(), xp.begin(), xp.end());
     payload.insert(payload.end(), ek.begin(), ek.end());
 
-    const auto cksum = computeShieldedAddrChecksum(payload);
+    const auto cksum = computeShieldedAddrChecksum(payload, hrpStd);
     payload.insert(payload.end(), cksum.begin(), cksum.end());
 
     std::vector<unsigned char> five_bit;
     five_bit.reserve((payload.size() * 8 + 4) / 5);
     ConvertBits<8, 5, true>([&](unsigned char v) { five_bit.push_back(v); }, payload.begin(), payload.end());
-    std::string encoded = "msc1";
-    encoded.reserve(4 + five_bit.size());
+    std::string encoded = hrpStd + "1";
+    encoded.reserve(hrpStd.size() + 1 + five_bit.size());
     for (unsigned char v : five_bit) {
         encoded.push_back(kShieldedBech32Alphabet[v & 31]);
     }
@@ -177,11 +211,18 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
                                             QString& spendPkHexOut,
                                             QString& x25519PkHexOut,
                                             QString& mlkem768EkHexOut,
-                                            QString& errOut)
+                                            QString& errOut,
+                                            const QString& expectedHrp)
 {
+    const std::string expHrp = expectedHrp.trimmed().toLower().toStdString();
+    if (expHrp != "msc" && expHrp != "tmsc" && expHrp != "rmsc") {
+        errOut = QObject::tr("Unsupported expected shielded address HRP.");
+        return false;
+    }
+    const std::string expPrefix = expHrp + "1";
     const QString trimmed = input.trimmed();
     if (trimmed.isEmpty()) {
-        errOut = QObject::tr("Enter a recipient shielded address (msc1...).");
+        errOut = QObject::tr("Enter a recipient shielded address (%1...).").arg(QString::fromStdString(expPrefix));
         return false;
     }
 
@@ -197,7 +238,7 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
         const QString xpHex = obj.value(QStringLiteral("x25519_pk")).toString().trimmed();
         const QString ekHex = obj.value(QStringLiteral("mlkem768_ek")).toString().trimmed();
         QString probe;
-        if (!encodeUnifiedAddress(spHex, xpHex, ekHex, probe, errOut)) {
+        if (!encodeUnifiedAddress(spHex, xpHex, ekHex, probe, errOut, QString::fromStdString(expHrp))) {
             return false;
         }
         spendPkHexOut = spHex.toLower();
@@ -224,8 +265,8 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
         errOut = QObject::tr("Shielded address must not mix uppercase and lowercase characters.");
         return false;
     }
-    if (lower.rfind("msc1", 0) != 0 || lower.size() <= 4) {
-        errOut = QObject::tr("Shielded address must start with 'msc1...'.");
+    if (lower.rfind(expPrefix, 0) != 0 || lower.size() <= expPrefix.size()) {
+        errOut = QObject::tr("Shielded address network mismatch: expected '%1...'.").arg(QString::fromStdString(expPrefix));
         return false;
     }
 
@@ -239,8 +280,8 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
     }();
 
     std::vector<unsigned char> five_bit;
-    five_bit.reserve(lower.size() - 4);
-    for (size_t i = 4; i < lower.size(); ++i) {
+    five_bit.reserve(lower.size() - expPrefix.size());
+    for (size_t i = expPrefix.size(); i < lower.size(); ++i) {
         const unsigned char ch = static_cast<unsigned char>(lower[i]);
         if (ch >= 128 || rev[ch] < 0) {
             errOut = QObject::tr("Shielded address contains invalid character.");
@@ -260,7 +301,7 @@ bool ShieldedDialog::decodeRecipientAddress(const QString& input,
     }
 
     std::vector<unsigned char> payload(wire.begin(), wire.end() - 4);
-    const auto expectedCksum = computeShieldedAddrChecksum(payload);
+    const auto expectedCksum = computeShieldedAddrChecksum(payload, expHrp);
     if (!std::equal(expectedCksum.begin(), expectedCksum.end(), wire.end() - 4)) {
         errOut = QObject::tr("Shielded address checksum mismatch (corrupted or mistyped).");
         return false;
@@ -535,7 +576,8 @@ void ShieldedDialog::onToggleDaemonClicked()
     QStringList args{
         QStringLiteral("--bind"), bindAddr,
         QStringLiteral("--pool"), QStringLiteral("127.0.0.1:18700"),
-        QStringLiteral("--token-hex"), token
+        QStringLiteral("--token-hex"), token,
+        QStringLiteral("--network"), activeShieldedNetworkName()
     };
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     const QString walletFile = m_walletFileEdit->text().trimmed();
@@ -662,7 +704,8 @@ void ShieldedDialog::fetchAddress(const QUrl& base, const QString& token)
                 obj.value(QStringLiteral("x25519_pk")).toString(),
                 obj.value(QStringLiteral("mlkem768_ek")).toString(),
                 unified,
-                encErr);
+                encErr,
+                activeShieldedHrp());
         }
         m_lastUnifiedAddress = unified;
         m_addressDisplay->setPlainText(m_lastUnifiedAddress);
@@ -724,7 +767,13 @@ void ShieldedDialog::onSendClicked()
     if (!validateEndpoint(base, token)) return;
 
     QString spendPkHex, x25519PkHex, mlkem768EkHex, addrErr;
-    if (!decodeRecipientAddress(m_recipientJsonEdit->toPlainText(), spendPkHex, x25519PkHex, mlkem768EkHex, addrErr)) {
+    if (!decodeRecipientAddress(
+            m_recipientJsonEdit->toPlainText(),
+            spendPkHex,
+            x25519PkHex,
+            mlkem768EkHex,
+            addrErr,
+            activeShieldedHrp())) {
         setStatus(addrErr, true);
         return;
     }

@@ -51,8 +51,98 @@ use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, Secr
 
 const BECH32_ALPHABET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-/// Universal Mastercoin shielded address HRP (matches unified `msc1...` format).
+/// Network selector for Mastercoin shielded addresses (v1 primary & v2 subaddresses).
+///
+/// - `Mainnet` → `msc1...`
+/// - `Signet` / `Testnet` → `tmsc1...`
+/// - `Regtest` → `rmsc1...`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ShieldedNetwork {
+    #[default]
+    Mainnet,
+    Signet,
+    Testnet,
+    Regtest,
+}
+
+impl ShieldedNetwork {
+    /// Bech32 human-readable part (HRP) for this network.
+    pub const fn hrp(self) -> &'static str {
+        match self {
+            Self::Mainnet => "msc",
+            Self::Signet | Self::Testnet => "tmsc",
+            Self::Regtest => "rmsc",
+        }
+    }
+
+    /// Full address prefix including the `1` separator (`msc1`, `tmsc1`, `rmsc1`).
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Mainnet => "msc1",
+            Self::Signet | Self::Testnet => "tmsc1",
+            Self::Regtest => "rmsc1",
+        }
+    }
+
+    /// Canonical lowercase network name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Signet => "signet",
+            Self::Testnet => "testnet",
+            Self::Regtest => "regtest",
+        }
+    }
+
+    /// Parse a CLI / config network string (`mainnet`, `signet`, `testnet`, `regtest`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mainnet" | "main" => Ok(Self::Mainnet),
+            "signet" => Ok(Self::Signet),
+            "testnet" | "test" | "testnet3" => Ok(Self::Testnet),
+            "regtest" => Ok(Self::Regtest),
+            other => Err(format!(
+                "invalid shielded network '{other}' (expected mainnet, signet, testnet, or regtest)"
+            )),
+        }
+    }
+
+    /// Detect the network from a lowercase Bech32 prefix (`msc1`, `tmsc1`, `rmsc1`).
+    pub fn split_prefix(lower: &str) -> Option<(Self, &str)> {
+        if let Some(rest) = lower.strip_prefix("msc1") {
+            Some((Self::Mainnet, rest))
+        } else if let Some(rest) = lower.strip_prefix("tmsc1") {
+            Some((Self::Signet, rest))
+        } else if let Some(rest) = lower.strip_prefix("rmsc1") {
+            Some((Self::Regtest, rest))
+        } else {
+            None
+        }
+    }
+
+    /// True if `other` shares the same address HRP (`Signet` and `Testnet` both use `tmsc1`).
+    pub const fn hrp_matches(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Mainnet, Self::Mainnet)
+                | (Self::Signet | Self::Testnet, Self::Signet | Self::Testnet)
+                | (Self::Regtest, Self::Regtest)
+        )
+    }
+}
+
+impl fmt::Display for ShieldedNetwork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Universal Mastercoin shielded address HRP for mainnet (matches unified `msc1...` format).
 pub const SHIELDED_SUBADDR_HRP: &str = "msc";
+/// Testnet / Signet Mastercoin shielded address HRP (`tmsc1...`).
+pub const SHIELDED_SUBADDR_HRP_TESTNET: &str = "tmsc";
+/// Regtest Mastercoin shielded address HRP (`rmsc1...`).
+pub const SHIELDED_SUBADDR_HRP_REGTEST: &str = "rmsc";
 /// Address wire version `2` = PQ-safe Monero-style Subaddress `(D_i, C_i, mlkem768_ek_i)`.
 pub const SHIELDED_SUBADDR_VERSION: u8 = 2;
 const SHIELDED_SUBADDR_DOMAIN: &[u8] = b"Mastercoin:ShieldedSubaddr:v2:";
@@ -121,9 +211,14 @@ pub struct ShieldedSubaddress {
     pub mlkem768_ek: Vec<u8>,
 }
 
-fn subaddr_checksum(payload: &[u8]) -> [u8; 4] {
-    let mut pre = Vec::with_capacity(SHIELDED_SUBADDR_DOMAIN.len() + payload.len());
+fn subaddr_checksum_for_hrp(payload: &[u8], hrp: &str) -> [u8; 4] {
+    let extra = if hrp == SHIELDED_SUBADDR_HRP { 0 } else { hrp.len() + 1 };
+    let mut pre = Vec::with_capacity(SHIELDED_SUBADDR_DOMAIN.len() + extra + payload.len());
     pre.extend_from_slice(SHIELDED_SUBADDR_DOMAIN);
+    if hrp != SHIELDED_SUBADDR_HRP {
+        pre.extend_from_slice(hrp.as_bytes());
+        pre.push(b':');
+    }
     pre.extend_from_slice(payload);
     let h = sha3_256(&pre);
     [h[0], h[1], h[2], h[3]]
@@ -200,24 +295,54 @@ impl ShieldedSubaddress {
         Ok((d_pt, c_pt))
     }
 
-    /// Encode this PQ-safe subaddress as a universal checksummed `msc1...` string (version `2`).
+    /// Encode this PQ-safe subaddress as a universal checksummed mainnet `msc1...` string (version `2`).
     pub fn encode_unified(&self) -> Result<String, String> {
+        self.encode_unified_for_network(ShieldedNetwork::Mainnet)
+    }
+
+    /// Encode this PQ-safe subaddress for a specific network (`msc1...` mainnet, `tmsc1...` signet/testnet, `rmsc1...` regtest).
+    pub fn encode_unified_for_network(&self, network: ShieldedNetwork) -> Result<String, String> {
         self.validate()?;
+        let hrp = network.hrp();
         let mut wire = Vec::with_capacity(SHIELDED_SUBADDR_PAYLOAD_BYTES + 4);
         wire.push(SHIELDED_SUBADDR_VERSION);
         wire.extend_from_slice(&self.spend_pk);
         wire.extend_from_slice(&self.view_pk);
         wire.extend_from_slice(&self.mlkem768_ek);
-        let cksum = subaddr_checksum(&wire);
+        let cksum = subaddr_checksum_for_hrp(&wire, hrp);
         wire.extend_from_slice(&cksum);
         Ok(format!(
-            "{SHIELDED_SUBADDR_HRP}1{}",
+            "{hrp}1{}",
             encode_bech32_alphabet_bytes(&wire)
         ))
     }
 
-    /// Decode and validate a checksummed `msc1...` PQ-safe subaddress (version `2`).
+    /// Decode and validate a checksummed mainnet `msc1...` PQ-safe subaddress (version `2`).
     pub fn decode_unified(raw: &str) -> Result<Self, String> {
+        Self::decode_unified_for_network(raw, ShieldedNetwork::Mainnet)
+    }
+
+    /// Decode and validate a checksummed PQ-safe subaddress for `expected` network,
+    /// rejecting addresses belonging to a different network.
+    pub fn decode_unified_for_network(
+        raw: &str,
+        expected: ShieldedNetwork,
+    ) -> Result<Self, String> {
+        let (detected, addr) = Self::decode_unified_any(raw)?;
+        if !expected.hrp_matches(detected) {
+            return Err(format!(
+                "shielded subaddress network mismatch: expected '{}...' ({}) but got '{}...' ({})",
+                expected.prefix(),
+                expected.as_str(),
+                detected.prefix(),
+                detected.as_str()
+            ));
+        }
+        Ok(addr)
+    }
+
+    /// Decode and validate a checksummed PQ-safe subaddress for any known network (`msc1`, `tmsc1`, `rmsc1`).
+    pub fn decode_unified_any(raw: &str) -> Result<(ShieldedNetwork, Self), String> {
         let s = raw.trim();
         if s.is_empty() || s.len() > MAX_SUBADDR_ENCODED_LEN {
             return Err("shielded subaddress length out of bounds".into());
@@ -228,8 +353,8 @@ impl ShieldedSubaddress {
             return Err("shielded subaddress must not mix uppercase and lowercase".into());
         }
         let lower = s.to_ascii_lowercase();
-        let Some(data_part) = lower.strip_prefix("msc1") else {
-            return Err("shielded subaddress must start with 'msc1'".into());
+        let Some((network, data_part)) = ShieldedNetwork::split_prefix(&lower) else {
+            return Err("shielded subaddress must start with 'msc1', 'tmsc1', or 'rmsc1'".into());
         };
         let wire = decode_bech32_alphabet_bytes(data_part)?;
         if wire.len() != SHIELDED_SUBADDR_PAYLOAD_BYTES + 4 {
@@ -240,7 +365,7 @@ impl ShieldedSubaddress {
             ));
         }
         let (payload, cksum) = wire.split_at(SHIELDED_SUBADDR_PAYLOAD_BYTES);
-        let expected = subaddr_checksum(payload);
+        let expected = subaddr_checksum_for_hrp(payload, network.hrp());
         if !ct_eq_bytes(cksum, &expected) {
             return Err("shielded subaddress checksum mismatch (corrupted or mistyped)".into());
         }
@@ -262,7 +387,7 @@ impl ShieldedSubaddress {
             mlkem768_ek,
         };
         addr.validate()?;
-        Ok(addr)
+        Ok((network, addr))
     }
 }
 
