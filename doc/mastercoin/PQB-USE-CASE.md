@@ -15,7 +15,7 @@ Two parties, one asset.
 - **Vault owners** hold bitcoin they want protected against a future quantum computer. With only the consensus rules already live, they can lock it so that spending requires hash secrets a quantum computer cannot break. But creating a spend requires a large search — roughly 2⁴⁶ hash evaluations per stage, three stages per spend.
 - **Independent providers** own GPUs. They sell that search as a service.
 
-The owner never shares a secret. The provider never learns anything that could spend a satoshi. The payment between them rides the Mastercoin layer itself: **Grind Credits, a Mastercoin-layer asset priced in MSC**, sold by providers and redeemed by owners against grind work performed and verified.
+The owner never shares a secret. The provider never learns anything that could spend a satoshi. The payment between them rides the Mastercoin layer itself: **Grind Credits, a Mastercoin-layer asset** (what they are priced in is an open question; see the note on asset types below), sold by providers and redeemed by owners against grind work performed and verified.
 
 This is, to our knowledge, the **first commercial use-case** of the protocol's quantum-safe layer: the protocol makes the spend type consensus-valid; PQB-style clients make it operable; a marketplace makes it affordable.
 
