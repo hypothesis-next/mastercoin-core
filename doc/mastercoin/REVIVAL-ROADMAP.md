@@ -65,7 +65,7 @@ hidden, protected against harvest-now-decrypt-later by hybrid
 post-quantum ML-KEM-768 + X25519 envelopes — while issuers and
 treasurers enforce selective compliance through rule-gated, revocable,
 time-boxed programmable disclosure capabilities (superseding permanent
-static view keys; `PRIVACY-FOUNDATION.md` §2.4, issue #132) and anchor
+static view keys; `PRIVACY-FOUNDATION.md` §2.4, issue #307) and anchor
 solvency, Guix-backed operator attestation receipts, and bonded-redemption
 reserves on Bitcoin L1; and hold MSC,
 whose demand in this design comes from three supply-side sinks, not
@@ -249,7 +249,7 @@ maintainer height decision. Activation sequence:
     programmable, revocable, time-boxed disclosure rules superseding
     static view keys), and peg out (`unshield`) while anchoring 48-byte
     pool-bound state roots and Guix-backed operator attestation receipts
-    on Bitcoin L1 (`PRIVACY-FOUNDATION.md` §2.4, issue #132). Force-exit
+    on Bitcoin L1 (`PRIVACY-FOUNDATION.md` §2.4, issue #307). Force-exit
     is a named invariant with its limit stated plainly: pre-signed
     `nLockTime` exits cover un-admitted peg-ins only and degrade after
     the first in-pool transfer (mitigated by operator deposit sweeps
@@ -273,7 +273,7 @@ maintainer height decision. Activation sequence:
     The pilot thesis: pair Mastercoin's decade-live managed-property L1
     with the Phase 4 shielded layer so retail users get default privacy
     while the issuer's compliance desk uses programmable, time-boxed
-    disclosure rules (issue #132), settled on Bitcoin. Gate: one live
+    disclosure rules (issue #307), settled on Bitcoin. Gate: one live
     issuer pilot.
 14. **DEX & trustless atomic swaps (issue #30).**
     - **(a) MetaDEx UX:** live 128-bit quote simulator and gasless Type

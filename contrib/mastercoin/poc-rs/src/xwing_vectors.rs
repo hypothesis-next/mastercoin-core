@@ -1,5 +1,5 @@
 //! X-Wing (draft-connolly-cfrg-xwing-kem) interop & Mastercoin Hybrid PQ KEM
-//! known-answer test vectors (Issue #132, item 5).
+//! known-answer test vectors (Issue #307, item 5).
 //!
 //! Test-only module; zero production code changes.
 //!
