@@ -206,16 +206,15 @@ follow the same rules as any other PR, plus:
    has read. Review and understand every change before submitting it, keep
    each PR to one logical change, and expect unreviewed bulk PRs to be closed.
 
-Stalled PRs and claims
-----------------------
+Stalled PRs
+-----------
 
 - **After a reviewer requests changes,** the author has 24 hours to reply.
   Replying "need more time" gets one extension.
 - **After 24 hours of silence,** the PR is labeled `up for grabs`, and anyone
   may open a follow-up PR that keeps the original commits or adds a
   `Co-authored-by:` trailer so the original author keeps credit.
-- **A claim on an issue with no PR after 48 hours** lapses, and the issue
-  returns to the pool for anyone to pick up.
+- No need to claim an issue. Open a PR when it's ready; the first good PR gets reviewed. Want to team up? Coordinate in the issue thread or Discussions before submitting.
 
 Review club & dev calls
 -----------------------

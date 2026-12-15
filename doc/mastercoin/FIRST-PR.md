@@ -43,9 +43,10 @@ Browse the open issues labeled
 [`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue).
 Prefer one that touches `rust/`, tests, or documentation, since those do not
 need the C++ build. Check the issue's comments and open pull requests first so
-you don't duplicate work in progress. A short comment on the issue saying you
-are working on it helps others avoid collisions; claims lapse under the
-"Stalled PRs and claims" rules in [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
+you don't duplicate work in progress. No need to
+claim an issue. Open a PR when it's ready; the first good PR gets reviewed.
+Want to team up? Coordinate in the issue thread or Discussions before
+submitting. See [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
 
 4. Make the change and verify it (about 10 minutes)
 ---------------------------------------------------
