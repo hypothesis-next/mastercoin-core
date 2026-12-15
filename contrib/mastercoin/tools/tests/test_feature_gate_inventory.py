@@ -147,6 +147,12 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(by_param["MSC_BET_BLOCK"]["disposition"]["status"], "RETIRED")
         self.assertEqual(by_param["FEES_FEATURE_BLOCK"]["disposition"]["status"], "RETIRED")
         self.assertEqual(by_param["MSC_SEND_TO_MANY_BLOCK"]["disposition"]["status"], "PLANNED")
+        # FEATURE_FREEDEX (15): NEVER in the mainnet constructor, but activated on
+        # mainnet by an on-chain feature activation at block 627250 (April 2020).
+        freedex = by_param["FREEDEX_FEATURE_BLOCK"]
+        self.assertTrue(freedex["heights"]["mainnet"]["never"])
+        self.assertEqual(freedex["disposition"]["status"], "ACTIVE")
+        self.assertEqual(freedex["onchain_activation"]["block"], 627250)
         rc = inv.main([
             "--repo-root", str(repo_root),
             "--check", str(repo_root / "doc/mastercoin/FEATURE-GATES.md"),

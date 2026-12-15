@@ -70,7 +70,7 @@ solvency, Guix-backed operator attestation receipts, and bonded-redemption
 reserves on Bitcoin L1. MSC itself is not a toll on any of this:
 nobody needs MSC to send, issue, run a crowdsale, trade on the
 MetaDEx, shield, or swap Mastercoin assets, and every transaction pays
-ordinary Bitcoin miner fees. MSC has four specific uses, each with its
+ordinary Bitcoin miner fees. MSC has three specific uses, each with its
 status stated plainly:
 
 1. **An undilutable bond option for consensus pegs.** An issuer of a
@@ -95,11 +95,13 @@ status stated plainly:
    in `mastercoin-escrow` and `mastercoin-sponsor`; there is no on-chain
    slashing yet; bonds for the Phase 4 shielded-pool operators are
    documented design only.
-4. **The legacy BTC-for-asset DEx (Type 20).** Only MSC and TMSC can
-   be offered for BTC on the original DEx, because `FEATURE_FREEDEX` was
-   never activated on mainnet. Status: legacy, live today. The limit
-   applies only to that Type 20 DEx; the MetaDEx trades any pair since
-   block 438500, and shielded Mastercoin assets are not affected.
+The legacy BTC-for-asset DEx (Type 20) is not an MSC use: any
+Mastercoin asset can be offered for BTC on it. `FEATURE_FREEDEX` (15) was
+activated on mainnet by an on-chain feature activation and has been
+active since block 627250 (April 2020); the `NEVER_ACTIVATED_BLOCK`
+value in the mainnet constructor in `rules.cpp` is only the
+pre-activation default. The MetaDEx also trades any pair (since block
+438500), and shielded Mastercoin assets are not affected.
 
 MSC's fixed supply (~619k units, concentrated among 2013–2015 early
 holders) is what makes it a natural bond asset (use 1) and gives the
@@ -161,20 +163,24 @@ perpetual Bitcoin Core fork tax.)*
    (`INT_MAX`) on `maintained`. PR #124 established the enforced
    disposition registry in
    `contrib/mastercoin/tools/feature_gate_inventory.py --check
-   doc/mastercoin/FEATURE-GATES.md` covering all 32 gates (17 active,
-   13 planned, 2 retired, 0 undecided/unparsed):
+   doc/mastercoin/FEATURE-GATES.md` covering all 32 gates (18 active,
+   12 planned, 2 retired, 0 undecided/unparsed):
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
      abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
      ID 9 — permanently off on mainnet by principle: no trade tax).
      Mainnet `ActivateFeature()` refusal is open for maintainer review
      in PR #125 (`#123`).
-   - **Planned (13):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
+   - **Planned (12):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
      `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
      `FEATURE_DELEGATEDISSUANCE` (17), `FEATURE_NONFUNGIBLE_ISSUER`
      (18), `FEATURE_NFTS` (20), `FEATURE_AMOUNTBOUNDS` (21),
      `FEATURE_SEND_TO_MANY` (19 — public disclosure complete; gated on
      `FEATURE_AMOUNTBOUNDS` and authority rotation), `FEATURE_STOV1`
-     (10), `FEATURE_FREEZENOTICE` (14), and `FEATURE_FREEDEX` (15).
+     (10), and `FEATURE_FREEZENOTICE` (14).
+   - **Corrected Dec 2026:** `FEATURE_FREEDEX` (15) is active on mainnet
+     (on-chain feature activation, block 627250); the original inventory
+     listed it as planned because `rules.cpp` only holds the
+     pre-activation default.
    Gate passed: zero unowned activation placeholders remain.
 
 ## Phase 2 — Non-custodial Rust & commerce rails (complete)
@@ -248,8 +254,8 @@ maintainer height decision. Activation sequence:
       13 Dec 2026; not yet implemented):**
       L1 guardian-reversible savings and rate-limited wallet safety.
     - **Cross-property STO v1 (`FEATURE_STOV1` [10]), freeze notice
-      (`FEATURE_FREEZENOTICE` [14]), and FreeDEx (`FEATURE_FREEDEX`
-      [15]).**
+      (`FEATURE_FREEZENOTICE` [14]).** (FreeDEx, `FEATURE_FREEDEX` [15], is
+      already active on mainnet since block 627250.)
 
 ## Phase 4 — Shielded federation & privacy assurance (core built — audit & pilot remaining)
 
