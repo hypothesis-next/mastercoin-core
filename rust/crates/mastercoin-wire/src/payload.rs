@@ -16,9 +16,9 @@ pub mod tx_type {
     pub const SAVINGS_MARK: u16 = 10;
     /// `MSC_TYPE_SAVINGS_COMPROMISED` (`REVERSIBLE-SENDS.md` §4.2).
     pub const SAVINGS_COMPROMISED: u16 = 11;
-    /// `MSC_TYPE_RATELIMITED_MARK` (`RATE-LIMITED-ADDRESSES.md` §4.1).
+    /// `MSC_TYPE_RATELIMITED_MARK` (`design/RATE-LIMITED-ADDRESSES.md` §4.1).
     pub const RATELIMITED_MARK: u16 = 12;
-    /// `MSC_TYPE_RATELIMITED_REMOVE` (`RATE-LIMITED-ADDRESSES.md` §4.2).
+    /// `MSC_TYPE_RATELIMITED_REMOVE` (`design/RATE-LIMITED-ADDRESSES.md` §4.2).
     pub const RATELIMITED_REMOVE: u16 = 14;
     pub const DEX_SELL: u16 = 20;
     pub const DEX_ACCEPT: u16 = 22;
@@ -310,14 +310,14 @@ pub enum OmniPayload {
         oracle_threshold: u8,
         oracles: Vec<String>,
     },
-    /// Type 12 — Rate-limit mark (`RATE-LIMITED-ADDRESSES.md` §4.1). Fixed 24 bytes.
+    /// Type 12 — Rate-limit mark (`design/RATE-LIMITED-ADDRESSES.md` §4.1). Fixed 24 bytes.
     RateLimitMark {
         property_id: u32,
         cap: u64,
         window_blocks: u32,
         removal_delay: u32,
     },
-    /// Type 14 — Rate-limit removal request (`RATE-LIMITED-ADDRESSES.md` §4.2). Fixed 8 bytes.
+    /// Type 14 — Rate-limit removal request (`design/RATE-LIMITED-ADDRESSES.md` §4.2). Fixed 8 bytes.
     RateLimitRemove {
         property_id: u32,
     },
@@ -2066,7 +2066,7 @@ mod tests {
 
 /// Types 10, 11, 12, 14 and Type 0 v1 (#241): golden vectors are written by hand
 /// from the byte tables in `doc/mastercoin/design/REVERSIBLE-SENDS.md` §4 and
-/// `RATE-LIMITED-ADDRESSES.md` §4, not produced by the encoder under test.
+/// `doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md` §4, not produced by the encoder under test.
 #[cfg(test)]
 mod savings_ratelimit_tests {
     use super::*;

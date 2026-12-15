@@ -2657,7 +2657,7 @@ fn describe_payload(payload: &OmniPayload) -> (u16, u16, &'static str, Option<u3
         // Savings / rate-limit types (#241): decoded for display only; `apply_tx_inner`
         // still rejects them ("not yet indexed") until the features are implemented.
         // Names follow `src/omnicore/tx.cpp` `strTransactionType`; Type 14 has no C++
-        // name yet, so it uses the one in `RATE-LIMITED-ADDRESSES.md` §3.
+        // name yet, so it uses the one in `design/RATE-LIMITED-ADDRESSES.md` §3.
         OmniPayload::SimpleSendReversible { property_id, amount, .. } => (1, 0, "Simple Send", Some(*property_id), Some(*amount)),
         OmniPayload::SavingsMark { .. } => (0, 10, "Savings", None, None),
         OmniPayload::SavingsClawbackSend { .. }
@@ -3245,5 +3245,61 @@ impl ReorgSafeIndexer {
         self.state = snap;
         self.snapshots.retain(|&h, _| h < height);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod describe_payload_tests {
+    use super::*;
+    use mastercoin_wire::payload::SavingsMarkSubaction;
+
+    #[test]
+    fn savings_and_ratelimit_payloads_have_expected_name_and_type() {
+        let cases = [
+            (
+                OmniPayload::SimpleSendReversible { property_id: 3, amount: 50, window_blocks: 6 },
+                (1, 0, "Simple Send", Some(3), Some(50)),
+            ),
+            (
+                OmniPayload::SavingsMark {
+                    subaction: SavingsMarkSubaction::SetOrTighten,
+                    window_blocks: 144,
+                },
+                (0, 10, "Savings", None, None),
+            ),
+            (
+                OmniPayload::SavingsClawbackSend { target_txid: [0x11; 32] },
+                (0, 11, "Savings COMPROMISED", None, None),
+            ),
+            (
+                OmniPayload::SavingsCompromisedSweep { address_bytes: vec![0x00; 21] },
+                (0, 11, "Savings COMPROMISED", None, None),
+            ),
+            (
+                OmniPayload::SavingsEarlyFinalize { target_txid: [0x22; 32] },
+                (0, 11, "Savings COMPROMISED", None, None),
+            ),
+            (
+                OmniPayload::RateLimitMark {
+                    property_id: 3,
+                    cap: 100,
+                    window_blocks: 144,
+                    removal_delay: 1008,
+                },
+                (0, 12, "Rate-Limiting", Some(3), None),
+            ),
+            (
+                OmniPayload::RateLimitRemove { property_id: 3 },
+                (0, 14, "Remove Rate-Limiting", Some(3), None),
+            ),
+        ];
+        for (payload, expected) in cases {
+            let described = describe_payload(&payload);
+            assert_eq!(described, expected, "{:?}", payload);
+            // The displayed version and type must also match the packet header.
+            let pkt = payload.encode();
+            assert_eq!(pkt[..2], described.0.to_be_bytes(), "{:?}", payload);
+            assert_eq!(pkt[2..4], described.1.to_be_bytes(), "{:?}", payload);
+        }
     }
 }
