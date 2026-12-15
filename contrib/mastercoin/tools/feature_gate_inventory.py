@@ -206,7 +206,7 @@ MAINNET_NEVER_DISPOSITIONS = {
     "FREEDEX_FEATURE_BLOCK": {
         "status": "PLANNED",
         "target": "Phase 3/5",
-        "rationale": "Allow DEx BTC-pair trading of any token rather than OMNI only.",
+        "rationale": "Allow DEx BTC-pair trading of any token rather than MSC only.",
     },
     "FREEZENOTICE_FEATURE_BLOCK": {
         "status": "PLANNED",
