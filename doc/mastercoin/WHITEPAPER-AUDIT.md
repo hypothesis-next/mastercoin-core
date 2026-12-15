@@ -81,8 +81,9 @@ Anyone-can-issue currencies are the protocol's core: fixed-supply creation (type
 `interpret_CreatePropertyManaged`, tx.cpp:691), gated by `MSC_SP_BLOCK = 297110` and
 `MSC_MANUALSP_BLOCK = 323230` (rules.cpp:252-253); RPC `omni_sendissuancefixed` (rpctx.cpp:1137)
 and `omni_sendissuancemanaged`. Issuer tooling around it also exists: change issuer (type 70),
-freezing (types 71/72/185/186), delegates (types 73/74 — delegated issuance remains parked at
-`NEVER_ACTIVATED_BLOCK` on mainnet, planned for Phase 3).
+freezing (types 71/72/185/186), delegates (types 73/74 — delegated issuance is active on mainnet: it was activated by an on-chain
+feature activation and has been live since block 702250). `MSC_DELEGATED_ISSUANCE_BLOCK = NEVER_ACTIVATED_BLOCK`
+in the mainnet constructor is only the pre-activation default.
 
 *(Current status on `main`: Paired with `mastercoin-issuer` (`rust/crates/mastercoin-issuer`) for
 non-custodial CLI issuance, grant/revoke, freeze/unfreeze, and compliance reporting, plus private
@@ -199,8 +200,10 @@ never assigned enum entries: address lists (types 32/33), child currencies (type
      `FEATURE_AMOUNTBOUNDS`.
    - **Pegged currencies (§5, Types 57–62)** — C++ implementation merged in PR #79
      (15 Dec 2026); parked at `NEVER_ACTIVATED_BLOCK` on mainnet.
-   - **Non-fungible tokens (Types 5, 201)** and **Delegated issuance (Types 73, 74)** — complete
+   - **Non-fungible tokens (Types 5, 201)** — complete
      interpreters and functional tests on `main`; mainnet activation height is the remaining gate.
+   - **Delegated issuance (Types 73, 74)** — complete interpreters and functional tests on `main`;
+     already active on mainnet since block 702250 by an on-chain feature activation (September 2021).
 2. **Shipped without L1 consensus changes:**
    - **Distributed e-commerce (§9)** is built and E2E-tested in `mastercoin-escrow` +
      `mastercoin-sponsor` + `mastercoin-desktop` + `Mastercoin-Qt`.

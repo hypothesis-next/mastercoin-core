@@ -6,7 +6,7 @@ regenerate with `--markdown`, and verify with `--check` (the drift-detection
 half of the operator-config inventory pattern adopted from Ductor PR #189 —
 see doc/mastercoin/DUCTOR-ADOPTION.md).
 
-Gate count: 33 (mainnet: 18 active, 13 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
+Gate count: 33 (mainnet: 19 active, 12 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
 `NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:
 the feature cannot activate at any real block height there unless a feature-
 activation transaction (or a code change) sets a real height. A gate marked
@@ -26,7 +26,7 @@ transaction at block N: its constructor value is only the pre-activation default
 | MSC_ALERT_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:145 |
 | MSC_ANYDATA_BLOCK | — | 0 | 0 | 0 | ACTIVE (block 0) | src/omnicore/rules.h:165 |
 | MSC_BET_BLOCK | FEATURE_BETTING (3) | NEVER (INT_MAX) | NEVER (INT_MAX) | NEVER (INT_MAX) | RETIRED (Never (retired)) | src/omnicore/rules.h:161 |
-| MSC_DELEGATED_ISSUANCE_BLOCK | FEATURE_DELEGATEDISSUANCE (17) | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:169 |
+| MSC_DELEGATED_ISSUANCE_BLOCK | FEATURE_DELEGATEDISSUANCE (17) | NEVER (INT_MAX) default; active from 702250 (on-chain activation) | 0 | 0 | ACTIVE (block 702250, on-chain activation) | src/omnicore/rules.h:169 |
 | MSC_DEX_BLOCK | — | 290630 | 0 | 0 | ACTIVE (block 290630) | src/omnicore/rules.h:149 |
 | MSC_MANUALSP_BLOCK | — | 323230 | 0 | 0 | ACTIVE (block 323230) | src/omnicore/rules.h:153 |
 | MSC_METADEX_BLOCK | FEATURE_METADEX (2) | 400000 | 0 | 0 | ACTIVE (block 400000) | src/omnicore/rules.h:157 |
@@ -60,7 +60,7 @@ transaction at block N: its constructor value is only the pre-activation default
 | FREEDEX_FEATURE_BLOCK | ACTIVE | block 627250, on-chain activation | Activated on mainnet by on-chain feature activation (April 2020); the NEVER default is only pre-activation. |
 | FREEZENOTICE_FEATURE_BLOCK | PLANNED | Phase 5 | 4,096-block (~4 week) notice period before issuers can freeze managed-property addresses. |
 | MSC_BET_BLOCK | RETIRED | Never (retired) | Abandoned 2014 betting stub (NEVER on all networks; unimplemented). |
-| MSC_DELEGATED_ISSUANCE_BLOCK | PLANNED | Phase 3 | Delegated issuance (Tx 73/74), approved 11 Dec 2026. |
+| MSC_DELEGATED_ISSUANCE_BLOCK | ACTIVE | block 702250, on-chain activation | Activated on mainnet by on-chain feature activation (September 2021); the NEVER default is only pre-activation. |
 | MSC_NFT_BLOCK | PLANNED | Phase 3 | NFT RPC gate bundled with Phase 3 NFT activation. |
 | MSC_NONFUNGIBLE_BLOCK | PLANNED | Phase 3 | Non-fungible tokens (Tx 5/201), approved 11 Dec 2026. |
 | MSC_SEND_TO_MANY_BLOCK | PLANNED | Phase 3 | Send-to-Many (Tx 7) batched transfers; public disclosure complete; gated on FEATURE_AMOUNTBOUNDS and authority rotation. |

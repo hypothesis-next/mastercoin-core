@@ -194,6 +194,10 @@ MAINNET_ONCHAIN_ACTIVATIONS = {
         "block": 627250,
         "rationale": "Activated on mainnet by on-chain feature activation (April 2020); the NEVER default is only pre-activation.",
     },
+    "MSC_DELEGATED_ISSUANCE_BLOCK": {
+        "block": 702250,
+        "rationale": "Activated on mainnet by on-chain feature activation (September 2021); the NEVER default is only pre-activation.",
+    },
 }
 
 # Phase 1 disposition registry for mainnet NEVER_ACTIVATED_BLOCK gates.
@@ -225,11 +229,6 @@ MAINNET_NEVER_DISPOSITIONS = {
         "status": "RETIRED",
         "target": "Never (retired)",
         "rationale": "Abandoned 2014 betting stub (NEVER on all networks; unimplemented).",
-    },
-    "MSC_DELEGATED_ISSUANCE_BLOCK": {
-        "status": "PLANNED",
-        "target": "Phase 3",
-        "rationale": "Delegated issuance (Tx 73/74), approved 11 Dec 2026.",
     },
     "MSC_NFT_BLOCK": {
         "status": "PLANNED",
