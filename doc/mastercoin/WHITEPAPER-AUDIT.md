@@ -81,8 +81,9 @@ Anyone-can-issue currencies are the protocol's core: fixed-supply creation (type
 `interpret_CreatePropertyManaged`, tx.cpp:691), gated by `MSC_SP_BLOCK = 297110` and
 `MSC_MANUALSP_BLOCK = 323230` (rules.cpp:252-253); RPC `omni_sendissuancefixed` (rpctx.cpp:1137)
 and `omni_sendissuancemanaged`. Issuer tooling around it also exists: change issuer (type 70),
-freezing (types 71/72/185/186), delegates (types 73/74 — delegated issuance remains parked at
-`NEVER_ACTIVATED_BLOCK` on mainnet, planned for Phase 3).
+freezing (types 71/72/185/186), delegates (types 73/74 — delegated issuance was activated on mainnet at block 702250
+(September 2021) by a feature-activation transaction; its static code default remains
+`NEVER_ACTIVATED_BLOCK`, which is the code default only, not the live state).
 
 *(Current status on `main`: Paired with `mastercoin-issuer` (`rust/crates/mastercoin-issuer`) for
 non-custodial CLI issuance, grant/revoke, freeze/unfreeze, and compliance reporting, plus private
