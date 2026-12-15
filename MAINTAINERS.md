@@ -14,8 +14,12 @@ Roles
   the merge queue for classes 3–5 in GOVERNANCE.md.
 - **Maintainers** — review and merge classes 1–2; may merge
   class 3 after the stated checks.
+- **Reviewers** — contributors with a record of substantive
+  reviews, who review pull requests and give a recommendation;
+  merging stays with the maintainers under the change classes in
+  GOVERNANCE.md.
 - **Contributors** — anyone with merged work. Contribution is the
-  only route to a maintainer role: seats are earned by
+  only route to a reviewer or maintainer role: seats are earned by
   stewardship demonstrated in the open.
 
 Current holders
@@ -31,6 +35,19 @@ contributors establish a record; this table is updated when that
 happens, not in anticipation of it. Organisation membership and
 repository permissions are recorded on GitHub itself and are not
 duplicated here beyond the roles above.
+
+Becoming a reviewer
+-------------------
+
+1. Contribute in the open, and build a record of a few
+   substantive pull request reviews or merged pull requests.
+2. An existing maintainer proposes the reviewer role; the change
+   is recorded in the table above.
+3. There is no application form and no fee, token, or stake
+   involved at any step.
+
+Reviewers who keep stewarding the project over time are the
+natural candidates for the maintainer path below.
 
 Becoming a maintainer
 ---------------------
