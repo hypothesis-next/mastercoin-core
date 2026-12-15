@@ -67,35 +67,46 @@ treasurers enforce selective compliance through rule-gated, revocable,
 time-boxed programmable disclosure capabilities (superseding permanent
 static view keys; `PRIVACY-FOUNDATION.md` §2.4, issue #307) and anchor
 solvency, Guix-backed operator attestation receipts, and bonded-redemption
-reserves on Bitcoin L1; and hold MSC,
-whose demand in this design comes from three supply-side sinks, not
-from a tax on anyone's trades:
+reserves on Bitcoin L1. MSC itself is not a toll on any of this:
+nobody needs MSC to send, issue, run a crowdsale, trade on the
+MetaDEx, shield, or swap Mastercoin assets, and every transaction pays
+ordinary Bitcoin miner fees. MSC has four specific uses, each with its
+status stated plainly:
 
-1. **Bond collateral for consensus pegs.** An issuer of a pegged asset
-   must lock eligible fixed-supply collateral
-   (`doc/mastercoin/PEG-DESIGN.md` §4.2), and MSC is that collateral:
-   an issuer cannot print its own bond and dilute the guarantee, so
-   every live peg is structural demand to hold MSC for the peg's
-   lifetime.
+1. **An undilutable bond option for consensus pegs.** An issuer of a
+   pegged asset posts a bond in any eligible property
+   (`doc/mastercoin/PEG-DESIGN.md` §4.2: "no bond asset is blessed"): a
+   fixed-supply property, MSC and TMSC included, or a managed property
+   whose issuer and delegate are not the peg's issuer. MSC is a natural
+   choice because its supply is fixed and an issuer cannot print more
+   of it, but it is not required. Status: merged in PR #79 (15 Dec
+   2026), built and parked at `NEVER_ACTIVATED_BLOCK` on mainnet.
 2. **The Send-To-Owners burn.** Send-To-Owners distributions burn
    MSC: one transaction that pays every holder of a property their
    pro-rata share, charging the sender 0.00000001 MSC per recipient
    (priced per recipient, because that one transaction makes the
    network update that many balances), a fee the live v0 rules credit
-   to no one, so the supply shrinks a little with every payout. Of the
-   three sinks, this is the one already live on mainnet.
-3. **Operator and escrow-agent bonds.** The federation operators of
-   the Phase 4 shielded pool and the escrow agents of the commerce
-   layer post MSC bonds. The escrow design caps the trade size an
-   agent may intermediate at a fraction of their bond, so commerce
-   growth requires more bonded MSC.
+   to no one. Status: live on mainnet since block 342650.
+3. **Opt-in operator and escrow-agent bonds.** Escrow agents, gasless
+   sponsors and oracles of the commerce layer may post MSC bonds as a
+   reputational signal, and wallets size a recommended maximum trade
+   as a fraction of the bond. Bonds are opt-in and never a gate:
+   unbonded operators may still operate. Status: verification is built
+   in `mastercoin-escrow` and `mastercoin-sponsor`; there is no on-chain
+   slashing yet; bonds for the Phase 4 shielded-pool operators are
+   documented design only.
+4. **The legacy BTC-for-asset DEx (Type 20).** Only MSC and TMSC can
+   be offered for BTC on the original DEx, because `FEATURE_FREEDEX` was
+   never activated on mainnet. Status: legacy, live today. The limit
+   applies only to that Type 20 DEx; the MetaDEx trades any pair since
+   block 438500, and shielded Mastercoin assets are not affected.
 
 MSC's fixed supply (~619k units, concentrated among 2013–2015 early
-holders) is the non-dilution guarantee behind the first sink and a
-curated anti-Sybil bootstrap for the third: early operators either
-acquire MSC OTC from existing holders or are co-bonded / underwritten
-by an existing holder who locks MSC at a dedicated (or explicitly
-share-capped) `bond_address` with a cryptographic bond-key delegation
+holders) is what makes it a natural bond asset (use 1) and gives the
+operator bonds in use 3 a curated anti-Sybil bootstrap: early operators
+either acquire MSC OTC from existing holders or are co-bonded /
+underwritten by an existing holder who locks MSC at a dedicated (or
+explicitly share-capped) `bond_address` with a cryptographic bond-key delegation
 signature and a signed `WotAttestation` (`AttestationKind::Vouch`)
 endorsing the operator's `AgentCard` / `IdentityCard`
 (`MASTERCOIN-SPEC.md` §2, `COMMERCE-PRIMITIVES.md` §1.5). Three
@@ -107,10 +118,10 @@ conservative bond caps (current L1 has no consensus slashing, and
 self-asserted `bond_address` claims without a bond-key signature are
 never credited); and
 (c) OG underwriting is strictly an opt-in market signal, never a
-permissioned gate. The status is stated plainly: the
-first and third sinks switch on with the peg feature and the Phase 4
-pool respectively — both built, both gated — while the burn runs
-today. An earlier draft of this
+permissioned gate. Liquidity for MSC is thin. The status is stated plainly: the burn
+and the legacy DEx pair run today; the peg bond option is built and
+gated; operator bonds are opt-in, with no on-chain slashing yet.
+An earlier draft of this
 section promised that protocol fees distribute to MSC holders pro rata;
 that was wrong twice over — `FEATURE_FEES` was never activated on
 mainnet, and it is permanently retired on mainnet by principle: the
