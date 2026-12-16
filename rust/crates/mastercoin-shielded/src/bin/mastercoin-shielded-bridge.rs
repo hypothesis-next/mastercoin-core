@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient};
+use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::timing::{
     next_grid_tick, sleep_until_deadline, BridgeTimingPolicy, DEFAULT_BRIDGE_CLI_SCAN_PAD_MS,
 };
@@ -22,6 +23,7 @@ USAGE:\n\
                                     [--scan-pad-ms <MS>] [--pegout-pace-ms <MS>] [--tick-ms <MS>]\n\
                                     [--btc-deposit <l1_addr>=<msc1...>]...\n\
                                     [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
+                                    [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge --help\n\n\
 NOTES:\n\
@@ -48,7 +50,24 @@ fn flag_vals(args: &[String], name: &str) -> Vec<String> {
     out
 }
 
-fn parse_intent_pair(spec: &str, flag_name: &str) -> Result<(String, HybridShieldedAddress), String> {
+/// Resolve the selected shielded network for `watch`: `--network` flag,
+/// falling back to the `MASTERCOIN_NETWORK` env var (same convention as
+/// `mastercoin-shielded-wallet`), defaulting to mainnet.
+fn selected_network(args: &[String]) -> Result<ShieldedNetwork, String> {
+    let net_raw = flag_val(args, "--network")
+        .or_else(|| env::var("MASTERCOIN_NETWORK").ok())
+        .filter(|s| !s.trim().is_empty());
+    match net_raw {
+        Some(raw) => ShieldedNetwork::parse(&raw),
+        None => Ok(ShieldedNetwork::Mainnet),
+    }
+}
+
+fn parse_intent_pair(
+    spec: &str,
+    flag_name: &str,
+    network: ShieldedNetwork,
+) -> Result<(String, HybridShieldedAddress), String> {
     let Some((l1_addr, msc1)) = spec.split_once('=') else {
         return Err(format!(
             "invalid {flag_name} '{spec}': expected '<l1_address>=<msc1...>'"
@@ -59,8 +78,11 @@ fn parse_intent_pair(spec: &str, flag_name: &str) -> Result<(String, HybridShiel
     if l1_addr.is_empty() {
         return Err(format!("empty L1 address in {flag_name}"));
     }
-    let shielded = HybridShieldedAddress::decode_unified(msc1)
-        .map_err(|e| format!("invalid msc1... address in {flag_name}: {e}"))?;
+    // Network-aware decode (issue #309): the address must belong to the
+    // selected network; a genuine cross-network address is rejected
+    // fail-closed by decode_unified_for_network.
+    let shielded = HybridShieldedAddress::decode_unified_for_network(msc1, network)
+        .map_err(|e| format!("invalid shielded address in {flag_name}: {e}"))?;
     Ok((l1_addr.to_string(), shielded))
 }
 
@@ -230,8 +252,15 @@ fn main() -> ExitCode {
                 };
             }
 
+            let network = match selected_network(&args) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             for spec in flag_vals(&args, "--btc-deposit") {
-                match parse_intent_pair(&spec, "--btc-deposit") {
+                match parse_intent_pair(&spec, "--btc-deposit", network) {
                     Ok((addr, dest)) => watcher.register_btc_deposit_address(addr, dest),
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -240,7 +269,7 @@ fn main() -> ExitCode {
                 }
             }
             for spec in flag_vals(&args, "--omni-intent") {
-                match parse_intent_pair(&spec, "--omni-intent") {
+                match parse_intent_pair(&spec, "--omni-intent", network) {
                     Ok((addr, dest)) => watcher.register_pegin_intent(addr, dest),
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -282,5 +311,86 @@ fn main() -> ExitCode {
             eprintln!("error: unknown subcommand '{other}'. Run with --help.");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_shielded::wallet_daemon::ShieldedWallet;
+
+    fn addresses() -> (String, String, String) {
+        // Same seed on each network: only the HRP/checksum domain differs.
+        let mk = |net: ShieldedNetwork| {
+            ShieldedWallet::from_seed(&[0x55u8; 32], "127.0.0.1:18700")
+                .with_network(net)
+                .address()
+                .encode_unified_for_network(net)
+                .unwrap()
+        };
+        (
+            mk(ShieldedNetwork::Mainnet),
+            mk(ShieldedNetwork::Signet),
+            mk(ShieldedNetwork::Regtest),
+        )
+    }
+
+    #[test]
+    fn btc_deposit_signet_address_accepted_under_network_signet() {
+        let (_main, signet, _regtest) = addresses();
+        assert!(signet.starts_with("tmsc1"));
+        let spec = format!("tb1qexample={signet}");
+        let (l1, _dest) = parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Signet)
+            .expect("signet address must be accepted under --network signet");
+        assert_eq!(l1, "tb1qexample");
+    }
+
+    #[test]
+    fn btc_deposit_mainnet_address_rejected_under_network_signet() {
+        let (main, _signet, _regtest) = addresses();
+        assert!(main.starts_with("msc1"));
+        let spec = format!("tb1qexample={main}");
+        let err = parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Signet)
+            .expect_err("mainnet address must fail closed under --network signet");
+        assert!(err.contains("network mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn btc_deposit_mainnet_default_behaviour_unchanged() {
+        let (main, signet, _regtest) = addresses();
+        // No --network flag selects mainnet, exactly as before this fix.
+        let args: Vec<String> = vec!["mastercoin-shielded-bridge".into(), "watch".into()];
+        assert_eq!(selected_network(&args).unwrap(), ShieldedNetwork::Mainnet);
+        let spec = format!("bc1qexample={main}");
+        assert!(parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Mainnet).is_ok());
+        // ...and a signet address is still rejected on the mainnet default.
+        let spec = format!("bc1qexample={signet}");
+        assert!(parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Mainnet).is_err());
+    }
+
+    #[test]
+    fn btc_deposit_regtest_address_accepted_under_network_regtest() {
+        let (_main, _signet, regtest) = addresses();
+        assert!(regtest.starts_with("rmsc1"));
+        let spec = format!("bcrt1qexample={regtest}");
+        assert!(parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Regtest).is_ok());
+    }
+
+    #[test]
+    fn network_flag_parsing_matches_other_shielded_tools() {
+        let args: Vec<String> = vec![
+            "mastercoin-shielded-bridge".into(),
+            "watch".into(),
+            "--network".into(),
+            "signet".into(),
+        ];
+        assert_eq!(selected_network(&args).unwrap(), ShieldedNetwork::Signet);
+        let bad: Vec<String> = vec![
+            "mastercoin-shielded-bridge".into(),
+            "watch".into(),
+            "--network".into(),
+            "fakenet".into(),
+        ];
+        assert!(selected_network(&bad).is_err());
     }
 }
