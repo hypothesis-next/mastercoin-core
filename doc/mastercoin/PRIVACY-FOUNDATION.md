@@ -1,5 +1,7 @@
 # Mastercoin Privacy Foundation & Whitepaper Feature Architecture
 
+> **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is a consensus-enforced pool that every Mastercoin node verifies, held by protocol rules rather than keys (design only, not built, off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md).
+
 This document reviews PR #12 (`cursor/mastercoin-layer-design-e10b`) and PR #15
 (`prototype/mastercoin-shielded-poc`), specifies the hardened **Privacy Foundation v2**
 implemented on top of PR #15, and defines how the original Mastercoin whitepaper

@@ -2,6 +2,8 @@
 
 > **Status:** Experimental prototype on regtest (`prototype/mastercoin-shielded-poc`).
 > **Not for mainnet use.** No consensus, wallet, or key-handling code in `src/` was modified.
+>
+> **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is a consensus-enforced pool that every Mastercoin node verifies, held by protocol rules rather than keys (design only, not built, off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md).
 
 This document records empirical measurements from running the "Smallest proof of concept" specified in `doc/mastercoin/LAYER-NOTE.md` (PR #12) against a compiled `omnicored` binary on `regtest`, including a second independent implementation in Rust (`contrib/mastercoin/poc-rs`) that cross-verifies every proof and replays the pool transcript to the same state root.
 

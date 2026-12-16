@@ -1,5 +1,7 @@
 # Pinned GitHub Discussions Post — Start Here / RFC on the Mastercoin v2 Specification
 
+> **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is a consensus-enforced pool that every Mastercoin node verifies, held by protocol rules rather than keys (design only, not built, off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md).
+
 > **Posting note for maintainer (`@voantony`):**  
 > - **Destination:** `https://github.com/mastercoin-MSC/mastercoin-core/discussions`  
 > - **Suggested Category:** `Announcements` (or `General`), then click **Pin discussion**.  
