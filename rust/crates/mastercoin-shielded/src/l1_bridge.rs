@@ -274,6 +274,20 @@ pub fn split_canonical_denominations(amount_atomic: u64, max_chunks: usize) -> V
     out
 }
 
+/// One itemized L1 reserve credit: a verified peg-in deposit backing future peg-outs.
+///
+/// The `txid` is the same mint key stored in `minted_txids` (an Omni L1 txid, or
+/// `btc:<txid>:<vout>` for native BTC/sBTC deposits) and `height` is the L1 block
+/// height whose scan verified the deposit. Both are persisted so a reorg can remove
+/// exactly the credits from orphaned blocks (`rollback_to_height`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReserveCredit {
+    pub asset_id: u32,
+    pub txid: String,
+    pub height: u64,
+    pub amount_atomic: u64,
+}
+
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPegout {
@@ -310,15 +324,28 @@ pub struct L1BridgeWatcher {
     pub minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
     /// Per-property L1 reserve turnstile ledger (issue #271, shielded-soundness row).
-    /// `reserve_credited` is increased ONLY at the two verified peg-in mint sites in
-    /// `scan_and_mint_pegins` (Omni `property_id`/`amount_atomic`, BTC `amount_sat`), i.e. it
-    /// counts L1 value the bridge has actually received and minted against. A state file
-    /// written before this ledger existed loads both maps as empty (the hand-rolled parser
-    /// defaults missing fields), which is FAIL-CLOSED: peg-outs stay blocked until peg-ins
-    /// re-credit the reserve — exits are never silently enabled by a state migration.
+    /// `reserve_credited` is the per-property total of `reserve_credits` below: it counts
+    /// L1 value the bridge has actually received and minted against, and NOTHING else.
+    /// New reserve appears ONLY at the two verified peg-in mint sites in
+    /// `scan_and_mint_pegins` (Omni `property_id`/`amount_atomic`, BTC `amount_sat`).
+    /// A state file written before this ledger existed refuses to load once it already
+    /// records minted deposits (fail-closed: the opening reserve is unknown, so peg-outs
+    /// cannot be proven backed); a state file must carry the full ledger
+    /// (`reserve_credited`, `exits_dispatched`, `reserve_credits`) or none of it.
     pub reserve_credited: BTreeMap<u32, u128>,
-    /// Per-property cumulative peg-out amount already broadcast on L1 by this watcher.
+    /// Per-property cumulative peg-out amount dispatched on L1 by this watcher. Every
+    /// kept exit is counted here BEFORE the pre-broadcast save in
+    /// `flush_pegouts_for_epoch`, and the count is NEVER released on an error (lost
+    /// reply, broadcast error, or failed save): an uncertain send consumes reserve until
+    /// an operator reconciles it on-chain.
     pub exits_dispatched: BTreeMap<u32, u128>,
+    /// Itemized reserve credits backing `reserve_credited` (one per verified peg-in
+    /// deposit, persisted). `rollback_to_height` drops credits strictly above the
+    /// rollback height and recomputes `reserve_credited` from the survivors, so a reorg
+    /// that orphans deposits removes their reserve instead of double-counting it. When a
+    /// rollback leaves `exits_dispatched` above `reserve_credited`, the turnstile check
+    /// fails closed and peg-outs stop until fresh deposits re-credit the reserve.
+    pub reserve_credits: Vec<ReserveCredit>,
     /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
     /// Optional outbound pacing / timing-equalization policy for scans and L1 peg-out broadcasts.
@@ -357,6 +384,7 @@ impl L1BridgeWatcher {
             pending_pegouts: Vec::new(),
             reserve_credited: BTreeMap::new(),
             exits_dispatched: BTreeMap::new(),
+            reserve_credits: Vec::new(),
             state_path: None,
             timing: BridgeTimingPolicy::disabled(),
             timing_origin: Instant::now(),
@@ -371,8 +399,13 @@ impl L1BridgeWatcher {
 
     /// Attach a durable crash-proof state file (`mastercoin-bridge-state-v1`).
     /// - If `path` already exists on disk, verifies its SHA-256 integrity envelope and restores
-    ///   `last_scanned_height`, `block_hashes`, `minted_txids`, and `pending_pegouts` (fail-closed
-    ///   on any corruption/tampering so a broken file can never silently cause double-minting).
+    ///   `last_scanned_height`, `block_hashes`, `minted_txids`, `pending_pegouts`, and the
+    ///   turnstile ledger (`reserve_credited`, `exits_dispatched`, `reserve_credits`,
+    ///   with the per-property totals recomputed from the itemized credits). Fail-closed
+    ///   on any corruption/tampering so a broken file can never silently cause
+    ///   double-minting, and fail-closed on a pre-ledger file that already records minted
+    ///   deposits (its opening reserve is unknown, so the bridge refuses to start until
+    ///   the reserve is established).
     /// - If `path` does not exist yet, writes an initial empty checkpoint atomically on disk.
     pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
         let p = path.into();
@@ -456,13 +489,17 @@ impl L1BridgeWatcher {
             return Err("bridge state file exceeds maximum allowed size".to_string());
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
-        let (last_h, hashes, minted, pegouts, reserve, dispatched) =
+        let (last_h, hashes, minted, pegouts, _reserve_map, dispatched, credits) =
             parse_and_verify_bridge_state(&raw)?;
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
         self.pending_pegouts = pegouts;
-        self.reserve_credited = reserve;
+        self.reserve_credits = credits;
+        // The itemized credits are authoritative: recompute the cached per-property
+        // totals from the surviving credits (same invariant `rollback_to_height` keeps).
+        self.recompute_reserve_totals();
+        debug_assert_eq!(self.reserve_credited, _reserve_map);
         self.exits_dispatched = dispatched;
         Ok(())
     }
@@ -522,7 +559,20 @@ impl L1BridgeWatcher {
             }
             out.push_str(&format!("\"{asset}\":{amt}"));
         }
-        out.push_str("}}");
+        out.push_str("},\"reserve_credits\":[");
+        for (i, c) in self.reserve_credits.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"asset_id\":{},\"txid\":\"{}\",\"height\":{},\"amount_atomic\":{}}}",
+                c.asset_id,
+                escape_json_str(&c.txid),
+                c.height,
+                c.amount_atomic
+            ));
+        }
+        out.push_str("]}");
         out
     }
 
@@ -560,17 +610,37 @@ impl L1BridgeWatcher {
     }
 
     /// Roll back tracked block hashes strictly above `height` on L1 chain reorganization.
+    ///
+    /// Reserve credits from orphaned blocks are removed together with their block hashes
+    /// and `reserve_credited` is recomputed from the surviving credits, so a reorg can
+    /// never double-count a replaced deposit. `minted_txids` is deliberately NOT rolled
+    /// back (re-included deposits must not re-mint pool notes); if the rollback leaves
+    /// `exits_dispatched` above `reserve_credited`, the turnstile fails closed and
+    /// peg-outs stop until fresh deposits re-credit the reserve.
     pub fn rollback_to_height(&mut self, height: Option<u64>) {
         match height {
             Some(h) => {
                 self.block_hashes.retain(|&k, _| k <= h);
+                self.reserve_credits.retain(|c| c.height <= h);
                 self.last_scanned_height = Some(h);
             }
             None => {
                 self.block_hashes.clear();
+                self.reserve_credits.clear();
                 self.last_scanned_height = None;
             }
         }
+        self.recompute_reserve_totals();
+    }
+
+    /// Recompute the cached per-property `reserve_credited` totals from the itemized
+    /// `reserve_credits` (the single source of truth for the credit side of the ledger).
+    fn recompute_reserve_totals(&mut self) {
+        let mut totals: BTreeMap<u32, u128> = BTreeMap::new();
+        for c in &self.reserve_credits {
+            *totals.entry(c.asset_id).or_insert(0) += c.amount_atomic as u128;
+        }
+        self.reserve_credited = totals;
     }
 
     /// Reorg-safe incremental scan of `mastercoind`/`omnicored` blocks, minting confirmed
@@ -675,9 +745,11 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
-                    self.minted_txids.insert(txid);
-                    // Turnstile: a verified L1 peg-in is the ONLY event that credits reserve.
-                    self.credit_reserve(tx.property_id, tx.amount_atomic);
+                    self.minted_txids.insert(txid.clone());
+                    // Turnstile: a verified L1 peg-in is the ONLY event that credits
+                    // reserve. The credit carries the L1 txid and the scanned block
+                    // height so a reorg can remove exactly this deposit's reserve.
+                    self.credit_reserve(tx.property_id, txid, height, tx.amount_atomic);
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;
                     minted += 1;
@@ -719,9 +791,12 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
-                    self.minted_txids.insert(mint_key);
-                    // Turnstile: a verified L1 peg-in is the ONLY event that credits reserve.
-                    self.credit_reserve(BTC_ASSET_ID, dep.amount_sat);
+                    self.minted_txids.insert(mint_key.clone());
+                    // Turnstile: a verified L1 peg-in is the ONLY event that credits
+                    // reserve. The credit carries the `btc:<txid>:<vout>` mint key and
+                    // the deposit's block height so a reorg can remove exactly this
+                    // deposit's reserve.
+                    self.credit_reserve(BTC_ASSET_ID, mint_key, dep.block_height, dep.amount_sat);
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;
                     minted += 1;
@@ -737,10 +812,25 @@ impl L1BridgeWatcher {
         Ok((minted, reorg_detected))
     }
 
-    /// Credit verified L1 reserve for `asset_id` (atomic units). Called ONLY from the two
-    /// peg-in mint sites in `scan_and_mint_pegins`; also used by tests to model a verified
-    /// reserve. There is deliberately no other way for reserve to appear.
-    pub fn credit_reserve(&mut self, asset_id: u32, amount_atomic: u64) {
+    /// Credit verified L1 reserve for `asset_id` (atomic units) from the deposit `txid`
+    /// verified at L1 `height`. Called ONLY from the two peg-in mint sites in
+    /// `scan_and_mint_pegins` (with the mint key and scan height); also used by tests to
+    /// model a verified reserve. There is deliberately no other way for reserve to appear.
+    /// The itemized credit is what lets `rollback_to_height` remove exactly the reserve
+    /// from orphaned blocks.
+    pub fn credit_reserve(
+        &mut self,
+        asset_id: u32,
+        txid: impl Into<String>,
+        height: u64,
+        amount_atomic: u64,
+    ) {
+        self.reserve_credits.push(ReserveCredit {
+            asset_id,
+            txid: txid.into(),
+            height,
+            amount_atomic,
+        });
         *self.reserve_credited.entry(asset_id).or_insert(0) += amount_atomic as u128;
     }
 
@@ -841,27 +931,46 @@ impl L1BridgeWatcher {
         }
 
         // Turnstile re-check immediately before broadcast (defense in depth): even if a
-        // peg-out reached the queue without reserve behind it (tampered or pre-ledger
-        // state file, direct field manipulation), it is moved to `blocked` here and never
+        // peg-out reached the queue without reserve behind it (tampered state file,
+        // direct field manipulation), it is moved to `blocked` here and never
         // broadcast. Per property: dispatched + still-pending (immature) + the cumulative
         // mature amount in this flush must not exceed the verified reserve.
+        //
+        // Only exits that are KEPT advance the per-asset cumulative counter, so one
+        // unbacked exit cannot starve the exits behind it. Exits blocked here are
+        // returned in `blocked` but ALSO kept in the saved queue (re-queued before the
+        // pre-broadcast save below) so they survive a restart instead of being dropped.
         {
             let mut cumulative: BTreeMap<u32, u128> = BTreeMap::new();
             let mut kept = Vec::with_capacity(mature.len());
+            let mut turnstile_blocked = Vec::new();
             for exit in mature {
                 let asset = exit.asset_id;
-                let cum = cumulative.entry(asset).or_insert(0);
-                *cum += exit.amount_atomic as u128;
+                let add = exit.amount_atomic as u128;
+                let cum_before = cumulative.get(&asset).copied().unwrap_or(0);
                 let reserve = self.reserve_credited.get(&asset).copied().unwrap_or(0);
                 let dispatched = self.exits_dispatched.get(&asset).copied().unwrap_or(0);
                 let still_pending = self.pending_for(asset);
-                if dispatched + still_pending + *cum > reserve {
-                    blocked.push(exit);
+                if dispatched + still_pending + cum_before + add > reserve {
+                    turnstile_blocked.push(exit);
                 } else {
+                    cumulative.insert(asset, cum_before + add);
                     kept.push(exit);
                 }
             }
+            blocked.extend(turnstile_blocked.iter().cloned());
+            self.pending_pegouts.extend(turnstile_blocked);
             mature = kept;
+        }
+
+        // Turnstile accounting: count EVERY kept exit as dispatched BEFORE the
+        // pre-broadcast save. A payout that was sent but not recorded must never free
+        // its reserve: the count is NEVER released on an error (lost reply, broadcast
+        // error, or failed save). An uncertain send consumes reserve until an operator
+        // reconciles it against the L1 chain.
+        for exit in &mature {
+            *self.exits_dispatched.entry(exit.asset_id).or_insert(0) +=
+                exit.amount_atomic as u128;
         }
 
         // Persist dequeued state BEFORE broadcasting on L1 so a crash mid-flush cannot double-pay.
@@ -898,10 +1007,9 @@ impl L1BridgeWatcher {
                 )?
             };
             sent.push(txid);
-            // Turnstile accounting: only a successful broadcast counts as dispatched,
-            // persisted immediately so a crash cannot re-spend the same reserve.
-            *self.exits_dispatched.entry(exit.asset_id).or_insert(0) +=
-                exit.amount_atomic as u128;
+            // The exit was already counted as dispatched in the pre-broadcast save
+            // above; a failed save here still leaves it counted (fail-closed: an
+            // uncertain send consumes reserve until an operator reconciles it).
             self.save_state()?;
             pegout_pacer.wait_from(broadcast_start);
         }
