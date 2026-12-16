@@ -421,6 +421,34 @@ fn assert_slow_hold_elapsed(slow_what: &str, slow_elapsed: Duration, hold_ms: u6
     );
 }
 
+/// Assert a fast probe's own elapsed time is less than HALF the slow request's
+/// hold slot, so a delayed probe cannot pass on the barrier alone.
+///
+/// The bound is expressed relative to the hold (`hold_ms / 2`), never as a
+/// hard-coded duration, so it tracks the hold if the hold ever changes.
+fn assert_fast_within_half_hold(fast_name: &str, fast_elapsed: Duration, hold_ms: u64) {
+    let bound = Duration::from_millis(hold_ms / 2);
+    assert!(
+        fast_elapsed < bound,
+        "{fast_name} took {fast_elapsed:?}, exceeding half the {hold_ms}ms slow hold ({bound:?}): delayed probe"
+    );
+}
+
+/// Assert a fast probe's own elapsed time is less than half of the slow
+/// request's MEASURED hold, cross-checking the constant-relative bound above
+/// against what the slow request actually took.
+fn assert_fast_within_half_measured_hold(
+    fast_name: &str,
+    fast_elapsed: Duration,
+    slow_what: &str,
+    slow_elapsed: Duration,
+) {
+    assert!(
+        fast_elapsed < slow_elapsed / 2,
+        "{fast_name} took {fast_elapsed:?}, exceeding half the measured {slow_what} hold ({slow_elapsed:?} / 2): delayed probe"
+    );
+}
+
 #[test]
 fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
     // 1. Pool: a POST /v2/transfer held for SLOW_HOLD_MS must NOT stall concurrent
@@ -461,12 +489,17 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
     await_sent(&pool_sent_rx, "slow POST /v2/transfer");
     // Each fast probe must complete while the slow request is still deliberately
     // held (event ordering on the slow helper thread, not a duration ratio).
+    let t_status = Instant::now();
     let status_res = http_request(&pool.bind_addr, "GET", "/v2/status", None, None);
+    let status_elapsed = t_status.elapsed();
     assert!(status_res.is_ok());
+    assert_fast_within_half_hold("GET /v2/status", status_elapsed, SLOW_HOLD_MS);
     assert_finished_while_slow_held("GET /v2/status", &slow_pool, "slow POST /v2/transfer");
     let t_pegin = Instant::now();
     let _ = http_request(&pool.bind_addr, "POST", "/v2/pegin", Some(&bad_hex), Some("{}"));
-    assert!(t_pegin.elapsed() >= Duration::from_millis(18));
+    let pegin_elapsed = t_pegin.elapsed();
+    assert!(pegin_elapsed >= Duration::from_millis(18));
+    assert_fast_within_half_hold("POST /v2/pegin", pegin_elapsed, SLOW_HOLD_MS);
     assert_finished_while_slow_held("POST /v2/pegin", &slow_pool, "slow POST /v2/transfer");
     let slow_pool_out = slow_pool.join().unwrap();
     assert!(
@@ -478,6 +511,18 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
         "slow POST /v2/transfer",
         slow_pool_out.elapsed,
         SLOW_HOLD_MS,
+    );
+    assert_fast_within_half_measured_hold(
+        "GET /v2/status",
+        status_elapsed,
+        "slow POST /v2/transfer",
+        slow_pool_out.elapsed,
+    );
+    assert_fast_within_half_measured_hold(
+        "POST /v2/pegin",
+        pegin_elapsed,
+        "slow POST /v2/transfer",
+        slow_pool_out.elapsed,
     );
     pool.stop();
 
@@ -509,8 +554,11 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
         )
     });
     await_sent(&op_sent_rx, "slow POST /sign/checkpoint");
+    let t_health = Instant::now();
     let health = http_request(&op.bind_addr, "GET", "/health", None, None).unwrap();
+    let health_elapsed = t_health.elapsed();
     assert!(health.contains(r#""ok":true"#));
+    assert_fast_within_half_hold("GET /health", health_elapsed, SLOW_HOLD_MS);
     assert_finished_while_slow_held("GET /health", &slow_op, "slow POST /sign/checkpoint");
     let slow_op_out = slow_op.join().unwrap();
     assert!(
@@ -522,6 +570,12 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
         "slow POST /sign/checkpoint",
         slow_op_out.elapsed,
         SLOW_HOLD_MS,
+    );
+    assert_fast_within_half_measured_hold(
+        "GET /health",
+        health_elapsed,
+        "slow POST /sign/checkpoint",
+        slow_op_out.elapsed,
     );
     op.stop();
 
@@ -561,8 +615,10 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
     await_sent(&w_sent_rx, "slow POST /wallet/send");
     let t_bal = Instant::now();
     let bal = http_request(&w_srv.bind_addr, "GET", "/wallet/balance", Some(&w_tok_hex), None).unwrap();
+    let bal_elapsed = t_bal.elapsed();
     assert!(bal.contains(r#""balances""#));
-    assert!(t_bal.elapsed() >= Duration::from_millis(18));
+    assert!(bal_elapsed >= Duration::from_millis(18));
+    assert_fast_within_half_hold("GET /wallet/balance", bal_elapsed, SLOW_HOLD_MS);
     assert_finished_while_slow_held("GET /wallet/balance", &slow_w, "slow POST /wallet/send");
     let slow_w_out = slow_w.join().unwrap();
     assert!(
@@ -571,6 +627,12 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
         slow_w_out.raw
     );
     assert_slow_hold_elapsed("slow POST /wallet/send", slow_w_out.elapsed, SLOW_HOLD_MS);
+    assert_fast_within_half_measured_hold(
+        "GET /wallet/balance",
+        bal_elapsed,
+        "slow POST /wallet/send",
+        slow_w_out.elapsed,
+    );
     w_srv.stop();
 }
 
