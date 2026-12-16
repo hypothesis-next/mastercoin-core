@@ -47,4 +47,5 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 ## 5. Ecosystem Evaluations, Operations & Build Verification
 
 - **Prior-art evaluations:** [OMNILAB-EVAL.md](OMNILAB-EVAL.md) (OmniLab / OmniBOLT evaluation), [TRADELAYER-EVAL.md](TRADELAYER-EVAL.md), [DUCTOR-ADOPTION.md](DUCTOR-ADOPTION.md).
+- **[INDEXER-WITH-ELECTRS.md](INDEXER-WITH-ELECTRS.md)** — Wallet developer guide: running `mastercoin-indexer` as a companion server next to electrs (one Bitcoin node feeds both; the wallet queries electrs for BTC data and the indexer for Mastercoin balances and transaction details), with setup flags, RPC calls, reorg behaviour and current gaps.
 - **Operations, fuzzing & releases:** [reproducible-build.md](reproducible-build.md) (Guix deterministic builds), [fuzzing-omni.md](fuzzing-omni.md) (C++ libFuzzer & differential fuzzing), [state-backup.md](state-backup.md) (Omni state DB backup/restore), and [assets/README.md](assets/README.md) (official brand assets).
