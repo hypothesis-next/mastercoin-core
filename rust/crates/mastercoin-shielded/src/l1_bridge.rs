@@ -498,6 +498,8 @@ impl L1BridgeWatcher {
         self.reserve_credits = credits;
         // The itemized credits are authoritative: recompute the cached per-property
         // totals from the surviving credits (same invariant `rollback_to_height` keeps).
+        // The parser already rejected the file if `_reserve_map` disagreed with the
+        // itemized totals, so this recompute reproduces exactly the stored map.
         self.recompute_reserve_totals();
         debug_assert_eq!(self.reserve_credited, _reserve_map);
         self.exits_dispatched = dispatched;
@@ -1125,10 +1127,11 @@ fn parse_and_verify_bridge_state(
     let mut block_hashes = BTreeMap::new();
     let mut minted_txids = BTreeSet::new();
     let mut pending_pegouts = Vec::new();
-    // Turnstile ledger maps. Absent in pre-ledger state files -> empty = fail-closed.
-    let mut reserve_credited: BTreeMap<u32, u128> = BTreeMap::new();
-    let mut exits_dispatched: BTreeMap<u32, u128> = BTreeMap::new();
-    let mut reserve_credits: Vec<ReserveCredit> = Vec::new();
+    // Turnstile ledger fields. `None` = absent (or null/wrong-typed, which the
+    // match guards below skip): the ledger must be all present or all absent.
+    let mut reserve_credited: Option<BTreeMap<u32, u128>> = None;
+    let mut exits_dispatched: Option<BTreeMap<u32, u128>> = None;
+    let mut reserve_credits: Option<Vec<ReserveCredit>> = None;
     loop {
         scur.skip_ws();
         if scur.consume(b'}') {
@@ -1231,23 +1234,24 @@ fn parse_and_verify_bridge_state(
                 }
             }
             "reserve_credited" if scur.peek() == Some(b'{') => {
-                reserve_credited = parse_asset_amount_map(&scur.capture_value(0)?)?;
+                reserve_credited = Some(parse_asset_amount_map(&scur.capture_value(0)?)?);
             }
             "exits_dispatched" if scur.peek() == Some(b'{') => {
-                exits_dispatched = parse_asset_amount_map(&scur.capture_value(0)?)?;
+                exits_dispatched = Some(parse_asset_amount_map(&scur.capture_value(0)?)?);
             }
             "reserve_credits" if scur.peek() == Some(b'[') => {
                 let arr = scur.capture_value(0)?;
                 let mut ccur = JsonScan::new(arr);
                 ccur.skip_ws();
                 ccur.consume(b'[');
+                let mut credits = Vec::new();
                 loop {
                     ccur.skip_ws();
                     if ccur.consume(b']') {
                         break;
                     }
                     let item = ccur.capture_value(0)?;
-                    reserve_credits.push(parse_reserve_credit(item)?);
+                    credits.push(parse_reserve_credit(item)?);
                     ccur.skip_ws();
                     if ccur.consume(b',') {
                         continue;
@@ -1257,6 +1261,7 @@ fn parse_and_verify_bridge_state(
                     }
                     return Err("expected ',' or ']' in reserve_credits".to_string());
                 }
+                reserve_credits = Some(credits);
             }
             _ => {
                 scur.skip_value(0)?;
@@ -1275,14 +1280,72 @@ fn parse_and_verify_bridge_state(
     if schema != BRIDGE_STATE_SCHEMA {
         return Err(format!("unsupported bridge state schema '{schema}'"));
     }
+
+    // Strict turnstile ledger rules (fail-closed):
+    // - Finding 6: the three ledger fields (reserve_credited, exits_dispatched,
+    //   reserve_credits) must be ALL present or ALL absent. A missing or null
+    //   exits_dispatched alongside other ledger fields is a load error, not 0.
+    // - Finding 3: a pre-ledger file (no ledger at all) that already records
+    //   minted deposits refuses to load: its opening reserve is unknown, so
+    //   peg-outs cannot be proven backed. Only a pre-ledger file with NO mints
+    //   may start with an empty ledger.
+    // - The stored reserve_credited totals must equal the per-property sums of
+    //   the itemized reserve_credits; any disagreement is a load error (this is
+    //   a hard check, not a debug assertion, so release builds enforce it too).
+    let ledger_present = [
+        reserve_credited.is_some(),
+        exits_dispatched.is_some(),
+        reserve_credits.is_some(),
+    ];
+    let ledger_fields_present = ledger_present.iter().filter(|p| **p).count();
+    if ledger_fields_present == 0 {
+        if !minted_txids.is_empty() {
+            return Err(format!(
+                "bridge state file predates the turnstile ledger and already records {} \
+                 minted deposit(s); refusing to start until the reserve is set \
+                 (fail-closed: opening reserve unknown, peg-outs cannot be proven backed)",
+                minted_txids.len()
+            ));
+        }
+        return Ok((
+            last_scanned_height,
+            block_hashes,
+            minted_txids,
+            pending_pegouts,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+        ));
+    }
+    if ledger_fields_present < 3 {
+        return Err(
+            "bridge state file has a partial turnstile ledger (reserve_credited, \
+             exits_dispatched, and reserve_credits must be all present or all absent); \
+             refusing to start"
+                .to_string(),
+        );
+    }
+    let reserve_map = reserve_credited.unwrap_or_default();
+    let credits = reserve_credits.unwrap_or_default();
+    let mut totals: BTreeMap<u32, u128> = BTreeMap::new();
+    for c in &credits {
+        *totals.entry(c.asset_id).or_insert(0) += c.amount_atomic as u128;
+    }
+    if totals != reserve_map {
+        return Err(
+            "bridge state turnstile ledger is inconsistent: stored reserve_credited \
+             totals disagree with the itemized reserve_credits; refusing to start"
+                .to_string(),
+        );
+    }
     Ok((
         last_scanned_height,
         block_hashes,
         minted_txids,
         pending_pegouts,
-        reserve_credited,
-        exits_dispatched,
-        reserve_credits,
+        reserve_map,
+        exits_dispatched.unwrap_or_default(),
+        credits,
     ))
 }
 
