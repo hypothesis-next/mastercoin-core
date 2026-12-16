@@ -30,6 +30,7 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    results and test counts on the PR when
    done. Several agents and humans work this repo concurrently; the
    GitHub thread is the shared state.
+   Started on something? You're welcome to say so in the issue thread. It helps others coordinate, but it isn't a reservation, and the same goes for any maintainer or automated work you see on an issue: it stays open to everyone until a PR lands.
 3. **Pull requests target `main`.** Never push directly to `main`,
    tags, or releases. `rust/`, `contrib/`, docs, and test
    PRs merge on green suites + independent QA; anything touching `src/`,

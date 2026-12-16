@@ -247,7 +247,7 @@ Stalled PRs
 - **After 24 hours of silence,** the PR is labeled `up for grabs`, and anyone
   may open a follow-up PR that keeps the original commits or adds a
   `Co-authored-by:` trailer so the original author keeps credit.
-- No need to claim an issue. Open a PR when it's ready; the first good PR gets reviewed. Want to team up? Coordinate in the issue thread or Discussions before submitting.
+- No need to claim an issue. Open a PR when it's ready; the first good PR gets reviewed. Want to team up? Coordinate in the issue thread or Discussions before submitting. Started on something? You're welcome to say so in the issue thread. It helps others coordinate, but it isn't a reservation, and the same goes for any maintainer or automated work you see on an issue: it stays open to everyone until a PR lands.
 
 Review club & dev calls
 -----------------------
