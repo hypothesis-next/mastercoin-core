@@ -64,7 +64,7 @@ jobs:
             qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev ccache
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-release-linux-${{ github.run_id }}
@@ -166,7 +166,7 @@ jobs:
           brew install automake libtool pkg-config boost libevent qt@5 qrencode ccache
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-release-macos-${{ github.run_id }}
@@ -282,7 +282,7 @@ jobs:
 
       - name: Cache depends (x86_64-w64-mingw32)
         id: cache-depends
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             depends/built
@@ -293,7 +293,7 @@ jobs:
             depends-win64-
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-release-win64-${{ github.run_id }}
