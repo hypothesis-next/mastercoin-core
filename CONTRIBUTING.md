@@ -236,6 +236,20 @@ exception never applies to an activation, a change to live consensus
 rules, or a change to the activation mechanism itself — those always
 require the outside human, with no exception and no time limit.
 
+**Two verdicts for consensus and crypto.** A change that touches
+consensus (parsing, validation, balances, or activation) or
+cryptographic code needs two independent QA verdicts before it merges.
+The two verdicts must come from different lineages: reviewers who are
+not the author, are not one another's workers or subagents, and are not
+the same model family — a second pass by the same mind, or by that
+mind's own workers, does not count as independent. One verdict may be
+the QA of record; the second must come from an independent reviewer of
+a different lineage, human or agent. Either verdict can block the
+merge. Ordinary changes — docs, tests, tooling, and non-consensus,
+non-crypto code — need one verdict. QA execution (suite runs,
+reproductions, test matrices) may be delegated to anyone; verdicts may
+not.
+
 Docs, tooling, the explorer, and the playground keep the normal process
 described above.
 
