@@ -14,6 +14,7 @@ Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-t
 - **[OPERATOR-CONFIG.md](OPERATOR-CONFIG.md)** — Machine-verified inventory of all 13 C++ `-omni*` daemon flags and 68 Rust service configuration fields with `secret`/`public` sensitivity and MCP redaction parity (`python3 contrib/mastercoin/tools/operator_config_inventory.py --check doc/mastercoin/OPERATOR-CONFIG.md --require-mcp-redaction`).
 - **[authority-rotation.md](authority-rotation.md)** — Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for feature activations, deactivations, and alerts.
 - **[COST-MODEL.md](COST-MODEL.md)** — What a transfer costs and why: one compact Bitcoin fee vs Ethereum L1 gas-metered execution, with the congestion, L2 and no-general-computation caveats attached. Sizes from [FEES.md](FEES.md).
+- **[ISSUER-QUICKSTART.md](ISSUER-QUICKSTART.md)** — Short issuer quick-start: get test coins, issue a token, send it, and check balances on signet (or regtest).
 
 ## 2. L1 Protocol Extensions & Whitepaper Completions
 
