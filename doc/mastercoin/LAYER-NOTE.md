@@ -1,5 +1,7 @@
 # Layer note: a base for provable privacy
 
+> **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is a consensus-enforced pool that every Mastercoin node verifies, held by protocol rules rather than keys (design only, not built, off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md).
+
 Draft, October 2026. Builds on [DESIGN.md](DESIGN.md) and [FEES.md](FEES.md). Omni stays the ledger. The bar is privacy that is private by default and provable, transfers that stay cheap, and a receiver path with little ceremony. Fees at 2 and 20 sat/vB are from `python3 contrib/mastercoin/size.py` unless a cell says the figure is cited. Estimates are marked. No MSC price.
 
 ## Which base to reuse
