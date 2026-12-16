@@ -121,7 +121,7 @@ jobs:
           cat "dist/${PKG}.tar.gz.sha256"
 
       - name: Upload Linux x86_64 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: |
@@ -231,7 +231,7 @@ jobs:
           cat "dist/${PKG}.tar.gz.sha256"
 
       - name: Upload macOS arm64 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: |
@@ -367,7 +367,7 @@ jobs:
           cat dist/*.sha256
 
       - name: Upload Windows x86_64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: |
@@ -392,7 +392,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mastercoin-core-release-bundle
           path: |
