@@ -522,7 +522,21 @@ mod tests {
         // Canonical DER (8..=72 bytes) plus the 1-byte hashtype.
         assert!((9..=73).contains(&sig.len()), "DER+hashtype len, got {}", sig.len());
         assert_eq!(*sig.last().unwrap(), SIGHASH_ALL as u8);
-        assert_eq!(tokens[1], (false, vec![OP_FALSE]));
+        // OP_FALSE is OP_0 (0x00): the empty push, encoded as a single 0x00
+        // length byte with zero data bytes. That is the minimal encoding per
+        // SCRIPT_VERIFY_MINIMALDATA (byte-identical to push_data(&[])), so the
+        // tokenizer reports it as (true, []) - a push - unlike OP_TRUE (0x51),
+        // which is a bare numeric opcode. The empty vector selects ELSE.
+        assert_eq!(tokens[1], (true, vec![]));
+        // Pin the minimal single-byte encoding so a non-minimal 0x4c 0x00 or
+        // 0x01 0x00 false cannot pass: token 0 is a short push (sig <= 73
+        // bytes), so the false byte sits exactly at 1 + sig.len().
+        assert_eq!(tx.inputs[0].script_sig[0] as usize, sig.len());
+        assert_eq!(
+            tx.inputs[0].script_sig[1 + sig.len()],
+            OP_FALSE,
+            "refund false token must be a single OP_FALSE (0x00) byte"
+        );
         assert!(tokens[2].0, "token 2 must be a push");
         assert_eq!(tokens[2].1, spend.lock.redeem_script);
     }
