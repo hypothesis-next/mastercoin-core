@@ -18,6 +18,7 @@ pub mod journal;
 pub mod live;
 pub mod monero_leg;
 pub mod omni_leg;
+pub mod omni_p2sh_spend;
 pub mod secp340;
 pub mod shielded_leg;
 pub mod swap_leg;

@@ -1,0 +1,712 @@
+//! P2SH HTLC Omni swap-leg claim and CSV refund spends (part (b)).
+//!
+//! The taker claims a P2SH hash-locked Omni funding output by revealing the SHA-256
+//! preimage; the maker refunds the same output after `csv_blocks` via `OP_CSV`.
+//! Both spends carry the Omni SimpleSend as a Class C `OP_RETURN` output 0, with the
+//! reference dust output placed at the highest non-`OP_RETURN` vout exactly as in
+//! [`crate::omni_leg::OmniPropertyLeg`] (matching `omnicored`'s `strReference` rule).
+//!
+//! DEDUP NOTE (for review): part (a) (`feat/swap-omni-p2sh-leg-a`) was not present on
+//! this branch, so [`OmniP2shLockDescriptor`] below is a minimal local copy of the part
+//! (a) HTLC redeem script
+//! (`OP_IF OP_SHA256 <H> OP_EQUALVERIFY <taker_pk> OP_CHECKSIG OP_ELSE <csv> OP_CSV
+//! OP_DROP <maker_pk> OP_CHECKSIG OP_ENDIF`). Once part (a) lands, delete the local
+//! copy and use the part (a) descriptor instead; the spend logic only needs the redeem
+//! script bytes, the two pubkeys, and `csv_blocks`.
+
+use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
+use mastercoin_tx::sighash::SIGHASH_ALL;
+use mastercoin_wire::hash::{hash160, sha256, sha256d};
+use mastercoin_wire::payload::OmniPayload;
+use mastercoin_wire::script::{
+    omni_class_c_script, p2sh_script_pubkey, push_data, OP_CHECKSIG, OP_EQUALVERIFY,
+};
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
+
+use crate::omni_leg::OMNI_REFERENCE_DUST_SATS;
+use crate::swap_leg::SwapError;
+use crate::taproot_leg::push_script_num;
+
+const OP_IF: u8 = 0x63;
+const OP_ELSE: u8 = 0x67;
+const OP_ENDIF: u8 = 0x68;
+const OP_TRUE: u8 = 0x51;
+const OP_FALSE: u8 = 0x00;
+const OP_SHA256: u8 = 0xa8;
+const OP_DROP: u8 = 0x75;
+const OP_CHECKSEQUENCEVERIFY: u8 = 0xb2;
+
+/// Final nSequence for the taker claim input (disables CSV / RBF signalling).
+pub const CLAIM_SEQUENCE_FINAL: u32 = 0xffff_ffff;
+
+/// Maximum `csv_blocks` that keeps block-height semantics (BIP-68 type flag clear).
+pub const MAX_CSV_BLOCKS: u32 = 0x003f_ffff;
+
+fn wire_err(e: mastercoin_wire::error::WireError) -> SwapError {
+    SwapError::InvalidProof(format!("omni P2SH spend script error: {e}"))
+}
+
+/// Minimal local copy of the part (a) P2SH HTLC lock descriptor.
+///
+/// Redeem script:
+/// `OP_IF OP_SHA256 <H> OP_EQUALVERIFY <taker_pk> OP_CHECKSIG OP_ELSE <csv> OP_CSV
+/// OP_DROP <maker_pk> OP_CHECKSIG OP_ENDIF`
+/// where `H = sha256(preimage)` and `<csv>` is the minimal script-number encoding of
+/// `csv_blocks`. See the module-level DEDUP NOTE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmniP2shLockDescriptor {
+    pub taker_pubkey: [u8; 33],
+    pub maker_pubkey: [u8; 33],
+    pub preimage_hash: [u8; 32],
+    pub csv_blocks: u32,
+    pub redeem_script: Vec<u8>,
+    pub script_hash: [u8; 20],
+    pub script_pubkey: Vec<u8>,
+}
+
+impl OmniP2shLockDescriptor {
+    pub fn new(
+        taker_pubkey: [u8; 33],
+        maker_pubkey: [u8; 33],
+        preimage_hash: [u8; 32],
+        csv_blocks: u32,
+    ) -> Result<Self, SwapError> {
+        let redeem_script =
+            build_htlc_redeem_script(&taker_pubkey, &maker_pubkey, &preimage_hash, csv_blocks)?;
+        let script_hash = hash160(&redeem_script);
+        let script_pubkey = p2sh_script_pubkey(&script_hash);
+        Ok(Self {
+            taker_pubkey,
+            maker_pubkey,
+            preimage_hash,
+            csv_blocks,
+            redeem_script,
+            script_hash,
+            script_pubkey,
+        })
+    }
+}
+
+/// Build the HTLC redeem script shared by the claim and refund spends.
+pub fn build_htlc_redeem_script(
+    taker_pubkey: &[u8; 33],
+    maker_pubkey: &[u8; 33],
+    preimage_hash: &[u8; 32],
+    csv_blocks: u32,
+) -> Result<Vec<u8>, SwapError> {
+    validate_compressed_pubkey(taker_pubkey).map_err(SwapError::Crypto)?;
+    validate_compressed_pubkey(maker_pubkey).map_err(SwapError::Crypto)?;
+    if csv_blocks == 0 || csv_blocks > MAX_CSV_BLOCKS {
+        return Err(SwapError::InvalidProof(format!(
+            "csv_blocks {csv_blocks} out of range 1..={MAX_CSV_BLOCKS}"
+        )));
+    }
+    let mut s = Vec::with_capacity(160);
+    s.push(OP_IF);
+    s.push(OP_SHA256);
+    push_data(&mut s, preimage_hash).map_err(wire_err)?;
+    s.push(OP_EQUALVERIFY);
+    push_data(&mut s, taker_pubkey).map_err(wire_err)?;
+    s.push(OP_CHECKSIG);
+    s.push(OP_ELSE);
+    s.extend_from_slice(&push_script_num(csv_blocks));
+    s.push(OP_CHECKSEQUENCEVERIFY);
+    s.push(OP_DROP);
+    push_data(&mut s, maker_pubkey).map_err(wire_err)?;
+    s.push(OP_CHECKSIG);
+    s.push(OP_ENDIF);
+    Ok(s)
+}
+
+/// Compute the legacy P2SH `SIGHASH_ALL` digest for `input_index` using `redeem_script`
+/// as `scriptCode` (same construction as
+/// `mastercoin_escrow::multisig::legacy_p2sh_sighash`, local so `mastercoin-swap` does
+/// not need the escrow crate for one function).
+pub fn legacy_p2sh_sighash(
+    tx: &Transaction,
+    input_index: usize,
+    redeem_script: &[u8],
+) -> Result<[u8; 32], SwapError> {
+    if input_index >= tx.inputs.len() {
+        return Err(SwapError::InvalidProof(format!(
+            "input_index {input_index} out of bounds (tx has {} inputs)",
+            tx.inputs.len()
+        )));
+    }
+    let mut tx_copy = tx.clone();
+    for (idx, inp) in tx_copy.inputs.iter_mut().enumerate() {
+        inp.witness.clear();
+        if idx == input_index {
+            inp.script_sig = redeem_script.to_vec();
+        } else {
+            inp.script_sig.clear();
+        }
+    }
+    let mut preimage = tx_copy.serialize_legacy();
+    preimage.extend_from_slice(&SIGHASH_ALL.to_le_bytes());
+    Ok(sha256d(&preimage))
+}
+
+/// Claim/refund spend context for one P2SH HTLC Omni funding output.
+#[derive(Clone, Debug)]
+pub struct OmniP2shSpend {
+    pub lock: OmniP2shLockDescriptor,
+    pub funding_outpoint: OutPoint,
+    pub funding_btc_sats: u64,
+    pub property_id: u32,
+    pub property_amount: u64,
+    pub fee_sats: u64,
+    pub claim_dest_script_pubkey: Vec<u8>,
+    pub refund_dest_script_pubkey: Vec<u8>,
+}
+
+impl OmniP2shSpend {
+    /// Build the Class C `OP_RETURN` Omni SimpleSend script for `(property_id, amount)`.
+    pub fn omni_send_script(&self) -> Vec<u8> {
+        let payload = OmniPayload::SimpleSend {
+            property_id: self.property_id,
+            amount: self.property_amount,
+        };
+        omni_class_c_script(&payload.encode(), true)
+            .expect("16-byte Omni SimpleSend payload always fits relay limit")
+    }
+
+    fn min_needed_sats(&self) -> Result<u64, SwapError> {
+        OMNI_REFERENCE_DUST_SATS
+            .checked_add(self.fee_sats)
+            .ok_or_else(|| SwapError::InvalidProof("Omni fee_sats overflow".to_string()))
+    }
+
+    fn check_funding(&self) -> Result<u64, SwapError> {
+        let min_needed = self.min_needed_sats()?;
+        if self.funding_btc_sats < min_needed {
+            return Err(SwapError::InvalidProof(format!(
+                "Omni P2SH lock funding {} sats < dust+fee {} sats",
+                self.funding_btc_sats, min_needed
+            )));
+        }
+        Ok(min_needed)
+    }
+
+    /// Unsigned taker claim transaction template.
+    ///
+    /// Output order matches [`crate::omni_leg::OmniPropertyLeg::claim_tx_template`]:
+    /// output 0 is the Class C `OP_RETURN` Omni SimpleSend, optional maker change
+    /// (`>= 546` sats) sits before the taker output, and the final (highest
+    /// non-`OP_RETURN` vout) output is the taker reference dust. The input spends the
+    /// P2SH lock with final nSequence.
+    pub fn claim_tx_template(&self) -> Result<Transaction, SwapError> {
+        let min_needed = self.check_funding()?;
+        let mut outputs = vec![TxOut {
+            value: 0,
+            script_pubkey: self.omni_send_script(),
+        }];
+        let change = self.funding_btc_sats - min_needed;
+        if change >= OMNI_REFERENCE_DUST_SATS {
+            outputs.push(TxOut {
+                value: change,
+                script_pubkey: self.refund_dest_script_pubkey.clone(),
+            });
+        }
+        outputs.push(TxOut {
+            value: OMNI_REFERENCE_DUST_SATS,
+            script_pubkey: self.claim_dest_script_pubkey.clone(),
+        });
+        Ok(Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: self.funding_outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: CLAIM_SEQUENCE_FINAL,
+                witness: Vec::new(),
+            }],
+            outputs,
+            lock_time: 0,
+        })
+    }
+
+    /// Legacy P2SH `SIGHASH_ALL` digest for the claim template over the redeem script.
+    pub fn claim_sighash(&self) -> Result<[u8; 32], SwapError> {
+        let tx = self.claim_tx_template()?;
+        legacy_p2sh_sighash(&tx, 0, &self.lock.redeem_script)
+    }
+
+    /// Sign the claim with the taker key and preimage.
+    ///
+    /// scriptSig: `<sig_taker+01> <preimage> OP_TRUE <redeem_script>`.
+    pub fn sign_claim(
+        &self,
+        taker_sk: &SecretKey,
+        preimage: &[u8; 32],
+    ) -> Result<Transaction, SwapError> {
+        if !taker_sk.compressed {
+            return Err(SwapError::Crypto(
+                "taker key must be compressed to match the HTLC redeem script".to_string(),
+            ));
+        }
+        let taker_pk = taker_sk.compressed_pubkey();
+        if taker_pk != self.lock.taker_pubkey {
+            return Err(SwapError::InvalidProof(
+                "taker signing key does not match the HTLC lock".to_string(),
+            ));
+        }
+        if sha256(preimage) != self.lock.preimage_hash {
+            return Err(SwapError::InvalidProof(
+                "preimage does not match the HTLC hash lock".to_string(),
+            ));
+        }
+        let sighash = self.claim_sighash()?;
+        let der = taker_sk.sign_ecdsa_der(&sighash);
+        if !verify_ecdsa_der(&taker_pk, &sighash, &der).map_err(SwapError::Crypto)? {
+            return Err(SwapError::Crypto(
+                "internal self-verify failed for P2SH HTLC claim signature".to_string(),
+            ));
+        }
+        let mut sig_with_hashtype = der;
+        sig_with_hashtype.push(SIGHASH_ALL as u8);
+
+        let mut script_sig = Vec::new();
+        push_data(&mut script_sig, &sig_with_hashtype).map_err(wire_err)?;
+        push_data(&mut script_sig, preimage).map_err(wire_err)?;
+        script_sig.push(OP_TRUE);
+        push_data(&mut script_sig, &self.lock.redeem_script).map_err(wire_err)?;
+
+        let mut tx = self.claim_tx_template()?;
+        tx.inputs[0].script_sig = script_sig;
+        Ok(tx)
+    }
+
+    /// Unsigned maker CSV refund transaction template paying the Omni SimpleSend back
+    /// to `refund_dest_script_pubkey` (mirrors
+    /// [`crate::omni_leg::OmniPropertyLeg::refund_tx_template`]).
+    pub fn refund_tx_template(&self) -> Result<Transaction, SwapError> {
+        self.check_funding()?;
+        let refund_val = self.funding_btc_sats - self.fee_sats;
+        Ok(Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: self.funding_outpoint.clone(),
+                script_sig: Vec::new(),
+                sequence: self.lock.csv_blocks,
+                witness: Vec::new(),
+            }],
+            outputs: vec![
+                TxOut {
+                    value: 0,
+                    script_pubkey: self.omni_send_script(),
+                },
+                TxOut {
+                    value: refund_val,
+                    script_pubkey: self.refund_dest_script_pubkey.clone(),
+                },
+            ],
+            lock_time: 0,
+        })
+    }
+
+    /// Legacy P2SH `SIGHASH_ALL` digest for the refund template over the redeem script.
+    pub fn refund_sighash(&self) -> Result<[u8; 32], SwapError> {
+        let tx = self.refund_tx_template()?;
+        legacy_p2sh_sighash(&tx, 0, &self.lock.redeem_script)
+    }
+
+    /// Sign the refund with the maker key (valid on-chain after `csv_blocks`).
+    ///
+    /// scriptSig: `<sig_maker+01> OP_FALSE <redeem_script>`.
+    pub fn sign_refund(&self, maker_sk: &SecretKey) -> Result<Transaction, SwapError> {
+        if !maker_sk.compressed {
+            return Err(SwapError::Crypto(
+                "maker key must be compressed to match the HTLC redeem script".to_string(),
+            ));
+        }
+        let maker_pk = maker_sk.compressed_pubkey();
+        if maker_pk != self.lock.maker_pubkey {
+            return Err(SwapError::InvalidProof(
+                "maker signing key does not match the HTLC lock".to_string(),
+            ));
+        }
+        let sighash = self.refund_sighash()?;
+        let der = maker_sk.sign_ecdsa_der(&sighash);
+        if !verify_ecdsa_der(&maker_pk, &sighash, &der).map_err(SwapError::Crypto)? {
+            return Err(SwapError::Crypto(
+                "internal self-verify failed for P2SH HTLC refund signature".to_string(),
+            ));
+        }
+        let mut sig_with_hashtype = der;
+        sig_with_hashtype.push(SIGHASH_ALL as u8);
+
+        let mut script_sig = Vec::new();
+        push_data(&mut script_sig, &sig_with_hashtype).map_err(wire_err)?;
+        script_sig.push(OP_FALSE);
+        push_data(&mut script_sig, &self.lock.redeem_script).map_err(wire_err)?;
+
+        let mut tx = self.refund_tx_template()?;
+        tx.inputs[0].script_sig = script_sig;
+        Ok(tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_wire::address::Network;
+    use mastercoin_wire::script::parse_omni_class_c_script;
+
+    fn test_key(seed: &[u8]) -> SecretKey {
+        let mut material = sha256(seed);
+        for _ in 0..8 {
+            if let Ok(sk) = SecretKey::from_bytes(material, Network::Regtest) {
+                return sk;
+            }
+            material = sha256(&material);
+        }
+        panic!("no valid test key for seed");
+    }
+
+    fn test_keys() -> (SecretKey, SecretKey) {
+        (
+            test_key(b"p2sh-swap-test-taker"),
+            test_key(b"p2sh-swap-test-maker"),
+        )
+    }
+
+    fn test_spend(funding_btc_sats: u64, fee_sats: u64) -> (OmniP2shSpend, [u8; 32]) {
+        let (taker_sk, maker_sk) = test_keys();
+        let preimage = sha256(b"p2sh-swap-test-preimage");
+        let lock = OmniP2shLockDescriptor::new(
+            taker_sk.compressed_pubkey(),
+            maker_sk.compressed_pubkey(),
+            sha256(&preimage),
+            144,
+        )
+        .expect("valid lock");
+        let spend = OmniP2shSpend {
+            lock,
+            funding_outpoint: OutPoint::from_display_hex(
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                1,
+            )
+            .unwrap(),
+            funding_btc_sats,
+            property_id: 1,
+            property_amount: 50_000_000,
+            fee_sats,
+            claim_dest_script_pubkey: [vec![0x51, 0x20], sha256(b"taker-p2sh-dest").to_vec()]
+                .concat(),
+            refund_dest_script_pubkey: [vec![0x51, 0x20], sha256(b"maker-p2sh-dest").to_vec()]
+                .concat(),
+        };
+        (spend, preimage)
+    }
+
+    /// Split a scriptSig into raw items: single opcode bytes stay bare, pushes expand.
+    /// Returns the sequence of (is_push, bytes) tokens.
+    fn tokenize_script_sig(script_sig: &[u8]) -> Vec<(bool, Vec<u8>)> {
+        let mut tokens = Vec::new();
+        let mut pos = 0usize;
+        while pos < script_sig.len() {
+            let op = script_sig[pos];
+            pos += 1;
+            if op <= 75 {
+                let len = op as usize;
+                tokens.push((true, script_sig[pos..pos + len].to_vec()));
+                pos += len;
+            } else if op == 0x4c {
+                let len = script_sig[pos] as usize;
+                pos += 1;
+                tokens.push((true, script_sig[pos..pos + len].to_vec()));
+                pos += len;
+            } else {
+                tokens.push((false, vec![op]));
+            }
+        }
+        tokens
+    }
+
+    /// Strict BIP-66 DER INTEGER parse into a 32-byte big-endian value: a `0x00`
+    /// lead byte is accepted only as the mandatory pad for a top-bit-set value.
+    fn parse_der_integer(bytes: &[u8]) -> [u8; 32] {
+        assert!((1..=33).contains(&bytes.len()), "DER integer length 1..=33");
+        let value = if bytes.len() == 33 {
+            assert_eq!(bytes[0], 0x00, "33-byte DER integer needs 0x00 pad");
+            assert!(bytes[1] >= 0x80, "0x00 pad only valid for top-bit-set value");
+            &bytes[1..]
+        } else {
+            assert_ne!(bytes[0], 0x00, "DER integer must be minimal");
+            assert!(bytes[0] < 0x80, "DER integer must be positive");
+            bytes
+        };
+        let mut out = [0u8; 32];
+        out[32 - value.len()..].copy_from_slice(value);
+        out
+    }
+
+    /// Strict minimal DER parse returning (r, s) as 32-byte big-endian values.
+    fn parse_der_minimal(der: &[u8]) -> ([u8; 32], [u8; 32]) {
+        assert!((8..=72).contains(&der.len()), "DER length 8..=72");
+        assert_eq!(der[0], 0x30, "DER must start with 0x30 SEQUENCE");
+        assert_eq!(der[1] as usize, der.len() - 2, "DER length must match");
+        assert_eq!(der[2], 0x02, "DER r must be INTEGER");
+        let r_len = der[3] as usize;
+        assert!((1..=33).contains(&r_len), "DER r length 1..=33");
+        assert!(4 + r_len + 2 <= der.len(), "DER truncated before s");
+        let r = parse_der_integer(&der[4..4 + r_len]);
+        let s_off = 4 + r_len;
+        assert_eq!(der[s_off], 0x02, "DER s must be INTEGER");
+        let s_len = der[s_off + 1] as usize;
+        assert!((1..=33).contains(&s_len), "DER s length 1..=33");
+        assert_eq!(s_off + 2 + s_len, der.len(), "DER must end after s");
+        let s = parse_der_integer(&der[s_off + 2..s_off + 2 + s_len]);
+        (r, s)
+    }
+
+    #[test]
+    fn test_redeem_script_exact_part_a_layout() {
+        let (spend, _) = test_spend(10_000, 500);
+        let lock = &spend.lock;
+        let mut expected = Vec::new();
+        expected.push(OP_IF);
+        expected.push(OP_SHA256);
+        expected.push(0x20);
+        expected.extend_from_slice(&lock.preimage_hash);
+        expected.push(OP_EQUALVERIFY);
+        expected.push(0x21);
+        expected.extend_from_slice(&lock.taker_pubkey);
+        expected.push(OP_CHECKSIG);
+        expected.push(OP_ELSE);
+        expected.extend_from_slice(&push_script_num(144));
+        expected.push(OP_CHECKSEQUENCEVERIFY);
+        expected.push(OP_DROP);
+        expected.push(0x21);
+        expected.extend_from_slice(&lock.maker_pubkey);
+        expected.push(OP_CHECKSIG);
+        expected.push(OP_ENDIF);
+        assert_eq!(lock.redeem_script, expected);
+        assert_eq!(lock.script_hash, hash160(&lock.redeem_script));
+        assert_eq!(lock.script_pubkey, p2sh_script_pubkey(&lock.script_hash));
+        assert_eq!(lock.script_pubkey.len(), 23);
+    }
+
+    #[test]
+    fn test_claim_scriptsig_exact_push_layout() {
+        let (spend, preimage) = test_spend(10_000, 500);
+        let (taker_sk, _) = test_keys();
+        let tx = spend.sign_claim(&taker_sk, &preimage).expect("sign_claim");
+        let tokens = tokenize_script_sig(&tx.inputs[0].script_sig);
+        assert_eq!(tokens.len(), 4, "claim scriptSig must have 4 tokens");
+        // Token 0: <sig_taker + SIGHASH_ALL>
+        assert!(tokens[0].0, "token 0 must be a push");
+        let sig = &tokens[0].1;
+        // Canonical DER (8..=72 bytes) plus the 1-byte hashtype.
+        assert!((9..=73).contains(&sig.len()), "DER+hashtype len, got {}", sig.len());
+        assert_eq!(*sig.last().unwrap(), SIGHASH_ALL as u8);
+        // Token 1: <preimage>
+        assert!(tokens[1].0, "token 1 must be a push");
+        assert_eq!(tokens[1].1, preimage.to_vec());
+        // Token 2: OP_TRUE (bare opcode, not a push)
+        assert_eq!(tokens[2], (false, vec![OP_TRUE]));
+        // Token 3: <redeem_script> last
+        assert!(tokens[3].0, "token 3 must be a push");
+        assert_eq!(tokens[3].1, spend.lock.redeem_script);
+    }
+
+    #[test]
+    fn test_refund_scriptsig_exact_push_layout() {
+        let (spend, _) = test_spend(10_000, 500);
+        let (_, maker_sk) = test_keys();
+        let tx = spend.sign_refund(&maker_sk).expect("sign_refund");
+        let tokens = tokenize_script_sig(&tx.inputs[0].script_sig);
+        assert_eq!(tokens.len(), 3, "refund scriptSig must have 3 tokens");
+        assert!(tokens[0].0, "token 0 must be a push");
+        let sig = &tokens[0].1;
+        // Canonical DER (8..=72 bytes) plus the 1-byte hashtype.
+        assert!((9..=73).contains(&sig.len()), "DER+hashtype len, got {}", sig.len());
+        assert_eq!(*sig.last().unwrap(), SIGHASH_ALL as u8);
+        assert_eq!(tokens[1], (false, vec![OP_FALSE]));
+        assert!(tokens[2].0, "token 2 must be a push");
+        assert_eq!(tokens[2].1, spend.lock.redeem_script);
+    }
+
+    /// Highest non-OP_RETURN output, mirroring `omnicored`'s `strReference` selection.
+    fn highest_non_op_return(outputs: &[TxOut]) -> &TxOut {
+        outputs
+            .iter()
+            .rev()
+            .find(|o| o.script_pubkey.first().copied() != Some(0x6a))
+            .expect("non-OP_RETURN output")
+    }
+
+    #[test]
+    fn test_claim_output_ordering_with_change() {
+        let (spend, preimage) = test_spend(10_000, 500);
+        let (taker_sk, _) = test_keys();
+        let expected_change = 10_000 - 500 - OMNI_REFERENCE_DUST_SATS;
+        assert!(expected_change >= OMNI_REFERENCE_DUST_SATS);
+
+        let tx = spend.sign_claim(&taker_sk, &preimage).expect("sign_claim");
+        assert_eq!(tx.outputs.len(), 3);
+        // Output 0: Class C OP_RETURN Omni SimpleSend.
+        assert_eq!(tx.outputs[0].value, 0);
+        let payload = parse_omni_class_c_script(&tx.outputs[0].script_pubkey)
+            .expect("valid Class C OP_RETURN");
+        assert_eq!(
+            OmniPayload::decode(&payload).unwrap(),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 50_000_000
+            }
+        );
+        // Change before the taker output.
+        assert_eq!(tx.outputs[1].value, expected_change);
+        assert_eq!(tx.outputs[1].script_pubkey, spend.refund_dest_script_pubkey);
+        // Highest non-OP_RETURN vout: taker reference dust.
+        assert_eq!(tx.outputs[2].value, OMNI_REFERENCE_DUST_SATS);
+        assert_eq!(tx.outputs[2].script_pubkey, spend.claim_dest_script_pubkey);
+        let highest = highest_non_op_return(&tx.outputs);
+        assert_eq!(highest.script_pubkey, spend.claim_dest_script_pubkey);
+    }
+
+    #[test]
+    fn test_claim_output_ordering_without_change() {
+        // change = 1591 - 500 - 546 = 545 < dust -> omitted.
+        let (spend, preimage) = test_spend(1_591, 500);
+        let (taker_sk, _) = test_keys();
+        let tx = spend.sign_claim(&taker_sk, &preimage).expect("sign_claim");
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(tx.outputs[0].value, 0);
+        assert!(parse_omni_class_c_script(&tx.outputs[0].script_pubkey).is_some());
+        assert_eq!(tx.outputs[1].value, OMNI_REFERENCE_DUST_SATS);
+        assert_eq!(tx.outputs[1].script_pubkey, spend.claim_dest_script_pubkey);
+    }
+
+    #[test]
+    fn test_refund_output_ordering_and_sequences() {
+        let (spend, _) = test_spend(10_000, 500);
+        let (_, maker_sk) = test_keys();
+        let tx = spend.sign_refund(&maker_sk).expect("sign_refund");
+        assert_eq!(tx.version, 2);
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(tx.outputs[0].value, 0);
+        let payload = parse_omni_class_c_script(&tx.outputs[0].script_pubkey)
+            .expect("valid Class C OP_RETURN");
+        assert_eq!(
+            OmniPayload::decode(&payload).unwrap(),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 50_000_000
+            }
+        );
+        assert_eq!(tx.outputs[1].value, 10_000 - 500);
+        assert_eq!(tx.outputs[1].script_pubkey, spend.refund_dest_script_pubkey);
+        // Refund input nSequence equals csv_blocks.
+        assert_eq!(tx.inputs[0].sequence, 144);
+
+        // Claim input is final.
+        let (taker_sk, _) = test_keys();
+        let (spend, preimage) = test_spend(10_000, 500);
+        let claim = spend.sign_claim(&taker_sk, &preimage).expect("sign_claim");
+        assert_eq!(claim.version, 2);
+        assert_eq!(claim.inputs[0].sequence, CLAIM_SEQUENCE_FINAL);
+        assert_eq!(CLAIM_SEQUENCE_FINAL, 0xffff_ffff);
+    }
+
+    #[test]
+    fn test_sighash_changes_if_any_output_changes() {
+        let (spend, _) = test_spend(10_000, 500);
+        for (label, template, sighash_fn) in [
+            (
+                "claim",
+                spend.claim_tx_template().unwrap(),
+                spend.claim_sighash().unwrap(),
+            ),
+            (
+                "refund",
+                spend.refund_tx_template().unwrap(),
+                spend.refund_sighash().unwrap(),
+            ),
+        ] {
+            for i in 0..template.outputs.len() {
+                let mut mutated = template.clone();
+                mutated.outputs[i].value = mutated.outputs[i].value.wrapping_add(1);
+                let h = legacy_p2sh_sighash(&mutated, 0, &spend.lock.redeem_script).unwrap();
+                assert_ne!(h, sighash_fn, "{label} output {i} value must affect sighash");
+
+                let mut mutated = template.clone();
+                let last = mutated.outputs[i].script_pubkey.len() - 1;
+                mutated.outputs[i].script_pubkey[last] ^= 0x01;
+                let h = legacy_p2sh_sighash(&mutated, 0, &spend.lock.redeem_script).unwrap();
+                assert_ne!(h, sighash_fn, "{label} output {i} script must affect sighash");
+            }
+        }
+        // Claim and refund commit to different templates.
+        assert_ne!(spend.claim_sighash().unwrap(), spend.refund_sighash().unwrap());
+    }
+
+    /// secp256k1 curve order / 2 (BIP-62 low-S bound), big-endian.
+    const HALF_N: [u8; 32] = [
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46,
+        0x68, 0x1b, 0x20, 0xa0,
+    ];
+
+    #[test]
+    fn test_signatures_verify_and_are_low_s() {
+        let (spend, preimage) = test_spend(10_000, 500);
+        let (taker_sk, maker_sk) = test_keys();
+
+        let claim = spend.sign_claim(&taker_sk, &preimage).expect("sign_claim");
+        let claim_tokens = tokenize_script_sig(&claim.inputs[0].script_sig);
+        let claim_sig = &claim_tokens[0].1;
+        let claim_der = &claim_sig[..claim_sig.len() - 1];
+        let claim_sighash = spend.claim_sighash().unwrap();
+        assert!(verify_ecdsa_der(&spend.lock.taker_pubkey, &claim_sighash, claim_der).unwrap());
+        // Wrong pubkey must not verify.
+        assert!(!verify_ecdsa_der(&spend.lock.maker_pubkey, &claim_sighash, claim_der).unwrap());
+        let (_, claim_s) = parse_der_minimal(claim_der);
+        assert!(claim_s <= HALF_N, "claim signature must be low-S");
+
+        let refund = spend.sign_refund(&maker_sk).expect("sign_refund");
+        let refund_tokens = tokenize_script_sig(&refund.inputs[0].script_sig);
+        let refund_sig = &refund_tokens[0].1;
+        let refund_der = &refund_sig[..refund_sig.len() - 1];
+        let refund_sighash = spend.refund_sighash().unwrap();
+        assert!(verify_ecdsa_der(&spend.lock.maker_pubkey, &refund_sighash, refund_der).unwrap());
+        assert!(!verify_ecdsa_der(&spend.lock.taker_pubkey, &refund_sighash, refund_der).unwrap());
+        let (_, refund_s) = parse_der_minimal(refund_der);
+        assert!(refund_s <= HALF_N, "refund signature must be low-S");
+    }
+
+    #[test]
+    fn test_wrong_key_preimage_and_funding_rejected() {
+        let (spend, preimage) = test_spend(10_000, 500);
+        let (taker_sk, maker_sk) = test_keys();
+        // Swapped signing keys rejected.
+        assert!(spend.sign_claim(&maker_sk, &preimage).is_err());
+        assert!(spend.sign_refund(&taker_sk).is_err());
+        // Wrong preimage rejected.
+        let mut bad_preimage = preimage;
+        bad_preimage[0] ^= 0x01;
+        assert!(spend.sign_claim(&taker_sk, &bad_preimage).is_err());
+        // Underfunded lock rejected.
+        let (poor, poor_preimage) = test_spend(1_000, 500);
+        assert!(poor.claim_tx_template().is_err());
+        assert!(poor.refund_tx_template().is_err());
+        assert!(poor.sign_claim(&taker_sk, &poor_preimage).is_err());
+        assert!(poor.sign_refund(&maker_sk).is_err());
+    }
+
+    #[test]
+    fn test_descriptor_validation() {
+        let (taker_sk, maker_sk) = test_keys();
+        let taker_pk = taker_sk.compressed_pubkey();
+        let maker_pk = maker_sk.compressed_pubkey();
+        let h = sha256(b"descriptor-validation-preimage");
+        assert!(OmniP2shLockDescriptor::new(taker_pk, maker_pk, h, 0).is_err());
+        assert!(OmniP2shLockDescriptor::new(taker_pk, maker_pk, h, MAX_CSV_BLOCKS + 1).is_err());
+        assert!(OmniP2shLockDescriptor::new(taker_pk, maker_pk, h, MAX_CSV_BLOCKS).is_ok());
+        assert!(OmniP2shLockDescriptor::new([0u8; 33], maker_pk, h, 144).is_err());
+        assert!(OmniP2shLockDescriptor::new(taker_pk, [0u8; 33], h, 144).is_err());
+        assert!(legacy_p2sh_sighash(&test_spend(10_000, 500).0.claim_tx_template().unwrap(), 7, &[])
+            .is_err());
+    }
+}
