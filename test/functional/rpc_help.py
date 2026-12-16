@@ -101,6 +101,7 @@ class HelpRpcTest(BitcoinTestFramework):
 
         if self.is_wallet_compiled():
             components.append('Wallet')
+            components.append('Qsb')
 
         if self.is_external_signer_compiled():
             components.append('Signer')
