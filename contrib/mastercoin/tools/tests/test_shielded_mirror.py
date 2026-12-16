@@ -79,7 +79,7 @@ class TestCheck(unittest.TestCase):
         (self.t.poc / "b.rs").write_bytes(b"x\n")
         rep = self.run_check()
         self.assertFalse(rep.ok)
-        self.assertEqual(rep.missing, [str(mirror.CRATE_DIR / "b.rs")])
+        self.assertEqual(rep.missing, [(mirror.CRATE_DIR / "b.rs").as_posix()])
 
     def test_unregistered_shared_file_fails(self):
         self.t.both("a.rs")
