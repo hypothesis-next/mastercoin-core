@@ -2253,10 +2253,18 @@ fn extract_decimal_8_atomic(json: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod turnstile_tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
 
     fn watcher() -> L1BridgeWatcher {
+        watcher_on("127.0.0.1:1")
+    }
+
+    fn watcher_on(rpc_endpoint: &str) -> L1BridgeWatcher {
         L1BridgeWatcher::new(
-            OmniRpcClient::new("127.0.0.1:1"),
+            OmniRpcClient::new(rpc_endpoint),
             "127.0.0.1:1",
             "00",
             "tb1qpeg",
@@ -2272,6 +2280,107 @@ mod turnstile_tests {
             exit_address: "tb1qexit".to_string(),
             release_after_epoch: 0,
         }
+    }
+
+    /// Mock `omnicored` JSON-RPC server (stopped when dropped).
+    struct MockOmni {
+        endpoint: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockOmni {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Spawn a mock server. `handler` maps each raw request to an optional JSON
+    /// response body (`None` = accept the connection and close it without a
+    /// reply, i.e. a lost reply).
+    fn start_mock_omni(handler: impl Fn(&str) -> Option<String> + Send + 'static) -> MockOmni {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 8192];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if let Some(body) = handler(&req) {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        MockOmni {
+            endpoint,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// Mock server that reports every broadcast as `txid`.
+    fn success_mock(txid: &str) -> MockOmni {
+        let txid = txid.to_string();
+        start_mock_omni(move |_req| {
+            Some(format!(
+                r#"{{"result":"{txid}","error":null,"id":"mc-bridge"}}"#
+            ))
+        })
+    }
+
+    /// Fresh unique temp dir for a state-file test.
+    fn state_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mc-turnstile-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Write a hand-crafted bridge state payload wrapped in a valid SHA-256
+    /// integrity envelope, so the test exercises the payload rules (not the
+    /// integrity check).
+    fn write_state_payload(path: &Path, payload: &str) {
+        let digest = hex::encode(&sha256(payload.as_bytes()));
+        let envelope = format!("{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n");
+        fs::write(path, envelope).unwrap();
+    }
+
+    /// Minimal state payload: `minted`/`pending` are array bodies, `ledger` is
+    /// the trailing ledger object fields (with leading comma) or "".
+    fn payload_with(minted: &str, pending: &str, ledger: &str) -> String {
+        format!(
+            "{{\"schema\":\"{BRIDGE_STATE_SCHEMA}\",\"last_scanned_height\":400,\
+             \"block_hashes\":{{\"400\":\"{}\"}},\"minted_txids\":[{minted}],\
+             \"pending_pegouts\":[{pending}]{ledger}}}",
+            "4".repeat(64)
+        )
     }
 
     #[test]
@@ -2317,6 +2426,10 @@ mod turnstile_tests {
         assert!(sent.is_empty());
         assert_eq!(blocked.len(), 1);
         assert_eq!(w.exits_dispatched.get(&1).copied().unwrap_or(0), 0);
+        // The blocked exit is re-queued (and would be persisted by the
+        // pre-broadcast save), not dropped.
+        assert_eq!(w.pending_pegouts.len(), 1);
+        assert_eq!(w.pending_pegouts[0].amount_atomic, 777);
     }
 
     #[test]
@@ -2333,15 +2446,318 @@ mod turnstile_tests {
                 .with_state_file(path.clone())
                 .unwrap();
             w.credit_reserve(1, "mint-txid-roundtrip", 101, 2_500);
+            w.credit_reserve(31, "mint-txid-roundtrip-31", 102, 700);
             w.queue_pegout(exit(1, 2_500)).unwrap();
             w.save_state().unwrap();
         }
         let w2 = watcher().with_state_file(path.clone()).unwrap();
         assert_eq!(w2.reserve_credited.get(&1).copied(), Some(2_500));
+        assert_eq!(w2.reserve_credited.get(&31).copied(), Some(700));
+        // The itemized credits (txid, height, amount) survive save -> reload.
+        assert_eq!(
+            w2.reserve_credits,
+            vec![
+                ReserveCredit {
+                    asset_id: 1,
+                    txid: "mint-txid-roundtrip".to_string(),
+                    height: 101,
+                    amount_atomic: 2_500,
+                },
+                ReserveCredit {
+                    asset_id: 31,
+                    txid: "mint-txid-roundtrip-31".to_string(),
+                    height: 102,
+                    amount_atomic: 700,
+                },
+            ]
+        );
         assert_eq!(w2.pending_pegouts.len(), 1);
         // Fully committed reserve: one more atomic unit must fail after reload.
         let mut w2 = w2;
         assert!(w2.queue_pegout(exit(1, 1)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Finding 1: a broadcast error never releases the dispatched count — the
+    // exit was counted in the save before broadcast and stays counted, so the
+    // same reserve cannot back a second exit.
+    #[test]
+    fn broadcast_error_keeps_exit_counted() {
+        let mut w = watcher(); // RPC 127.0.0.1:1 refuses connections.
+        w.credit_reserve(1, "mint-bcasterr", 100, 1_000);
+        w.queue_pegout(exit(1, 1_000)).unwrap();
+        assert!(w.flush_pegouts().is_err(), "broadcast to a dead RPC must fail");
+        assert_eq!(
+            w.exits_dispatched.get(&1).copied(),
+            Some(1_000),
+            "failed broadcast stays counted"
+        );
+        assert!(
+            w.queue_pegout(exit(1, 1)).is_err(),
+            "consumed reserve must refuse further exits"
+        );
+    }
+
+    // Finding 1: a lost reply (connection closed with no response) may still
+    // have broadcast the payout, so the exit stays counted (fail-closed).
+    #[test]
+    fn lost_reply_keeps_exit_counted() {
+        let mock = start_mock_omni(|_req| None);
+        let mut w = watcher_on(&mock.endpoint);
+        w.credit_reserve(1, "mint-lostreply", 100, 1_000);
+        w.queue_pegout(exit(1, 1_000)).unwrap();
+        assert!(
+            w.flush_pegouts().is_err(),
+            "lost reply must surface as an error"
+        );
+        assert_eq!(
+            w.exits_dispatched.get(&1).copied(),
+            Some(1_000),
+            "lost reply stays counted"
+        );
+    }
+
+    // Findings 1 + 5: the pre-broadcast save succeeds but the save after a
+    // successful broadcast fails (here the state dir is deterministically
+    // replaced by a regular file while the broadcast is in flight). The exit
+    // stays counted and any further exit beyond the reserve is refused.
+    #[test]
+    fn save_failure_after_broadcast_keeps_exit_counted() {
+        let dir = state_dir("savefail");
+        let path = dir.join("bridge-state.json");
+        let flip_dir = dir.clone();
+        let mock = start_mock_omni(move |_req| {
+            let _ = fs::remove_dir_all(&flip_dir);
+            let _ = fs::File::create(&flip_dir);
+            Some(r#"{"result":"mock-txid-savefail","error":null,"id":"mc-bridge"}"#.to_string())
+        });
+        let mut w = watcher_on(&mock.endpoint)
+            .with_state_file(path.clone())
+            .unwrap();
+        w.credit_reserve(1, "mint-savefail", 100, 1_000);
+        w.queue_pegout(exit(1, 1_000)).unwrap();
+        let err = w
+            .flush_pegouts()
+            .err()
+            .expect("post-broadcast save must fail");
+        assert!(err.contains("create bridge state dir"), "got: {err}");
+        assert_eq!(
+            w.exits_dispatched.get(&1).copied(),
+            Some(1_000),
+            "exit stays counted after failed save"
+        );
+        assert!(
+            w.queue_pegout(exit(1, 1)).is_err(),
+            "further exit beyond the reserve must be refused"
+        );
+        let _ = fs::remove_file(&dir);
+    }
+
+    // Finding 5: exit -> flush -> restart -> second exit refused. The
+    // dispatched count persists, so the restarted watcher cannot re-spend it.
+    #[test]
+    fn exit_flush_restart_second_exit_refused() {
+        let mock = success_mock("mock-txid-exit1");
+        let dir = state_dir("exit-restart");
+        let path = dir.join("bridge-state.json");
+        {
+            let mut w = watcher_on(&mock.endpoint)
+                .with_state_file(path.clone())
+                .unwrap();
+            w.credit_reserve(1, "mint-exit1", 100, 1_000);
+            w.queue_pegout(exit(1, 1_000)).unwrap();
+            let (sent, blocked) = w.flush_pegouts().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(blocked.is_empty());
+            assert_eq!(w.exits_dispatched.get(&1).copied(), Some(1_000));
+        }
+        let mut w2 = watcher_on(&mock.endpoint)
+            .with_state_file(path.clone())
+            .unwrap();
+        assert_eq!(w2.exits_dispatched.get(&1).copied(), Some(1_000));
+        assert_eq!(w2.reserve_credited.get(&1).copied(), Some(1_000));
+        assert!(
+            w2.queue_pegout(exit(1, 1)).is_err(),
+            "second exit beyond the reserve must be refused after restart"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Finding 2: rollback drops exactly the credits strictly above the
+    // rollback height and recomputes the per-property totals from survivors.
+    #[test]
+    fn rollback_removes_credits_above_height_and_recomputes_totals() {
+        let mut w = watcher();
+        w.credit_reserve(1, "mint-a", 100, 600);
+        w.credit_reserve(1, "mint-b", 200, 400);
+        w.credit_reserve(31, "mint-c", 300, 50);
+        w.minted_txids.insert("mint-a".to_string());
+        assert_eq!(w.reserve_credited.get(&1).copied(), Some(1_000));
+
+        w.rollback_to_height(Some(200));
+        assert_eq!(w.reserve_credits.len(), 2);
+        assert!(w.reserve_credits.iter().all(|c| c.height <= 200));
+        assert_eq!(w.reserve_credited.get(&1).copied(), Some(1_000));
+        assert_eq!(w.reserve_credited.get(&31).copied(), None);
+        // minted_txids deliberately survives rollback: re-included deposits
+        // must not re-mint pool notes.
+        assert!(w.minted_txids.contains("mint-a"));
+
+        w.rollback_to_height(None);
+        assert!(w.reserve_credits.is_empty());
+        assert!(w.reserve_credited.is_empty());
+        assert_eq!(w.last_scanned_height, None);
+    }
+
+    // Finding 2: when a rollback leaves dispatched above credited, both the
+    // queue check and the flush re-check fail closed and peg-outs stop.
+    #[test]
+    fn rollback_leaving_dispatched_above_credited_stops_pegouts() {
+        let mut w = watcher();
+        w.credit_reserve(1, "mint-reorg", 100, 1_000);
+        // Model an exit broadcast before the reorg orphaned its backing deposit.
+        w.exits_dispatched.insert(1, 1_000);
+        w.rollback_to_height(Some(50));
+        assert_eq!(w.reserve_credited.get(&1).copied().unwrap_or(0), 0);
+        assert!(w.queue_pegout(exit(1, 1)).is_err());
+        // The flush re-check also blocks (never broadcasts: the unreachable
+        // RPC endpoint would error if flush tried to send).
+        w.pending_pegouts.push(exit(1, 500));
+        let (sent, blocked) = w.flush_pegouts().unwrap();
+        assert!(sent.is_empty());
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(w.pending_pegouts.len(), 1, "blocked exit stays queued");
+    }
+
+    // Finding 3: exits blocked by the turnstile limit stay in the saved
+    // pending queue across a restart instead of being dropped.
+    #[test]
+    fn turnstile_blocked_exits_stay_queued_across_restart() {
+        let dir = state_dir("blocked-queue");
+        let path = dir.join("bridge-state.json");
+        {
+            let mut w = watcher().with_state_file(path.clone()).unwrap();
+            // Bypass the queue check (models a tampered/pre-ledger file).
+            w.pending_pegouts.push(exit(1, 777));
+            let (sent, blocked) = w.flush_pegouts().unwrap();
+            assert!(sent.is_empty());
+            assert_eq!(blocked.len(), 1);
+            assert_eq!(
+                w.pending_pegouts.len(),
+                1,
+                "blocked exit must be re-queued, not dropped"
+            );
+        }
+        let w2 = watcher().with_state_file(path.clone()).unwrap();
+        assert_eq!(w2.pending_pegouts.len(), 1);
+        assert_eq!(w2.pending_pegouts[0].amount_atomic, 777);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Finding 4: only KEPT exits advance the per-asset cumulative counter, so
+    // one unbacked exit cannot starve the exits behind it.
+    #[test]
+    fn blocked_exit_does_not_consume_cumulative_budget() {
+        let mock = success_mock("mock-txid-cum");
+        let mut w = watcher_on(&mock.endpoint);
+        w.credit_reserve(1, "mint-cum", 100, 1_000);
+        // Bypass the queue check so the over-reserve exit reaches the flush
+        // re-check ahead of a backed exit.
+        w.pending_pegouts.push(exit(1, 1_500));
+        w.pending_pegouts.push(exit(1, 500));
+        let (sent, blocked) = w.flush_pegouts().unwrap();
+        assert_eq!(sent, vec!["mock-txid-cum".to_string()]);
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].amount_atomic, 1_500);
+        assert_eq!(w.exits_dispatched.get(&1).copied(), Some(500));
+        assert_eq!(w.pending_pegouts.len(), 1, "blocked exit stays queued");
+    }
+
+    // Finding 3: a pre-ledger file (no ledger fields at all) that already
+    // records minted deposits refuses to start: its opening reserve is
+    // unknown, so peg-outs cannot be proven backed.
+    #[test]
+    fn pre_ledger_file_with_mints_refuses_to_start() {
+        let dir = state_dir("preledger");
+        let path = dir.join("bridge-state.json");
+        write_state_payload(&path, &payload_with(r#""old-mint-txid""#, "", ""));
+        let err = watcher()
+            .with_state_file(&path)
+            .err()
+            .expect("pre-ledger file with mints must refuse to start");
+        assert!(err.contains("predates the turnstile ledger"), "got: {err}");
+        assert!(err.contains("until the reserve is set"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Finding 3: a pre-ledger file with NO minted deposits may still start,
+    // with an empty (fail-closed) ledger.
+    #[test]
+    fn pre_ledger_file_without_mints_loads_empty_ledger() {
+        let dir = state_dir("preledger-empty");
+        let path = dir.join("bridge-state.json");
+        write_state_payload(&path, &payload_with("", "", ""));
+        let mut w = watcher().with_state_file(&path).unwrap();
+        assert_eq!(w.last_scanned_height, Some(400));
+        assert!(w.reserve_credited.is_empty());
+        assert!(w.exits_dispatched.is_empty());
+        assert!(w.reserve_credits.is_empty());
+        // Fail-closed: with no reserve behind it, no exit can queue.
+        assert!(w.queue_pegout(exit(1, 1)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Finding 6: a missing or null exits_dispatched (or any other partial
+    // ledger) is a load error, not a silent 0.
+    #[test]
+    fn partial_ledger_is_load_error() {
+        let dir = state_dir("partial-ledger");
+        let credits = r#"[{"asset_id":1,"txid":"mint-p","height":100,"amount_atomic":1000}]"#;
+        let cases = [
+            (
+                "missing exits_dispatched",
+                format!(r#","reserve_credited":{{"1":1000}},"reserve_credits":{credits}"#),
+            ),
+            (
+                "null exits_dispatched",
+                format!(
+                    r#","reserve_credited":{{"1":1000}},"exits_dispatched":null,"reserve_credits":{credits}"#
+                ),
+            ),
+            (
+                "only reserve_credits",
+                format!(r#","reserve_credits":{credits}"#),
+            ),
+            (
+                "only reserve_credited",
+                r#","reserve_credited":{"1":1000}"#.to_string(),
+            ),
+        ];
+        for (name, ledger) in cases {
+            let path = dir.join("bridge-state.json");
+            write_state_payload(&path, &payload_with("", "", &ledger));
+            let err = watcher()
+                .with_state_file(&path)
+                .err()
+                .unwrap_or_else(|| panic!("{name} must be a load error"));
+            assert!(err.contains("partial turnstile ledger"), "{name}: got: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The stored reserve_credited totals must equal the per-property sums of
+    // the itemized reserve_credits; any disagreement is a load error.
+    #[test]
+    fn reserve_totals_disagreeing_with_credits_is_load_error() {
+        let dir = state_dir("totals-mismatch");
+        let path = dir.join("bridge-state.json");
+        let ledger = r#","reserve_credited":{"1":999},"exits_dispatched":{},"reserve_credits":[{"asset_id":1,"txid":"mint-m","height":100,"amount_atomic":1000}]"#;
+        write_state_payload(&path, &payload_with("", "", ledger));
+        let err = watcher()
+            .with_state_file(&path)
+            .err()
+            .expect("totals mismatch must be a load error");
+        assert!(err.contains("disagree"), "got: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,7 @@ use std::sync::{
 use std::thread;
 
 use mastercoin_shielded::l1_bridge::{
-    L1BridgeWatcher, OmniRpcClient, PendingPegout, RustL1AnchorVerifier,
+    L1BridgeWatcher, OmniRpcClient, PendingPegout, ReserveCredit, RustL1AnchorVerifier,
 };
 use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::sha256::sha256;
@@ -276,6 +276,20 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
     assert_eq!(minted, 1);
     assert!(!reorged);
     assert_eq!(pool.state.lock().unwrap().notes.len(), 1);
+    // Finding 2: the Omni mint site records the L1 txid + scan height.
+    assert_eq!(
+        watcher.reserve_credits,
+        vec![ReserveCredit {
+            asset_id: 1,
+            txid: "tx_pegin_alice".to_string(),
+            height: 100,
+            amount_atomic: 25 * 100_000_000,
+        }]
+    );
+    assert_eq!(
+        watcher.reserve_credited.get(&1).copied(),
+        Some(25 * 100_000_000)
+    );
 
     // 2. Rescan without reorg -> idempotent (0 newly minted)
     let (minted2, reorged2) = watcher.scan_and_mint_pegins(100).unwrap();
@@ -287,6 +301,12 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
     let (_minted3, reorged3) = watcher.scan_and_mint_pegins(100).unwrap();
     assert!(reorged3);
     assert_eq!(watcher.block_hashes.get(&101).unwrap(), "hash_101_reorged");
+    // The credit at the rollback height itself survives the reorg.
+    assert_eq!(watcher.reserve_credits.len(), 1);
+    assert_eq!(
+        watcher.reserve_credited.get(&1).copied(),
+        Some(25 * 100_000_000)
+    );
 
     // 4. Freeze-safe batched peg-outs: clean address broadcasts, frozen address blocked
     watcher.queue_pegout(PendingPegout {

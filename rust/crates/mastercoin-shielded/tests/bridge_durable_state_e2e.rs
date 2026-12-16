@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient, PendingPegout, BTC_ASSET_ID};
+use mastercoin_shielded::l1_bridge::{
+    L1BridgeWatcher, OmniRpcClient, PendingPegout, ReserveCredit, BTC_ASSET_ID,
+};
 use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::wallet_daemon::ShieldedWallet;
@@ -114,6 +116,20 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         assert_eq!(minted, 1);
         assert!(!reorged);
         assert_eq!(pool.state.lock().unwrap().notes.len(), 1);
+        // Finding 2: the BTC mint site records the mint key + block height.
+        assert_eq!(
+            w1.reserve_credits,
+            vec![ReserveCredit {
+                asset_id: BTC_ASSET_ID,
+                txid: format!("btc:{txid}:0"),
+                height: 400,
+                amount_atomic: 200_000,
+            }]
+        );
+        assert_eq!(
+            w1.reserve_credited.get(&BTC_ASSET_ID).copied(),
+            Some(200_000)
+        );
 
         w1.queue_pegout(PendingPegout {
             asset_id: BTC_ASSET_ID,
@@ -142,6 +158,14 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         assert_eq!(w2.minted_txids.len(), 1);
         assert_eq!(w2.pending_pegouts.len(), 1);
         assert_eq!(w2.pending_pegouts[0].exit_address, "tb1qdelayedexit");
+        // Itemized credits survive save -> reload.
+        assert_eq!(w2.reserve_credits.len(), 1);
+        assert_eq!(w2.reserve_credits[0].txid, format!("btc:{txid}:0"));
+        assert_eq!(w2.reserve_credits[0].height, 400);
+        assert_eq!(
+            w2.reserve_credited.get(&BTC_ASSET_ID).copied(),
+            Some(200_000)
+        );
 
         let (minted_again, reorged) = w2.scan_and_mint_pegins(400).unwrap();
         assert_eq!(minted_again, 0, "restarted watcher must NEVER double-mint");
@@ -154,6 +178,11 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         assert!(reorg_detected, "reorg must be detected against persisted block hash");
         assert_eq!(minted_reorg, 0, "already-minted outpoint must stay idempotent across reorg");
         assert_eq!(w2.block_hashes.get(&400), Some(&h400_reorg));
+        // Finding 2: the reorg orphaned block 400, so its reserve credit is
+        // removed (fail-closed) while the mint key stays to prevent re-minting.
+        assert!(w2.reserve_credits.is_empty());
+        assert!(w2.reserve_credited.is_empty());
+        assert_eq!(w2.minted_txids.len(), 1);
     }
 
     // 4. Tampering with 1 byte of the persisted state file MUST fail closed!
