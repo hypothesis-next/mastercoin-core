@@ -37,7 +37,7 @@ production mainnet nodes outside explicitly coordinated emergency or test runs.
 | `-omniseedblockfilter` | `boolean` | `1 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Set skipping of blocks without Omni transactions during initial scan (default: 1) | `src/init.cpp:610`, `src/omnicore/validationinterface.cpp:240` |
 | `-omnishowblockconsensushash` | `multi_string` | `[]` | `static/startup/restart-required` | public | Calculate and log the consensus hash for the specified block | `src/init.cpp:622`, `src/omnicore/consensushash.cpp:35` |
 | `-omniskipstoringstate` | `integer` | `770000 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown)(default: 770000) | `src/init.cpp:611`, `src/omnicore/persistence.cpp:609` |
-| `-omniuiwalletscope` | `integer` | `65535` | `static/startup/restart-required` | public | Max. transactions to show in trade and transaction history (default: 65535) | `src/init.cpp:621`, `src/qt/tradehistorydialog.cpp:300`, `src/qt/txhistorydialog.cpp:197` |
+| `-omniuiwalletscope` | `integer` | `65535` | `static/startup/restart-required` | public | Max. transactions to show in trade and transaction history (default: 65535) | `src/init.cpp:621`, `src/qt/tradehistorydialog.cpp:300`, `src/qt/txhistorydialog.cpp:198` |
 | `-omniuseragent` | `boolean` | `true` | `static/startup/restart-required` | public | Show Omni and Omni version in user agent string (default: 1) | `src/init.cpp:623`, `src/init.cpp:1298` |
 
 ## 3. Rust Service Configuration Structs
