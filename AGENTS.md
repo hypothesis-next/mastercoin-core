@@ -53,7 +53,10 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
 3. **Independent QA** verifies the head in a fresh context (adversarial
    diff review for untrusted-input bounds, consensus parity, and
    negative cases — not just re-reading green CI) and posts its suite
-   counts on the PR.
+   counts on the PR. Consensus-touching and cryptographic changes need
+   **two** such verdicts from different lineages (not the author, not
+   one another's workers, not the same model family) — see the
+   two-verdict rule in `CONTRIBUTING.md`. Either verdict can block.
 4. **Rebase & merge by class, as soon as ready:** `rust/`, `contrib/`,
    docs, and tests merge on green CI + QA (if `main` advanced in
    the same crate or directory while your PR was open, rebase onto
