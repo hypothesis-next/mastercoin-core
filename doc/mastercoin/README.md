@@ -47,3 +47,4 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 
 - **Prior-art evaluations:** [OMNILAB-EVAL.md](OMNILAB-EVAL.md) (OmniLab / OmniBOLT evaluation), [TRADELAYER-EVAL.md](TRADELAYER-EVAL.md), [DUCTOR-ADOPTION.md](DUCTOR-ADOPTION.md).
 - **Operations, fuzzing & releases:** [reproducible-build.md](reproducible-build.md) (Guix deterministic builds), [fuzzing-omni.md](fuzzing-omni.md) (C++ libFuzzer & differential fuzzing), [state-backup.md](state-backup.md) (Omni state DB backup/restore), and [assets/README.md](assets/README.md) (official brand assets).
+- **[SECURITY-REVIEW-CHECKLIST.md](SECURITY-REVIEW-CHECKLIST.md)** — Contributor security review checklist: attack tests, the 12 Omni pitfalls, and PR-description rules.
