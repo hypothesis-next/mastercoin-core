@@ -1,7 +1,7 @@
 //! Omni/Mastercoin payload encoders and decoders matching `src/omnicore/createpayload.cpp`
 //! byte-for-byte.
 
-use crate::address::Address;
+use crate::address::{Address, Network, OMNI_WITNESS_V0_BYTE, OMNI_WITNESS_V1_BYTE};
 use crate::error::WireError;
 use crate::peg::{BondWithdrawAction, PegConfig, MAX_PEG_ORACLES};
 
@@ -12,6 +12,14 @@ pub mod tx_type {
     pub const SEND_ALL: u16 = 4;
     pub const SEND_NONFUNGIBLE: u16 = 5;
     pub const SEND_TO_MANY: u16 = 7;
+    /// `MSC_TYPE_SAVINGS_MARK` (`REVERSIBLE-SENDS.md` §4.1).
+    pub const SAVINGS_MARK: u16 = 10;
+    /// `MSC_TYPE_SAVINGS_COMPROMISED` (`REVERSIBLE-SENDS.md` §4.2).
+    pub const SAVINGS_COMPROMISED: u16 = 11;
+    /// `MSC_TYPE_RATELIMITED_MARK` (`design/RATE-LIMITED-ADDRESSES.md` §4.1).
+    pub const RATELIMITED_MARK: u16 = 12;
+    /// `MSC_TYPE_RATELIMITED_REMOVE` (`design/RATE-LIMITED-ADDRESSES.md` §4.2).
+    pub const RATELIMITED_REMOVE: u16 = 14;
     pub const DEX_SELL: u16 = 20;
     pub const DEX_ACCEPT: u16 = 22;
     pub const METADEX_TRADE: u16 = 25;
@@ -44,6 +52,84 @@ pub mod tx_type {
     pub const OMNICORE_ALERT: u16 = 65535;
 }
 
+/// Type 10 `subaction` byte (`REVERSIBLE-SENDS.md` §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SavingsMarkSubaction {
+    /// Mark the sender as a Savings Address, or tighten an existing mark.
+    SetOrTighten = 1,
+    /// Request a delayed loosening, guardian change, or removal (`window_blocks == 0`).
+    RequestChangeOrRemove = 2,
+    /// Cancel a pending change (`window_blocks` must be 0).
+    CancelPendingChange = 3,
+}
+
+impl SavingsMarkSubaction {
+    pub fn from_u8(v: u8) -> Result<Self, WireError> {
+        match v {
+            1 => Ok(SavingsMarkSubaction::SetOrTighten),
+            2 => Ok(SavingsMarkSubaction::RequestChangeOrRemove),
+            3 => Ok(SavingsMarkSubaction::CancelPendingChange),
+            other => Err(WireError::InvalidPayload(format!(
+                "invalid SavingsMark subaction {} (expected 1, 2, or 3)",
+                other
+            ))),
+        }
+    }
+}
+
+/// Type 11 `subaction` values (`REVERSIBLE-SENDS.md` §4.2).
+const SAVINGS_SUBACTION_CLAWBACK_SEND: u8 = 1;
+const SAVINGS_SUBACTION_COMPROMISED_SWEEP: u8 = 2;
+const SAVINGS_SUBACTION_EARLY_FINALIZE: u8 = 3;
+
+/// Reject a fixed-size packet whose length is not exactly `want` (the specs
+/// require `pkt_size ==`, not `>=`, so trailing bytes cannot create malleable
+/// duplicate encodings).
+fn require_len(data: &[u8], want: usize, what: &str) -> Result<(), WireError> {
+    if data.len() < want {
+        return Err(WireError::UnexpectedEof);
+    }
+    if data.len() > want {
+        return Err(WireError::InvalidPayload(format!(
+            "{} must be exactly {} bytes, got {}",
+            what,
+            want,
+            data.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Reject property 0: `IsPropertyIdValid(0)` is false on every network. Whether a
+/// non-zero property exists is chain state and stays a consensus check.
+fn require_nonzero_property(property_id: u32, what: &str) -> Result<(), WireError> {
+    if property_id == 0 {
+        return Err(WireError::InvalidPayload(format!(
+            "{} property_id must be non-zero",
+            what
+        )));
+    }
+    Ok(())
+}
+
+/// Convert an RPC/display-order txid hex string into the 32-byte internal order
+/// carried on the wire by Type 11 subactions 1 and 3 (`REVERSIBLE-SENDS.md` §4.2).
+pub fn txid_from_display_hex(display: &str) -> Result<[u8; 32], WireError> {
+    let bytes = crate::hex::decode(display)?;
+    if bytes.len() != 32 {
+        return Err(WireError::InvalidPayload(format!(
+            "txid must be 32 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    for (dst, src) in out.iter_mut().zip(bytes.iter().rev()) {
+        *dst = *src;
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OmniPayload {
     SimpleSend {
@@ -66,6 +152,38 @@ pub enum OmniPayload {
     SendToMany {
         property_id: u32,
         outputs: Vec<(u8, u64)>,
+    },
+    /// Type 0 version 1 — per-send reversible Simple Send (`REVERSIBLE-SENDS.md` §4.3).
+    /// Fixed 20 bytes.
+    SimpleSendReversible {
+        property_id: u32,
+        amount: u64,
+        window_blocks: u32,
+    },
+    /// Type 10 — Savings mark (`REVERSIBLE-SENDS.md` §4.1). Fixed 10 bytes; the
+    /// reserved `flags` byte is always encoded as 0 and non-zero is rejected.
+    SavingsMark {
+        subaction: SavingsMarkSubaction,
+        window_blocks: u32,
+    },
+    /// Type 11 subaction 1 — claw back a pending reversible send (37 bytes).
+    /// `target_txid` is in internal byte order (see [`txid_from_display_hex`]).
+    SavingsClawbackSend {
+        target_txid: [u8; 32],
+    },
+    /// Type 11 subaction 2 — guardian declares the savings address compromised and
+    /// sweeps it. `address_bytes` uses the Freeze (Type 185) virtual-reference
+    /// encoding: 21 bytes (`version || hash160`, payload 26 B) or 33 bytes
+    /// (`witness_version || 32-byte program`, payload 38 B). Prefer
+    /// [`OmniPayload::savings_compromised_sweep_for_address`]; like the other
+    /// variants, `encode` does not validate fields, so an empty or odd-length
+    /// `address_bytes` encodes to a packet `decode` (and consensus) rejects.
+    SavingsCompromisedSweep {
+        address_bytes: Vec<u8>,
+    },
+    /// Type 11 subaction 3 — guardian early-finalizes a pending send (37 bytes).
+    SavingsEarlyFinalize {
+        target_txid: [u8; 32],
     },
     DexSell {
         property_id: u32,
@@ -191,6 +309,17 @@ pub enum OmniPayload {
         property_id: u32,
         oracle_threshold: u8,
         oracles: Vec<String>,
+    },
+    /// Type 12 — Rate-limit mark (`design/RATE-LIMITED-ADDRESSES.md` §4.1). Fixed 24 bytes.
+    RateLimitMark {
+        property_id: u32,
+        cap: u64,
+        window_blocks: u32,
+        removal_delay: u32,
+    },
+    /// Type 14 — Rate-limit removal request (`design/RATE-LIMITED-ADDRESSES.md` §4.2). Fixed 8 bytes.
+    RateLimitRemove {
+        property_id: u32,
     },
     ChangeIssuer {
         property_id: u32,
@@ -336,17 +465,23 @@ fn read_cstr_or_eof(data: &[u8], pos: &mut usize) -> String {
     s
 }
 
+/// Virtual-reference address field shared by Types 185/186 and Type 11 subaction 2:
+/// 33 bytes for P2WSH/P2TR, otherwise 21 (`AddressToBytes` in `createpayload.cpp`).
+fn omni_address_bytes(address: &str) -> Result<Vec<u8>, WireError> {
+    let addr = Address::parse(address)?;
+    Ok(addr
+        .to_omni_witness_address_bytes()
+        .map(|b| b.to_vec())
+        .unwrap_or_else(|| addr.to_omni_address_bytes().to_vec()))
+}
+
 impl OmniPayload {
     pub fn freeze_tokens_for_address(
         property_id: u32,
         amount: u64,
         address: &str,
     ) -> Result<Self, WireError> {
-        let addr = Address::parse(address)?;
-        let address_bytes = addr
-            .to_omni_witness_address_bytes()
-            .map(|b| b.to_vec())
-            .unwrap_or_else(|| addr.to_omni_address_bytes().to_vec());
+        let address_bytes = omni_address_bytes(address)?;
         Ok(OmniPayload::FreezeTokens {
             property_id,
             amount,
@@ -359,16 +494,19 @@ impl OmniPayload {
         amount: u64,
         address: &str,
     ) -> Result<Self, WireError> {
-        let addr = Address::parse(address)?;
-        let address_bytes = addr
-            .to_omni_witness_address_bytes()
-            .map(|b| b.to_vec())
-            .unwrap_or_else(|| addr.to_omni_address_bytes().to_vec());
+        let address_bytes = omni_address_bytes(address)?;
         Ok(OmniPayload::UnfreezeTokens {
             property_id,
             amount,
             address_bytes,
         })
+    }
+
+    /// Type 11 subaction 2 payload for `address`, using the same address encoding
+    /// as [`OmniPayload::freeze_tokens_for_address`].
+    pub fn savings_compromised_sweep_for_address(address: &str) -> Result<Self, WireError> {
+        let address_bytes = omni_address_bytes(address)?;
+        Ok(OmniPayload::SavingsCompromisedSweep { address_bytes })
     }
 
     /// Encode this payload to raw Omni payload bytes (without the 4-byte `"omni"` Class C marker).
@@ -686,6 +824,63 @@ impl OmniPayload {
                     p.push(0x00);
                 }
             }
+            OmniPayload::SimpleSendReversible {
+                property_id,
+                amount,
+                window_blocks,
+            } => {
+                p.extend_from_slice(&1u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::SIMPLE_SEND.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.extend_from_slice(&amount.to_be_bytes());
+                p.extend_from_slice(&window_blocks.to_be_bytes());
+            }
+            OmniPayload::SavingsMark {
+                subaction,
+                window_blocks,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::SAVINGS_MARK.to_be_bytes());
+                p.push(*subaction as u8);
+                p.extend_from_slice(&window_blocks.to_be_bytes());
+                p.push(0x00); // reserved flags, must be 0 in v0
+            }
+            OmniPayload::SavingsClawbackSend { target_txid } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::SAVINGS_COMPROMISED.to_be_bytes());
+                p.push(SAVINGS_SUBACTION_CLAWBACK_SEND);
+                p.extend_from_slice(target_txid);
+            }
+            OmniPayload::SavingsCompromisedSweep { address_bytes } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::SAVINGS_COMPROMISED.to_be_bytes());
+                p.push(SAVINGS_SUBACTION_COMPROMISED_SWEEP);
+                p.extend_from_slice(address_bytes);
+            }
+            OmniPayload::SavingsEarlyFinalize { target_txid } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::SAVINGS_COMPROMISED.to_be_bytes());
+                p.push(SAVINGS_SUBACTION_EARLY_FINALIZE);
+                p.extend_from_slice(target_txid);
+            }
+            OmniPayload::RateLimitMark {
+                property_id,
+                cap,
+                window_blocks,
+                removal_delay,
+            } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::RATELIMITED_MARK.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+                p.extend_from_slice(&cap.to_be_bytes());
+                p.extend_from_slice(&window_blocks.to_be_bytes());
+                p.extend_from_slice(&removal_delay.to_be_bytes());
+            }
+            OmniPayload::RateLimitRemove { property_id } => {
+                p.extend_from_slice(&0u16.to_be_bytes());
+                p.extend_from_slice(&tx_type::RATELIMITED_REMOVE.to_be_bytes());
+                p.extend_from_slice(&property_id.to_be_bytes());
+            }
             OmniPayload::ChangeIssuer { property_id } => {
                 p.extend_from_slice(&0u16.to_be_bytes());
                 p.extend_from_slice(&tx_type::CHANGE_ISSUER.to_be_bytes());
@@ -806,6 +1001,147 @@ impl OmniPayload {
                 property_id: read_u32_be(data, &mut pos)?,
                 amount: read_u64_be(data, &mut pos)?,
             }),
+            (1, tx_type::SIMPLE_SEND) => {
+                require_len(data, 20, "SimpleSend v1 (reversible)")?;
+                let property_id = read_u32_be(data, &mut pos)?;
+                let amount = read_u64_be(data, &mut pos)?;
+                let window_blocks = read_u32_be(data, &mut pos)?;
+                require_nonzero_property(property_id, "SimpleSend v1")?;
+                if amount == 0 || amount > MAX_INT_8_BYTES {
+                    return Err(WireError::InvalidPayload(
+                        "SimpleSend v1 amount must be in 1..=MAX_INT_8_BYTES".into(),
+                    ));
+                }
+                // SAVINGS_MIN_WINDOW is >= 1 on every network (spec §10.1).
+                if window_blocks == 0 {
+                    return Err(WireError::InvalidPayload(
+                        "SimpleSend v1 window_blocks must be non-zero".into(),
+                    ));
+                }
+                Ok(OmniPayload::SimpleSendReversible {
+                    property_id,
+                    amount,
+                    window_blocks,
+                })
+            }
+            (0, tx_type::SAVINGS_MARK) => {
+                require_len(data, 10, "SavingsMark")?;
+                let subaction = SavingsMarkSubaction::from_u8(read_u8(data, &mut pos)?)?;
+                let window_blocks = read_u32_be(data, &mut pos)?;
+                let flags = read_u8(data, &mut pos)?;
+                if flags != 0 {
+                    return Err(WireError::InvalidPayload(format!(
+                        "SavingsMark reserved flags must be 0 in v0, got {:#04x}",
+                        flags
+                    )));
+                }
+                match subaction {
+                    // window 0 means "remove", valid only for subaction 2.
+                    SavingsMarkSubaction::SetOrTighten if window_blocks == 0 => {
+                        return Err(WireError::InvalidPayload(
+                            "SavingsMark SET_OR_TIGHTEN window_blocks must be non-zero".into(),
+                        ));
+                    }
+                    SavingsMarkSubaction::CancelPendingChange if window_blocks != 0 => {
+                        return Err(WireError::InvalidPayload(
+                            "SavingsMark CANCEL_PENDING_CHANGE window_blocks must be 0".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                Ok(OmniPayload::SavingsMark {
+                    subaction,
+                    window_blocks,
+                })
+            }
+            (0, tx_type::SAVINGS_COMPROMISED) => {
+                let subaction = read_u8(data, &mut pos)?;
+                match subaction {
+                    SAVINGS_SUBACTION_CLAWBACK_SEND | SAVINGS_SUBACTION_EARLY_FINALIZE => {
+                        require_len(data, 37, "SavingsCompromised clawback/finalize")?;
+                        let mut target_txid = [0u8; 32];
+                        target_txid.copy_from_slice(&data[pos..pos + 32]);
+                        Ok(if subaction == SAVINGS_SUBACTION_CLAWBACK_SEND {
+                            OmniPayload::SavingsClawbackSend { target_txid }
+                        } else {
+                            OmniPayload::SavingsEarlyFinalize { target_txid }
+                        })
+                    }
+                    SAVINGS_SUBACTION_COMPROMISED_SWEEP => {
+                        let rem = data.len() - pos;
+                        if rem < 21 {
+                            return Err(WireError::UnexpectedEof);
+                        }
+                        if rem != 21 && rem != 33 {
+                            return Err(WireError::InvalidPayload(format!(
+                                "SavingsCompromised sweep address field must be 21 or 33 bytes, got {}",
+                                rem
+                            )));
+                        }
+                        let address_version = data[pos];
+                        // 32-byte programs exist only for witness v0 (P2WSH) and v1
+                        // (P2TR). A 20-byte hash needs a Base58 P2PKH/P2SH prefix or
+                        // witness v0, as in `HashToAddress` (`parsing.cpp`). Payloads
+                        // carry no network, so both networks' prefixes are accepted.
+                        let version_ok = if rem == 33 {
+                            address_version == OMNI_WITNESS_V0_BYTE
+                                || address_version == OMNI_WITNESS_V1_BYTE
+                        } else {
+                            address_version == OMNI_WITNESS_V0_BYTE
+                                || [Network::Mainnet, Network::Testnet].iter().any(|n| {
+                                    address_version == n.p2pkh_version()
+                                        || address_version == n.p2sh_version()
+                                })
+                        };
+                        if !version_ok {
+                            return Err(WireError::InvalidPayload(format!(
+                                "SavingsCompromised sweep address version {:#04x} invalid for a {}-byte hash",
+                                address_version,
+                                rem - 1
+                            )));
+                        }
+                        Ok(OmniPayload::SavingsCompromisedSweep {
+                            address_bytes: data[pos..].to_vec(),
+                        })
+                    }
+                    other => Err(WireError::InvalidPayload(format!(
+                        "invalid SavingsCompromised subaction {} (expected 1, 2, or 3)",
+                        other
+                    ))),
+                }
+            }
+            (0, tx_type::RATELIMITED_MARK) => {
+                require_len(data, 24, "RateLimitMark")?;
+                let property_id = read_u32_be(data, &mut pos)?;
+                let cap = read_u64_be(data, &mut pos)?;
+                let window_blocks = read_u32_be(data, &mut pos)?;
+                let removal_delay = read_u32_be(data, &mut pos)?;
+                require_nonzero_property(property_id, "RateLimitMark")?;
+                if cap == 0 || cap > MAX_INT_8_BYTES {
+                    return Err(WireError::InvalidPayload(
+                        "RateLimitMark cap must be in 1..=MAX_INT_8_BYTES".into(),
+                    ));
+                }
+                // RATELIMIT_MIN_WINDOW and RATELIMIT_REMOVAL_DELAY_MIN are >= 1 on
+                // every network (spec §10.1); per-network bounds are consensus checks.
+                if window_blocks == 0 || removal_delay == 0 {
+                    return Err(WireError::InvalidPayload(
+                        "RateLimitMark window_blocks and removal_delay must be non-zero".into(),
+                    ));
+                }
+                Ok(OmniPayload::RateLimitMark {
+                    property_id,
+                    cap,
+                    window_blocks,
+                    removal_delay,
+                })
+            }
+            (0, tx_type::RATELIMITED_REMOVE) => {
+                require_len(data, 8, "RateLimitRemove")?;
+                let property_id = read_u32_be(data, &mut pos)?;
+                require_nonzero_property(property_id, "RateLimitRemove")?;
+                Ok(OmniPayload::RateLimitRemove { property_id })
+            }
             (0, tx_type::SEND_TO_OWNERS) => {
                 let property_id = read_u32_be(data, &mut pos)?;
                 let amount = read_u64_be(data, &mut pos)?;
@@ -1725,5 +2061,382 @@ mod tests {
         let p2wsh_enc = p2wsh_unfreeze.encode();
         assert_eq!(p2wsh_enc.len(), 49);
         assert_eq!(OmniPayload::decode(&p2wsh_enc).unwrap(), p2wsh_unfreeze);
+    }
+}
+
+/// Types 10, 11, 12, 14 and Type 0 v1 (#241): golden vectors are written by hand
+/// from the byte tables in `doc/mastercoin/design/REVERSIBLE-SENDS.md` §4 and
+/// `doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md` §4, not produced by the encoder under test.
+#[cfg(test)]
+mod savings_ratelimit_tests {
+    use super::*;
+    use crate::hex;
+
+    const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
+
+    fn txid_00_to_1f() -> [u8; 32] {
+        let mut t = [0u8; 32];
+        for (i, b) in t.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        t
+    }
+
+    fn golden() -> Vec<(OmniPayload, String)> {
+        let txid_hex = hex::encode(&txid_00_to_1f());
+        vec![
+            // Type 10 subaction 1 SET_OR_TIGHTEN, window 1008, flags 0 (10 B).
+            (
+                OmniPayload::SavingsMark {
+                    subaction: SavingsMarkSubaction::SetOrTighten,
+                    window_blocks: 1008,
+                },
+                "0000000a01000003f000".into(),
+            ),
+            // Type 10 subaction 2 REQUEST_CHANGE_OR_REMOVE, window 0 = remove.
+            (
+                OmniPayload::SavingsMark {
+                    subaction: SavingsMarkSubaction::RequestChangeOrRemove,
+                    window_blocks: 0,
+                },
+                "0000000a020000000000".into(),
+            ),
+            // Type 10 subaction 2 with a new (shorter) window 144.
+            (
+                OmniPayload::SavingsMark {
+                    subaction: SavingsMarkSubaction::RequestChangeOrRemove,
+                    window_blocks: 144,
+                },
+                "0000000a020000009000".into(),
+            ),
+            // Type 10 subaction 3 CANCEL_PENDING_CHANGE (window and flags must be 0).
+            (
+                OmniPayload::SavingsMark {
+                    subaction: SavingsMarkSubaction::CancelPendingChange,
+                    window_blocks: 0,
+                },
+                "0000000a030000000000".into(),
+            ),
+            // Type 11 subaction 1 CLAWBACK_SEND, txid in internal byte order (37 B).
+            (
+                OmniPayload::SavingsClawbackSend {
+                    target_txid: txid_00_to_1f(),
+                },
+                format!("0000000b01{}", txid_hex),
+            ),
+            // Type 11 subaction 3 EARLY_FINALIZE (37 B).
+            (
+                OmniPayload::SavingsEarlyFinalize {
+                    target_txid: txid_00_to_1f(),
+                },
+                format!("0000000b03{}", txid_hex),
+            ),
+            // Type 11 subaction 2 COMPROMISED_SWEEP, P2PKH Exodus address (26 B).
+            // Address bytes match the C++ payload_freeze_tokens golden vector.
+            (
+                OmniPayload::savings_compromised_sweep_for_address(
+                    "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+                )
+                .unwrap(),
+                "0000000b0200946cb2e08075bcbaf157e47bcb67eb2b2339d242".into(),
+            ),
+            // Type 11 subaction 2 COMPROMISED_SWEEP, 32-byte witness v1 program (38 B).
+            (
+                OmniPayload::SavingsCompromisedSweep {
+                    address_bytes: {
+                        let mut v = vec![0xfe];
+                        v.extend_from_slice(&[0x22; 32]);
+                        v
+                    },
+                },
+                format!("0000000b02fe{}", "22".repeat(32)),
+            ),
+            // Type 12 property 31, cap 1e8, window 144, removal_delay 1008 (24 B).
+            (
+                OmniPayload::RateLimitMark {
+                    property_id: 31,
+                    cap: 100_000_000,
+                    window_blocks: 144,
+                    removal_delay: 1008,
+                },
+                "0000000c0000001f0000000005f5e10000000090000003f0".into(),
+            ),
+            // Type 14 property 31 (8 B).
+            (
+                OmniPayload::RateLimitRemove { property_id: 31 },
+                "0000000e0000001f".into(),
+            ),
+            // Type 0 version 1: property 1, amount 0.5 (5e7), window 6 (20 B).
+            (
+                OmniPayload::SimpleSendReversible {
+                    property_id: 1,
+                    amount: 50_000_000,
+                    window_blocks: 6,
+                },
+                "00010000000000010000000002faf08000000006".into(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn golden_vectors_encode_byte_exact_and_round_trip() {
+        for (payload, want) in golden() {
+            let got = payload.encode();
+            assert_eq!(hex::encode(&got), want, "encode {:?}", payload);
+            let back = OmniPayload::decode(&hex::decode(&want).unwrap())
+                .unwrap_or_else(|e| panic!("decode {} failed: {:?}", want, e));
+            assert_eq!(back, payload, "round trip {}", want);
+        }
+    }
+
+    #[test]
+    fn fixed_packet_sizes_match_spec_and_fit_class_c() {
+        let sizes: Vec<usize> = golden().iter().map(|(p, _)| p.encode().len()).collect();
+        assert_eq!(sizes, vec![10, 10, 10, 10, 37, 37, 26, 38, 24, 8, 20]);
+        // 76 payload bytes after the "omni" marker in an 83-byte OP_RETURN.
+        assert!(sizes.iter().all(|&n| n <= 76));
+    }
+
+    #[test]
+    fn tx_type_constants() {
+        assert_eq!(tx_type::SAVINGS_MARK, 10);
+        assert_eq!(tx_type::SAVINGS_COMPROMISED, 11);
+        assert_eq!(tx_type::RATELIMITED_MARK, 12);
+        assert_eq!(tx_type::RATELIMITED_REMOVE, 14);
+    }
+
+    #[test]
+    fn every_truncation_and_trailing_byte_is_rejected() {
+        for (payload, want) in golden() {
+            let bytes = hex::decode(&want).unwrap();
+            for cut in 0..bytes.len() {
+                assert!(
+                    OmniPayload::decode(&bytes[..cut]).is_err(),
+                    "{:?} truncated to {} bytes must be rejected",
+                    payload,
+                    cut
+                );
+            }
+            for extra in [0x00u8, 0x01, 0xff] {
+                let mut long = bytes.clone();
+                long.push(extra);
+                assert!(
+                    OmniPayload::decode(&long).is_err(),
+                    "{:?} with trailing {:02x} must be rejected",
+                    payload,
+                    extra
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn savings_mark_rejects_bad_subaction_flags_and_window_combinations() {
+        let bad = [
+            "0000000a00000003f000", // subaction 0
+            "0000000a04000003f000", // subaction 4
+            "0000000aff000003f000", // subaction 255
+            "0000000a01000003f001", // flags 0x01
+            "0000000a01000003f080", // flags 0x80
+            "0000000a020000000001", // flags on removal
+            "0000000a010000000000", // SET_OR_TIGHTEN with window 0
+            "0000000a030000000100", // CANCEL_PENDING_CHANGE with window != 0
+            "0000000a03000000000f", // CANCEL_PENDING_CHANGE with flags != 0
+        ];
+        for h in bad {
+            assert!(
+                OmniPayload::decode(&hex::decode(h).unwrap()).is_err(),
+                "{} must be rejected",
+                h
+            );
+        }
+    }
+
+    #[test]
+    fn savings_compromised_rejects_bad_subaction_and_wrong_length_per_subaction() {
+        let txid = hex::encode(&txid_00_to_1f());
+        let p2pkh = "00946cb2e08075bcbaf157e47bcb67eb2b2339d242";
+        let bad = vec![
+            "0000000b".to_string(),                        // no subaction
+            format!("0000000b00{}", txid),                 // subaction 0
+            format!("0000000b04{}", txid),                 // subaction 4
+            format!("0000000b01{}", p2pkh),                // clawback with 21-byte body
+            format!("0000000b03{}", p2pkh),                // finalize with 21-byte body
+            format!("0000000b02{}", txid),                 // sweep with 32-byte body (37 B)
+            format!("0000000b02{}00", p2pkh),              // sweep 27 B
+            format!("0000000b02ff{}00", "22".repeat(32)),  // sweep 39 B
+            format!("0000000b02{}", &p2pkh[..40]),         // sweep 25 B
+            // 32-byte program needs a witness version byte (0xff or 0xfe).
+            format!("0000000b0200{}", "22".repeat(32)),
+            format!("0000000b0205{}", "22".repeat(32)),
+            // A 20-byte hash cannot be a witness v1 (Taproot) program.
+            format!("0000000b02fe{}", "22".repeat(20)),
+        ];
+        for h in bad {
+            assert!(
+                OmniPayload::decode(&hex::decode(&h).unwrap()).is_err(),
+                "{} must be rejected",
+                h
+            );
+        }
+        // Witness v0 32-byte program (P2WSH) is accepted.
+        let ok = format!("0000000b02ff{}", "33".repeat(32));
+        assert!(matches!(
+            OmniPayload::decode(&hex::decode(&ok).unwrap()),
+            Ok(OmniPayload::SavingsCompromisedSweep { .. })
+        ));
+    }
+
+    #[test]
+    fn sweep_accepts_only_known_address_versions() {
+        // `HashToAddress` (parsing.cpp) resolves a 20-byte hash only for the Base58
+        // P2PKH/P2SH prefixes or 0xff; 32-byte programs need 0xff or 0xfe.
+        for version in 0u8..=255 {
+            for (hash_len, allowed) in [
+                (20, &[0x00u8, 0x05, 0x6f, 0xc4, 0xff][..]),
+                (32, &[0xff, 0xfe][..]),
+            ] {
+                let mut pkt = hex::decode("0000000b02").unwrap();
+                pkt.push(version);
+                pkt.extend_from_slice(&vec![0x11; hash_len]);
+                assert_eq!(
+                    OmniPayload::decode(&pkt).is_ok(),
+                    allowed.contains(&version),
+                    "version {:#04x} with a {}-byte hash",
+                    version,
+                    hash_len
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn property_zero_is_rejected() {
+        // `IsPropertyIdValid(0)` is false on every network, whatever the chain state.
+        for h in [
+            "00010000000000000000000002faf08000000006",
+            "0000000c000000000000000005f5e10000000090000003f0",
+            "0000000e00000000",
+        ] {
+            assert!(
+                OmniPayload::decode(&hex::decode(h).unwrap()).is_err(),
+                "{} must be rejected",
+                h
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_p2wsh_sweep_reads_as_p2wpkh_like_type_185() {
+        // Spec ambiguity shared with Freeze (Type 185): 0xFF marks witness v0 for
+        // both the 20-byte (P2WPKH) and 32-byte (P2WSH) forms, so a 38-byte sweep
+        // cut to 26 bytes is itself a valid sweep. Pin the behaviour so a change
+        // to it is deliberate.
+        let full = hex::decode(&format!("0000000b02ff{}", "33".repeat(32))).unwrap();
+        match OmniPayload::decode(&full[..26]).unwrap() {
+            OmniPayload::SavingsCompromisedSweep { address_bytes } => {
+                assert_eq!(address_bytes.len(), 21);
+                assert_eq!(address_bytes[0], 0xff);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn ratelimit_mark_rejects_zero_or_oversized_cap_and_zero_window_or_delay() {
+        let mk = |cap: u64, window: u32, delay: u32| {
+            let mut v = hex::decode("0000000c0000001f").unwrap();
+            v.extend_from_slice(&cap.to_be_bytes());
+            v.extend_from_slice(&window.to_be_bytes());
+            v.extend_from_slice(&delay.to_be_bytes());
+            v
+        };
+        assert!(OmniPayload::decode(&mk(0, 144, 1008)).is_err(), "cap 0");
+        assert!(OmniPayload::decode(&mk(MAX_INT_8_BYTES + 1, 144, 1008)).is_err(), "cap > max");
+        assert!(OmniPayload::decode(&mk(u64::MAX, 144, 1008)).is_err(), "cap u64::MAX");
+        assert!(OmniPayload::decode(&mk(1, 0, 1008)).is_err(), "window 0");
+        assert!(OmniPayload::decode(&mk(1, 144, 0)).is_err(), "removal_delay 0");
+        // Boundaries that are valid on every network.
+        assert!(OmniPayload::decode(&mk(1, 1, 1)).is_ok());
+        assert!(OmniPayload::decode(&mk(MAX_INT_8_BYTES, u32::MAX, u32::MAX)).is_ok());
+    }
+
+    #[test]
+    fn simple_send_v1_rejects_zero_or_oversized_amount_and_zero_window() {
+        let mk = |amount: u64, window: u32| {
+            let mut v = hex::decode("0001000000000001").unwrap();
+            v.extend_from_slice(&amount.to_be_bytes());
+            v.extend_from_slice(&window.to_be_bytes());
+            v
+        };
+        assert!(OmniPayload::decode(&mk(0, 6)).is_err(), "amount 0");
+        assert!(OmniPayload::decode(&mk(MAX_INT_8_BYTES + 1, 6)).is_err(), "amount > max");
+        assert!(OmniPayload::decode(&mk(1, 0)).is_err(), "window 0");
+        assert!(OmniPayload::decode(&mk(MAX_INT_8_BYTES, 1)).is_ok());
+    }
+
+    #[test]
+    fn simple_send_v0_is_unchanged() {
+        let v0 = hex::decode("00000000000000010000000002faf080").unwrap();
+        assert_eq!(
+            OmniPayload::decode(&v0).unwrap(),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 50_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn other_versions_of_new_types_stay_unknown() {
+        // Only version 0 of Types 10/11/12/14 is specified; a future version must
+        // not be mis-parsed under the v0 layout.
+        for h in [
+            "0001000a01000003f000",
+            "0001000b011111111111111111111111111111111111111111111111111111111111111111",
+            "0001000c0000001f0000000005f5e10000000090000003f0",
+            "0001000e0000001f",
+            "00020000000000010000000002faf08000000006",
+        ] {
+            assert!(
+                matches!(
+                    OmniPayload::decode(&hex::decode(h).unwrap()),
+                    Ok(OmniPayload::Unknown { .. })
+                ),
+                "{} should decode as Unknown",
+                h
+            );
+        }
+    }
+
+    #[test]
+    fn display_txid_helper_reverses_into_internal_order() {
+        // RPC display hex is the byte-reverse of the internal order on the wire.
+        let display = "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+        assert_eq!(txid_from_display_hex(display).unwrap(), txid_00_to_1f());
+        assert!(txid_from_display_hex(&display[2..]).is_err(), "31 bytes");
+        assert!(txid_from_display_hex(&format!("{}00", display)).is_err(), "33 bytes");
+        assert!(txid_from_display_hex(&display.replace("1f", "zz")).is_err(), "bad hex");
+    }
+
+    #[test]
+    fn sweep_helper_matches_freeze_address_encoding() {
+        for addr in [
+            "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+            "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh",
+            "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+        ] {
+            let sweep = OmniPayload::savings_compromised_sweep_for_address(addr).unwrap();
+            let freeze = OmniPayload::freeze_tokens_for_address(1, 1, addr).unwrap();
+            match (sweep, freeze) {
+                (
+                    OmniPayload::SavingsCompromisedSweep { address_bytes: a },
+                    OmniPayload::FreezeTokens { address_bytes: b, .. },
+                ) => assert_eq!(a, b),
+                other => panic!("unexpected {:?}", other),
+            }
+        }
+        assert!(OmniPayload::savings_compromised_sweep_for_address("not-an-address").is_err());
     }
 }
