@@ -111,10 +111,14 @@ python3 contrib/mastercoin/tools/regtest_rust_e2e.py
   `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`). Placing BTC change after the
   recipient output or using Exodus as a placeholder recipient silently
   misroutes tokens to `change_address`.
-- **Mirrored shielded modules:** `pq_kem.rs`, `wal.rs`, `keccak.rs`,
-  `triptych.rs`, `shielded_m2.rs`, `shielded_v2.rs`, and `secp256k1.rs`
-  currently exist in both `contrib/mastercoin/poc-rs/src/` and
-  `rust/crates/mastercoin-shielded/src/`. Keep mirrored edits identical.
+- **Mirrored shielded modules:** twelve modules (`bulletproofs.rs`,
+  `keccak.rs`, `merkle.rs`, `pq_kem.rs`, `secp256k1.rs`, `sha256.rs`,
+  `shielded.rs`, `shielded_m2.rs`, `shielded_v2.rs`, `surjection.rs`,
+  `triptych.rs`, `wal.rs`) exist in both `contrib/mastercoin/poc-rs/src/`
+  and `rust/crates/mastercoin-shielded/src/`. Keep mirrored edits identical;
+  `contrib/mastercoin/tools/check_shielded_mirror.py` enforces byte-for-byte
+  parity in the shielded CI and fails on any new same-named file that is not
+  registered in its `MIRRORED` / `ALLOWED_DIVERGENT` lists.
 - **Dual wallet / `--disable-wallet` `omnicored` builds:** Regtest
   harnesses should tolerate JSON-RPC `-32601` on `createwallet` and call
   `syncwithvalidationinterfacequeue` after `generatetoaddress` before
