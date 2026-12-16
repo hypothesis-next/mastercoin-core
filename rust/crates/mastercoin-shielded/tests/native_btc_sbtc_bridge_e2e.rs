@@ -229,13 +229,13 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
         amount_atomic: 60_000,
         exit_address: "tb1qantonyexit".to_string(),
         release_after_epoch: 0,
-    });
+    }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: BTC_ASSET_ID,
         amount_atomic: 10_000,
         exit_address: "tb1qfrozen".to_string(),
         release_after_epoch: 0,
-    });
+    }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(blocked.len(), 1);

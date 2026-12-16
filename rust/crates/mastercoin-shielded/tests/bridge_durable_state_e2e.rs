@@ -120,7 +120,7 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
             amount_atomic: 50_000,
             exit_address: "tb1qdelayedexit".to_string(),
             release_after_epoch: 5,
-        });
+        }).unwrap();
         assert!(state_file.is_file());
     }
 
