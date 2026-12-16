@@ -219,6 +219,12 @@ pub fn build_funding_tx(
     if built.tx.outputs[vout_idx].script_pubkey != escrow_script.script_pubkey {
         return Err("funding tx final output does not match escrow P2SH scriptPubKey".to_string());
     }
+    // Issue #271 Tier-1 enforcement: a long-lived escrow lock must be funded into a
+    // hash-locked output (P2SH / P2SH-P2WSH), never a raw-key-at-rest P2TR output.
+    crate::funding_policy::ensure_long_lived_funding_script_allowed(
+        &built.tx.outputs[vout_idx].script_pubkey,
+        false,
+    )?;
 
     let txid = txid_of(&built.tx);
     let escrow_outpoint = OutPoint {

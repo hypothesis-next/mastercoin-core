@@ -14,6 +14,7 @@
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
+pub mod funding_policy;
 pub mod multisig;
 pub mod privacy;
 pub mod receipt_merkle;
@@ -41,6 +42,11 @@ pub use flow::{
     build_settlement_leg, finalize_escrow_spend, next_continuation_outpoint, plan_split_legs,
     sign_escrow_input, txid_of, EscrowFundingResult, EscrowSpendDraft, EscrowTerms, SettlementLeg,
     LOCKTIME_ENABLED_SEQUENCE,
+};
+pub use funding_policy::{
+    classify_address, classify_script_pubkey, ensure_long_lived_funding_address_allowed,
+    ensure_long_lived_funding_script_allowed, is_hash_locked, FundingScriptClass,
+    ALLOW_TAPROOT_FUNDING_OVERRIDE_FLAG,
 };
 pub use multisig::{
     assemble_p2sh_multisig_script_sig, build_multisig_redeem_script,

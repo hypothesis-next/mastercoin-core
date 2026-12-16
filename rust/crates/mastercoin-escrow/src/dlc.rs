@@ -805,6 +805,10 @@ impl DlcFundingScript {
             kind: AddressKind::P2sh(p2sh_hash),
         };
 
+        // Issue #271 Tier-1 enforcement: DLC funding is P2SH-P2WSH by construction;
+        // assert it stays hash-locked so a future script change cannot silently
+        // move long-lived DLC locks into raw-key-at-rest outputs.
+        crate::funding_policy::ensure_long_lived_funding_address_allowed(&address, false)?;
         Ok(Self {
             sorted_pubkeys,
             witness_script,
