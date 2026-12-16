@@ -30,7 +30,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine version label
         id: ver
@@ -136,7 +136,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine version label
         id: ver
@@ -246,7 +246,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine version label
         id: ver

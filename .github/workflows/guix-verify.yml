@@ -98,7 +98,7 @@ jobs:
           df -h /
 
       - name: Checkout workflow ref (for reference hash file)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ref-repo
           fetch-depth: 1
