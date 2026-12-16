@@ -16,6 +16,7 @@
 #include <omnicore/dbtxlist.h>
 #include <omnicore/dex.h>
 #include <omnicore/errors.h>
+#include <omnicore/exoduscrowdsale.h>
 #include <omnicore/log.h>
 #include <omnicore/mdex.h>
 #include <omnicore/mempool.h>
@@ -1524,6 +1525,11 @@ static UniValue omni_listproperties(const JSONRPCRequest& request)
     return response;
 }
 
+//! Purchases of the initial OMNI crowdsale, so the blocks are only read once
+static ExodusCrowdsaleCache exodusCrowdsaleCache([](CBlock& block, const CBlockIndex* pBlockIndex) {
+    return node::ReadBlockFromDisk(block, pBlockIndex, Params().GetConsensus());
+});
+
 /**
  * Serves omni_getcrowdsale for the initial OMNI crowdsale (property 1, and
  * property 2 as its test ecosystem mirror).
@@ -1535,7 +1541,8 @@ static UniValue omni_listproperties(const JSONRPCRequest& request)
  * The fundraiser parameters are taken from the consensus parameters, and
  * the participations are reconstructed by scanning the Exodus block range
  * and re-evaluating the fundraiser's crediting rule for every transaction
- * paying the Exodus crowdsale address (see #1277).
+ * paying the Exodus crowdsale address (see #1277). The result of the scan
+ * is cached, see ExodusCrowdsaleCache.
  */
 static UniValue GetExodusCrowdsaleInfo(uint32_t propertyId, bool showVerbose)
 {
@@ -1546,83 +1553,14 @@ static UniValue GetExodusCrowdsaleInfo(uint32_t propertyId, bool showVerbose)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Property identifier does not exist");
     }
 
-    const int tipHeight = GetActiveChain().Height();
-    const int firstBlock = std::max(params.GENESIS_BLOCK, 0);
-    const int lastBlock = std::min(params.LAST_EXODUS_BLOCK, tipHeight);
-
-    int64_t amountRaised = 0;
-    int64_t tokensIssued = 0;
-    UniValue participanttxs(UniValue::VARR);
-
-    for (int height = firstBlock; height <= lastBlock; ++height) {
-        auto* pBlockIndex = GetActiveChain()[height];
-        if (!pBlockIndex) {
-            break;
-        }
-        CBlock block;
-        if (!node::ReadBlockFromDisk(block, pBlockIndex, Params().GetConsensus())) {
-            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read block from disk");
-        }
-        const unsigned int blockTime = pBlockIndex->GetBlockTime();
-        const CTxDestination& crowdsaleDest = ExodusCrowdsaleAddress(height);
-
-        for (const CTransactionRef& tx : block.vtx) {
-            // mirror HandleExodusPurchase(): the first output paying the
-            // Exodus crowdsale address determines the invested amount
-            int64_t amountInvested = 0;
-            for (const CTxOut& output : tx->vout) {
-                CTxDestination dest;
-                if (ExtractDestination(output.scriptPubKey, dest) && dest == crowdsaleDest) {
-                    amountInvested = output.nValue;
-                    break;
-                }
-            }
-            if (amountInvested <= 0) {
-                continue;
-            }
-            const int64_t amountGenerated = calculateExodusPurchase(amountInvested, blockTime, params);
-            if (amountGenerated <= 0) {
-                continue;
-            }
-
-            amountRaised += amountInvested;
-            tokensIssued += amountGenerated;
-
-            if (showVerbose) {
-                // the sender is the owner of the first input, mirroring the
-                // sender identification of the transaction parser
-                std::string strSender;
-                if (!tx->vin.empty()) {
-                    CTransactionRef txPrev;
-                    int blockPrev;
-                    const CTxIn& txin = tx->vin[0];
-                    if (GetTransaction(txin.prevout.hash, txPrev, blockPrev) &&
-                            txin.prevout.n < txPrev->vout.size()) {
-                        CTxDestination destPrev;
-                        if (ExtractDestination(txPrev->vout[txin.prevout.n].scriptPubKey, destPrev)) {
-                            strSender = EncodeDestination(destPrev);
-                        }
-                    }
-                }
-
-                UniValue participanttx(UniValue::VOBJ);
-                participanttx.pushKV("txid", tx->GetHash().GetHex());
-                participanttx.pushKV("amountsent", FormatDivisibleMP(amountInvested));
-                participanttx.pushKV("participanttokens", FormatMP(propertyId, amountGenerated));
-                participanttx.pushKV("issuertokens", FormatMP(propertyId, 0));
-                participanttx.pushKV("sendingaddress", strSender);
-                participanttx.pushKV("block", height);
-                participanttx.pushKV("blocktime", static_cast<int64_t>(blockTime));
-                participanttxs.push_back(participanttx);
-            }
-        }
+    const auto crowdsale = exodusCrowdsaleCache.Get(GetActiveChain(), params, showVerbose);
+    if (!crowdsale) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to read block from disk");
     }
 
     int64_t startTime = 0;
-    if (firstBlock <= tipHeight) {
-        if (auto blockIndex = GetActiveChain()[firstBlock]) {
-            startTime = blockIndex->GetBlockTime();
-        }
+    if (auto blockIndex = GetActiveChain()[std::max(params.GENESIS_BLOCK, 0)]) {
+        startTime = blockIndex->GetBlockTime();
     }
 
     UniValue response(UniValue::VOBJ);
@@ -1636,14 +1574,39 @@ static UniValue GetExodusCrowdsaleInfo(uint32_t propertyId, bool showVerbose)
     response.pushKV("percenttoissuer", static_cast<uint64_t>(0));
     response.pushKV("starttime", startTime);
     response.pushKV("deadline", static_cast<int64_t>(params.exodusDeadline));
-    response.pushKV("amountraised", FormatDivisibleMP(amountRaised));
-    response.pushKV("tokensissued", FormatMP(propertyId, tokensIssued));
+    response.pushKV("amountraised", FormatDivisibleMP(crowdsale->amountRaised));
+    response.pushKV("tokensissued", FormatMP(propertyId, crowdsale->tokensIssued));
     response.pushKV("issuerbonustokens", FormatMP(propertyId, 0));
     response.pushKV("addedissuertokens", FormatMP(propertyId, 0));
     response.pushKV("closedearly", false);
     response.pushKV("maxtokens", false);
 
     if (showVerbose) {
+        UniValue participanttxs(UniValue::VARR);
+        for (const ExodusParticipation& participation : crowdsale->participations) {
+            // the sender is the owner of the first input, mirroring the
+            // sender identification of the transaction parser
+            std::string strSender;
+            CTransactionRef txPrev;
+            int blockPrev;
+            const COutPoint& prevout = participation.firstInput;
+            if (GetTransaction(prevout.hash, txPrev, blockPrev) && prevout.n < txPrev->vout.size()) {
+                CTxDestination destPrev;
+                if (ExtractDestination(txPrev->vout[prevout.n].scriptPubKey, destPrev)) {
+                    strSender = EncodeDestination(destPrev);
+                }
+            }
+
+            UniValue participanttx(UniValue::VOBJ);
+            participanttx.pushKV("txid", participation.txid.GetHex());
+            participanttx.pushKV("amountsent", FormatDivisibleMP(participation.amountInvested));
+            participanttx.pushKV("participanttokens", FormatMP(propertyId, participation.amountGenerated));
+            participanttx.pushKV("issuertokens", FormatMP(propertyId, 0));
+            participanttx.pushKV("sendingaddress", strSender);
+            participanttx.pushKV("block", participation.block);
+            participanttx.pushKV("blocktime", participation.blockTime);
+            participanttxs.push_back(participanttx);
+        }
         response.pushKV("participanttransactions", participanttxs);
     }
 
