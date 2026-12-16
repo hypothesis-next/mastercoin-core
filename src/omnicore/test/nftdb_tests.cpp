@@ -2,8 +2,11 @@
 #include <omnicore/nftdb.h>
 
 #include <stdint.h>
+#include <algorithm>
+#include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <test/util/setup_common.h>
 
@@ -95,12 +98,71 @@ BOOST_AUTO_TEST_CASE(nftdb_test_sequence)
      * - Move the individual non-fungible token 500 of prop 50 from 'Alice' to 'Bob'
      * - Check that the move was successful
      * - Check that the owner of token ID 500 of prop 50 is 'Bob'
-     * - TODO: Check that address 'Alice' now owns 1-499 and 501-2000 via dump
-     * - TODO: Check that address 'Bob' now owns 500 and 2001-3000 via dump
+     * - Check that address 'Alice' now owns 1-499 and 501-2000
+     * - Check that address 'Bob' now owns 500
+     * - Check that address 'Charles' still owns 2001-4000
+     *   (2001-3000 moved Bob->Charles in Test D and merged with 3001-4000 in Test E)
      */
     BOOST_CHECK_EQUAL("Alice", UITDb->GetNonFungibleTokenValue(50, 500, NonFungibleStorage::RangeIndex));
     BOOST_CHECK(UITDb->MoveNonFungibleTokens(50, 500, 500, "Alice", "Bob"));
     BOOST_CHECK_EQUAL("Bob", UITDb->GetNonFungibleTokenValue(50, 500, NonFungibleStorage::RangeIndex));
+
+    // Alice's range was split: 1-499 and 501-2000 are contiguous, 1-2000 no longer is
+    BOOST_CHECK_EQUAL("Alice", UITDb->GetNonFungibleTokenValueInRange(50, 1, 499));
+    BOOST_CHECK_EQUAL("Alice", UITDb->GetNonFungibleTokenValueInRange(50, 501, 2000));
+    BOOST_CHECK(UITDb->GetNonFungibleTokenValueInRange(50, 1, 2000).empty());
+    BOOST_CHECK_EQUAL("Bob", UITDb->GetNonFungibleTokenValueInRange(50, 500, 500));
+
+    // Range-split ownership after Test F (LevelDB iteration order is not
+    // numeric, so sort copies before comparing exact boundaries)
+    {
+        auto aliceTokens = UITDb->GetAddressNonFungibleTokens(50, "Alice");
+        BOOST_REQUIRE(aliceTokens.count(50) == 1);
+        auto aliceRanges = aliceTokens[50];
+        std::sort(aliceRanges.begin(), aliceRanges.end());
+        BOOST_REQUIRE_EQUAL(aliceRanges.size(), 2U);
+        BOOST_CHECK_EQUAL(aliceRanges[0].first, 1);
+        BOOST_CHECK_EQUAL(aliceRanges[0].second, 499);
+        BOOST_CHECK_EQUAL(aliceRanges[1].first, 501);
+        BOOST_CHECK_EQUAL(aliceRanges[1].second, 2000);
+    }
+    {
+        auto bobTokens = UITDb->GetAddressNonFungibleTokens(50, "Bob");
+        BOOST_REQUIRE(bobTokens.count(50) == 1);
+        auto bobRanges = bobTokens[50];
+        BOOST_REQUIRE_EQUAL(bobRanges.size(), 1U);
+        BOOST_CHECK_EQUAL(bobRanges[0].first, 500);
+        BOOST_CHECK_EQUAL(bobRanges[0].second, 500);
+    }
+    {
+        auto charlesTokens = UITDb->GetAddressNonFungibleTokens(50, "Charles");
+        BOOST_REQUIRE(charlesTokens.count(50) == 1);
+        auto charlesRanges = charlesTokens[50];
+        BOOST_REQUIRE_EQUAL(charlesRanges.size(), 1U);
+        BOOST_CHECK_EQUAL(charlesRanges[0].first, 2001);
+        BOOST_CHECK_EQUAL(charlesRanges[0].second, 4000);
+    }
+    {
+        auto allRanges = UITDb->GetNonFungibleTokenRanges(50);
+        BOOST_REQUIRE_EQUAL(allRanges.size(), 4U);
+        std::sort(allRanges.begin(), allRanges.end(),
+            [](const std::pair<std::string, std::pair<int64_t, int64_t>>& a,
+               const std::pair<std::string, std::pair<int64_t, int64_t>>& b) {
+                return a.second.first < b.second.first;
+            });
+        BOOST_CHECK_EQUAL(allRanges[0].first, "Alice");
+        BOOST_CHECK_EQUAL(allRanges[0].second.first, 1);
+        BOOST_CHECK_EQUAL(allRanges[0].second.second, 499);
+        BOOST_CHECK_EQUAL(allRanges[1].first, "Bob");
+        BOOST_CHECK_EQUAL(allRanges[1].second.first, 500);
+        BOOST_CHECK_EQUAL(allRanges[1].second.second, 500);
+        BOOST_CHECK_EQUAL(allRanges[2].first, "Alice");
+        BOOST_CHECK_EQUAL(allRanges[2].second.first, 501);
+        BOOST_CHECK_EQUAL(allRanges[2].second.second, 2000);
+        BOOST_CHECK_EQUAL(allRanges[3].first, "Charles");
+        BOOST_CHECK_EQUAL(allRanges[3].second.first, 2001);
+        BOOST_CHECK_EQUAL(allRanges[3].second.second, 4000);
+    }
 
     /* Test G:
      * - Check that the owner of token ID 2300 of prop 50 is 'Charles'
@@ -111,10 +173,80 @@ BOOST_AUTO_TEST_CASE(nftdb_test_sequence)
      * - Check that the owner of token ID 2300 of prop 50 is 'Bob'
      * - Check that the owner of token ID 2400 of prop 50 is 'Bob'
      * - Check that the range 2300-2400 is contiguous
+     * - Check that address 'Charles' now owns 2001-2299 and 2401-4000
+     * - Check that address 'Bob' now owns 500 and 2300-2400
+     * - Check that address 'Alice' still owns 1-499 and 501-2000
      */
     BOOST_CHECK_EQUAL("Charles", UITDb->GetNonFungibleTokenValueInRange(50, 2300, 2400));
     BOOST_CHECK(UITDb->MoveNonFungibleTokens(50, 2300, 2400, "Charles", "Bob"));
     BOOST_CHECK_EQUAL("Bob", UITDb->GetNonFungibleTokenValueInRange(50, 2300, 2400));
+
+    // Charles' range was split: 2001-2299 and 2401-4000 are contiguous, 2001-4000 no longer is
+    BOOST_CHECK_EQUAL("Charles", UITDb->GetNonFungibleTokenValueInRange(50, 2001, 2299));
+    BOOST_CHECK_EQUAL("Charles", UITDb->GetNonFungibleTokenValueInRange(50, 2401, 4000));
+    BOOST_CHECK(UITDb->GetNonFungibleTokenValueInRange(50, 2001, 4000).empty());
+
+    // Range-split ownership after Test G
+    {
+        auto charlesTokens = UITDb->GetAddressNonFungibleTokens(50, "Charles");
+        BOOST_REQUIRE(charlesTokens.count(50) == 1);
+        auto charlesRanges = charlesTokens[50];
+        std::sort(charlesRanges.begin(), charlesRanges.end());
+        BOOST_REQUIRE_EQUAL(charlesRanges.size(), 2U);
+        BOOST_CHECK_EQUAL(charlesRanges[0].first, 2001);
+        BOOST_CHECK_EQUAL(charlesRanges[0].second, 2299);
+        BOOST_CHECK_EQUAL(charlesRanges[1].first, 2401);
+        BOOST_CHECK_EQUAL(charlesRanges[1].second, 4000);
+    }
+    {
+        auto bobTokens = UITDb->GetAddressNonFungibleTokens(50, "Bob");
+        BOOST_REQUIRE(bobTokens.count(50) == 1);
+        auto bobRanges = bobTokens[50];
+        std::sort(bobRanges.begin(), bobRanges.end());
+        BOOST_REQUIRE_EQUAL(bobRanges.size(), 2U);
+        BOOST_CHECK_EQUAL(bobRanges[0].first, 500);
+        BOOST_CHECK_EQUAL(bobRanges[0].second, 500);
+        BOOST_CHECK_EQUAL(bobRanges[1].first, 2300);
+        BOOST_CHECK_EQUAL(bobRanges[1].second, 2400);
+    }
+    {
+        auto aliceTokens = UITDb->GetAddressNonFungibleTokens(50, "Alice");
+        BOOST_REQUIRE(aliceTokens.count(50) == 1);
+        auto aliceRanges = aliceTokens[50];
+        std::sort(aliceRanges.begin(), aliceRanges.end());
+        BOOST_REQUIRE_EQUAL(aliceRanges.size(), 2U);
+        BOOST_CHECK_EQUAL(aliceRanges[0].first, 1);
+        BOOST_CHECK_EQUAL(aliceRanges[0].second, 499);
+        BOOST_CHECK_EQUAL(aliceRanges[1].first, 501);
+        BOOST_CHECK_EQUAL(aliceRanges[1].second, 2000);
+    }
+    {
+        auto allRanges = UITDb->GetNonFungibleTokenRanges(50);
+        BOOST_REQUIRE_EQUAL(allRanges.size(), 6U);
+        std::sort(allRanges.begin(), allRanges.end(),
+            [](const std::pair<std::string, std::pair<int64_t, int64_t>>& a,
+               const std::pair<std::string, std::pair<int64_t, int64_t>>& b) {
+                return a.second.first < b.second.first;
+            });
+        BOOST_CHECK_EQUAL(allRanges[0].first, "Alice");
+        BOOST_CHECK_EQUAL(allRanges[0].second.first, 1);
+        BOOST_CHECK_EQUAL(allRanges[0].second.second, 499);
+        BOOST_CHECK_EQUAL(allRanges[1].first, "Bob");
+        BOOST_CHECK_EQUAL(allRanges[1].second.first, 500);
+        BOOST_CHECK_EQUAL(allRanges[1].second.second, 500);
+        BOOST_CHECK_EQUAL(allRanges[2].first, "Alice");
+        BOOST_CHECK_EQUAL(allRanges[2].second.first, 501);
+        BOOST_CHECK_EQUAL(allRanges[2].second.second, 2000);
+        BOOST_CHECK_EQUAL(allRanges[3].first, "Charles");
+        BOOST_CHECK_EQUAL(allRanges[3].second.first, 2001);
+        BOOST_CHECK_EQUAL(allRanges[3].second.second, 2299);
+        BOOST_CHECK_EQUAL(allRanges[4].first, "Bob");
+        BOOST_CHECK_EQUAL(allRanges[4].second.first, 2300);
+        BOOST_CHECK_EQUAL(allRanges[4].second.second, 2400);
+        BOOST_CHECK_EQUAL(allRanges[5].first, "Charles");
+        BOOST_CHECK_EQUAL(allRanges[5].second.first, 2401);
+        BOOST_CHECK_EQUAL(allRanges[5].second.second, 4000);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(nftdb_change_data_overlap_and_max_id)
