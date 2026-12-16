@@ -9,9 +9,6 @@ on:
       - main
       - maintained
   pull_request:
-    branches:
-      - main
-      - maintained
   workflow_dispatch:
 
 permissions:
