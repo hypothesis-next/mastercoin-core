@@ -1049,6 +1049,7 @@ fn parse_and_verify_bridge_state(
         Vec<PendingPegout>,
         BTreeMap<u32, u128>,
         BTreeMap<u32, u128>,
+        Vec<ReserveCredit>,
     ),
     String,
 > {
@@ -1127,6 +1128,7 @@ fn parse_and_verify_bridge_state(
     // Turnstile ledger maps. Absent in pre-ledger state files -> empty = fail-closed.
     let mut reserve_credited: BTreeMap<u32, u128> = BTreeMap::new();
     let mut exits_dispatched: BTreeMap<u32, u128> = BTreeMap::new();
+    let mut reserve_credits: Vec<ReserveCredit> = Vec::new();
     loop {
         scur.skip_ws();
         if scur.consume(b'}') {
@@ -1234,6 +1236,28 @@ fn parse_and_verify_bridge_state(
             "exits_dispatched" if scur.peek() == Some(b'{') => {
                 exits_dispatched = parse_asset_amount_map(&scur.capture_value(0)?)?;
             }
+            "reserve_credits" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut ccur = JsonScan::new(arr);
+                ccur.skip_ws();
+                ccur.consume(b'[');
+                loop {
+                    ccur.skip_ws();
+                    if ccur.consume(b']') {
+                        break;
+                    }
+                    let item = ccur.capture_value(0)?;
+                    reserve_credits.push(parse_reserve_credit(item)?);
+                    ccur.skip_ws();
+                    if ccur.consume(b',') {
+                        continue;
+                    }
+                    if ccur.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in reserve_credits".to_string());
+                }
+            }
             _ => {
                 scur.skip_value(0)?;
             }
@@ -1258,6 +1282,7 @@ fn parse_and_verify_bridge_state(
         pending_pegouts,
         reserve_credited,
         exits_dispatched,
+        reserve_credits,
     ))
 }
 
@@ -1367,6 +1392,77 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
         exit_address: exit_address
             .ok_or_else(|| "missing exit_address in pending_pegout".to_string())?,
         release_after_epoch: release_after_epoch.unwrap_or(0),
+    })
+}
+
+fn parse_reserve_credit(item_json: &str) -> Result<ReserveCredit, String> {
+    let mut cur = JsonScan::new(item_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Err("reserve_credit entry must be an object".to_string());
+    }
+    let mut asset_id: Option<u32> = None;
+    let mut txid: Option<String> = None;
+    let mut height: Option<u64> = None;
+    let mut amount_atomic: Option<u64> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let k = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in reserve_credit".to_string());
+        }
+        cur.skip_ws();
+        match k.as_str() {
+            "asset_id" => {
+                asset_id = Some(
+                    cur.capture_value(0)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "invalid asset_id in reserve_credit".to_string())?,
+                );
+            }
+            "txid" if cur.peek() == Some(b'"') => {
+                txid = Some(cur.parse_string()?);
+            }
+            "height" => {
+                height = Some(
+                    cur.capture_value(0)?
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| "invalid height in reserve_credit".to_string())?,
+                );
+            }
+            "amount_atomic" => {
+                amount_atomic = Some(
+                    cur.capture_value(0)?
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| "invalid amount_atomic in reserve_credit".to_string())?,
+                );
+            }
+            _ => {
+                cur.skip_value(0)?;
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in reserve_credit".to_string());
+    }
+    Ok(ReserveCredit {
+        asset_id: asset_id.ok_or_else(|| "missing asset_id in reserve_credit".to_string())?,
+        txid: txid.ok_or_else(|| "missing txid in reserve_credit".to_string())?,
+        height: height.ok_or_else(|| "missing height in reserve_credit".to_string())?,
+        amount_atomic: amount_atomic
+            .ok_or_else(|| "missing amount_atomic in reserve_credit".to_string())?,
     })
 }
 
@@ -2128,7 +2224,7 @@ mod turnstile_tests {
     #[test]
     fn exit_exactly_at_reserve_passes_and_reserve_plus_one_fails() {
         let mut w = watcher();
-        w.credit_reserve(1, 1_000);
+        w.credit_reserve(1, "mint-txid-boundary", 100, 1_000);
         assert!(w.queue_pegout(exit(1, 1_001)).is_err(), "reserve+1 must fail");
         assert!(w.queue_pegout(exit(1, 1_000)).is_ok(), "exit == reserve must pass");
         // Reserve is now fully committed by the pending exit.
@@ -2138,7 +2234,7 @@ mod turnstile_tests {
     #[test]
     fn pending_double_count_attempts_fail() {
         let mut w = watcher();
-        w.credit_reserve(31, 500);
+        w.credit_reserve(31, "mint-txid-doublecount", 100, 500);
         assert!(w.queue_pegout(exit(31, 300)).is_ok());
         // Same total split differently must still be counted against the reserve.
         assert!(w.queue_pegout(exit(31, 201)).is_err());
@@ -2173,7 +2269,7 @@ mod turnstile_tests {
             let mut w = watcher()
                 .with_state_file(path.clone())
                 .unwrap();
-            w.credit_reserve(1, 2_500);
+            w.credit_reserve(1, "mint-txid-roundtrip", 101, 2_500);
             w.queue_pegout(exit(1, 2_500)).unwrap();
             w.save_state().unwrap();
         }
