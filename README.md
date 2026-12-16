@@ -151,6 +151,19 @@ python3 test/functional/test_runner.py \
 *(Note: `omni_freedexspec.py` skips automatically when compiled without BDB.
 For C++ parser libFuzzer harnesses, see [doc/mastercoin/fuzzing-omni.md](doc/mastercoin/fuzzing-omni.md).)*
 
+## How this code is made
+
+- **Development is AI-assisted.** Almost all of the code in this repository was
+  written and checked with AI tools.
+- **The Lead Maintainer is accountable.** Antony Vo, Lead Maintainer, is
+  accountable for what gets merged.
+- **Automated QA is not independent review.** The automated QA that checks pull
+  requests is also done by AI, so it does not count as independent review.
+- **Mainnet needs outside review.** Nothing new is activated on mainnet without
+  outside human review and an audit. Until then, QSB and the Mastercoin v2
+  features stay signet-only. Consensus changes are held to the review rule in
+  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule).
+
 ---
 
 ## Contributing & Spec Review

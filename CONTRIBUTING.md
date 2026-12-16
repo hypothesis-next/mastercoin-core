@@ -208,6 +208,37 @@ follow the same rules as any other PR, plus:
    has read. Review and understand every change before submitting it, keep
    each PR to one logical change, and expect unreviewed bulk PRs to be closed.
 
+Consensus review rule
+---------------------
+
+Consensus code is held to a higher bar than the rest of the repository,
+because most changes here are written and checked with AI tools and the
+automated QA is itself AI (see
+[How this code is made](README.md#how-this-code-is-made)).
+
+Any change that touches how Mastercoin state is computed from the chain
+(parsing, validation, balances, or activation) needs all of the following
+before it is merged:
+
+1. **A spec section** in [`doc/mastercoin/MASTERCOIN-SPEC.md`](doc/mastercoin/MASTERCOIN-SPEC.md)
+   that describes the behavior.
+2. **Tests derived from the spec**, not only from the implementation.
+3. **A signet run**, with the result reported in the PR.
+4. **Approval from at least one human reviewer** who is neither the author
+   nor the maintainer.
+
+**Exception — inert changes only.** A consensus change whose mainnet
+activation remains parked (activation height at `NEVER_ACTIVATED_BLOCK`,
+fail-closed defaults) may merge on maintainer approval without the
+outside-human approval in item 4, provided the PR states on its face that
+the exception was used and why no outside reviewer was available. The
+exception never applies to an activation, a change to live consensus
+rules, or a change to the activation mechanism itself — those always
+require the outside human, with no exception and no time limit.
+
+Docs, tooling, the explorer, and the playground keep the normal process
+described above.
+
 Stalled PRs
 -----------
 
