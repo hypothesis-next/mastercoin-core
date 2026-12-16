@@ -600,11 +600,13 @@ mod tests {
         reference: Option<&str>,
         payload: OmniPayload,
     ) -> ParsedOmniTx {
+        let raw_payload = payload.encode();
         ParsedOmniTx {
             txid: format!("{:02x}", txid_byte).repeat(32),
             sender: sender.to_string(),
             reference: reference.map(str::to_string),
             stm_outputs: BTreeMap::new(),
+            raw_payload,
             payload,
         }
     }

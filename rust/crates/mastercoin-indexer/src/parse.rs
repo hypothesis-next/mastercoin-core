@@ -153,6 +153,11 @@ pub struct ParsedOmniTx {
     /// Map of `vout_idx -> address` for `SendToMany` (`addValidStmAddress` in `omnicore.cpp:986`).
     pub stm_outputs: BTreeMap<u8, String>,
     pub payload: OmniPayload,
+    /// Raw Class C payload bytes exactly as they appeared on chain (without the 4-byte
+    /// `"omni"` marker). Decode+re-encode does not round-trip for every historical
+    /// payload (e.g. version 0 DEx sells gain a `sub_action` byte, trailing bytes are
+    /// dropped), so `omni_getpayload` serves these bytes, matching `omnicored`.
+    pub raw_payload: Vec<u8>,
 }
 
 /// Extract an Omni Class C transaction from a decoded Bitcoin `Transaction`.
@@ -207,5 +212,6 @@ pub fn parse_class_c_tx(
         reference,
         stm_outputs,
         payload,
+        raw_payload,
     }))
 }

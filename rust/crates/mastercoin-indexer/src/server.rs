@@ -1241,12 +1241,15 @@ fn dispatch_omni_method(
                     ),
                 );
             }
-            // `address_tx_history` is already most-recent-first like `omnicored`;
-            // `skip` applies before `count`, and both operate on indexed Omni
-            // transactions only (Bitcoin-only touches are never indexed).
+            // `count == 0` short-circuits before touching the index at all.
+            if count == 0 {
+                return (200, rpc_ok(id_json, "[]"));
+            }
+            // `address_tx_history` is already most-recent-first like `omnicored`
+            // and lazy, so `skip`/`take` bound the index walk; both operate on
+            // indexed Omni transactions only (Bitcoin-only touches are never indexed).
             let items: Vec<String> = state
                 .address_tx_history(addr, startblock, endblock)
-                .into_iter()
                 .skip(skip as usize)
                 .take(count as usize)
                 .map(|rec| format_indexed_tx_json(state, rec))
@@ -1969,70 +1972,78 @@ mod history_rpc_tests {
         let tx_trade = "33".repeat(32);
 
         // 1. Valid managed issuance at height 105
+        let issue_payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Finance".to_string(),
+            subcategory: "USD".to_string(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
         let res_issue = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_issue.clone(),
                 sender: "alice".to_string(),
                 reference: None,
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::IssuanceManaged {
-                    ecosystem: 1,
-                    property_type: 2,
-                    previous_property_id: 0,
-                    category: "Finance".to_string(),
-                    subcategory: "USD".to_string(),
-                    name: "TestUSD".to_string(),
-                    url: String::new(),
-                    data: String::new(),
-                },
+                raw_payload: issue_payload.encode(),
+                payload: issue_payload,
             },
             105,
         );
         assert!(res_issue.valid);
 
         // 2. Invalid simple send at height 105 (alice has 0 balance)
+        let invalid_payload = OmniPayload::SimpleSend {
+            property_id: 3,
+            amount: 100_000_000,
+        };
         let res_inv = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_invalid.clone(),
                 sender: "alice".to_string(),
                 reference: Some("bob".to_string()),
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::SimpleSend {
-                    property_id: 3,
-                    amount: 100_000_000,
-                },
+                raw_payload: invalid_payload.encode(),
+                payload: invalid_payload,
             },
             105,
         );
         assert!(!res_inv.valid);
 
         // 3. Grant + resting MetaDEx order at height 106
+        let grant_payload = OmniPayload::Grant {
+            property_id: 3,
+            amount: 500_000_000,
+            info: String::new(),
+        };
         let _ = state.apply_tx(
             &ParsedOmniTx {
                 txid: "44".repeat(32),
                 sender: "alice".to_string(),
                 reference: Some("alice".to_string()),
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::Grant {
-                    property_id: 3,
-                    amount: 500_000_000,
-                    info: String::new(),
-                },
+                raw_payload: grant_payload.encode(),
+                payload: grant_payload,
             },
             106,
         );
+        let trade_payload = OmniPayload::MetaDexTrade {
+            property_for_sale: 3,
+            amount_for_sale: 200_000_000,
+            property_desired: 1,
+            amount_desired: 100_000_000,
+        };
         let res_trade = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_trade.clone(),
                 sender: "alice".to_string(),
                 reference: None,
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::MetaDexTrade {
-                    property_for_sale: 3,
-                    amount_for_sale: 200_000_000,
-                    property_desired: 1,
-                    amount_desired: 100_000_000,
-                },
+                raw_payload: trade_payload.encode(),
+                payload: trade_payload,
             },
             106,
         );
@@ -2113,22 +2124,24 @@ mod history_rpc_tests {
         let tx_grant = "44".repeat(32);
 
         // Two indexed txs at height 105 (valid issuance + invalid send), one grant at 106.
+        let issue_payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Finance".to_string(),
+            subcategory: "USD".to_string(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
         let res_issue = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_issue.clone(),
                 sender: "alice".to_string(),
                 reference: None,
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::IssuanceManaged {
-                    ecosystem: 1,
-                    property_type: 2,
-                    previous_property_id: 0,
-                    category: "Finance".to_string(),
-                    subcategory: "USD".to_string(),
-                    name: "TestUSD".to_string(),
-                    url: String::new(),
-                    data: String::new(),
-                },
+                raw_payload: issue_payload.encode(),
+                payload: issue_payload,
             },
             105,
         );
@@ -2143,22 +2156,25 @@ mod history_rpc_tests {
                 sender: "alice".to_string(),
                 reference: Some("bob".to_string()),
                 stm_outputs: BTreeMap::new(),
+                raw_payload: send_payload.encode(),
                 payload: send_payload.clone(),
             },
             105,
         );
         assert!(!res_send.valid);
+        let grant_payload = OmniPayload::Grant {
+            property_id: 3,
+            amount: 500_000_000,
+            info: String::new(),
+        };
         let res_grant = state.apply_tx(
             &ParsedOmniTx {
                 txid: tx_grant.clone(),
                 sender: "alice".to_string(),
                 reference: Some("alice".to_string()),
                 stm_outputs: BTreeMap::new(),
-                payload: OmniPayload::Grant {
-                    property_id: 3,
-                    amount: 500_000_000,
-                    info: String::new(),
-                },
+                raw_payload: grant_payload.encode(),
+                payload: grant_payload,
             },
             106,
         );
@@ -2338,6 +2354,256 @@ mod history_rpc_tests {
     }
 
     #[test]
+    fn test_rpc_omni_getpayload_serves_raw_onchain_bytes() {
+        use crate::parse::parse_class_c_tx;
+        use mastercoin_wire::script::omni_class_c_script;
+        use mastercoin_wire::{hex, Address, OutPoint, Transaction, TxIn, TxOut};
+
+        let recip = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest);
+        let sender = Address::p2pkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
+
+        // Build a Class C tx whose OP_RETURN carries `raw_hex` verbatim, like a
+        // real historical transaction, and parse it through the production path.
+        let parse_raw = |raw_hex: &str| {
+            let raw = hex::decode(raw_hex).unwrap();
+            let tx = Transaction {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: [0x11; 32],
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffe,
+                    witness: Vec::new(),
+                }],
+                outputs: vec![
+                    TxOut {
+                        value: 0,
+                        script_pubkey: omni_class_c_script(&raw, true).unwrap(),
+                    },
+                    TxOut {
+                        value: 546,
+                        script_pubkey: recip.script_pubkey(),
+                    },
+                ],
+                lock_time: 0,
+            };
+            parse_class_c_tx(&tx, sender.clone(), Network::Regtest)
+                .expect("parse must succeed")
+                .expect("must be an omni tx")
+        };
+
+        // 1. Version 0 DEx sell offer: 33 raw bytes. Re-encoding would emit the
+        // 34-byte version 1 form with a `sub_action` byte appended.
+        let dex_raw = "00000014000000010000000005f5e1000000000001312d000a0000000000002710";
+        let dex = parse_raw(dex_raw);
+        assert_eq!(hex::encode(&dex.raw_payload), dex_raw);
+        assert_eq!(
+            hex::encode(&dex.payload.encode()),
+            "00010014000000010000000005f5e1000000000001312d000a000000000000271000"
+        );
+
+        // 2. Simple send with trailing bytes: 20 raw bytes. Re-encoding drops them.
+        let send_raw = "00000000000000020000000000989680deadbeef";
+        let send = parse_raw(send_raw);
+        assert_eq!(hex::encode(&send.raw_payload), send_raw);
+        assert_eq!(
+            hex::encode(&send.payload.encode()),
+            "00000000000000020000000000989680"
+        );
+
+        let mut state = OmniState::new(Network::Regtest);
+        state.tip_height = 120;
+        state.apply_tx(&dex, 105);
+        state.apply_tx(&send, 105);
+
+        for (parsed, raw_hex, size) in [(&dex, dex_raw, 33), (&send, send_raw, 20)] {
+            let (st, body) = dispatch_omni_method(
+                "omni_getpayload",
+                &[JsonParam::Str(parsed.txid.clone())],
+                "1",
+                &state,
+            );
+            assert_eq!(st, 200, "got: {body}");
+            assert!(
+                body.contains(&format!("\"payload\":\"{}\"", raw_hex)),
+                "got: {body}"
+            );
+            assert!(
+                body.contains(&format!("\"payloadsize\":{}", size)),
+                "got: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rpc_omni_getaddresstxhistory_indexes_send_to_many_recipients() {
+        use crate::state::ReorgSafeIndexer;
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        // Fund alice: managed issuance of property 3 plus a self-send grant.
+        let issue_payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: "Finance".to_string(),
+            subcategory: "USD".to_string(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
+        let grant_payload = OmniPayload::Grant {
+            property_id: 3,
+            amount: 1_000_000_000,
+            info: String::new(),
+        };
+        let r105 = idx.connect_block(
+            105,
+            "h105".into(),
+            &[
+                ParsedOmniTx {
+                    txid: "11".repeat(32),
+                    sender: "alice".to_string(),
+                    reference: None,
+                    stm_outputs: BTreeMap::new(),
+                    raw_payload: issue_payload.encode(),
+                    payload: issue_payload,
+                },
+                ParsedOmniTx {
+                    txid: "22".repeat(32),
+                    sender: "alice".to_string(),
+                    reference: Some("alice".to_string()),
+                    stm_outputs: BTreeMap::new(),
+                    raw_payload: grant_payload.encode(),
+                    payload: grant_payload,
+                },
+            ],
+        );
+        assert!(r105.iter().all(|r| r.valid), "{r105:?}");
+
+        // Type 7 paying three addresses. The reference overlaps one leg (the
+        // highest vout), as production parsing would set it, exercising dedup:
+        // that recipient must still see the tx exactly once.
+        let mut stm_outputs = BTreeMap::new();
+        stm_outputs.insert(1u8, "bob".to_string());
+        stm_outputs.insert(2u8, "carol".to_string());
+        stm_outputs.insert(3u8, "dave".to_string());
+        let stm_payload = OmniPayload::SendToMany {
+            property_id: 3,
+            outputs: vec![(1, 100_000_000), (2, 100_000_000), (3, 100_000_000)],
+        };
+        let tx_stm = "77".repeat(32);
+        let r106 = idx.connect_block(
+            106,
+            "h106".into(),
+            &[ParsedOmniTx {
+                txid: tx_stm.clone(),
+                sender: "alice".to_string(),
+                reference: Some("dave".to_string()),
+                stm_outputs,
+                raw_payload: stm_payload.encode(),
+                payload: stm_payload,
+            }],
+        );
+        assert!(r106[0].valid, "{r106:?}");
+
+        for addr in ["alice", "bob", "carol", "dave"] {
+            let (st, body) = dispatch_omni_method(
+                "omni_getaddresstxhistory",
+                &[JsonParam::Str(addr.to_string())],
+                "1",
+                &idx.state,
+            );
+            assert_eq!(st, 200, "got: {body}");
+            assert!(
+                body.contains(&tx_stm),
+                "{addr} must see the STM tx, got: {body}"
+            );
+            assert_eq!(
+                body.matches(tx_stm.as_str()).count(),
+                1,
+                "{addr} must see the STM tx exactly once, got: {body}"
+            );
+        }
+
+        // An uninvolved address sees nothing.
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("mallory".to_string())],
+            "2",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(!body.contains(&tx_stm), "got: {body}");
+    }
+
+    #[test]
+    fn test_address_tx_history_iterator_bounds_work_and_count_zero() {
+        let mut state = OmniState::new(Network::Regtest);
+        state.tip_height = 500;
+        // 60 indexed sends alice -> bob (invalid for lack of balance, still indexed).
+        for i in 0..60u32 {
+            let payload = OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 1_000,
+            };
+            state.apply_tx(
+                &ParsedOmniTx {
+                    txid: format!("{:064x}", i),
+                    sender: "alice".to_string(),
+                    reference: Some("bob".to_string()),
+                    stm_outputs: BTreeMap::new(),
+                    raw_payload: payload.encode(),
+                    payload,
+                },
+                100,
+            );
+        }
+
+        // Full history stays newest-first with identical contents.
+        let full: Vec<String> = state
+            .address_tx_history("alice", 0, 999_999_999)
+            .map(|rec| rec.txid.clone())
+            .collect();
+        assert_eq!(full.len(), 60);
+        assert_eq!(full[0], format!("{:064x}", 59));
+        assert_eq!(full[59], format!("{:064x}", 0));
+
+        // A small take over the long history returns the same prefix.
+        let page: Vec<String> = state
+            .address_tx_history("alice", 0, 999_999_999)
+            .skip(2)
+            .take(3)
+            .map(|rec| rec.txid.clone())
+            .collect();
+        assert_eq!(page, full[2..5]);
+
+        // The iterator stops early: pulling 3 items walks only 3 records out of 60.
+        let mut pulled = 0u32;
+        let taken: Vec<_> = state
+            .address_tx_history("alice", 0, 999_999_999)
+            .inspect(|_| pulled += 1)
+            .take(3)
+            .collect();
+        assert_eq!(taken.len(), 3);
+        assert_eq!(pulled, 3);
+
+        // count=0 returns [] at once via RPC.
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[
+                JsonParam::Str("alice".to_string()),
+                JsonParam::Num("0".to_string()),
+            ],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+    }
+
+    #[test]
     fn test_rpc_omni_getaddresstxhistory_pagination_filters_and_reorg() {
         use crate::state::ReorgSafeIndexer;
 
@@ -2346,11 +2612,13 @@ mod history_rpc_tests {
                   sender: &str,
                   reference: Option<&str>,
                   payload: OmniPayload| {
+            let raw_payload = payload.encode();
             ParsedOmniTx {
                 txid: txid.to_string(),
                 sender: sender.to_string(),
                 reference: reference.map(|s| s.to_string()),
                 stm_outputs: BTreeMap::new(),
+                raw_payload,
                 payload,
             }
         };
@@ -2718,12 +2986,16 @@ mod history_rpc_tests {
         let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
         let alice = Address::p2pkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
 
-        let mk = |b: u8, payload: OmniPayload| ParsedOmniTx {
-            txid: format!("{:02x}", b).repeat(32),
-            sender: alice.clone(),
-            reference: None,
-            stm_outputs: std::collections::BTreeMap::new(),
-            payload,
+        let mk = |b: u8, payload: OmniPayload| {
+            let raw_payload = payload.encode();
+            ParsedOmniTx {
+                txid: format!("{:02x}", b).repeat(32),
+                sender: alice.clone(),
+                reference: None,
+                stm_outputs: std::collections::BTreeMap::new(),
+                raw_payload,
+                payload,
+            }
         };
 
         idx.connect_block(
@@ -2854,11 +3126,13 @@ mod history_rpc_tests {
         let qsb_dest = "qs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3p7x3v";
 
         let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            let raw_payload = payload.encode();
             ParsedOmniTx {
                 txid: txid.to_string(),
                 sender: sender.to_string(),
                 reference: reference.map(|s| s.to_string()),
                 payload,
+                raw_payload,
                 stm_outputs: std::collections::BTreeMap::new(),
             }
         };

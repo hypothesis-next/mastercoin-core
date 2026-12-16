@@ -211,54 +211,65 @@ mod tests {
         assert_ne!(idx.state.state_hash(), hash_before_103);
 
         // Block 104: MetaDEx 1:1 swap (#4 vs #3) + Freeze Taproot address (33B WITNESS_V1_BYTE)
+        let mint_eur_payload = OmniPayload::Grant {
+            property_id: 4,
+            amount: 200_000_000,
+            info: String::new(),
+        };
         let mint_eur = ParsedOmniTx {
             txid: "aa".repeat(32),
             sender: issuer.encode(),
             reference: None,
             stm_outputs: BTreeMap::new(),
-            payload: OmniPayload::Grant {
-                property_id: 4,
-                amount: 200_000_000,
-                info: String::new(),
-            },
+            raw_payload: mint_eur_payload.encode(),
+            payload: mint_eur_payload,
+        };
+        let maker_payload = OmniPayload::MetaDexTrade {
+            property_for_sale: 4,
+            amount_for_sale: 200_000_000,
+            property_desired: 3,
+            amount_desired: 200_000_000,
         };
         let maker = ParsedOmniTx {
             txid: "bb".repeat(32),
             sender: issuer.encode(),
             reference: None,
             stm_outputs: BTreeMap::new(),
-            payload: OmniPayload::MetaDexTrade {
-                property_for_sale: 4,
-                amount_for_sale: 200_000_000,
-                property_desired: 3,
-                amount_desired: 200_000_000,
-            },
+            raw_payload: maker_payload.encode(),
+            payload: maker_payload,
+        };
+        let taker_payload = OmniPayload::MetaDexTrade {
+            property_for_sale: 3,
+            amount_for_sale: 200_000_000,
+            property_desired: 4,
+            amount_desired: 200_000_000,
         };
         let taker = ParsedOmniTx {
             txid: "cc".repeat(32),
             sender: taproot_user.encode(),
             reference: None,
             stm_outputs: BTreeMap::new(),
-            payload: OmniPayload::MetaDexTrade {
-                property_for_sale: 3,
-                amount_for_sale: 200_000_000,
-                property_desired: 4,
-                amount_desired: 200_000_000,
-            },
+            raw_payload: taker_payload.encode(),
+            payload: taker_payload,
         };
+        let en_freeze_payload = OmniPayload::EnableFreezing { property_id: 3 };
         let en_freeze = ParsedOmniTx {
             txid: "dd".repeat(32),
             sender: issuer.encode(),
             reference: None,
             stm_outputs: BTreeMap::new(),
-            payload: OmniPayload::EnableFreezing { property_id: 3 },
+            raw_payload: en_freeze_payload.encode(),
+            payload: en_freeze_payload,
         };
+        let freeze_tr_payload =
+            OmniPayload::freeze_tokens_for_address(3, 0, &taproot_user.encode()).unwrap();
         let freeze_tr = ParsedOmniTx {
             txid: "ee".repeat(32),
             sender: issuer.encode(),
             reference: None,
             stm_outputs: BTreeMap::new(),
-            payload: OmniPayload::freeze_tokens_for_address(3, 0, &taproot_user.encode()).unwrap(),
+            raw_payload: freeze_tr_payload.encode(),
+            payload: freeze_tr_payload,
         };
         let r104 = idx.connect_block(
             104,
@@ -385,11 +396,13 @@ mod tests {
         let carol = Address::p2tr_from_xonly(&[0x55; 32], Network::Regtest).encode();
 
         let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            let raw_payload = payload.encode();
             ParsedOmniTx {
                 txid: txid.to_string(),
                 sender: sender.to_string(),
                 reference: reference.map(|s| s.to_string()),
                 stm_outputs: BTreeMap::new(),
+                raw_payload,
                 payload,
             }
         };
@@ -665,11 +678,13 @@ mod tests {
         let alice = Address::p2tr_from_xonly(&[0x44; 32], Network::Regtest).encode();
 
         let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            let raw_payload = payload.encode();
             ParsedOmniTx {
                 txid: txid.to_string(),
                 sender: sender.to_string(),
                 reference: reference.map(|s| s.to_string()),
                 stm_outputs: BTreeMap::new(),
+                raw_payload,
                 payload,
             }
         };
@@ -877,11 +892,13 @@ mod tests {
         let oracle2 = Address::p2tr_from_xonly(&[0x55; 32], Network::Regtest).encode();
 
         let ptx = |txid: &str, sender: &str, reference: Option<&str>, payload: OmniPayload| {
+            let raw_payload = payload.encode();
             ParsedOmniTx {
                 txid: txid.to_string(),
                 sender: sender.to_string(),
                 reference: reference.map(|s| s.to_string()),
                 stm_outputs: BTreeMap::new(),
+                raw_payload,
                 payload,
             }
         };
@@ -1439,11 +1456,13 @@ mod tests {
         reference: Option<&str>,
         payload: OmniPayload,
     ) -> ParsedOmniTx {
+        let raw_payload = payload.encode();
         ParsedOmniTx {
             txid: txid.to_string(),
             sender: sender.to_string(),
             reference: reference.map(String::from),
             stm_outputs: BTreeMap::new(),
+            raw_payload,
             payload,
         }
     }
