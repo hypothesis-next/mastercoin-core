@@ -82,6 +82,7 @@ fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
     })
 }
 
+#[derive(Debug)]
 struct CommonFlags {
     funding: IssuerFunding,
     proxy: Option<SocketAddr>,
