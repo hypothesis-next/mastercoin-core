@@ -20,7 +20,7 @@
 //! height, never the age of the coin being spent.
 //!
 //! DEDUP NOTE (for review): part (a) (`feat/swap-omni-p2sh-leg-a`) was not present on
-//! this branch, so [`OmniP2shLockDescriptor`] below is a minimal local copy of the part
+//! this branch, so [`OmniP2shSpendLockDescriptor`] below is a minimal local copy of the part
 //! (a) HTLC redeem script, updated to the agreed post-review layout
 //! (`OP_IF OP_SIZE <0x20> OP_EQUALVERIFY OP_SHA256 <H> OP_EQUALVERIFY <taker_pk>
 //! OP_CHECKSIG OP_ELSE <refund_locktime> OP_CHECKLOCKTIMEVERIFY OP_DROP <maker_pk>
@@ -94,7 +94,7 @@ fn wire_err(e: mastercoin_wire::error::WireError) -> SwapError {
 /// encoding of the absolute block-height refund deadline. See the module-level DEDUP
 /// NOTE.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OmniP2shLockDescriptor {
+pub struct OmniP2shSpendLockDescriptor {
     pub taker_pubkey: [u8; 33],
     pub maker_pubkey: [u8; 33],
     pub preimage_hash: [u8; 32],
@@ -104,7 +104,7 @@ pub struct OmniP2shLockDescriptor {
     pub script_pubkey: Vec<u8>,
 }
 
-impl OmniP2shLockDescriptor {
+impl OmniP2shSpendLockDescriptor {
     pub fn new(
         taker_pubkey: [u8; 33],
         maker_pubkey: [u8; 33],
@@ -239,7 +239,7 @@ fn networks_compatible(declared: Network, decoded: Network, kind: &AddressKind) 
 /// [`OmniP2shSpend::claim_dest_script`]).
 #[derive(Clone, Debug)]
 pub struct OmniP2shSpend {
-    pub lock: OmniP2shLockDescriptor,
+    pub lock: OmniP2shSpendLockDescriptor,
     pub funding_outpoint: OutPoint,
     pub funding_btc_sats: u64,
     pub property_id: u32,
@@ -591,7 +591,7 @@ mod tests {
         let taker_pk = taker_sk.compressed_pubkey();
         let maker_pk = maker_sk.compressed_pubkey();
         let preimage = sha256(b"p2sh-swap-test-preimage");
-        let lock = OmniP2shLockDescriptor::new(
+        let lock = OmniP2shSpendLockDescriptor::new(
             taker_pk,
             maker_pk,
             sha256(&preimage),
@@ -1246,7 +1246,7 @@ mod tests {
         // CSV foot-gun values 65536/65680, which are ordinary valid heights here.
         for locktime in [1u32, 144, 65_536, 65_680, 499_999_999] {
             assert!(
-                OmniP2shLockDescriptor::new(taker_pk, maker_pk, h, locktime).is_ok(),
+                OmniP2shSpendLockDescriptor::new(taker_pk, maker_pk, h, locktime).is_ok(),
                 "locktime {locktime} must be accepted"
             );
         }
@@ -1254,13 +1254,13 @@ mod tests {
         // which this height-based HTLC never uses.
         for locktime in [0u32, 500_000_000, 600_000_000, u32::MAX] {
             assert_invalid_proof(
-                OmniP2shLockDescriptor::new(taker_pk, maker_pk, h, locktime),
+                OmniP2shSpendLockDescriptor::new(taker_pk, maker_pk, h, locktime),
                 "refund_locktime",
             );
         }
         // The old CSV bug class (only the low 16 bits effective) cannot recur: 65680
         // must encode as the full 3-byte script number 0x010090, not truncated to 144.
-        let desc = OmniP2shLockDescriptor::new(taker_pk, maker_pk, h, 65_680).unwrap();
+        let desc = OmniP2shSpendLockDescriptor::new(taker_pk, maker_pk, h, 65_680).unwrap();
         let needle = [0x67u8, 0x03, 0x90, 0x00, 0x01, 0xb1]; // OP_ELSE <push> OP_CLTV
         assert!(
             desc.redeem_script
@@ -1269,8 +1269,8 @@ mod tests {
             "65680 must encode as the full push 0x03 0x90 0x00 0x01 before OP_CLTV"
         );
         // Bad pubkeys and out-of-bounds sighash index stay rejected.
-        assert!(OmniP2shLockDescriptor::new([0u8; 33], maker_pk, h, 900_000).is_err());
-        assert!(OmniP2shLockDescriptor::new(taker_pk, [0u8; 33], h, 900_000).is_err());
+        assert!(OmniP2shSpendLockDescriptor::new([0u8; 33], maker_pk, h, 900_000).is_err());
+        assert!(OmniP2shSpendLockDescriptor::new(taker_pk, [0u8; 33], h, 900_000).is_err());
         assert!(legacy_p2sh_sighash(&test_spend(10_000, 500).0.claim_tx_template().unwrap(), 7, &[])
             .is_err());
     }
