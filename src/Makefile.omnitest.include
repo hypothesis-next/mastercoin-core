@@ -15,6 +15,7 @@ OMNICORE_TEST_CPP = \
   omnicore/test/encoding_c_tests.cpp \
   omnicore/test/error_str_tests.cpp \
   omnicore/test/exodus_tests.cpp \
+  omnicore/test/exoduscrowdsale_tests.cpp \
   omnicore/test/iterator_tests.cpp \
   omnicore/test/lock_tests.cpp \
   omnicore/test/marker_tests.cpp \

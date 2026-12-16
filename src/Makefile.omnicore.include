@@ -16,6 +16,7 @@ OMNICORE_H = \
   omnicore/dex.h \
   omnicore/encoding.h \
   omnicore/errors.h \
+  omnicore/exoduscrowdsale.h \
   omnicore/log.h \
   omnicore/mdex.h \
   omnicore/mempool.h \
@@ -74,6 +75,7 @@ OMNICORE_CPP = \
   omnicore/dbtxlist.cpp \
   omnicore/dex.cpp \
   omnicore/encoding.cpp \
+  omnicore/exoduscrowdsale.cpp \
   omnicore/log.cpp \
   omnicore/mdex.cpp \
   omnicore/mempool.cpp \
