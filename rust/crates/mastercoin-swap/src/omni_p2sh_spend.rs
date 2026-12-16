@@ -74,6 +74,12 @@ pub const MIN_REFUND_LOCKTIME: u32 = 1;
 /// tokens to the Exodus marker address instead of the intended recipient.
 pub const EXODUS_ADDRESS: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
 
+/// Testnet/regtest Exodus address: the off-mainnet counterpart of
+/// [`EXODUS_ADDRESS`]. Testnet and regtest share Base58 version bytes, so this
+/// address is valid on both test networks and must be rejected there (and, like
+/// the mainnet Exodus, on every network).
+pub const EXODUS_TESTNET_ADDRESS: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
+
 fn wire_err(e: mastercoin_wire::error::WireError) -> SwapError {
     SwapError::InvalidProof(format!("omni P2SH spend script error: {e}"))
 }
@@ -197,6 +203,20 @@ fn exodus_script_pubkey() -> Vec<u8> {
         .script_pubkey()
 }
 
+fn exodus_testnet_script_pubkey() -> Vec<u8> {
+    Address::parse(EXODUS_TESTNET_ADDRESS)
+        .expect("testnet Exodus address literal is a valid testnet P2PKH address")
+        .script_pubkey()
+}
+
+/// True when `script` pays either network's Exodus address (mainnet or
+/// testnet/regtest). Both are rejected on every network: the P2PKH script does
+/// not carry the Base58 version byte, so the check is network-independent.
+fn is_exodus_script(script: &[u8]) -> bool {
+    script == exodus_script_pubkey().as_slice()
+        || script == exodus_testnet_script_pubkey().as_slice()
+}
+
 /// Testnet and regtest share Base58Check version bytes (`0x6f` P2PKH / `0xc4` P2SH),
 /// so [`Address::parse`] reports either as [`Network::Testnet`]; only Bech32(m)
 /// (`tb1...` vs `bcrt1...`) distinguishes them. Accept a Base58 address on either test
@@ -246,7 +266,8 @@ impl OmniP2shSpend {
     /// Rejects (before signing):
     /// - empty addresses;
     /// - addresses that fail to decode;
-    /// - the Exodus address and the lock address itself, on every network;
+    /// - either network's Exodus address (mainnet or testnet/regtest) and the
+    ///   lock address itself, on every network;
     /// - addresses decoded for a different network than the swap (a Base58 address
     ///   is accepted on either test network since they share version bytes);
     /// - for the taker on mainnet, witness (SegWit/Taproot) destinations: mainnet
@@ -275,7 +296,7 @@ impl OmniP2shSpend {
                 "Omni P2SH {role} destination {trimmed} derives an empty script"
             )));
         }
-        if script == exodus_script_pubkey() {
+        if is_exodus_script(&script) {
             return Err(SwapError::InvalidProof(format!(
                 "Omni P2SH {role} destination must not be the Exodus address"
             )));
@@ -1122,6 +1143,60 @@ mod tests {
             // Control: the valid fixtures still pass on both networks.
             assert!(spend.claim_tx_template().is_ok());
             assert!(spend.refund_tx_template().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_both_exodus_addresses_rejected_on_every_network() {
+        // F2 attack regression: the testnet/regtest Exodus shares Base58 version
+        // bytes with regtest, so a mainnet-only Exodus check accepted it as a
+        // taker claim or maker refund destination on testnet/regtest swaps and
+        // `omnicored` would have misrouted the tokens. Either network's Exodus
+        // must be refused, for both roles, on every swap network.
+        // Use literal addresses (not the production constants) pinned to the
+        // known Exodus HASH160s, so a typo in a production constant cannot make
+        // this test pass vacuously.
+        let mainnet_exodus = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+        let testnet_exodus = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
+        let parsed_mainnet = Address::parse(mainnet_exodus).unwrap();
+        assert_eq!(
+            parsed_mainnet.kind,
+            AddressKind::P2pkh([
+                0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b, 0xcb,
+                0x67, 0xeb, 0x2b, 0x23, 0x39, 0xd2, 0x42,
+            ])
+        );
+        let parsed_testnet = Address::parse(testnet_exodus).unwrap();
+        assert_eq!(
+            parsed_testnet.kind,
+            AddressKind::P2pkh([
+                0x64, 0x3c, 0xe1, 0x2b, 0x15, 0x90, 0x63, 0x30, 0x77, 0xb8, 0x62, 0x03, 0x16,
+                0xf4, 0x3a, 0x93, 0x62, 0xef, 0x18, 0xe5,
+            ])
+        );
+
+        for network in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            let (spend, preimage) = test_spend_on_network(10_000, 500, network);
+            let (taker_sk, maker_sk) = test_keys();
+            // Control: the valid fixtures still pass on this network.
+            assert!(spend.claim_dest_script().is_ok());
+            assert!(spend.refund_dest_script().is_ok());
+            for exodus in [mainnet_exodus, testnet_exodus] {
+                // As taker claim destination: script resolution, template and
+                // signer all refuse with the Exodus error.
+                let mut s = spend.clone();
+                s.claim_dest_address = exodus.to_string();
+                assert_invalid_proof(s.claim_dest_script(), "Exodus");
+                assert_invalid_proof(s.claim_tx_template(), "Exodus");
+                assert_invalid_proof(s.sign_claim(&taker_sk, &preimage), "Exodus");
+                // As maker refund destination: script resolution, template and
+                // signer all refuse with the Exodus error.
+                let mut s = spend.clone();
+                s.refund_dest_address = exodus.to_string();
+                assert_invalid_proof(s.refund_dest_script(), "Exodus");
+                assert_invalid_proof(s.refund_tx_template(), "Exodus");
+                assert_invalid_proof(s.sign_refund(&maker_sk), "Exodus");
+            }
         }
     }
 
