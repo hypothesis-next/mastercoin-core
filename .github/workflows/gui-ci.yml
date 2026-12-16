@@ -8,9 +8,6 @@ on:
       - maintained
       - 'ci/**'
   pull_request:
-    branches:
-      - main
-      - maintained
   workflow_dispatch:
 
 permissions:
