@@ -637,6 +637,35 @@ fn extract_raw_params_slice(obj: &str) -> Result<&str, String> {
     Err("unterminated params array".to_string())
 }
 
+/// Fail-closed guard for history RPCs served from the query indexes
+/// (`tx_history` / `block_txs` / `address_txs`). After a snapshot load (or a
+/// partial `--from-height` sync) those indexes hold nothing below
+/// `query_indexed_from_height`, so a query reaching below it must error (`-8`,
+/// like the other fail-closed parameter guards in this dispatcher) instead of
+/// returning a bare `[]` that a client cannot tell apart from "no activity".
+/// Fully covered queries (and every query on a genesis sync, where the height
+/// is `0`) return `None` here and keep their existing array result shape.
+fn history_not_indexed_error(
+    id_json: &str,
+    state: &OmniState,
+    first_height: u32,
+) -> Option<(u16, String)> {
+    if state.query_index_covers(first_height) {
+        return None;
+    }
+    Some((
+        500,
+        rpc_err(
+            id_json,
+            -8,
+            &format!(
+                "transaction history incomplete: history prior to height {} was not indexed; resync from genesis or query heights >= {}",
+                state.query_indexed_from_height, state.query_indexed_from_height
+            ),
+        ),
+    ))
+}
+
 fn dispatch_omni_method(
     method: &str,
     params: &[JsonParam],
@@ -1161,6 +1190,9 @@ fn dispatch_omni_method(
             if height > state.tip_height {
                 return (500, rpc_err(id_json, -8, "Block height is out of range"));
             }
+            if let Some(err) = history_not_indexed_error(id_json, state, height) {
+                return err;
+            }
             let items: Vec<String> = state
                 .block_txs
                 .get(&height)
@@ -1198,6 +1230,9 @@ fn dispatch_omni_method(
                         "firstblock must not be greater than lastblock",
                     ),
                 );
+            }
+            if let Some(err) = history_not_indexed_error(id_json, state, first) {
+                return err;
             }
             // `u64` span math cannot overflow for `u32` bounds.
             let span = u64::from(last) - u64::from(first) + 1;
@@ -1328,6 +1363,11 @@ fn dispatch_omni_method(
                         "startblock must not be greater than endblock",
                     ),
                 );
+            }
+            // Fail closed before the `count == 0` shortcut: any range reaching
+            // below the indexed-from height is unanswerable, `[]` included.
+            if let Some(err) = history_not_indexed_error(id_json, state, startblock) {
+                return err;
             }
             // `count == 0` short-circuits before touching the index at all.
             if count == 0 {
@@ -3525,6 +3565,247 @@ mod history_rpc_tests {
             "rolled-back tx must be gone, got: {body}"
         );
         assert!(body.contains(&tx_s2), "got: {body}");
+    }
+
+    #[test]
+    fn test_rpc_omni_history_after_snapshot_restore_fails_closed_below_indexed_from() {
+        use crate::state::ReorgSafeIndexer;
+
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 8);
+        assert_eq!(idx.state.query_indexed_from_height, 0);
+        let mk = |txid: &str,
+                  sender: &str,
+                  reference: Option<&str>,
+                  payload: OmniPayload| {
+            let raw_payload = payload.encode();
+            ParsedOmniTx {
+                txid: txid.to_string(),
+                sender: sender.to_string(),
+                reference: reference.map(|s| s.to_string()),
+                stm_outputs: BTreeMap::new(),
+                raw_payload,
+                payload,
+            }
+        };
+        let tx_issue = "11".repeat(32);
+        let tx_grant = "22".repeat(32);
+        let tx_s1 = "aa".repeat(32);
+        let tx_s2 = "bb".repeat(32);
+        let tx_s3 = "cc".repeat(32);
+        let tx_s4 = "dd".repeat(32);
+
+        // Pre-snapshot history at heights 105-106.
+        let b105 = vec![
+            mk(
+                &tx_issue,
+                "alice",
+                None,
+                OmniPayload::IssuanceManaged {
+                    ecosystem: 1,
+                    property_type: 2,
+                    previous_property_id: 0,
+                    category: "Finance".to_string(),
+                    subcategory: "USD".to_string(),
+                    name: "TestUSD".to_string(),
+                    url: String::new(),
+                    data: String::new(),
+                },
+            ),
+            mk(
+                &tx_grant,
+                "alice",
+                Some("alice"),
+                OmniPayload::Grant {
+                    property_id: 3,
+                    amount: 500_000_000,
+                    info: String::new(),
+                },
+            ),
+            mk(
+                &tx_s1,
+                "alice",
+                Some("bob"),
+                OmniPayload::SimpleSend {
+                    property_id: 3,
+                    amount: 100_000_000,
+                },
+            ),
+        ];
+        let b106 = vec![mk(
+            &tx_s2,
+            "alice",
+            Some("bob"),
+            OmniPayload::SimpleSend {
+                property_id: 3,
+                amount: 50_000_000,
+            },
+        )];
+        for (height, txs) in [(105u32, &b105), (106, &b106)] {
+            let res = idx.connect_block(height, format!("h{height}"), txs);
+            assert!(res.iter().all(|r| r.valid), "height {height}: {res:?}");
+        }
+
+        // (c) Without a snapshot load, behaviour is unchanged: genesis-complete
+        // history serves, and an address with no activity still returns `[]`.
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("alice".to_string())],
+            "1",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_s2) && body.contains(&tx_issue), "got: {body}");
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[JsonParam::Str("nobody".to_string())],
+            "2",
+            &idx.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+
+        // Snapshot at tip 106 and restore: consensus state (and its hash) is
+        // preserved, query indexes restart empty, history covers 107 onwards.
+        let snap = idx.state.to_snapshot_bytes();
+        let restored = OmniState::from_snapshot_bytes(&snap).expect("restore snapshot");
+        assert_eq!(restored, idx.state);
+        assert_eq!(restored.state_hash(), idx.state.state_hash());
+        assert!(restored.tx_history.is_empty());
+        assert!(restored.block_txs.is_empty());
+        assert!(restored.address_txs.is_empty());
+        assert_eq!(restored.query_indexed_from_height, 107);
+        assert!(!restored.query_index_covers(106));
+        assert!(restored.query_index_covers(107));
+
+        // Index a few more blocks after the restore.
+        let mut resumed = ReorgSafeIndexer::from_state(restored, 8);
+        let b107 = vec![mk(
+            &tx_s3,
+            "alice",
+            Some("carol"),
+            OmniPayload::SimpleSend {
+                property_id: 3,
+                amount: 25_000_000,
+            },
+        )];
+        let b108 = vec![mk(
+            &tx_s4,
+            "bob",
+            Some("carol"),
+            OmniPayload::SimpleSend {
+                property_id: 3,
+                amount: 10_000_000,
+            },
+        )];
+        for (height, txs) in [(107u32, &b107), (108, &b108)] {
+            let res = resumed.connect_block(height, format!("h{height}"), txs);
+            assert!(res.iter().all(|r| r.valid), "height {height}: {res:?}");
+        }
+        assert_eq!(resumed.state.query_indexed_from_height, 107);
+
+        let addr = |a: &str| JsonParam::Str(a.to_string());
+        let num = |n: &str| JsonParam::Num(n.to_string());
+
+        // (a) Any range reaching below 107 fails closed with `-8` naming 107:
+        // the default startblock (0), a partially covered range, a range fully
+        // below, an address with no post-snapshot activity, and `count == 0`.
+        for (params, id) in [
+            (vec![addr("alice")], "10"),
+            (vec![addr("alice"), num("10"), num("0"), num("106"), num("108")], "11"),
+            (vec![addr("alice"), num("10"), num("0"), num("0"), num("106")], "12"),
+            (vec![addr("nobody")], "13"),
+            (vec![addr("alice"), num("0")], "14"),
+        ] {
+            let (st, body) =
+                dispatch_omni_method("omni_getaddresstxhistory", &params, id, &resumed.state);
+            assert_eq!(st, 500, "got: {body}");
+            assert!(body.contains("\"code\":-8"), "got: {body}");
+            assert!(body.contains("transaction history incomplete"), "got: {body}");
+            assert!(body.contains("height 107"), "got: {body}");
+            assert!(!body.contains("\"result\":[]"), "got: {body}");
+        }
+
+        // (b) Ranges fully at/above 107 return exactly the post-snapshot
+        // history, with the pre-snapshot txids absent; an address with no
+        // activity in that range still returns `[]`.
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[addr("alice"), num("10"), num("0"), num("107")],
+            "20",
+            &resumed.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_s3), "got: {body}");
+        assert!(
+            !body.contains(&tx_s2) && !body.contains(&tx_s1) && !body.contains(&tx_issue),
+            "got: {body}"
+        );
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[addr("carol"), num("10"), num("0"), num("107"), num("108")],
+            "21",
+            &resumed.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(
+            body.find(&tx_s4).unwrap() < body.find(&tx_s3).unwrap(),
+            "most-recent-first violated, got: {body}"
+        );
+        let (st, body) = dispatch_omni_method(
+            "omni_getaddresstxhistory",
+            &[addr("nobody"), num("10"), num("0"), num("107")],
+            "22",
+            &resumed.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
+
+        // The block-list RPCs share the same guard and indexed-from height.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblocktransactions",
+            &[num("106")],
+            "30",
+            &resumed.state,
+        );
+        assert_eq!(st, 500, "got: {body}");
+        assert!(body.contains("\"code\":-8") && body.contains("height 107"), "got: {body}");
+        let (st, body) = dispatch_omni_method(
+            "omni_listblocktransactions",
+            &[num("107")],
+            "31",
+            &resumed.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains(&tx_s3) && !body.contains(&tx_s4), "got: {body}");
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[num("105"), num("108")],
+            "32",
+            &resumed.state,
+        );
+        assert_eq!(st, 500, "got: {body}");
+        assert!(body.contains("\"code\":-8") && body.contains("height 107"), "got: {body}");
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[num("107"), num("108")],
+            "33",
+            &resumed.state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(
+            body.find(&tx_s3).unwrap() < body.find(&tx_s4).unwrap(),
+            "got: {body}"
+        );
+
+        // Re-saving after resuming advances the derived height (tip 108 -> 109)
+        // without persisting it, and a genesis snapshot stays complete from 0.
+        let snap2 = resumed.state.to_snapshot_bytes();
+        let restored2 = OmniState::from_snapshot_bytes(&snap2).expect("restore snapshot 2");
+        assert_eq!(restored2.query_indexed_from_height, 109);
+        let genesis_snap = OmniState::new(Network::Regtest).to_snapshot_bytes();
+        let genesis_restored =
+            OmniState::from_snapshot_bytes(&genesis_snap).expect("restore genesis snapshot");
+        assert_eq!(genesis_restored.query_indexed_from_height, 0);
     }
 
     #[test]

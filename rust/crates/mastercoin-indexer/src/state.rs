@@ -207,6 +207,19 @@ pub struct OmniState {
     /// `ReorgSafeIndexer` whole-state snapshots; reset to empty by snapshot restore
     /// (like `tx_history` / `block_txs`) since snapshots persist consensus state only.
     pub address_txs: BTreeMap<String, Vec<String>>,
+    /// Lowest block height from which the query indexes (`tx_history`, `block_txs`,
+    /// `address_txs`) are complete: every Omni transaction in blocks
+    /// `query_indexed_from_height..=tip_height` is indexed, and none below it is
+    /// guaranteed to be (excluded from consensus `state_hash` and `PartialEq`, like
+    /// the indexes it describes). `0` for a genesis sync; the configured start
+    /// height for a partial `--from-height > 1` sync; `tip_height + 1` after a
+    /// snapshot restore (snapshots persist consensus state only, so the indexes
+    /// restart empty and first cover the next block indexed). Not persisted in
+    /// snapshot files: `from_snapshot_bytes` re-derives it from `tip_height`, so
+    /// re-saving and re-loading a snapshot correctly advances it without a
+    /// snapshot-format change. History RPCs fail closed (`-8`) for ranges that
+    /// reach below it instead of silently returning a partial result.
+    pub query_indexed_from_height: u32,
     /// Tier 1 zero-consensus DAC voting query index (excluded from consensus `state_hash`).
     pub voting: VotingState,
     /// L1 `MCQR` v1 quantum-emergency recovery query index (excluded from consensus `state_hash`).
@@ -296,6 +309,7 @@ impl OmniState {
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
             address_txs: BTreeMap::new(),
+            query_indexed_from_height: 0,
             voting: VotingState::new(),
             pq_recovery: PqRecoveryState::new(),
         }
@@ -317,6 +331,13 @@ impl OmniState {
 
     pub fn is_frozen(&self, address: &str, property_id: u32) -> bool {
         self.frozen.contains(&(address.to_string(), property_id))
+    }
+
+    /// Whether the query indexes are complete for every height `>= first_height`
+    /// (i.e. a history query starting at `first_height` cannot silently miss
+    /// transactions). Always `true` for a genesis sync (`query_indexed_from_height == 0`).
+    pub fn query_index_covers(&self, first_height: u32) -> bool {
+        first_height >= self.query_indexed_from_height
     }
 
     /// Collect indexed Omni txids over the inclusive height range `[first..=last]` in
@@ -2780,6 +2801,14 @@ impl OmniState {
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
             address_txs: BTreeMap::new(),
+            // Snapshots carry no query indexes, so history below the next block
+            // to be indexed is unknown. A genesis snapshot (`tip_height == 0`)
+            // missed nothing and stays complete from `0`.
+            query_indexed_from_height: if tip_height == 0 {
+                0
+            } else {
+                tip_height.saturating_add(1)
+            },
             voting,
             pq_recovery,
         })
