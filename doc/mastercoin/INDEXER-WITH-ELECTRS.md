@@ -110,7 +110,7 @@ curl -s -u <serve-user>:<serve-pass> -H 'Content-Type: application/json' \
 | Method | Params | Returns |
 |---|---|---|
 | `omni_gettransaction` | `[txid]` | `txid`, `sendingaddress`, `referenceaddress` (if any), `version`, `type_int`, `type`, `propertyid`, `divisible`, `amount`, `valid`, `invalidreason` (if invalid), `block`, `positioninblock`, `confirmations`. `ismine` is always `false`. Returns error `-5` if the txid is not an indexed Omni transaction. |
-| `omni_listblocktransactions` | `[height]` | Array of indexed Omni txids in that block. |
+| `omni_listblocktransactions` | `[height]` | Array of indexed Omni txids in that block. Returns error `-8` if the height is above the indexer's tip. |
 
 **Address history is not served yet.** The indexer has no per-address transaction history method on `main`. Until one exists, a wallet can build history itself:
 
