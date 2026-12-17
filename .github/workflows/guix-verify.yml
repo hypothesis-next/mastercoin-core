@@ -98,7 +98,7 @@ jobs:
           df -h /
 
       - name: Checkout workflow ref (for reference hash file)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: ref-repo
           fetch-depth: 1
@@ -120,7 +120,7 @@ jobs:
           fi
 
       - name: Restore Guix checkout/auth cache and depends-sources
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/guix
@@ -303,7 +303,7 @@ jobs:
 
       - name: Upload SHA256SUMS.part and build logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: guix-verify-${{ steps.target.outputs.short12 }}-${{ steps.validate.outputs.host }}
           path: |
