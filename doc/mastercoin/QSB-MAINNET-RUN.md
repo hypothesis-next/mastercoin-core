@@ -43,10 +43,17 @@ What could **not** be read while writing this plan, stated plainly:
   github.com. Direction facts above come from the commissioning job text;
   before execution, someone with GitHub access must diff this plan against
   the issue thread and correct anything the thread settles differently.
-- Signet-run actuals beyond "funding confirmed in signet block 335509,
-  grind bundle posted to Bernardo". The signet grind result, spend txid,
-  spend size in vbytes, wall time, GPU model/count, and observed cost are
-  not known yet. Every place this plan needs them is marked
+- Signet-run actuals beyond the verified parameters now mirrored in
+  §1: funding tx
+  `a8cf538d7aa08ffe12e7b2db5abc92f7d87b7bd4148b90380b3c44a310fbaba5`
+  confirmed in signet block 335509, QSB output 300,000 sat, helper input
+  50,000 sat, spend fee 100,000 sat, spend destination output
+  250,000 sat to signet destination
+  `qst1qt62ekz5lhzgsxe83qwkeezygv0xqd2m0cktxj0`, and Stage 1 pinning
+  solved at sequence 2147488397 / locktime 807047881 (recid 0,
+  uncompressed). The signet spend txid, spend size in vbytes, wall
+  time, GPU model/count, and observed cost are not known yet. Every
+  place this plan still needs them is marked
   **SIGNET-ACTUAL (fill in at Gate G1, §5)**. Estimates are labelled
   **ESTIMATE** with their basis, per the commissioning rules.
 
@@ -59,8 +66,10 @@ signet rehearsal:
 
 1. **Funding transaction** — classical input(s) pay one bare Config A QSB
    output (full ~9,783-byte scriptPubKey) plus change. The QSB output is
-   **300,000 sat (0.003 BTC)**, mirroring the signet run's output per the
-   commissioning job text. (The worked example in
+   **300,000 sat (0.003 BTC)**, mirroring the signet run's output: the
+   verified signet funding transaction is
+   `a8cf538d7aa08ffe12e7b2db5abc92f7d87b7bd4148b90380b3c44a310fbaba5`,
+   confirmed in signet block 335509. (The worked example in
    QSB-SIGNET-MILESTONE-65.md funds 100,000 sat; that example predates the
    live signet run and is not the structure mirrored here.)
 2. **Spend transaction** — two inputs, one output:
@@ -71,7 +80,9 @@ signet rehearsal:
      which is the `SIGHASH_SINGLE` `z = 1` precondition Config A's dummy
      signatures rely on (`src/omnicore/qsb/qsb_spend_builder.cpp`).
    - `vout[0]`: the single destination output, value =
-     `300,000 + helper_value − fee_sat`.
+     `300,000 + helper_value − fee_sat`. Signet actual: 250,000 sat
+     (300,000 + 50,000 helper − 100,000 fee), paid to the signet
+     destination `qst1qt62ekz5lhzgsxe83qwkeezygv0xqd2m0cktxj0`.
 
 Config A parameters are unchanged from signet: `n = 150`, `R1 = 8 + 1b`,
 `R2 = 7 + 2b`, SHA-256 32-byte BIP 66 low-S DER puzzle, 201/201-op bare
@@ -83,12 +94,12 @@ script of ~9,783 bytes (`createqsbaddress` in `qsb_rpc.cpp`).
 | --- | --- | --- |
 | QSB funding output | 300,000 sat | Signet run structure (job text) |
 | Bare-QSB dust floor | ~29,826 sat | `GetDustThreshold` at `DUST_RELAY_TX_FEE`; `(9,794 + 148) × 3` sat. Runtime value from the node governs |
-| Helper UTXO | 20,000–50,000 sat (**ESTIMATE** range) | Must exceed its own type's dust and keep `vout[0]` above the destination's dust floor after `fee_sat`; exact value is fixed when the bundle is exported (§3) |
+| Helper UTXO | Signet actual: 50,000 sat. Mainnet: 20,000–50,000 sat (**ESTIMATE** range) | Must exceed its own type's dust and keep `vout[0]` above the destination's dust floor after `fee_sat`; exact mainnet value is fixed when the bundle is exported (§3) |
 | Funding tx size | ~9,905 vB (**ESTIMATE**) | 1 P2WPKH input (~68 vB) + QSB output 9,794 B (8 B value + 3 B varint + 9,783 B script) + P2WPKH change 31 B + overhead. Recompute from the built unsigned tx at execution |
 | Funding fee | `funding_vsize × funding_feerate` | Feerate chosen at funding-build time (§1.4). At the estimate above: ~9,905 sat at 1 sat/vB; ~49,525 sat at 5 sat/vB; ~99,050 sat at 10 sat/vB |
 | Spend tx size | ~1,400–3,500 vB (**ESTIMATE**) | Range in QSB-V2-GRIND-REDUCTION.md §4.1 for Config A spends. Replace with **SIGNET-ACTUAL** spend vsize at Gate G1 |
-| Spend fee (`fee_sat`) | Set at bundle export; signet tooling default 31,000 sat | `fee_sat` default in `createqsbspend` and `qsb_signet_grind.py --fee-sat`. 31,000 sat equals ~8.9–22.1 sat/vB across the estimated size range. Mainnet value derives from §1.4, not from copying the default |
-| Destination output | `300,000 + helper_value − fee_sat`; e.g. 289,000 sat at helper 20,000 / fee 31,000 | Arithmetic on the rows above |
+| Spend fee (`fee_sat`) | Signet actual: 100,000 sat. Mainnet: set at bundle export | The 31,000-sat figure elsewhere in the tooling docs is only the `createqsbspend` / `qsb_signet_grind.py --fee-sat` default — it is NOT the signet run's fee. Mainnet value derives from §1.4, not from copying the default or the signet actual |
+| Destination output | `300,000 + helper_value − fee_sat`; signet actual 250,000 sat (helper 50,000 / fee 100,000) | Arithmetic on the rows above |
 
 Two fee facts drive everything else in this plan:
 
@@ -166,7 +177,7 @@ Consequences the run must plan around, not discover mid-run:
 | 1 | Real BTC at risk; no faucet | Signet coins are free; §2 sizes the maintainer's real outlay and its recovery |
 | 2 | Feerates from the live mainnet fee market and the miner's floor (§4), not signet's nominal rates | Funding is ~9.9 kvB, so each 1 sat/vB of feerate is ~9,905 sat of real cost; the spend feerate is grind-locked (§1.2) and needs headroom signet never required |
 | 3 | Inclusion by direct miner submission for **both** transactions, agreed **before** funding | Signet relied on a cooperating signer accepting non-standard txs; on mainnet, funds locked in a non-standard output with no inclusion path for the spend are stranded in practice (§4) |
-| 4 | Destination is a fresh mainnet address under the maintainer's control (classical, or a fresh QSB destination if the signet run's destination type was QSB→QSB — **SIGNET-ACTUAL**) | Mirrors the signet destination type while keeping the recovered value in maintainer custody; a fresh address avoids reuse linkage |
+| 4 | Destination is a fresh mainnet address under the maintainer's control, of the same type as the signet run's destination (signet actual: bech32 address `qst1qt62ekz5lhzgsxe83qwkeezygv0xqd2m0cktxj0`) | Mirrors the signet destination type while keeping the recovered value in maintainer custody; a fresh address avoids reuse linkage |
 | 5 | Helper UTXO from a fresh, single-use classical key, created for this run | The helper's public key is exposed when `vin[0]` is signed at spend time; a dedicated key holding only the helper UTXO bounds that exposure (QSB-V2-GRIND-REDUCTION.md §3 names the helper double-spend race against a Shor-capable mempool adversary; direct miner submission in §4 also keeps the spend out of the public mempool) |
 | 6 | Confirmation targets: funding ≥ 6 confirmations before bundle export; spend watched to ≥ 6 confirmations before the run is declared done | Signet reorgs cost nothing; on mainnet the bundle binds to the funding outpoint, so export waits for deep confirmation, and the milestone claim waits for the spend to be equally settled (**ESTIMATE** targets — maintainer may set deeper ones at Gate G0) |
 | 7 | Wallet backup taken and verified **before** funding broadcast, wallet encrypted | HORS material is one-time and lives in `wallet.dat` (AES-256-CBC when encrypted); losing it after mainnet funding loses the 300,000 sat. Signet could regenerate; mainnet cannot |
@@ -185,7 +196,7 @@ The maintainer supplies, in a mainnet wallet dedicated to this run:
 | Component | Amount | Notes |
 | --- | --- | --- |
 | QSB output | 300,000 sat | Locked in the bare script until the spend confirms; recovered to the destination minus `fee_sat` |
-| Helper UTXO | 20,000–50,000 sat (**ESTIMATE** range, §1.2) | A separate, confirmed UTXO on a fresh key (§1.4 #5). It is consumed by the spend and its value lands in the destination output |
+| Helper UTXO | 20,000–50,000 sat (**ESTIMATE** range, §1.2; signet actual was 50,000 sat) | A separate, confirmed UTXO on a fresh key (§1.4 #5). It is consumed by the spend and its value lands in the destination output |
 | Funding fee | ~9905 × funding feerate (**ESTIMATE** size, §1.2) | Paid once, not recovered. ~9,905 sat at 1 sat/vB to ~99,050 sat at 10 sat/vB |
 | Spend fee headroom | Already inside the 300,000 + helper (deducted from the destination output) | `fee_sat` chosen at export (§1.4 #2); no separate supply, but it reduces what comes back |
 | Grind compute | §3 | GPU time, not BTC; budgeted separately |
@@ -251,6 +262,8 @@ Same Config A search as signet, three stages:
 
 1. **Pinning** over `(qsb_sequence, locktime)` — spendable-only ranges
    (`nSequence` `0x80000000..0xFFFFFFFE`, `nLockTime` always-final band).
+   Signet rehearsal actual: Stage 1 pinning solved at sequence
+   2147488397 / locktime 807047881 (recid 0, uncompressed).
 2. **Round 1** over 9-of-150 `round1_dummy_sigs` subsets.
 3. **Round 2** over 9-of-150 `round2_dummy_sigs` subsets. Rounds 1 and 2
    are independent once Pinning lands and can run in parallel.
@@ -424,7 +437,8 @@ the previous step's evidence is recorded in Appendix B.
   discrepancies resolved on the issue, not silently in this file.
 - [ ] Decision D1 (§1.3) taken by the maintainer and the chosen tooling
   path reviewed; if D1-b, the local build's diff is archived.
-- [ ] Destination type fixed to mirror signet (**SIGNET-ACTUAL**) and the
+- [ ] Destination type fixed to mirror signet (signet actual: bech32
+  destination `qst1qt62ekz5lhzgsxe83qwkeezygv0xqd2m0cktxj0`) and the
   exact fresh mainnet destination address recorded.
 - [ ] Confirmation targets (§1.4 #6) and the grind budget abort line (§6)
   set explicitly.
@@ -439,9 +453,15 @@ the previous step's evidence is recorded in Appendix B.
 - [ ] Signet run complete end-to-end: spend confirmed on public signet
   and independently verified per QSB-SIGNET-MILESTONE-65.md
   ("Independent Third-Party Verification").
-- [ ] Signet actuals filled into Appendix B: funding/spend txids, vsizes
-  and fees paid, solver build, grind wall time per stage, GPU
-  model/count, observed cost, destination type, helper value, `fee_sat`.
+- [ ] Signet actuals verified as carried over from §1 into Appendix B:
+  funding txid
+  `a8cf538d7aa08ffe12e7b2db5abc92f7d87b7bd4148b90380b3c44a310fbaba5`
+  (signet block 335509), helper 50,000 sat, `fee_sat` 100,000 sat,
+  destination output 250,000 sat to
+  `qst1qt62ekz5lhzgsxe83qwkeezygv0xqd2m0cktxj0`, Stage 1 pin at
+  sequence 2147488397 / locktime 807047881; remaining actuals filled
+  in: spend txid, vsizes and fees paid, solver build, grind wall time
+  per stage, GPU model/count, observed cost.
 - [ ] §1.2 and §2.1 numbers re-derived from actuals; any estimate that
   moved materially (spend vsize above the 3,500-vB estimate top, grind
   cost above the 3× budget) is re-budgeted here, before funding.
