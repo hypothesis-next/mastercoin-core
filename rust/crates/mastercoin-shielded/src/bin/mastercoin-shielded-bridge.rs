@@ -23,11 +23,18 @@ USAGE:\n\
                                     [--btc-deposit <l1_addr>=<msc1...>]...\n\
                                     [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
+  mastercoin-shielded-bridge clear-shortfall --state-file <path> --asset <id>[,<id>...]\n\
   mastercoin-shielded-bridge --help\n\n\
 NOTES:\n\
   - Asset ID 0 is native Bitcoin / Signet sBTC (works with QSB Config A spends & pruned nodes).\n\
   - Use --state-file <path> for crash-proof restarts (atomic fsync + SHA-256 integrity check).\n\
-  - RPC auth may also be supplied via MASTERCOIN_RPC_AUTH=\"user:pass\" env var.\n"
+  - RPC auth may also be supplied via MASTERCOIN_RPC_AUTH=\"user:pass\" env var.\n\
+  - After a reserve shortfall (e.g. a reorg orphaned a deposit that was already paid\n\
+    out) peg-outs for that property stay halted, even after new deposits. Once an\n\
+    operator has reconciled the reserve on-chain, clear the halt with:\n\
+      mastercoin-shielded-bridge clear-shortfall --state-file <path> --asset <id>\n\
+    This edits no JSON by hand: it loads the state file, clears the halt, and saves\n\
+    it back with a valid integrity checksum (run it while `watch` is stopped).\n"
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
@@ -86,6 +93,75 @@ fn main() -> ExitCode {
     }
 
     match args[1].as_str() {
+        "clear-shortfall" => {
+            // Operator command: clear the sticky post-shortfall peg-out halt for
+            // one or more properties in an existing bridge state file. Loads the
+            // file through the normal integrity-checked path and saves it back,
+            // so the SHA-256 checksum stays valid (no hand-edited JSON).
+            let Some(state_path) = flag_val(&args, "--state-file") else {
+                eprintln!("error: missing --state-file <path>");
+                return ExitCode::FAILURE;
+            };
+            if !std::path::Path::new(&state_path).is_file() {
+                eprintln!("error: state file '{state_path}' does not exist");
+                return ExitCode::FAILURE;
+            }
+            let mut assets: Vec<u32> = Vec::new();
+            for raw in flag_vals(&args, "--asset") {
+                for part in raw.split(',') {
+                    match part.trim().parse::<u32>() {
+                        Ok(id) => assets.push(id),
+                        Err(_) => {
+                            eprintln!("error: invalid asset id '{part}' in --asset");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            }
+            if assets.is_empty() {
+                eprintln!("error: missing --asset <id>[,<id>...]");
+                return ExitCode::FAILURE;
+            }
+            let watcher = L1BridgeWatcher::new(
+                OmniRpcClient::new("127.0.0.1:1"),
+                "127.0.0.1:1",
+                "00",
+                "unused",
+                &[0, 1, 31],
+                1,
+            );
+            let mut watcher = match watcher.with_state_file(state_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error loading bridge state file: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut cleared: Vec<u32> = Vec::new();
+            for asset in assets {
+                match watcher.clear_shortfall_halt(asset) {
+                    Ok(true) => cleared.push(asset),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("error clearing shortfall halt for asset {asset}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let cleared_json = cleared
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let halted_json = watcher
+                .pegouts_halted
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            println!("{{\"ok\":true,\"cleared\":[{cleared_json}],\"still_halted\":[{halted_json}]}}");
+            ExitCode::SUCCESS
+        }
         "status" => {
             let Some(ep) = flag_val(&args, "--omni-rpc") else {
                 eprintln!("error: missing --omni-rpc <host:port>");

@@ -178,11 +178,26 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         assert!(reorg_detected, "reorg must be detected against persisted block hash");
         assert_eq!(minted_reorg, 0, "already-minted outpoint must stay idempotent across reorg");
         assert_eq!(w2.block_hashes.get(&400), Some(&h400_reorg));
-        // Finding 2: the reorg orphaned block 400, so its reserve credit is
-        // removed (fail-closed) while the mint key stays to prevent re-minting.
-        assert!(w2.reserve_credits.is_empty());
-        assert!(w2.reserve_credited.is_empty());
+        // Finding 2 + re-review point 1: the reorg replaced block 400, but the
+        // replacement block still contains the same deposit. The mint key
+        // stays (no second note is minted), and the re-scanned deposit is
+        // re-verified and re-CREDITED at its new height, so real funds are
+        // not frozen by a one-block reorg.
+        assert_eq!(
+            w2.reserve_credits,
+            vec![ReserveCredit {
+                asset_id: BTC_ASSET_ID,
+                txid: format!("btc:{txid}:0"),
+                height: 400,
+                amount_atomic: 200_000,
+            }]
+        );
+        assert_eq!(
+            w2.reserve_credited.get(&BTC_ASSET_ID).copied(),
+            Some(200_000)
+        );
         assert_eq!(w2.minted_txids.len(), 1);
+        assert_eq!(pool.state.lock().unwrap().notes.len(), 1, "re-credit must not re-mint");
     }
 
     // 4. Tampering with 1 byte of the persisted state file MUST fail closed!
@@ -346,4 +361,70 @@ fn cli_bridge_watch_once_persists_state_file_and_prevents_double_mint() {
     let _ = fs::remove_file(&state_file);
     stop.store(true, Ordering::Relaxed);
     let _ = rpc_thread.join();
+}
+
+// Re-review point 4 (CLI): `clear-shortfall` clears a persisted shortfall
+// halt through the integrity-checked load/save path (no JSON editing), and
+// peg-outs for the property work again afterwards.
+#[test]
+fn rereview_cli_clear_shortfall_clears_persisted_halt() {
+    let bin = env!("CARGO_BIN_EXE_mastercoin-shielded-bridge");
+    let state_file = unique_state_path("clear-shortfall");
+    let _ = fs::remove_file(&state_file);
+    {
+        let mut w = L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            "tb1qpeg",
+            &[1],
+            1,
+        )
+        .with_state_file(&state_file)
+        .unwrap();
+        w.credit_reserve(1, "mint-cli-shortfall", 100, 1_000);
+        w.exits_dispatched.insert(1, 1_000);
+        w.rollback_to_height(Some(50));
+        assert!(w.pegouts_halted.contains(&1));
+        w.credit_reserve(1, "mint-cli-new", 60, 1_500);
+        w.save_state().unwrap();
+    }
+    let out = Command::new(bin)
+        .args([
+            "clear-shortfall",
+            "--state-file",
+            state_file.to_str().unwrap(),
+            "--asset",
+            "1",
+        ])
+        .output()
+        .expect("run mastercoin-shielded-bridge clear-shortfall");
+    assert!(
+        out.status.success(),
+        "clear-shortfall failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(r#""cleared":[1]"#), "got: {stdout}");
+
+    let mut w2 = L1BridgeWatcher::new(
+        OmniRpcClient::new("127.0.0.1:1"),
+        "127.0.0.1:1",
+        "00",
+        "tb1qpeg",
+        &[1],
+        1,
+    )
+    .with_state_file(&state_file)
+    .unwrap();
+    assert!(!w2.pegouts_halted.contains(&1), "halt must stay cleared after reload");
+    assert!(w2
+        .queue_pegout(PendingPegout {
+            asset_id: 1,
+            amount_atomic: 500,
+            exit_address: "tb1qexit".to_string(),
+            release_after_epoch: 0,
+        })
+        .is_ok());
+    let _ = fs::remove_file(&state_file);
 }

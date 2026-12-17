@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::hex;
 
 use crate::sha256::sha256;
@@ -231,6 +232,77 @@ impl OmniRpcClient {
     }
 }
 
+/// Mainnet / testnet Exodus addresses (never valid peg-out destinations: an
+/// Omni send whose reference is Exodus is not a user payout).
+const EXODUS_ADDRESSES: &[&str] = &[
+    "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+    "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv",
+];
+
+/// Validate a peg-out destination address before it enters the queue, so an
+/// undeliverable exit cannot kill a whole dispatch batch at broadcast time.
+/// Mainnet Omni ignores witness outputs, so for Omni properties a mainnet
+/// destination must be base58check P2PKH or P2SH and mainnet bech32/witness
+/// (`bc1...`) is rejected. Exodus, the bridge lock (`peg_address`) address,
+/// empty/unsafe strings, unrecognized address forms, bad base58check
+/// checksums, and all-zero (empty-script) hashes are rejected for every
+/// asset. Native BTC (`BTC_ASSET_ID`, paid via `sendtoaddress`) may use
+/// bech32. Testnet/regtest forms are checked by the node at broadcast.
+pub fn validate_pegout_address(
+    asset_id: u32,
+    exit_address: &str,
+    peg_address: &str,
+) -> Result<(), String> {
+    validate_safe_rpc_str(exit_address, "exit_address")?;
+    if exit_address.len() > 100 {
+        return Err("exit_address too long".to_string());
+    }
+    if EXODUS_ADDRESSES.contains(&exit_address) {
+        return Err("exit_address must not be the Exodus address".to_string());
+    }
+    if exit_address == peg_address {
+        return Err("exit_address must not be the bridge lock (peg) address".to_string());
+    }
+    let lower_head: String = exit_address
+        .chars()
+        .take(5)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_head.starts_with("bc1") || lower_head.starts_with("tb1") || lower_head.starts_with("bcrt1")
+    {
+        if asset_id != BTC_ASSET_ID && lower_head.starts_with("bc1") {
+            return Err(
+                "mainnet Omni peg-out to a bech32/witness address is not supported \
+                 (use P2PKH or P2SH)"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let first = exit_address.chars().next().unwrap_or(' ');
+    if (26..=35).contains(&exit_address.len())
+        && "13mn2".contains(first)
+        && exit_address.chars().all(|c| BASE58.contains(c))
+    {
+        let parsed = Address::parse(exit_address)
+            .map_err(|e| format!("invalid exit_address: {e}"))?;
+        let hash: &[u8; 20] = match &parsed.kind {
+            AddressKind::P2pkh(h) | AddressKind::P2sh(h) => h,
+            _ => {
+                return Err(
+                    "exit_address must be P2PKH or P2SH for an Omni peg-out".to_string()
+                )
+            }
+        };
+        if hash.iter().all(|b| *b == 0) {
+            return Err("exit_address has an empty (all-zero) script hash".to_string());
+        }
+        return Ok(());
+    }
+    Err(format!("unrecognized exit_address form: {exit_address}"))
+}
+
 fn validate_safe_rpc_str(val: &str, name: &str) -> Result<(), String> {
     if val.is_empty()
         || val.len() > 256
@@ -335,16 +407,30 @@ pub struct L1BridgeWatcher {
     pub reserve_credited: BTreeMap<u32, u128>,
     /// Per-property cumulative peg-out amount dispatched on L1 by this watcher. Every
     /// kept exit is counted here BEFORE the pre-broadcast save in
-    /// `flush_pegouts_for_epoch`, and the count is NEVER released on an error (lost
-    /// reply, broadcast error, or failed save): an uncertain send consumes reserve until
-    /// an operator reconciles it on-chain.
+    /// `flush_pegouts_for_epoch`. An exit that was handed to the node stays counted on
+    /// any error (lost reply, broadcast error, or failed save): an uncertain send
+    /// consumes reserve until an operator reconciles it on-chain. Exits that were
+    /// never handed to the node are un-counted and returned to `pending_pegouts`.
     pub exits_dispatched: BTreeMap<u32, u128>,
+    /// Exits in the batch currently being broadcast (counted in `exits_dispatched`
+    /// and persisted in the state file before the first broadcast). A crash or a
+    /// failed send leaves the handed-to-node exits here so an operator can see
+    /// exactly who was owed; they are never automatically re-queued (that could
+    /// double-pay), and they are not counted again in `pending_for`.
+    pub inflight_pegouts: Vec<PendingPegout>,
+    /// Properties whose peg-outs are halted after a reserve shortfall
+    /// (`exits_dispatched` above `reserve_credited`, e.g. a reorg orphaned a deposit
+    /// that was already paid out). Persisted; a fresh deposit does NOT lift the
+    /// halt. An operator clears it explicitly (`clear_shortfall_halt`, CLI
+    /// `mastercoin-shielded-bridge clear-shortfall`) after reconciling on-chain.
+    pub pegouts_halted: BTreeSet<u32>,
     /// Itemized reserve credits backing `reserve_credited` (one per verified peg-in
     /// deposit, persisted). `rollback_to_height` drops credits strictly above the
     /// rollback height and recomputes `reserve_credited` from the survivors, so a reorg
     /// that orphans deposits removes their reserve instead of double-counting it. When a
-    /// rollback leaves `exits_dispatched` above `reserve_credited`, the turnstile check
-    /// fails closed and peg-outs stop until fresh deposits re-credit the reserve.
+    /// rollback leaves `exits_dispatched` above `reserve_credited`, the property is
+    /// added to `pegouts_halted`: peg-outs stay stopped (fresh deposits do not lift
+    /// the halt) until an operator clears it with `clear_shortfall_halt`.
     pub reserve_credits: Vec<ReserveCredit>,
     /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
@@ -384,6 +470,8 @@ impl L1BridgeWatcher {
             pending_pegouts: Vec::new(),
             reserve_credited: BTreeMap::new(),
             exits_dispatched: BTreeMap::new(),
+            inflight_pegouts: Vec::new(),
+            pegouts_halted: BTreeSet::new(),
             reserve_credits: Vec::new(),
             state_path: None,
             timing: BridgeTimingPolicy::disabled(),
@@ -489,12 +577,22 @@ impl L1BridgeWatcher {
             return Err("bridge state file exceeds maximum allowed size".to_string());
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
-        let (last_h, hashes, minted, pegouts, _reserve_map, dispatched, credits) =
-            parse_and_verify_bridge_state(&raw)?;
+        let (
+            last_h,
+            hashes,
+            minted,
+            pegouts,
+            _reserve_map,
+            dispatched,
+            credits,
+            inflight,
+            halted,
+        ) = parse_and_verify_bridge_state(&raw)?;
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
         self.pending_pegouts = pegouts;
+        self.inflight_pegouts = inflight;
         self.reserve_credits = credits;
         // The itemized credits are authoritative: recompute the cached per-property
         // totals from the surviving credits (same invariant `rollback_to_height` keeps).
@@ -503,6 +601,18 @@ impl L1BridgeWatcher {
         self.recompute_reserve_totals();
         debug_assert_eq!(self.reserve_credited, _reserve_map);
         self.exits_dispatched = dispatched;
+        // A state file written before `pegouts_halted` existed derives the halt
+        // from any shortfall already in the ledger; a stored set (even empty,
+        // after an operator clear) is authoritative and is never re-derived.
+        self.pegouts_halted = halted.unwrap_or_else(|| {
+            self.exits_dispatched
+                .iter()
+                .filter(|(asset, dispatched)| {
+                    **dispatched > self.reserve_credited.get(asset).copied().unwrap_or(0)
+                })
+                .map(|(asset, _)| *asset)
+                .collect()
+        });
         Ok(())
     }
 
@@ -535,18 +645,9 @@ impl L1BridgeWatcher {
             out.push('"');
         }
         out.push_str("],\"pending_pegouts\":[");
-        for (i, p) in self.pending_pegouts.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{}}}",
-                p.asset_id,
-                p.amount_atomic,
-                escape_json_str(&p.exit_address),
-                p.release_after_epoch
-            ));
-        }
+        out.push_str(&serialize_pegout_list(&self.pending_pegouts));
+        out.push_str("],\"inflight_pegouts\":[");
+        out.push_str(&serialize_pegout_list(&self.inflight_pegouts));
         out.push_str("],\"reserve_credited\":{");
         for (i, (asset, amt)) in self.reserve_credited.iter().enumerate() {
             if i > 0 {
@@ -573,6 +674,13 @@ impl L1BridgeWatcher {
                 c.height,
                 c.amount_atomic
             ));
+        }
+        out.push_str("],\"pegouts_halted\":[");
+        for (i, asset) in self.pegouts_halted.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&asset.to_string());
         }
         out.push_str("]}");
         out
@@ -616,9 +724,10 @@ impl L1BridgeWatcher {
     /// Reserve credits from orphaned blocks are removed together with their block hashes
     /// and `reserve_credited` is recomputed from the surviving credits, so a reorg can
     /// never double-count a replaced deposit. `minted_txids` is deliberately NOT rolled
-    /// back (re-included deposits must not re-mint pool notes); if the rollback leaves
-    /// `exits_dispatched` above `reserve_credited`, the turnstile fails closed and
-    /// peg-outs stop until fresh deposits re-credit the reserve.
+    /// back (re-included deposits must not re-mint pool notes; they are re-credited
+    /// when the replacement blocks are scanned); if the rollback leaves
+    /// `exits_dispatched` above `reserve_credited`, the property joins
+    /// `pegouts_halted` and peg-outs stay stopped until an operator clears the halt.
     pub fn rollback_to_height(&mut self, height: Option<u64>) {
         match height {
             Some(h) => {
@@ -633,6 +742,34 @@ impl L1BridgeWatcher {
             }
         }
         self.recompute_reserve_totals();
+        self.update_shortfall_halts();
+    }
+
+    /// Halt peg-outs for every property whose dispatched total now exceeds its
+    /// credited reserve (a shortfall). The halt is sticky: fresh deposits do
+    /// not lift it (see `clear_shortfall_halt`).
+    fn update_shortfall_halts(&mut self) {
+        for (asset, dispatched) in &self.exits_dispatched {
+            if *dispatched > self.reserve_credited.get(asset).copied().unwrap_or(0) {
+                self.pegouts_halted.insert(*asset);
+            }
+        }
+    }
+
+    /// Operator action: clear the shortfall halt for `asset_id` after the
+    /// reserve has been reconciled on-chain, and persist the cleared state
+    /// (valid checksum, no JSON editing). Returns whether a halt was present.
+    /// Clearing never bypasses the turnstile arithmetic itself.
+    pub fn clear_shortfall_halt(&mut self, asset_id: u32) -> Result<bool, String> {
+        let was_halted = self.pegouts_halted.remove(&asset_id);
+        self.save_state()?;
+        Ok(was_halted)
+    }
+
+    /// Whether the itemized ledger already carries a reserve credit for the
+    /// mint key `txid` (an Omni txid or `btc:<txid>:<vout>`).
+    fn has_reserve_credit(&self, txid: &str) -> bool {
+        self.reserve_credits.iter().any(|c| c.txid == txid)
     }
 
     /// Recompute the cached per-property `reserve_credited` totals from the itemized
@@ -640,7 +777,8 @@ impl L1BridgeWatcher {
     fn recompute_reserve_totals(&mut self) {
         let mut totals: BTreeMap<u32, u128> = BTreeMap::new();
         for c in &self.reserve_credits {
-            *totals.entry(c.asset_id).or_insert(0) += c.amount_atomic as u128;
+            let entry = totals.entry(c.asset_id).or_insert(0);
+            *entry = entry.saturating_add(c.amount_atomic as u128);
         }
         self.reserve_credited = totals;
     }
@@ -692,6 +830,19 @@ impl L1BridgeWatcher {
             Some(h) => h + 1,
             None => start_if_empty,
         };
+        // Drop credits at or above the first height this scan will visit: a
+        // credit persisted from a block whose scan never finished (its block
+        // hash was never recorded) must not survive if that block was replaced.
+        // Legitimate deposits still present in the rescanned blocks are
+        // re-credited below (they are in `minted_txids` but have no credit).
+        {
+            let before = self.reserve_credits.len();
+            self.reserve_credits.retain(|c| c.height < scan_from);
+            if self.reserve_credits.len() != before {
+                self.recompute_reserve_totals();
+                self.update_shortfall_halts();
+            }
+        }
         let mut minted = 0usize;
         let scan_omni = self.allowed_assets.iter().any(|&a| a != BTC_ASSET_ID);
         let scan_btc = self.allowed_assets.contains(&BTC_ASSET_ID)
@@ -709,7 +860,13 @@ impl L1BridgeWatcher {
             if scan_omni {
                 let txids = self.rpc.omni_list_block_transactions(height)?;
                 for txid in txids {
-                    if self.minted_txids.contains(&txid) {
+                    // A deposit already minted AND already credited is done. A
+                    // deposit in `minted_txids` with NO credit was re-mined
+                    // after a reorg (or a transient lower tip) rolled its
+                    // credit back: fall through, re-verify it, and re-credit
+                    // it at this height WITHOUT minting again.
+                    let already_minted = self.minted_txids.contains(&txid);
+                    if already_minted && self.has_reserve_credit(&txid) {
                         continue;
                     }
                     let tx = self.rpc.omni_get_transaction(&txid)?;
@@ -723,6 +880,17 @@ impl L1BridgeWatcher {
                     }
                     let tx_confs = if tip >= height { confs } else { tx.confirmations };
                     if tx_confs < self.min_confirmations {
+                        continue;
+                    }
+                    if !self.pegin_intents.contains_key(&tx.sending_address) {
+                        continue;
+                    }
+                    if already_minted {
+                        // Re-mined deposit, re-verified above with the same
+                        // rules as a first mint: restore its reserve credit at
+                        // the new height WITHOUT minting a second note.
+                        self.credit_reserve(tx.property_id, txid, height, tx.amount_atomic);
+                        self.save_state()?;
                         continue;
                     }
                     let Some(dest) = self.pegin_intents.get(&tx.sending_address) else {
@@ -763,7 +931,23 @@ impl L1BridgeWatcher {
                 let deposits = parse_native_btc_deposits(&block_json, &btc_deposit_addrs, height)?;
                 for dep in deposits {
                     let mint_key = format!("btc:{}:{}", dep.txid, dep.vout);
-                    if self.minted_txids.contains(&mint_key) {
+                    // Same re-mined handling as the Omni path: minted but no
+                    // credit -> re-credit at the new height without minting.
+                    let already_minted = self.minted_txids.contains(&mint_key);
+                    if already_minted && self.has_reserve_credit(&mint_key) {
+                        continue;
+                    }
+                    if !self.btc_deposit_intents.contains_key(&dep.deposit_address) {
+                        continue;
+                    }
+                    if already_minted {
+                        self.credit_reserve(
+                            BTC_ASSET_ID,
+                            mint_key,
+                            dep.block_height,
+                            dep.amount_sat,
+                        );
+                        self.save_state()?;
                         continue;
                     }
                     let Some(dest) = self.btc_deposit_intents.get(&dep.deposit_address) else {
@@ -833,16 +1017,18 @@ impl L1BridgeWatcher {
             height,
             amount_atomic,
         });
-        *self.reserve_credited.entry(asset_id).or_insert(0) += amount_atomic as u128;
+        let entry = self.reserve_credited.entry(asset_id).or_insert(0);
+        *entry = entry.saturating_add(amount_atomic as u128);
     }
 
     /// Sum of queued (not yet dispatched) peg-outs for one property.
+    /// In-flight exits are NOT included: they are already counted in
+    /// `exits_dispatched`, so counting them here would double-count.
     fn pending_for(&self, asset_id: u32) -> u128 {
         self.pending_pegouts
             .iter()
             .filter(|p| p.asset_id == asset_id)
-            .map(|p| p.amount_atomic as u128)
-            .sum()
+            .fold(0u128, |acc, p| acc.saturating_add(p.amount_atomic as u128))
     }
 
     /// THE TURNSTILE INVARIANT (per property, fail-closed): cumulative exits already
@@ -858,11 +1044,23 @@ impl L1BridgeWatcher {
     /// before broadcast as defense in depth (e.g. against a tampered or pre-ledger state
     /// file whose pending peg-outs have no reserve behind them).
     pub fn check_turnstile(&self, asset_id: u32, amount_atomic: u64) -> Result<(), String> {
+        if self.pegouts_halted.contains(&asset_id) {
+            return Err(format!(
+                "turnstile: peg-outs for property {asset_id} are halted after a \
+                 reserve shortfall; an operator must reconcile on-chain and clear \
+                 the halt (mastercoin-shielded-bridge clear-shortfall)"
+            ));
+        }
         let reserve = self.reserve_credited.get(&asset_id).copied().unwrap_or(0);
         let dispatched = self.exits_dispatched.get(&asset_id).copied().unwrap_or(0);
         let pending = self.pending_for(asset_id);
         let new = amount_atomic as u128;
-        if dispatched + pending + new > reserve {
+        // Checked arithmetic: a huge counter in an edited state file must fail
+        // closed, never wrap (release builds wrap plain `+` on overflow).
+        let total = dispatched
+            .checked_add(pending)
+            .and_then(|t| t.checked_add(new));
+        if total.map_or(true, |t| t > reserve) {
             return Err(format!(
                 "turnstile: peg-out of {amount_atomic} for property {asset_id} rejected: \
                  dispatched {dispatched} + pending {pending} + new {new} exceeds verified \
@@ -875,6 +1073,7 @@ impl L1BridgeWatcher {
     /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is
     /// set). FAIL-CLOSED: rejected with `Err` if it would breach the turnstile invariant.
     pub fn queue_pegout(&mut self, exit: PendingPegout) -> Result<(), String> {
+        validate_pegout_address(exit.asset_id, &exit.exit_address, &self.peg_address)?;
         self.check_turnstile(exit.asset_id, exit.amount_atomic)?;
         self.pending_pegouts.push(exit);
         let _ = self.save_state();
@@ -890,15 +1089,13 @@ impl L1BridgeWatcher {
         exit_address: impl Into<String>,
         current_epoch: u32,
     ) -> Result<(), String> {
-        self.check_turnstile(asset_id, amount_atomic)?;
-        self.pending_pegouts.push(PendingPegout {
+        let release_after_epoch = current_epoch.saturating_add(self.pegout_delay_epochs);
+        self.queue_pegout(PendingPegout {
             asset_id,
             amount_atomic,
             exit_address: exit_address.into(),
-            release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
-        });
-        let _ = self.save_state();
-        Ok(())
+            release_after_epoch,
+        })
     }
 
     /// Dispatch all mature (`release_after_epoch <= current_epoch`), non-frozen peg-outs on L1
@@ -910,73 +1107,101 @@ impl L1BridgeWatcher {
         current_epoch: u32,
     ) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         let queued = std::mem::take(&mut self.pending_pegouts);
-        let mut mature = Vec::new();
+        let mut candidates = Vec::new();
         let mut blocked = Vec::new();
 
         for exit in queued {
             if exit.release_after_epoch > current_epoch {
                 self.pending_pegouts.push(exit);
             } else if self.frozen_exit_addresses.contains(&exit.exit_address) {
+                // Frozen exits leave the queue and are returned to the caller.
                 blocked.push(exit);
-            } else if self.canonical_split_enabled {
-                for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
-                    mature.push(PendingPegout {
-                        asset_id: exit.asset_id,
-                        amount_atomic: chunk,
-                        exit_address: exit.exit_address.clone(),
-                        release_after_epoch: exit.release_after_epoch,
-                    });
-                }
+            } else if self.pegouts_halted.contains(&exit.asset_id) {
+                // Halted after a shortfall: kept in the queue (not returned).
+                self.pending_pegouts.push(exit);
             } else {
-                mature.push(exit);
+                candidates.push(exit);
             }
         }
 
         // Turnstile re-check immediately before broadcast (defense in depth): even if a
         // peg-out reached the queue without reserve behind it (tampered state file,
-        // direct field manipulation), it is moved to `blocked` here and never
-        // broadcast. Per property: dispatched + still-pending (immature) + the cumulative
-        // mature amount in this flush must not exceed the verified reserve.
+        // direct field manipulation), it stays queued here and is never broadcast.
+        // Per property: dispatched + still-pending (immature/halted) + the cumulative
+        // kept amount in this flush must not exceed the verified reserve. The check
+        // runs on the WHOLE exit BEFORE any canonical split, so an unbacked exit is
+        // never partly paid and cannot starve a later backed exit: only KEPT exits
+        // advance the per-asset cumulative counter.
         //
-        // Only exits that are KEPT advance the per-asset cumulative counter, so one
-        // unbacked exit cannot starve the exits behind it. Exits blocked here are
-        // returned in `blocked` but ALSO kept in the saved queue (re-queued before the
-        // pre-broadcast save below) so they survive a restart instead of being dropped.
+        // Blocked-exit contract (never both): turnstile-blocked exits are KEPT in
+        // the saved queue and are NOT returned in `blocked` (a caller re-queueing a
+        // returned exit would pay it twice). `blocked` contains only frozen exits,
+        // which leave the queue and become the caller's responsibility.
+        let mut mature = Vec::new();
         {
             let mut cumulative: BTreeMap<u32, u128> = BTreeMap::new();
-            let mut kept = Vec::with_capacity(mature.len());
+            let mut kept = Vec::with_capacity(candidates.len());
             let mut turnstile_blocked = Vec::new();
-            for exit in mature {
+            for exit in candidates {
                 let asset = exit.asset_id;
                 let add = exit.amount_atomic as u128;
                 let cum_before = cumulative.get(&asset).copied().unwrap_or(0);
                 let reserve = self.reserve_credited.get(&asset).copied().unwrap_or(0);
                 let dispatched = self.exits_dispatched.get(&asset).copied().unwrap_or(0);
                 let still_pending = self.pending_for(asset);
-                if dispatched + still_pending + cum_before + add > reserve {
-                    turnstile_blocked.push(exit);
-                } else {
-                    cumulative.insert(asset, cum_before + add);
+                let fits = dispatched
+                    .checked_add(still_pending)
+                    .and_then(|t| t.checked_add(cum_before))
+                    .and_then(|t| t.checked_add(add))
+                    .map_or(false, |t| t <= reserve);
+                if fits {
+                    cumulative.insert(asset, cum_before.saturating_add(add));
                     kept.push(exit);
+                } else {
+                    turnstile_blocked.push(exit);
                 }
             }
-            blocked.extend(turnstile_blocked.iter().cloned());
             self.pending_pegouts.extend(turnstile_blocked);
-            mature = kept;
+            // Split only after the whole exit passed the turnstile check.
+            for exit in kept {
+                if self.canonical_split_enabled {
+                    for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
+                        mature.push(PendingPegout {
+                            asset_id: exit.asset_id,
+                            amount_atomic: chunk,
+                            exit_address: exit.exit_address.clone(),
+                            release_after_epoch: exit.release_after_epoch,
+                        });
+                    }
+                } else {
+                    mature.push(exit);
+                }
+            }
         }
 
         // Turnstile accounting: count EVERY kept exit as dispatched BEFORE the
-        // pre-broadcast save. A payout that was sent but not recorded must never free
-        // its reserve: the count is NEVER released on an error (lost reply, broadcast
-        // error, or failed save). An uncertain send consumes reserve until an operator
-        // reconciles it against the L1 chain.
+        // pre-broadcast save, and persist the in-flight batch in the same save.
+        // A payout that was handed to the node but not recorded must never free
+        // its reserve: a handed-to-node exit stays counted (and in-flight) on any
+        // error until an operator reconciles it against the L1 chain. Exits that
+        // were never handed to the node are un-counted and re-queued below.
+        self.inflight_pegouts.extend(mature.iter().cloned());
         for exit in &mature {
-            *self.exits_dispatched.entry(exit.asset_id).or_insert(0) +=
-                exit.amount_atomic as u128;
+            let entry = self.exits_dispatched.entry(exit.asset_id).or_insert(0);
+            *entry = entry
+                .checked_add(exit.amount_atomic as u128)
+                .unwrap_or(u128::MAX);
         }
 
-        // Persist dequeued state BEFORE broadcasting on L1 so a crash mid-flush cannot double-pay.
-        self.save_state()?;
+        // Persist dequeued + in-flight state BEFORE broadcasting on L1 so a crash
+        // mid-flush cannot double-pay. If this save fails, nothing was handed to
+        // the node: un-count and re-queue the whole batch (the on-disk state
+        // still holds it as pending).
+        if let Err(e) = self.save_state() {
+            let batch = std::mem::take(&mut mature);
+            self.requeue_never_sent(batch);
+            return Err(e);
+        }
 
         // Fisher-Yates shuffle mature peg-outs using the OS CSPRNG
         // (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
@@ -995,33 +1220,91 @@ impl L1BridgeWatcher {
             self.timing.tick_ms,
         );
         let mut sent = Vec::with_capacity(mature.len());
-        for exit in mature {
+        let mut remaining = mature;
+        while !remaining.is_empty() {
+            let exit = remaining.remove(0);
             let broadcast_start = Instant::now();
-            let txid = if exit.asset_id == BTC_ASSET_ID {
+            let result = if exit.asset_id == BTC_ASSET_ID {
                 self.rpc
-                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)?
+                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)
             } else {
                 self.rpc.omni_send(
                     &self.peg_address,
                     &exit.exit_address,
                     exit.asset_id,
                     exit.amount_atomic,
-                )?
+                )
             };
-            sent.push(txid);
-            // The exit was already counted as dispatched in the pre-broadcast save
-            // above; a failed save here still leaves it counted (fail-closed: an
-            // uncertain send consumes reserve until an operator reconciles it).
-            self.save_state()?;
-            pegout_pacer.wait_from(broadcast_start);
+            match result {
+                Ok(txid) => {
+                    sent.push(txid);
+                    self.remove_one_inflight(&exit);
+                    // The exit was already counted as dispatched in the
+                    // pre-broadcast save above; a failed save here still
+                    // leaves it counted (fail-closed). The exits behind it
+                    // were never handed to the node: un-count and re-queue.
+                    if let Err(e) = self.save_state() {
+                        self.requeue_never_sent(remaining);
+                        return Err(e);
+                    }
+                    pegout_pacer.wait_from(broadcast_start);
+                }
+                Err(e) => {
+                    // This exit WAS handed to the node: it stays counted and
+                    // in-flight (the node may have broadcast it). The exits
+                    // behind it were never handed over: un-count + re-queue.
+                    self.requeue_never_sent(remaining);
+                    let _ = self.save_state();
+                    return Err(e);
+                }
+            }
         }
         Ok((sent, blocked))
+    }
+
+    /// Remove one matching entry from the in-flight batch (after a confirmed send,
+    /// or for an exit that was never handed to the node).
+    fn remove_one_inflight(&mut self, exit: &PendingPegout) {
+        if let Some(pos) = self.inflight_pegouts.iter().position(|p| p == exit) {
+            self.inflight_pegouts.remove(pos);
+        }
+    }
+
+    /// Put exits that were counted/in-flight but NEVER handed to the node back
+    /// into the pending queue and un-count them, so one failed send cannot lose
+    /// or freeze the rest of its batch.
+    fn requeue_never_sent(&mut self, exits: Vec<PendingPegout>) {
+        for exit in exits {
+            if let Some(dispatched) = self.exits_dispatched.get_mut(&exit.asset_id) {
+                *dispatched = dispatched.saturating_sub(exit.amount_atomic as u128);
+            }
+            self.remove_one_inflight(&exit);
+            self.pending_pegouts.push(exit);
+        }
     }
 
     /// Convenience wrapper flushing all peg-outs immediately (`current_epoch = u32::MAX`).
     pub fn flush_pegouts(&mut self) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         self.flush_pegouts_for_epoch(u32::MAX)
     }
+}
+
+/// Serialize a list of peg-outs as a JSON array body (without the brackets).
+fn serialize_pegout_list(pegouts: &[PendingPegout]) -> String {
+    let mut out = String::new();
+    for (i, p) in pegouts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{}}}",
+            p.asset_id,
+            p.amount_atomic,
+            escape_json_str(&p.exit_address),
+            p.release_after_epoch
+        ));
+    }
+    out
 }
 
 fn escape_json_str(s: &str) -> String {
@@ -1052,6 +1335,8 @@ fn parse_and_verify_bridge_state(
         BTreeMap<u32, u128>,
         BTreeMap<u32, u128>,
         Vec<ReserveCredit>,
+        Vec<PendingPegout>,
+        Option<BTreeSet<u32>>,
     ),
     String,
 > {
@@ -1127,6 +1412,8 @@ fn parse_and_verify_bridge_state(
     let mut block_hashes = BTreeMap::new();
     let mut minted_txids = BTreeSet::new();
     let mut pending_pegouts = Vec::new();
+    let mut inflight_pegouts: Vec<PendingPegout> = Vec::new();
+    let mut pegouts_halted: Option<BTreeSet<u32>> = None;
     // Turnstile ledger fields. `None` = absent (or null/wrong-typed, which the
     // match guards below skip): the ledger must be all present or all absent.
     let mut reserve_credited: Option<BTreeMap<u32, u128>> = None;
@@ -1233,6 +1520,24 @@ fn parse_and_verify_bridge_state(
                     return Err("expected ',' or ']' in pending_pegouts".to_string());
                 }
             }
+            "inflight_pegouts" if scur.peek() == Some(b'[') => {
+                inflight_pegouts = parse_pegout_array(&scur.capture_value(0)?)?;
+            }
+            "pegouts_halted" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut set = BTreeSet::new();
+                for part in arr.trim().trim_start_matches('[').trim_end_matches(']').split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    set.insert(
+                        part.parse::<u32>()
+                            .map_err(|_| "invalid asset id in pegouts_halted".to_string())?,
+                    );
+                }
+                pegouts_halted = Some(set);
+            }
             "reserve_credited" if scur.peek() == Some(b'{') => {
                 reserve_credited = Some(parse_asset_amount_map(&scur.capture_value(0)?)?);
             }
@@ -1315,6 +1620,8 @@ fn parse_and_verify_bridge_state(
             BTreeMap::new(),
             BTreeMap::new(),
             Vec::new(),
+            inflight_pegouts,
+            pegouts_halted,
         ));
     }
     if ledger_fields_present < 3 {
@@ -1329,7 +1636,10 @@ fn parse_and_verify_bridge_state(
     let credits = reserve_credits.unwrap_or_default();
     let mut totals: BTreeMap<u32, u128> = BTreeMap::new();
     for c in &credits {
-        *totals.entry(c.asset_id).or_insert(0) += c.amount_atomic as u128;
+        let entry = totals.entry(c.asset_id).or_insert(0);
+        *entry = entry
+            .checked_add(c.amount_atomic as u128)
+            .ok_or_else(|| "reserve credit total overflow in bridge state".to_string())?;
     }
     if totals != reserve_map {
         return Err(
@@ -1346,6 +1656,8 @@ fn parse_and_verify_bridge_state(
         reserve_map,
         exits_dispatched.unwrap_or_default(),
         credits,
+        inflight_pegouts,
+        pegouts_halted,
     ))
 }
 
@@ -1382,6 +1694,31 @@ fn parse_asset_amount_map(obj: &str) -> Result<BTreeMap<u32, u128>, String> {
             break;
         }
         return Err("expected ',' or '}' in turnstile ledger".to_string());
+    }
+    Ok(out)
+}
+
+/// Parse a JSON array of peg-out objects (`inflight_pegouts` in bridge state).
+fn parse_pegout_array(arr: &str) -> Result<Vec<PendingPegout>, String> {
+    let mut out = Vec::new();
+    let mut cur = JsonScan::new(arr);
+    cur.skip_ws();
+    cur.consume(b'[');
+    loop {
+        cur.skip_ws();
+        if cur.consume(b']') {
+            break;
+        }
+        let item = cur.capture_value(0)?;
+        out.push(parse_pending_pegout(item)?);
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b']') {
+            break;
+        }
+        return Err("expected ',' or ']' in pegout array".to_string());
     }
     Ok(out)
 }
@@ -2424,7 +2761,10 @@ mod turnstile_tests {
         w.pending_pegouts.push(exit(1, 777));
         let (sent, blocked) = w.flush_pegouts().unwrap();
         assert!(sent.is_empty());
-        assert_eq!(blocked.len(), 1);
+        // Blocked-exit contract (re-review smaller point): a turnstile-blocked
+        // exit is KEPT in the queue XOR returned, never both. This code keeps
+        // it queued, so `blocked` (frozen exits only) stays empty.
+        assert!(blocked.is_empty());
         assert_eq!(w.exits_dispatched.get(&1).copied().unwrap_or(0), 0);
         // The blocked exit is re-queued (and would be persisted by the
         // pre-broadcast save), not dropped.
@@ -2625,7 +2965,7 @@ mod turnstile_tests {
         w.pending_pegouts.push(exit(1, 500));
         let (sent, blocked) = w.flush_pegouts().unwrap();
         assert!(sent.is_empty());
-        assert_eq!(blocked.len(), 1);
+        assert!(blocked.is_empty(), "kept-in-queue exits are not also returned");
         assert_eq!(w.pending_pegouts.len(), 1, "blocked exit stays queued");
     }
 
@@ -2641,7 +2981,7 @@ mod turnstile_tests {
             w.pending_pegouts.push(exit(1, 777));
             let (sent, blocked) = w.flush_pegouts().unwrap();
             assert!(sent.is_empty());
-            assert_eq!(blocked.len(), 1);
+            assert!(blocked.is_empty(), "kept-in-queue exits are not also returned");
             assert_eq!(
                 w.pending_pegouts.len(),
                 1,
@@ -2667,8 +3007,8 @@ mod turnstile_tests {
         w.pending_pegouts.push(exit(1, 500));
         let (sent, blocked) = w.flush_pegouts().unwrap();
         assert_eq!(sent, vec!["mock-txid-cum".to_string()]);
-        assert_eq!(blocked.len(), 1);
-        assert_eq!(blocked[0].amount_atomic, 1_500);
+        assert!(blocked.is_empty(), "kept-in-queue exits are not also returned");
+        assert_eq!(w.pending_pegouts[0].amount_atomic, 1_500);
         assert_eq!(w.exits_dispatched.get(&1).copied(), Some(500));
         assert_eq!(w.pending_pegouts.len(), 1, "blocked exit stays queued");
     }
@@ -2758,6 +3098,426 @@ mod turnstile_tests {
             .err()
             .expect("totals mismatch must be a load error");
         assert!(err.contains("disagree"), "got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Re-review (#345, Alexis) regression + attack tests ----
+
+    fn scan_wallet() -> crate::wallet_daemon::ShieldedWallet {
+        crate::wallet_daemon::ShieldedWallet::from_seed(
+            &sha256(b"rereview-scan-wallet"),
+            "127.0.0.1:1",
+        )
+    }
+
+    /// Mock Omni node for scan tests: tip `tip`, block hash "a"*64 at every
+    /// height, one Omni deposit `txid` listed at `list_at` paying `reference`.
+    fn omni_scan_mock(tip: u64, txid: String, list_at: u64, reference: String) -> MockOmni {
+        start_mock_omni(move |req| {
+            if req.contains(r#""method":"getblockcount""#) {
+                Some(format!(r#"{{"result":{tip},"error":null,"id":"mc-bridge"}}"#))
+            } else if req.contains(r#""method":"getblockhash""#) {
+                Some(format!(
+                    r#"{{"result":"{}","error":null,"id":"mc-bridge"}}"#,
+                    "a".repeat(64)
+                ))
+            } else if req.contains(r#""method":"omni_listblocktransactions""#) {
+                if req.contains(&format!("[{list_at}]")) {
+                    Some(format!(
+                        r#"{{"result":["{txid}"],"error":null,"id":"mc-bridge"}}"#
+                    ))
+                } else {
+                    Some(r#"{"result":[],"error":null,"id":"mc-bridge"}"#.to_string())
+                }
+            } else if req.contains(r#""method":"omni_gettransaction""#) {
+                Some(format!(
+                    r#"{{"result":{{"sendingaddress":"tb1qsender","referenceaddress":"{reference}","propertyid":1,"amount":"0.00001000","valid":true,"confirmations":10,"block":{list_at}}},"error":null,"id":"mc-bridge"}}"#
+                ))
+            } else {
+                Some(r#"{"result":[],"error":null,"id":"mc-bridge"}"#.to_string())
+            }
+        })
+    }
+
+    fn omni_remined_watcher(mock: &MockOmni, txid: &str) -> L1BridgeWatcher {
+        let wallet = scan_wallet();
+        let mut w = watcher_on(&mock.endpoint);
+        w.register_pegin_intent("tb1qsender", wallet.address());
+        // Deposit was minted before the reorg; its credit was rolled back.
+        w.minted_txids.insert(txid.to_string());
+        w.block_hashes.insert(99, "a".repeat(64));
+        w.last_scanned_height = Some(99);
+        w
+    }
+
+    // Point 1 (Omni, re-mined at a LATER height): minted but uncredited
+    // deposit is re-verified and re-credited at its new height, no re-mint.
+    #[test]
+    fn rereview_omni_remined_at_later_height_recredited_without_mint() {
+        let txid = "d".repeat(64);
+        let mock = omni_scan_mock(101, txid.clone(), 101, "tb1qpeg".to_string());
+        let mut w = omni_remined_watcher(&mock, &txid);
+        let (minted, _) = w.scan_and_mint_pegins(100).unwrap();
+        assert_eq!(minted, 0, "re-mined deposit must not mint again");
+        assert_eq!(
+            w.reserve_credits,
+            vec![ReserveCredit {
+                asset_id: 1,
+                txid: txid.clone(),
+                height: 101,
+                amount_atomic: 1_000,
+            }]
+        );
+        assert_eq!(w.reserve_credited.get(&1).copied(), Some(1_000));
+        assert!(w.queue_pegout(exit(1, 1_000)).is_ok());
+    }
+
+    // Point 1 (Omni, re-mined at the SAME height after a one-block reorg).
+    #[test]
+    fn rereview_omni_remined_at_same_height_recredited_without_mint() {
+        let txid = "e".repeat(64);
+        let mock = omni_scan_mock(100, txid.clone(), 100, "tb1qpeg".to_string());
+        let mut w = omni_remined_watcher(&mock, &txid);
+        let (minted, _) = w.scan_and_mint_pegins(100).unwrap();
+        assert_eq!(minted, 0);
+        assert_eq!(w.reserve_credits.len(), 1);
+        assert_eq!(w.reserve_credits[0].height, 100);
+        assert_eq!(w.reserve_credited.get(&1).copied(), Some(1_000));
+    }
+
+    // Attack (point 1): a re-mined "deposit" that no longer verifies (here it
+    // pays an attacker, not the peg address) must NOT be re-credited.
+    #[test]
+    fn rereview_attack_remined_deposit_to_wrong_reference_not_credited() {
+        let txid = "f".repeat(64);
+        let mock = omni_scan_mock(100, txid.clone(), 100, "tb1qattacker".to_string());
+        let mut w = omni_remined_watcher(&mock, &txid);
+        let (minted, _) = w.scan_and_mint_pegins(100).unwrap();
+        assert_eq!(minted, 0);
+        assert!(w.reserve_credits.is_empty(), "unverified re-mined tx must not credit reserve");
+        assert!(w.queue_pegout(exit(1, 1)).is_err());
+    }
+
+    fn btc_block_json(height: u64, with_deposit: bool, txid: &str) -> String {
+        let txs = if with_deposit {
+            format!(
+                r#"[{{"txid":"{txid}","vin":[{{"txid":"{p}","vout":0}}],"vout":[{{"value":0.00200000,"n":0,"scriptPubKey":{{"address":"tb1qdep"}}}}]}}]"#,
+                p = "8".repeat(64)
+            )
+        } else {
+            "[]".to_string()
+        };
+        format!(
+            r#"{{"result":{{"hash":"{h}","height":{height},"tx":{txs}}},"error":null,"id":"mc-bridge"}}"#,
+            h = "b".repeat(64)
+        )
+    }
+
+    fn btc_scan_mock(
+        tip: Arc<std::sync::atomic::AtomicU64>,
+        block_json: String,
+        hash99: String,
+    ) -> MockOmni {
+        start_mock_omni(move |req| {
+            if req.contains(r#""method":"getblockcount""#) {
+                Some(format!(
+                    r#"{{"result":{},"error":null,"id":"mc-bridge"}}"#,
+                    tip.load(Ordering::Relaxed)
+                ))
+            } else if req.contains(r#""method":"getblockhash""#) {
+                let hash = if req.contains("[99]") {
+                    hash99.clone()
+                } else {
+                    "b".repeat(64)
+                };
+                Some(format!(r#"{{"result":"{hash}","error":null,"id":"mc-bridge"}}"#))
+            } else if req.contains(r#""method":"getblock""#) {
+                Some(block_json.clone())
+            } else {
+                Some(r#"{"result":[],"error":null,"id":"mc-bridge"}"#.to_string())
+            }
+        })
+    }
+
+    fn btc_watcher(mock: &MockOmni, txid: &str) -> L1BridgeWatcher {
+        let wallet = scan_wallet();
+        let mut w = watcher_on(&mock.endpoint);
+        w.register_btc_deposit_address("tb1qdep", wallet.address());
+        w.minted_txids.insert(format!("btc:{txid}:0"));
+        w
+    }
+
+    // Point 1 (BTC, transient lower tip, no reorg): node reports 99 for a
+    // moment, then 100 again with the same block. The credit rolled back by
+    // the dip is restored by the rescan, without re-minting.
+    #[test]
+    fn rereview_btc_transient_lower_tip_restores_credit_on_rescan() {
+        let txid = "c".repeat(64);
+        let tip = Arc::new(std::sync::atomic::AtomicU64::new(99));
+        let mock = btc_scan_mock(
+            tip.clone(),
+            btc_block_json(100, true, &txid),
+            "9".repeat(64),
+        );
+        let mut w = btc_watcher(&mock, &txid);
+        w.block_hashes.insert(100, "b".repeat(64));
+        w.last_scanned_height = Some(100);
+        w.credit_reserve(BTC_ASSET_ID, format!("btc:{txid}:0"), 100, 200_000);
+
+        // Transient dip to 99: rollback drops the height-100 credit.
+        let (minted, _) = w.scan_and_mint_pegins(100).unwrap();
+        assert_eq!(minted, 0);
+        assert!(w.reserve_credits.is_empty());
+
+        // Tip back at 100 with the same block: credit restored, no re-mint.
+        tip.store(100, Ordering::Relaxed);
+        let (minted, _) = w.scan_and_mint_pegins(100).unwrap();
+        assert_eq!(minted, 0);
+        assert_eq!(
+            w.reserve_credits,
+            vec![ReserveCredit {
+                asset_id: BTC_ASSET_ID,
+                txid: format!("btc:{txid}:0"),
+                height: 100,
+                amount_atomic: 200_000,
+            }]
+        );
+        assert_eq!(w.reserve_credited.get(&BTC_ASSET_ID).copied(), Some(200_000));
+    }
+
+    // Point 2 (half-scanned block): a credit persisted at height 100 whose
+    // block hash was never recorded (scan died mid-block) is dropped when the
+    // replacement block 100 contains no deposit, so no unbacked exit can pay.
+    #[test]
+    fn rereview_half_scanned_block_credit_dropped_when_block_replaced() {
+        let txid = "1".repeat(64);
+        let tip = Arc::new(std::sync::atomic::AtomicU64::new(100));
+        let mock = btc_scan_mock(
+            tip,
+            btc_block_json(100, false, &txid),
+            "9".repeat(64),
+        );
+        let mut w = btc_watcher(&mock, &txid);
+        // Half-scanned state: credit at 100 saved, but last scan stopped at 99
+        // and no block hash for 100 was recorded.
+        w.block_hashes.insert(99, "9".repeat(64));
+        w.last_scanned_height = Some(99);
+        w.credit_reserve(BTC_ASSET_ID, format!("btc:{txid}:0"), 100, 200_000);
+        assert_eq!(w.reserve_credited.get(&BTC_ASSET_ID).copied(), Some(200_000));
+
+        let (minted, _) = w.scan_and_mint_pegins(100).unwrap();
+        assert_eq!(minted, 0);
+        assert!(
+            w.reserve_credits.is_empty(),
+            "credit from a half-scanned, replaced block must be dropped"
+        );
+        assert!(w.queue_pegout(exit(BTC_ASSET_ID, 1)).is_err());
+    }
+
+    // Point 3: first send fails ("Insufficient funds"); the exits behind it
+    // were never handed to the node, so they return to the queue un-counted,
+    // while the failed exit stays counted and in-flight (persisted).
+    #[test]
+    fn rereview_failed_first_send_returns_rest_of_batch_uncounted() {
+        let mock = start_mock_omni(|_req| {
+            Some(
+                r#"{"result":null,"error":{"code":-6,"message":"Insufficient funds"},"id":"mc-bridge"}"#
+                    .to_string(),
+            )
+        });
+        let dir = state_dir("batch-fail");
+        let path = dir.join("bridge-state.json");
+        let mut w = watcher_on(&mock.endpoint)
+            .with_state_file(path.clone())
+            .unwrap();
+        w.credit_reserve(1, "mint-batch", 100, 600);
+        w.queue_pegout(exit(1, 100)).unwrap();
+        w.queue_pegout(exit(1, 200)).unwrap();
+        w.queue_pegout(exit(1, 300)).unwrap();
+        assert!(w.flush_pegouts().is_err());
+        assert_eq!(w.inflight_pegouts.len(), 1, "only the handed-to-node exit stays in-flight");
+        assert_eq!(w.pending_pegouts.len(), 2, "never-sent exits return to the queue");
+        let dispatched = w.exits_dispatched.get(&1).copied().unwrap_or(0);
+        assert_eq!(
+            dispatched,
+            w.inflight_pegouts[0].amount_atomic as u128,
+            "only the failed exit stays counted"
+        );
+        let pending_sum: u128 = w.pending_pegouts.iter().map(|p| p.amount_atomic as u128).sum();
+        assert_eq!(dispatched + pending_sum, 600);
+        // Persisted: a restarted watcher sees who was owed (in-flight) and the
+        // re-queued remainder.
+        let w2 = watcher_on(&mock.endpoint)
+            .with_state_file(path.clone())
+            .unwrap();
+        assert_eq!(w2.inflight_pegouts.len(), 1);
+        assert_eq!(w2.pending_pegouts.len(), 2);
+        assert_eq!(w2.exits_dispatched.get(&1).copied(), Some(dispatched));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Point 3 (attack): invalid / undeliverable destinations are refused at
+    // queue time and never enter a dispatch batch.
+    #[test]
+    fn rereview_attack_invalid_exit_addresses_rejected_at_queue() {
+        let mut w = watcher();
+        w.credit_reserve(1, "mint-addr", 100, 1_000_000);
+        w.credit_reserve(BTC_ASSET_ID, "mint-addr-btc", 100, 1_000_000);
+        let bad_for_omni = [
+            "",
+            "not-an-address",
+            // Mainnet witness: mainnet Omni ignores witness outputs.
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            // Exodus (mainnet + testnet).
+            "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+            "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv",
+            // Bridge lock address (this watcher's peg address).
+            "tb1qpeg",
+            // Base58 form with a bad checksum.
+            "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMX",
+        ];
+        for addr in bad_for_omni {
+            let mut e = exit(1, 100);
+            e.exit_address = addr.to_string();
+            assert!(w.queue_pegout(e).is_err(), "address {addr:?} must be refused");
+        }
+        assert!(w.pending_pegouts.is_empty());
+        // Valid mainnet P2PKH / P2SH are accepted for Omni; bech32 is fine
+        // for native BTC (paid via sendtoaddress).
+        let mut ok1 = exit(1, 100);
+        ok1.exit_address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".to_string();
+        assert!(w.queue_pegout(ok1).is_ok());
+        let mut ok2 = exit(1, 100);
+        ok2.exit_address = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy".to_string();
+        assert!(w.queue_pegout(ok2).is_ok());
+        let mut ok3 = exit(BTC_ASSET_ID, 100);
+        ok3.exit_address = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string();
+        assert!(w.queue_pegout(ok3).is_ok());
+    }
+
+    // Point 4: after a shortfall the halt is sticky — a fresh deposit does
+    // NOT lift it; only the operator clear does. The halt persists on disk.
+    #[test]
+    fn rereview_shortfall_halt_stays_until_operator_clears() {
+        let dir = state_dir("shortfall");
+        let path = dir.join("bridge-state.json");
+        let mut w = watcher().with_state_file(path.clone()).unwrap();
+        w.credit_reserve(1, "mint-shortfall", 100, 1_000);
+        // Paid out in full, then the backing deposit is orphaned by a reorg.
+        w.exits_dispatched.insert(1, 1_000);
+        w.rollback_to_height(Some(50));
+        assert!(w.pegouts_halted.contains(&1), "shortfall must halt the property");
+        w.save_state().unwrap();
+        drop(w);
+
+        let mut w2 = watcher().with_state_file(path.clone()).unwrap();
+        assert!(w2.pegouts_halted.contains(&1), "halt must persist across restart");
+        // A new deposit by another user covers the arithmetic but NOT the halt.
+        w2.credit_reserve(1, "mint-newdeposit", 60, 1_500);
+        assert!(
+            w2.queue_pegout(exit(1, 500)).is_err(),
+            "new deposit must not lift the shortfall halt"
+        );
+        // Operator clears after reconciling; the turnstile math still applies.
+        assert!(w2.clear_shortfall_halt(1).unwrap());
+        assert!(w2.queue_pegout(exit(1, 500)).is_ok());
+        let w3 = watcher().with_state_file(path.clone()).unwrap();
+        assert!(!w3.pegouts_halted.contains(&1), "cleared halt must stay cleared");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Point 5 (attack): with canonical split on, an unbacked 15-whole exit
+    // ahead of a backed 5-whole exit (reserve 10 whole) is checked WHOLE:
+    // it is not partly paid, and the backed exit behind it is sent.
+    #[test]
+    fn rereview_attack_unbacked_split_exit_not_partly_paid() {
+        let mock = success_mock("mock-txid-split");
+        let mut w = watcher_on(&mock.endpoint);
+        w.canonical_split_enabled = true;
+        w.credit_reserve(1, "mint-split", 100, 1_000_000_000); // 10.0 whole
+        w.pending_pegouts.push(exit(1, 1_500_000_000)); // 15.0, unbacked whole
+        w.pending_pegouts.push(exit(1, 500_000_000)); // 5.0, backed
+        let (sent, blocked) = w.flush_pegouts().unwrap();
+        assert!(!sent.is_empty(), "backed exit behind the unbacked one must be sent");
+        assert_eq!(w.exits_dispatched.get(&1).copied(), Some(500_000_000));
+        assert!(blocked.is_empty());
+        // The unbacked exit stays queued WHOLE (never split, never partly paid).
+        assert_eq!(w.pending_pegouts.len(), 1);
+        assert_eq!(w.pending_pegouts[0].amount_atomic, 1_500_000_000);
+    }
+
+    // Smaller point: a turnstile-blocked exit is kept XOR returned, never
+    // both (chosen contract: KEPT in the queue, not returned).
+    #[test]
+    fn rereview_blocked_exit_kept_in_queue_not_also_returned() {
+        let mut w = watcher();
+        w.pending_pegouts.push(exit(1, 777));
+        let (sent, blocked) = w.flush_pegouts().unwrap();
+        assert!(sent.is_empty());
+        assert!(blocked.is_empty() != w.pending_pegouts.is_empty());
+        assert_eq!(w.pending_pegouts.len(), 1);
+    }
+
+    // Smaller point (attack): a huge `exits_dispatched` in an edited state
+    // file must fail closed via checked arithmetic, never wrap and send.
+    #[test]
+    fn rereview_attack_huge_exits_dispatched_overflow_refused() {
+        let dir = state_dir("overflow");
+        let path = dir.join("bridge-state.json");
+        let ledger = format!(
+            r#","reserve_credited":{{"1":1000}},"exits_dispatched":{{"1":{}}},"reserve_credits":[{{"asset_id":1,"txid":"mint-of","height":100,"amount_atomic":1000}}]"#,
+            u128::MAX
+        );
+        write_state_payload(&path, &payload_with("", "", &ledger));
+        // Dead RPC endpoint: any broadcast attempt would error the flush.
+        let mut w = watcher().with_state_file(&path).unwrap();
+        // Isolate the checked-arithmetic path from the derived shortfall halt.
+        w.pegouts_halted.clear();
+        assert!(w.queue_pegout(exit(1, 1)).is_err(), "overflow must fail closed at queue");
+        w.pending_pegouts.push(exit(1, 500));
+        let (sent, _blocked) = w.flush_pegouts().unwrap();
+        assert!(sent.is_empty(), "overflow must fail closed at flush (no broadcast)");
+        assert_eq!(w.exits_dispatched.get(&1).copied(), Some(u128::MAX));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Smaller point: the dispatched count (and the in-flight batch) must be
+    // in the state file BEFORE the broadcast is handed to the node. The mock
+    // node snapshots the state file while the broadcast is in flight; moving
+    // the count to after the save makes this fail.
+    #[test]
+    fn rereview_count_and_inflight_saved_before_broadcast() {
+        use std::sync::Mutex;
+        let dir = state_dir("count-before-save");
+        let path = dir.join("bridge-state.json");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let path_c = path.clone();
+        let mock = start_mock_omni(move |_req| {
+            seen_c
+                .lock()
+                .unwrap()
+                .push(fs::read_to_string(&path_c).unwrap_or_default());
+            Some(r#"{"result":"mock-txid-counted","error":null,"id":"mc-bridge"}"#.to_string())
+        });
+        let mut w = watcher_on(&mock.endpoint)
+            .with_state_file(path.clone())
+            .unwrap();
+        w.credit_reserve(1, "mint-counted", 100, 1_000);
+        w.queue_pegout(exit(1, 1_000)).unwrap();
+        let (sent, _) = w.flush_pegouts().unwrap();
+        assert_eq!(sent.len(), 1);
+        let snapshots = seen.lock().unwrap();
+        assert!(!snapshots.is_empty());
+        assert!(
+            snapshots.iter().any(|s| s.contains("\"exits_dispatched\":{\"1\":1000}")),
+            "state file during broadcast must already count the exit: {snapshots:?}"
+        );
+        assert!(
+            snapshots.iter().any(|s| s.contains("\"inflight_pegouts\":[{\"asset_id\":1")),
+            "state file during broadcast must already list the in-flight batch"
+        );
+        assert!(w.inflight_pegouts.is_empty(), "in-flight clears after a confirmed send");
         let _ = fs::remove_dir_all(&dir);
     }
 }
