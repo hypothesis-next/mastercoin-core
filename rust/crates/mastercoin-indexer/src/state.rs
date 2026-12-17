@@ -17,6 +17,18 @@ const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
 const TEST_ECOSYSTEM_BASE: u32 = 2_147_483_648; // 0x8000_0000
 pub const PROPERTY_TYPE_NONFUNGIBLE: u16 = 5;
 
+/// Maximum inclusive block span (`lastblock - firstblock + 1`) served by a single
+/// `omni_listblockstransactions` call. Bounds the worst-case response (one txid list per
+/// block) while staying far above legitimate UI/poller windows; `omnicored` has no
+/// equivalent guard (unbounded LevelDB scan), so oversized ranges fail closed with `-8`.
+pub const MAX_LIST_BLOCK_TXS_RANGE: u32 = 10_000;
+
+/// Maximum `count` served by a single `omni_getaddresstxhistory` call. Bounds the
+/// worst-case response (one full transaction object per entry) well under the 1 MiB
+/// HTTP body cap; `omnicored` has no equivalent guard (unbounded address-index scan),
+/// so oversized counts fail closed with `-8`.
+pub const MAX_ADDRESS_TX_HISTORY_COUNT: u32 = 1_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertyInfo {
     pub property_id: u32,
@@ -105,7 +117,8 @@ pub struct IndexedTxResult {
     pub reason: Option<String>,
 }
 
-/// Recorded per-transaction metadata for `omni_gettransaction` and `omni_listblocktransactions`.
+/// Recorded per-transaction metadata for `omni_gettransaction`, `omni_getpayload`,
+/// `omni_listblocktransactions`, and `omni_getaddresstxhistory`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedTxRecord {
     pub txid: String,
@@ -121,6 +134,16 @@ pub struct IndexedTxRecord {
     pub invalid_reason: Option<String>,
     pub block_height: u32,
     pub position_in_block: usize,
+    /// Raw on-chain Omni payload bytes as lowercase hex for `omni_getpayload`
+    /// (without the 4-byte `"omni"` Class C marker), matching `omnicored`.
+    pub payload_hex: String,
+}
+
+impl IndexedTxRecord {
+    /// Payload size in bytes, matching `omnicored` `CMPTransaction::getPayloadSize`.
+    pub fn payload_size(&self) -> usize {
+        self.payload_hex.len() / 2
+    }
 }
 
 /// Full deterministic Omni L1 state snapshot.
@@ -153,6 +176,14 @@ pub struct OmniState {
     pub tx_history: BTreeMap<String, IndexedTxRecord>,
     /// Query-index list of indexed Omni txids per block height (excluded from consensus `state_hash`).
     pub block_txs: BTreeMap<u32, Vec<String>>,
+    /// Query-index list of indexed Omni txids per address, where the address is the
+    /// sender, the reference recipient, or a SendToMany leg recipient named by the
+    /// payload's outputs, in ascending `(block_height, position_in_block)` order
+    /// (excluded from consensus `state_hash`). A transaction touching one address in
+    /// several roles appears once. Unwound automatically on reorg via the
+    /// `ReorgSafeIndexer` whole-state snapshots; reset to empty by snapshot restore
+    /// (like `tx_history` / `block_txs`) since snapshots persist consensus state only.
+    pub address_txs: BTreeMap<String, Vec<String>>,
     /// Tier 1 zero-consensus DAC voting query index (excluded from consensus `state_hash`).
     pub voting: VotingState,
     /// L1 `MCQR` v1 quantum-emergency recovery query index (excluded from consensus `state_hash`).
@@ -241,6 +272,7 @@ impl OmniState {
             valid_tx_count: 0,
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
+            address_txs: BTreeMap::new(),
             voting: VotingState::new(),
             pq_recovery: PqRecoveryState::new(),
         }
@@ -262,6 +294,45 @@ impl OmniState {
 
     pub fn is_frozen(&self, address: &str, property_id: u32) -> bool {
         self.frozen.contains(&(address.to_string(), property_id))
+    }
+
+    /// Collect indexed Omni txids over the inclusive height range `[first..=last]` in
+    /// ascending `(block_height, position_in_block)` order for `omni_listblockstransactions`.
+    /// Heights with no indexed Omni transactions contribute nothing. Callers must validate
+    /// `first <= last` and the `MAX_LIST_BLOCK_TXS_RANGE` span beforehand.
+    /// Note: `omnicored` returns this set hash-sorted (`std::set<uint256>` in `rpc.cpp`);
+    /// the indexer returns deterministic block order instead, matching the singular
+    /// `omni_listblocktransactions` per-block order.
+    pub fn list_block_range_txs(&self, first: u32, last: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, txs) in self.block_txs.range(first..=last) {
+            out.extend(txs.iter().cloned());
+        }
+        out
+    }
+
+    /// Yield indexed Omni transaction records involving `address` (as sender,
+    /// reference recipient, or SendToMany leg recipient) over the inclusive height
+    /// range `[start..=end]`, most recent first, for `omni_getaddresstxhistory`.
+    /// Both valid and invalid indexed transactions are included (matching
+    /// `omni_gettransaction`). Callers must validate `start <= end` beforehand.
+    /// The iterator is lazy so callers can `skip`/`take` without walking the whole
+    /// history. Note: `omnicored` builds this RPC on the full Bitcoin address
+    /// index, so it also returns e.g. send-to-owners receipts where the address is
+    /// neither sender, reference, nor SendToMany recipient; the indexer covers only
+    /// the roles recorded in `address_txs`.
+    pub fn address_tx_history(
+        &self,
+        address: &str,
+        start: u32,
+        end: u32,
+    ) -> impl Iterator<Item = &IndexedTxRecord> + '_ {
+        self.address_txs
+            .get(address)
+            .into_iter()
+            .flat_map(|txids| txids.iter().rev())
+            .filter_map(|txid| self.tx_history.get(txid))
+            .filter(move |rec| rec.block_height >= start && rec.block_height <= end)
     }
 
     fn credit(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
@@ -489,6 +560,7 @@ impl OmniState {
         // Move ephemeral query-index maps out before cloning consensus state so apply_tx stays O(1).
         let mut tx_history = std::mem::take(&mut self.tx_history);
         let mut block_txs = std::mem::take(&mut self.block_txs);
+        let mut address_txs = std::mem::take(&mut self.address_txs);
         let mut voting = std::mem::take(&mut self.voting);
         let mut pq_recovery = std::mem::take(&mut self.pq_recovery);
         let prev_main_id = self.next_main_property_id;
@@ -552,6 +624,10 @@ impl OmniState {
                 );
             }
         }
+        // Raw on-chain payload bytes for `omni_getpayload`, matching `omnicored`
+        // (`rpc.cpp` returns the Class C bytes verbatim; decode+re-encode would e.g.
+        // append `sub_action` to version 0 DEx sells and drop trailing bytes).
+        let payload_hex = hex::encode(&tx.raw_payload);
         tx_history.insert(
             tx.txid.clone(),
             IndexedTxRecord {
@@ -568,10 +644,45 @@ impl OmniState {
                 invalid_reason: reason.clone(),
                 block_height,
                 position_in_block,
+                payload_hex,
             },
         );
+        // Secondary address index for `omni_getaddresstxhistory`: sender plus
+        // reference recipient (deduplicated when identical), valid or invalid.
+        address_txs
+            .entry(tx.sender.clone())
+            .or_default()
+            .push(tx.txid.clone());
+        if let Some(ref reference) = tx.reference {
+            if reference != &tx.sender {
+                address_txs
+                    .entry(reference.clone())
+                    .or_default()
+                    .push(tx.txid.clone());
+            }
+        }
+        // For Type 7 SendToMany, also index each leg recipient named by the
+        // payload's outputs, deduplicated so one address never holds the same txid
+        // twice (a leg may equal the sender or reference, or share an address with
+        // another leg). Index lists are append-only in block order, so the txid can
+        // only repeat at the tail.
+        if let OmniPayload::SendToMany { outputs, .. } = &tx.payload {
+            for (vout_idx, _) in outputs {
+                let Some(addr) = tx.stm_outputs.get(vout_idx) else {
+                    continue;
+                };
+                if addr == &tx.sender || Some(addr) == tx.reference.as_ref() {
+                    continue;
+                }
+                let list: &mut Vec<String> = address_txs.entry(addr.clone()).or_default();
+                if list.last() != Some(&tx.txid) {
+                    list.push(tx.txid.clone());
+                }
+            }
+        }
         self.tx_history = tx_history;
         self.block_txs = block_txs;
+        self.address_txs = address_txs;
         self.voting = voting;
         self.pq_recovery = pq_recovery;
 
@@ -2600,6 +2711,7 @@ impl OmniState {
             valid_tx_count,
             tx_history: BTreeMap::new(),
             block_txs: BTreeMap::new(),
+            address_txs: BTreeMap::new(),
             voting,
             pq_recovery,
         })
