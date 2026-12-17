@@ -270,9 +270,11 @@ impl OmniP2shSpend {
     ///   lock address itself, on every network;
     /// - addresses decoded for a different network than the swap (a Base58 address
     ///   is accepted on either test network since they share version bytes);
-    /// - for the taker on mainnet, witness (SegWit/Taproot) destinations: mainnet
-    ///   `omnicored` ignores witness outputs, so the tokens would be credited to the
-    ///   maker (when change is present) or back to the lock address instead.
+    /// - on mainnet, witness (SegWit/Taproot) addresses that have to receive the
+    ///   tokens: mainnet `omnicored` ignores witness outputs, so a claim would credit
+    ///   the maker (when there is P2PKH/P2SH change) or the lock address, and a refund
+    ///   would leave the tokens at the lock address. `allow_witness_on_mainnet` is only
+    ///   for an output that carries BTC and no tokens.
     fn resolve_dest_script(
         &self,
         role: &str,
@@ -335,11 +337,18 @@ impl OmniP2shSpend {
         self.resolve_dest_script("taker claim", &self.claim_dest_address, false)
     }
 
-    /// Maker refund destination script: the Exodus, lock-address and empty-script
-    /// rejections apply on every network. The mainnet witness-kind restriction is
-    /// scoped to the taker destination per the review; the refund output pays the
-    /// maker's own address back to the maker.
+    /// Maker refund destination script, under the same rules as
+    /// [`Self::claim_dest_script`]: on mainnet only P2PKH or P2SH. A refund has no other
+    /// output that could be credited, so with a witness address `omnicored` would treat
+    /// it as a send to self and the tokens would stay at the lock address.
     pub fn refund_dest_script(&self) -> Result<Vec<u8>, SwapError> {
+        self.resolve_dest_script("maker refund", &self.refund_dest_address, false)
+    }
+
+    /// Script for the maker's BTC change in the taker claim. It carries no tokens, so a
+    /// mainnet witness address is fine here; refusing one would let the maker's choice
+    /// of address block the taker's claim.
+    fn maker_change_script(&self) -> Result<Vec<u8>, SwapError> {
         self.resolve_dest_script("maker refund", &self.refund_dest_address, true)
     }
 
@@ -391,7 +400,7 @@ impl OmniP2shSpend {
     pub fn claim_tx_template(&self) -> Result<Transaction, SwapError> {
         self.check_property()?;
         let claim_script = self.claim_dest_script()?;
-        let refund_script = self.refund_dest_script()?;
+        let change_script = self.maker_change_script()?;
         let min_needed = self.check_funding()?;
         let mut outputs = vec![TxOut {
             value: 0,
@@ -401,7 +410,7 @@ impl OmniP2shSpend {
         if change >= OMNI_REFERENCE_DUST_SATS {
             outputs.push(TxOut {
                 value: change,
-                script_pubkey: refund_script,
+                script_pubkey: change_script,
             });
         }
         outputs.push(TxOut {
@@ -1218,18 +1227,43 @@ mod tests {
     }
 
     #[test]
-    fn test_mainnet_maker_witness_destination_allowed() {
-        // The review scoped the mainnet witness-kind restriction to the taker
-        // destination; the maker refund destination keeps only the Exodus,
-        // lock-address and empty-script rejections. Pin that contract here.
+    fn test_mainnet_maker_witness_destination_refused() {
+        // Mainnet Omni ignores witness outputs, so a refund to one would leave the
+        // tokens at the lock address: only P2PKH and P2SH may be signed.
         let (taker_sk, maker_sk) = test_keys();
-        let p2wpkh =
-            Address::p2wpkh_from_pubkey(&maker_sk.compressed_pubkey(), Network::Mainnet).encode();
+        let preimage = sha256(b"p2sh-swap-test-preimage");
+        let maker_pk = maker_sk.compressed_pubkey();
+        let mainnet = |kind| Address { network: Network::Mainnet, kind }.encode();
         let taker_p2pkh =
             Address::p2pkh_from_pubkey(&taker_sk.compressed_pubkey(), Network::Mainnet).encode();
-        let spend = mainnet_spend_with_dests(&taker_p2pkh, &p2wpkh);
-        assert!(spend.refund_tx_template().is_ok());
-        assert!(spend.sign_refund(&maker_sk).is_ok());
+
+        for good in [
+            mainnet(AddressKind::P2pkh(hash160(&maker_pk))),
+            mainnet(AddressKind::P2sh(hash160(b"maker-p2sh"))),
+        ] {
+            let spend = mainnet_spend_with_dests(&taker_p2pkh, &good);
+            assert!(spend.refund_tx_template().is_ok(), "maker {good}");
+            assert!(spend.sign_refund(&maker_sk).is_ok(), "maker {good}");
+        }
+        for bad in [
+            mainnet(AddressKind::P2wpkh(hash160(&maker_pk))),
+            mainnet(AddressKind::P2wsh(sha256(b"maker-p2wsh"))),
+            mainnet(AddressKind::P2tr(sha256(b"maker-p2tr"))),
+        ] {
+            let spend = mainnet_spend_with_dests(&taker_p2pkh, &bad);
+            assert_invalid_proof(spend.refund_dest_script(), "witness");
+            assert_invalid_proof(spend.refund_tx_template(), "witness");
+            assert_invalid_proof(spend.refund_sighash(), "witness");
+            assert_invalid_proof(spend.sign_refund(&maker_sk), "witness");
+
+            // The claim pays this address BTC change only, so it must still work.
+            let claim = spend.sign_claim(&taker_sk, &preimage).unwrap();
+            assert_eq!(claim.outputs.len(), 3);
+            assert_eq!(
+                claim.outputs[1].script_pubkey,
+                Address::parse(&bad).unwrap().script_pubkey()
+            );
+        }
     }
 
     #[test]
