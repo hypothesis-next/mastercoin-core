@@ -13,9 +13,6 @@ on:
       - maintained
       - 'ci/**'
   pull_request:
-    branches:
-      - main
-      - maintained
     paths:
       - 'src/**'
       - 'test/**'
