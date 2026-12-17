@@ -18,10 +18,25 @@ const TEST_ECOSYSTEM_BASE: u32 = 2_147_483_648; // 0x8000_0000
 pub const PROPERTY_TYPE_NONFUNGIBLE: u16 = 5;
 
 /// Maximum inclusive block span (`lastblock - firstblock + 1`) served by a single
-/// `omni_listblockstransactions` call. Bounds the worst-case response (one txid list per
-/// block) while staying far above legitimate UI/poller windows; `omnicored` has no
-/// equivalent guard (unbounded LevelDB scan), so oversized ranges fail closed with `-8`.
+/// `omni_listblockstransactions` call. Cheap first guard while staying far above
+/// legitimate UI/poller windows; `omnicored` has no equivalent guard (unbounded
+/// LevelDB scan), so oversized ranges fail closed with `-8`. A block count alone
+/// cannot bound response bytes (per-block tx density varies), so
+/// [`MAX_LIST_BLOCK_TXS_RESPONSE_BYTES`] is the hard guarantee.
 pub const MAX_LIST_BLOCK_TXS_RANGE: u32 = 10_000;
+
+/// Maximum serialized JSON-RPC response body, envelope (`{"result":...,"id":...}`)
+/// included, served by a single `omni_listblockstransactions` call: 7 MiB.
+/// Stays 1 MiB below the public proxy's default `--max-response-bytes 8388608`
+/// (`mastercoin-proxy` `LimitsConfig::default`), leaving room for proxy/HTTP
+/// framing. Ranges whose txid array would exceed this budget fail closed with
+/// `-8` telling the caller to use a smaller range; replies are never truncated.
+pub const MAX_LIST_BLOCK_TXS_RESPONSE_BYTES: usize = 7 * 1024 * 1024;
+
+/// `mastercoin-proxy` default response cap that indexer replies must stay under.
+pub const PROXY_DEFAULT_MAX_RESPONSE_BYTES: usize = 8_388_608;
+
+const _: () = assert!(MAX_LIST_BLOCK_TXS_RESPONSE_BYTES < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
 
 /// Maximum `count` served by a single `omni_getaddresstxhistory` call. Bounds the
 /// worst-case response (one full transaction object per entry) well under the 1 MiB
@@ -304,11 +319,21 @@ impl OmniState {
     /// the indexer returns deterministic block order instead, matching the singular
     /// `omni_listblocktransactions` per-block order.
     pub fn list_block_range_txs(&self, first: u32, last: u32) -> Vec<String> {
-        let mut out = Vec::new();
-        for (_, txs) in self.block_txs.range(first..=last) {
-            out.extend(txs.iter().cloned());
-        }
-        out
+        self.list_block_range_txids(first, last).cloned().collect()
+    }
+
+    /// Lazy form of [`Self::list_block_range_txs`]: yields txids in the same
+    /// ascending order without cloning the whole range, so callers enforcing
+    /// [`MAX_LIST_BLOCK_TXS_RESPONSE_BYTES`] can stop at the byte budget
+    /// instead of materializing an over-budget reply first.
+    pub fn list_block_range_txids(
+        &self,
+        first: u32,
+        last: u32,
+    ) -> impl Iterator<Item = &String> + '_ {
+        self.block_txs
+            .range(first..=last)
+            .flat_map(|(_, txs)| txs.iter())
     }
 
     /// Yield indexed Omni transaction records involving `address` (as sender,

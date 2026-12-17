@@ -1146,12 +1146,32 @@ fn dispatch_omni_method(
                     ),
                 );
             }
-            let items: Vec<String> = state
-                .list_block_range_txs(first, last)
-                .iter()
-                .map(|t| format!("\"{}\"", json_escape(t)))
-                .collect();
-            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
+            // Block count cannot bound bytes, so enforce the serialized-size
+            // budget while building the array and fail closed (never truncate).
+            let budget = crate::state::MAX_LIST_BLOCK_TXS_RESPONSE_BYTES;
+            let arr = match json_array_within_budget(
+                state
+                    .list_block_range_txids(first, last)
+                    .map(|t| format!("\"{}\"", json_escape(t))),
+                id_json,
+                budget,
+            ) {
+                Ok(a) => a,
+                Err(()) => {
+                    return (
+                        500,
+                        rpc_err(
+                            id_json,
+                            -8,
+                            &format!(
+                                "block range result exceeds maximum response size of {} bytes; use a smaller block range",
+                                budget
+                            ),
+                        ),
+                    );
+                }
+            };
+            (200, rpc_ok(id_json, &arr))
         }
         "omni_getaddresstxhistory" => {
             if params.len() < 1 || params.len() > 5 {
@@ -1714,6 +1734,48 @@ fn format_property_json(state: &OmniState, p: &PropertyInfo) -> String {
         p.freezing_enabled,
         state.format_balance(p.property_id, p.total_tokens),
     )
+}
+
+/// Serialize pre-rendered `items` as a JSON array only if the full `rpc_ok`
+/// body (envelope and `id_json` included) stays within `budget` bytes.
+/// Stops at the first item that would overflow instead of materializing an
+/// over-budget reply; returns `Err(())` so callers fail closed rather than
+/// silently truncating.
+fn json_array_within_budget(
+    items: impl Iterator<Item = String>,
+    id_json: &str,
+    budget: usize,
+) -> Result<String, ()> {
+    // Exact `rpc_ok` overhead: `{"result":` + `,"error":null,"id":` + id + `}`.
+    let envelope = "{\"result\":".len()
+        + ",\"error\":null,\"id\":".len()
+        + id_json.len()
+        + "}".len();
+    if envelope.saturating_add(2) > budget {
+        return Err(());
+    }
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        let add = item.len() + usize::from(!first);
+        // `+ 1` reserves the closing `]`.
+        if envelope
+            .saturating_add(out.len())
+            .saturating_add(add)
+            .saturating_add(1)
+            > budget
+        {
+            return Err(());
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&item);
+    }
+    out.push(']');
+    debug_assert!(envelope.saturating_add(out.len()) <= budget);
+    Ok(out)
 }
 
 fn rpc_ok(id_json: &str, result_json: &str) -> String {
@@ -2351,6 +2413,146 @@ mod history_rpc_tests {
             assert_eq!(st, 500, "got: {body}");
             assert!(body.contains("-32602"), "got: {body}");
         }
+    }
+
+    #[test]
+    fn test_json_array_within_budget_exact_boundary() {
+        let items = || vec!["\"aa\"".to_string(), "\"bb\"".to_string()].into_iter();
+        let exact = rpc_ok("1", "[\"aa\",\"bb\"]").len();
+        assert_eq!(
+            json_array_within_budget(items(), "1", exact).unwrap(),
+            "[\"aa\",\"bb\"]"
+        );
+        assert_eq!(json_array_within_budget(items(), "1", exact - 1), Err(()));
+
+        let empty_exact = rpc_ok("1", "[]").len();
+        assert_eq!(
+            json_array_within_budget(std::iter::empty::<String>(), "1", empty_exact).unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            json_array_within_budget(std::iter::empty::<String>(), "1", empty_exact - 1),
+            Err(())
+        );
+
+        // A longer `id` consumes envelope budget, so the same array no longer fits.
+        let long_id = "\"a-longer-id\"";
+        assert_eq!(json_array_within_budget(items(), long_id, exact), Err(()));
+        assert!(json_array_within_budget(
+            items(),
+            long_id,
+            rpc_ok(long_id, "[\"aa\",\"bb\"]").len()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_rpc_listblockstransactions_response_byte_budget() {
+        use crate::state::{MAX_LIST_BLOCK_TXS_RESPONSE_BYTES, PROXY_DEFAULT_MAX_RESPONSE_BYTES};
+
+        // A range whose reply fits is unchanged, in ascending block order.
+        let mut small = OmniState::new(Network::Regtest);
+        let tx_a = "aa".repeat(32);
+        let tx_b = "bb".repeat(32);
+        let tx_c = "cc".repeat(32);
+        small
+            .block_txs
+            .insert(200, vec![tx_a.clone(), tx_b.clone()]);
+        small.block_txs.insert(201, vec![tx_c.clone()]);
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("200".to_string()),
+                JsonParam::Num("201".to_string()),
+            ],
+            "1",
+            &small,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert_eq!(
+            body,
+            rpc_ok("1", &format!("[\"{}\",\"{}\",\"{}\"]", tx_a, tx_b, tx_c))
+        );
+        assert!(body.len() <= MAX_LIST_BLOCK_TXS_RESPONSE_BYTES);
+        assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+
+        // The pre-existing over-limit span error still fires with its own message.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("0".to_string()),
+                JsonParam::Num("10000".to_string()),
+            ],
+            "2",
+            &small,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("\"code\":-8"), "got: {body}");
+        assert!(
+            body.contains("block range exceeds maximum of 10000 blocks"),
+            "got: {body}"
+        );
+
+        // Tight fit: the maximum whole txids (66 bytes each, 67 with comma)
+        // whose full envelope fits the budget is served in full.
+        let envelope = rpc_ok("1", "[]").len() - 2;
+        let max_n = (MAX_LIST_BLOCK_TXS_RESPONSE_BYTES - envelope - 1) / 67;
+        assert!(max_n > 0);
+        let mut state = OmniState::new(Network::Regtest);
+        state.block_txs.insert(
+            200,
+            (0..max_n).map(|i| format!("{:064x}", i)).collect(),
+        );
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("200".to_string()),
+                JsonParam::Num("200".to_string()),
+            ],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 200);
+        assert!(body.len() <= MAX_LIST_BLOCK_TXS_RESPONSE_BYTES);
+        assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+        // Tight: one more 67-byte txid entry would not have fit.
+        assert!(body.len() + 67 > MAX_LIST_BLOCK_TXS_RESPONSE_BYTES);
+        drop(body);
+
+        // One more txid: fail closed with `-8`, never a truncated array.
+        state
+            .block_txs
+            .get_mut(&200)
+            .unwrap()
+            .push(format!("{:064x}", max_n));
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("200".to_string()),
+                JsonParam::Num("200".to_string()),
+            ],
+            "1",
+            &state,
+        );
+        assert_eq!(st, 500);
+        assert!(body.contains("\"code\":-8"), "got: {body}");
+        assert!(body.contains("use a smaller block range"), "got: {body}");
+        assert!(body.contains("\"result\":null"), "got: {body}");
+        assert!(!body.contains("\"result\":["), "got: {body}");
+        assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+
+        // A smaller range over the same state is still served.
+        let (st, body) = dispatch_omni_method(
+            "omni_listblockstransactions",
+            &[
+                JsonParam::Num("201".to_string()),
+                JsonParam::Num("202".to_string()),
+            ],
+            "3",
+            &state,
+        );
+        assert_eq!(st, 200, "got: {body}");
+        assert!(body.contains("\"result\":[]"), "got: {body}");
     }
 
     #[test]
