@@ -29,6 +29,30 @@ New here? Follow
 30 minutes* — from clone to open pull request on the Rust workspace, without
 building the C++ daemon.
 
+Working on Mastercoin Core
+--------------------------
+
+**No claims needed.** Pick an issue —
+[`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue)
+and
+[`help wanted`](https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted)
+are scoped to be finishable — check the open PRs so you don't duplicate work
+already in flight, and open a PR when it's ready. The first good PR gets
+reviewed. You're welcome to say in the issue thread that you're working on
+something; it helps others coordinate, but it isn't a reservation — and the
+same goes for any maintainer or automated work you see on an issue: it stays
+open to everyone until a PR lands. Want to team up? Coordinate in the issue
+thread or Discussions before submitting.
+
+Every PR gets CI on its exact head and an independent QA verdict with test
+counts, posted on the PR — the author doesn't grade their own work, and
+consensus and cryptography get two independent verdicts. Merge follows the
+classes in *Pull request flow & review classes* below.
+
+Security issues are never posted publicly — see `SECURITY.md` for private
+reporting. And if you'd rather try to break something than build it, that is
+welcome too: a finding with evidence gets a verdict the same way a PR does.
+
 Where to start & codebase layout
 --------------------------------
 
@@ -166,9 +190,10 @@ Pull request flow & review classes
 ----------------------------------
 
 1. **Coordinate in the open:** Check open issues and pull requests first so you
-   do not collide with in-flight work. Leaving an informational comment on an
-   issue ("Working on #N") helps avoid duplicate effort, though comments do not
-   permanently lock an issue.
+   do not collide with in-flight work. No need to claim an issue or announce
+   yourself — open a PR when it's ready; the first good PR gets reviewed. A
+   comment saying you're working on something is welcome for coordination,
+   but it isn't a reservation.
 2. **Design first for consensus work:** Anything touching L1 consensus,
    transaction parsing, or activation heights starts as a design issue or
    Discussion (like issue #41 for QSB or issue #38 for pegged currencies) and
