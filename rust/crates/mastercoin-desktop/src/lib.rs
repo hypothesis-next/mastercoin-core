@@ -224,6 +224,9 @@ pub fn spawn_desktop_server(cfg: DesktopConfig) -> Result<RunningDesktopServer, 
         while !shutdown_bg.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _peer)) => {
+                    // macOS/BSD inherit O_NONBLOCK from the listener; restore blocking mode
+                    // so a request that arrives in pieces is waited for, not rejected.
+                    let _ = stream.set_nonblocking(false);
                     if shutdown_bg.load(Ordering::SeqCst) {
                         break;
                     }
@@ -2888,6 +2891,25 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[test]
+    fn server_waits_for_a_request_that_arrives_in_pieces() {
+        let cfg = DesktopConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            ..DesktopConfig::default()
+        };
+        let srv = spawn_desktop_server(cfg).unwrap();
+        let mut s = TcpStream::connect(srv.listen_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // Let the server accept and start reading before each piece arrives.
+        for piece in ["GET /styles.css HTTP/1.1\r\n", "Host: 127.0.0.1\r\n\r\n"] {
+            thread::sleep(Duration::from_millis(200));
+            s.write_all(piece.as_bytes()).unwrap();
+        }
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 "), "got: {resp}");
     }
 
     #[test]
