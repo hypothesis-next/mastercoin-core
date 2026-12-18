@@ -47,6 +47,15 @@ Usage:
       --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--allow-large-op-return] [--quantum-safe-hygiene]
   mastercoin-tx build-add-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-remove-delegate --property <id> --delegate <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-grant --property <id> --amount <willets> [--info <str>] [--to <address>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-revoke --property <id> --amount <willets> [--memo <str>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-freeze --property <id> --amount <willets> --address <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-unfreeze --property <id> --amount <willets> --address <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-close-crowdsale --property <id> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx payload grant --property <id> --amount <willets> [--info <str>] [--to <address>]
+  mastercoin-tx payload revoke --property <id> --amount <willets> [--memo <str>]
+  mastercoin-tx payload freeze|unfreeze --property <id> --amount <willets> --address <address>
+  mastercoin-tx payload close-crowdsale --property <id>
   mastercoin-tx build-send-nft --property <id> --start <u64> --end <u64> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-swap ...
@@ -100,6 +109,11 @@ fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
 
 fn cmd_payload(args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
+        Some("grant") | Some("revoke") | Some("freeze") | Some("unfreeze")
+        | Some("close-crowdsale") => {
+            let sub = args[0].clone();
+            cmd_payload_managed(&sub, &args[1..])
+        }
         Some("simple-send") => {
             let mut prop: Option<u32> = None;
             let mut amount: Option<u64> = None;
@@ -959,6 +973,198 @@ fn cmd_build_delegate(args: &[String], add: bool) -> Result<(), String> {
         fee_inputs,
         change_address: change_addr.ok_or("--change is required")?,
         fee_rate_sat_vb: fee_rate,
+        min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        reference_amount_sats: None,
+    })?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+// ---- Managed property ops (issue #245): grant / revoke / freeze / unfreeze / close-crowdsale ----
+
+struct ManagedOpArgs {
+    payload: OmniPayload,
+    to: Option<Address>,
+    target: Option<Address>,
+    sender_inputs: Vec<UtxoInput>,
+    fee_inputs: Vec<UtxoInput>,
+    change_addr: Option<Address>,
+    fee_rate: u64,
+}
+
+/// Omni freeze/unfreeze payload address encoding: 33-byte witness form for
+/// P2WSH/P2TR, otherwise the 21-byte `[version || hash160]` form.
+fn omni_freeze_address_bytes(addr: &Address) -> Vec<u8> {
+    if let Some(w) = addr.to_omni_witness_address_bytes() {
+        w.to_vec()
+    } else {
+        addr.to_omni_address_bytes().to_vec()
+    }
+}
+
+fn parse_managed_op(sub: &str, args: &[String]) -> Result<ManagedOpArgs, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut info: String = String::new();
+    let mut memo: String = String::new();
+    let mut to: Option<Address> = None;
+    let mut target: Option<Address> = None;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount")?,
+                );
+            }
+            "--info" => {
+                i += 1;
+                info = args.get(i).ok_or("missing --info")?.clone();
+            }
+            "--memo" => {
+                i += 1;
+                memo = args.get(i).ok_or("missing --memo")?.clone();
+            }
+            "--to" => {
+                i += 1;
+                to = Some(
+                    Address::parse(args.get(i).ok_or("missing --to")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--address" => {
+                i += 1;
+                target = Some(
+                    Address::parse(args.get(i).ok_or("missing --address")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate")?;
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let pid = property_id.ok_or("--property is required")?;
+    let freeze_bytes = target.as_ref().map(omni_freeze_address_bytes);
+    let payload = match sub {
+        "grant" => OmniPayload::Grant {
+            property_id: pid,
+            amount: amount.ok_or("--amount is required")?,
+            info,
+        },
+        "revoke" => OmniPayload::Revoke {
+            property_id: pid,
+            amount: amount.ok_or("--amount is required")?,
+            memo,
+        },
+        "freeze" => OmniPayload::FreezeTokens {
+            property_id: pid,
+            amount: amount.ok_or("--amount is required")?,
+            address_bytes: freeze_bytes.ok_or("--address is required")?,
+        },
+        "unfreeze" => OmniPayload::UnfreezeTokens {
+            property_id: pid,
+            amount: amount.ok_or("--amount is required")?,
+            address_bytes: freeze_bytes.ok_or("--address is required")?,
+        },
+        "close-crowdsale" => OmniPayload::CloseCrowdsale { property_id: pid },
+        other => return Err(format!("unknown managed op '{}'", other)),
+    };
+    Ok(ManagedOpArgs {
+        payload,
+        to,
+        target,
+        sender_inputs,
+        fee_inputs,
+        change_addr,
+        fee_rate,
+    })
+}
+
+fn cmd_payload_managed(sub: &str, args: &[String]) -> Result<(), String> {
+    let parsed = parse_managed_op(sub, args)?;
+    let raw = parsed.payload.encode();
+    let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+    println!(
+        "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+        hex::encode(&raw),
+        hex::encode(&spk),
+        spk.len()
+    );
+    Ok(())
+}
+
+fn cmd_build_managed(sub: &str, args: &[String]) -> Result<(), String> {
+    let parsed = parse_managed_op(sub, args)?;
+    let change = parsed.change_addr.ok_or("--change is required")?;
+    let recipient = match sub {
+        // Grant: reference output goes to --to; when --to is omitted this is a
+        // self-grant and the reference output goes to the change (issuer) address.
+        "grant" => Some(parsed.to.unwrap_or_else(|| change.clone())),
+        // Freeze/unfreeze: the reference output identifies the frozen address.
+        "freeze" | "unfreeze" => Some(parsed.target.ok_or("--address is required")?),
+        // Revoke and close-crowdsale carry no recipient reference output.
+        _ => None,
+    };
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload: parsed.payload,
+        recipient,
+        sender_inputs: parsed.sender_inputs,
+        fee_inputs: parsed.fee_inputs,
+        change_address: change,
+        fee_rate_sat_vb: parsed.fee_rate,
         min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         reference_amount_sats: None,
     })?;
@@ -2184,6 +2390,11 @@ fn main() -> ExitCode {
         "build-send-to-many" => cmd_build_send_to_many(&args[2..]),
         "build-add-delegate" => cmd_build_delegate(&args[2..], true),
         "build-remove-delegate" => cmd_build_delegate(&args[2..], false),
+        "build-grant" => cmd_build_managed("grant", &args[2..]),
+        "build-revoke" => cmd_build_managed("revoke", &args[2..]),
+        "build-freeze" => cmd_build_managed("freeze", &args[2..]),
+        "build-unfreeze" => cmd_build_managed("unfreeze", &args[2..]),
+        "build-close-crowdsale" => cmd_build_managed("close-crowdsale", &args[2..]),
         "build-send-nft" => cmd_build_send_nft(&args[2..]),
         "build-set-nft-data" => cmd_build_set_nft_data(&args[2..]),
         "build-swap" => cmd_build_swap(&args[2..]),
@@ -2217,6 +2428,109 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_managed_ops_cli_roundtrip_and_refusals() {
+        let sk = SecretKey::from_bytes([0x22; 32], Network::Regtest).unwrap();
+        let addr = Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest);
+        let addr_str = addr.encode();
+        let utxo_spec = format!("{}:0:100000:p2wpkh:{}", "33".repeat(32), sk.to_wif());
+
+        let build_and_decode = |sub: &str, args: &[String]| -> OmniPayload {
+            let parsed = parse_managed_op(sub, args).unwrap();
+            let change = parsed.change_addr.clone().expect("change");
+            let recipient = match sub {
+                "grant" => Some(parsed.to.clone().unwrap_or_else(|| change.clone())),
+                "freeze" | "unfreeze" => parsed.target.clone(),
+                _ => None,
+            };
+            let built = build_class_c_tx(&BuildClassCRequest {
+                payload: parsed.payload,
+                recipient,
+                sender_inputs: parsed.sender_inputs,
+                fee_inputs: parsed.fee_inputs,
+                change_address: change,
+                fee_rate_sat_vb: parsed.fee_rate,
+                min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+                reference_amount_sats: None,
+            })
+            .unwrap();
+            let (_idx, raw) = extract_tx_omni_class_c_payload(&built.tx).expect("class c payload");
+            OmniPayload::decode(&raw).unwrap()
+        };
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+
+        // grant with explicit --to and info
+        let args = s(&[
+            "--property", "3", "--amount", "500", "--info", "seed round",
+            "--to", &addr_str, "--utxo", &utxo_spec, "--change", &addr_str, "--rate", "5",
+        ]);
+        assert_eq!(
+            build_and_decode("grant", &args),
+            OmniPayload::Grant { property_id: 3, amount: 500, info: "seed round".to_string() }
+        );
+        // grant without --to (self-grant to change address) still builds + round-trips
+        let args = s(&[
+            "--property", "3", "--amount", "7",
+            "--utxo", &utxo_spec, "--change", &addr_str, "--rate", "5",
+        ]);
+        assert_eq!(
+            build_and_decode("grant", &args),
+            OmniPayload::Grant { property_id: 3, amount: 7, info: String::new() }
+        );
+        // revoke with memo
+        let args = s(&[
+            "--property", "3", "--amount", "200", "--memo", "recall",
+            "--utxo", &utxo_spec, "--change", &addr_str, "--rate", "5",
+        ]);
+        assert_eq!(
+            build_and_decode("revoke", &args),
+            OmniPayload::Revoke { property_id: 3, amount: 200, memo: "recall".to_string() }
+        );
+        // freeze / unfreeze against the p2wpkh target (21-byte omni form)
+        let expect_bytes = addr.to_omni_address_bytes().to_vec();
+        assert_eq!(expect_bytes.len(), 21);
+        for sub in ["freeze", "unfreeze"] {
+            let args = s(&[
+                "--property", "3", "--amount", "100", "--address", &addr_str,
+                "--utxo", &utxo_spec, "--change", &addr_str, "--rate", "5",
+            ]);
+            let decoded = build_and_decode(sub, &args);
+            let want = if sub == "freeze" {
+                OmniPayload::FreezeTokens { property_id: 3, amount: 100, address_bytes: expect_bytes.clone() }
+            } else {
+                OmniPayload::UnfreezeTokens { property_id: 3, amount: 100, address_bytes: expect_bytes.clone() }
+            };
+            assert_eq!(decoded, want);
+        }
+        // close-crowdsale
+        let args = s(&[
+            "--property", "3",
+            "--utxo", &utxo_spec, "--change", &addr_str, "--rate", "5",
+        ]);
+        assert_eq!(
+            build_and_decode("close-crowdsale", &args),
+            OmniPayload::CloseCrowdsale { property_id: 3 }
+        );
+        // payload-only subcommand path parses identically
+        let parsed = parse_managed_op("grant", &s(&["--property", "9", "--amount", "1"])).unwrap();
+        assert_eq!(
+            parsed.payload,
+            OmniPayload::Grant { property_id: 9, amount: 1, info: String::new() }
+        );
+        // refusals: missing --amount, missing --address, unknown flag, missing flag value
+        assert!(parse_managed_op("grant", &s(&["--property", "3"])).is_err());
+        assert!(parse_managed_op("freeze", &s(&["--property", "3", "--amount", "1"])).is_err());
+        assert!(parse_managed_op("revoke", &s(&["--property", "3", "--amount", "1", "--bogus", "x"])).is_err());
+        assert!(parse_managed_op("grant", &s(&["--property"])).is_err());
+        // refusal: ExodusAddress as grant recipient is rejected by the builder
+        let exodus_args = s(&[
+            "--property", "3", "--amount", "1", "--to", "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+            "--utxo", &utxo_spec, "--change", &addr_str, "--rate", "5",
+        ]);
+        assert!(cmd_build_managed("grant", &exodus_args).is_err());
+    }
+
 
     #[test]
     fn test_proposal_create_and_vote_cli_payload_parsing_and_tx_build() {
