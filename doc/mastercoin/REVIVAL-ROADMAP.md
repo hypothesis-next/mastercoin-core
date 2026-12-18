@@ -148,7 +148,7 @@ issue #70.
    `SECURITY.md`). Gate: green CI on `main` + verifiable release
    artifacts.
 2. **Stage 0 mainnet replay proof.** Mainnet replay of `main`
-   capturing `omni_getconsensushash` checkpoints as the authoritative
+   capturing `omni_getcurrentconsensushash` checkpoints as the authoritative
    consensus oracle against v0.12.0.1. Gate: replay reaches tip;
    consensus hashes published with the release notes.
 
@@ -308,7 +308,7 @@ maintainer height decision. Activation sequence:
       Steps 13 and 14(b) ship; do not let a bridged listing lock the
       architecture by sunk cost.
 15. **Standalone Rust L1 indexer (retiring the C++ Bitcoin Core fork
-    tax).** Once the Stage 0 `omni_getconsensushash` mainnet oracle is
+    tax).** Once the Stage 0 `omni_getcurrentconsensushash` mainnet oracle is
     published, build a standalone `std`-only Rust Omni indexer talking
     to unmodified upstream `bitcoind` via RPC/ZMQ (reusing
     `mastercoin-wire`), differentially verified block-for-block against

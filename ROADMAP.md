@@ -50,7 +50,7 @@ mainnet until a separate, explicit activation decision.
 ## Planned / in progress
 
 - **Stage 0 mainnet replay proof:** replay of `main` against `v0.12.0.1`
-  to chain tip, publishing `omni_getconsensushash` checkpoints.
+  to chain tip, publishing `omni_getcurrentconsensushash` checkpoints.
 - **First public release:** not yet published.
 - **Shielded layer audit and pilot:** external/adversarial cryptography
   and operator security audit, then a live testnet/signet multi-operator
