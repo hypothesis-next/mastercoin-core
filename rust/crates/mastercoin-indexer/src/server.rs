@@ -735,43 +735,105 @@ fn dispatch_omni_method(
             (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
         }
         "omni_getallbalancesforid" => {
-            if params.len() != 1 {
+            if params.is_empty() || params.len() > 3 {
                 return (
                     500,
-                    rpc_err(id_json, -32602, "omni_getallbalancesforid requires [propertyid]"),
+                    rpc_err(
+                        id_json,
+                        -32602,
+                        "omni_getallbalancesforid requires [propertyid, count?, startafter?]",
+                    ),
                 );
             }
             let Some(pid) = params[0].as_u32() else {
                 return (500, rpc_err(id_json, -32602, "propertyid must be a u32"));
             };
+            // `count` and `startafter` are indexer extensions: omnicored takes only
+            // `propertyid`. Without them the whole list is returned, or `-8`.
+            let count = match params.get(1) {
+                None => None,
+                Some(p) => {
+                    let Some(c) = p.as_u32() else {
+                        return (500, rpc_err(id_json, -32602, "count must be a u32"));
+                    };
+                    // A zero-sized page would look like the end of the list.
+                    if c == 0 || c > crate::state::MAX_HOLDER_LIST_COUNT {
+                        return (
+                            500,
+                            rpc_err(
+                                id_json,
+                                -8,
+                                &format!(
+                                    "count must be 1..={}",
+                                    crate::state::MAX_HOLDER_LIST_COUNT
+                                ),
+                            ),
+                        );
+                    }
+                    Some(c as usize)
+                }
+            };
+            let after = match params.get(2) {
+                None => None,
+                Some(p) => {
+                    let Some(a) = p.as_str() else {
+                        return (500, rpc_err(id_json, -32602, "startafter must be a string"));
+                    };
+                    if a.is_empty()
+                        || a.len() > 128
+                        || !a.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                    {
+                        return (
+                            500,
+                            rpc_err(
+                                id_json,
+                                -8,
+                                "startafter must be 1..=128 printable ASCII characters",
+                            ),
+                        );
+                    }
+                    Some(a)
+                }
+            };
             if !state.properties.contains_key(&pid) {
                 return (500, rpc_err(id_json, -8, "Property identifier does not exist"));
             }
-            let mut addrs = BTreeSet::new();
-            for ((a, p), &v) in &state.balances {
-                if *p == pid && v > 0 {
-                    addrs.insert(a.clone());
+            let items = state
+                .property_holders(pid, after)
+                .take(count.unwrap_or(usize::MAX))
+                .map(|addr| {
+                    let bal = state.balance_of(addr, pid);
+                    let res = state.reserved_of(addr, pid);
+                    let frz = if state.is_frozen(addr, pid) { bal } else { 0 };
+                    format!(
+                        "{{\"address\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
+                        json_escape(addr),
+                        state.format_balance(pid, bal),
+                        state.format_balance(pid, res),
+                        state.format_balance(pid, frz)
+                    )
+                });
+            let budget = crate::state::MAX_HOLDER_LIST_RESPONSE_BYTES;
+            match json_array_within_budget(items, id_json, budget) {
+                Ok(arr) => (200, rpc_ok(id_json, &arr)),
+                Err(()) => {
+                    let hint = if count.is_some() {
+                        "use a smaller count"
+                    } else {
+                        "page with [propertyid, count, startafter]"
+                    };
+                    (
+                        500,
+                        rpc_err(
+                            id_json,
+                            -8,
+                            &format!(
+                                "holder list exceeds maximum response size of {budget} bytes; {hint}"
+                            ),
+                        ),
+                    )
                 }
             }
-            for ((a, p), &v) in &state.reserved {
-                if *p == pid && v > 0 {
-                    addrs.insert(a.clone());
-                }
-            }
-            let mut items = Vec::with_capacity(addrs.len());
-            for addr in addrs {
-                let bal = state.balance_of(&addr, pid);
-                let res = state.reserved_of(&addr, pid);
-                let frz = if state.is_frozen(&addr, pid) { bal } else { 0 };
-                items.push(format!(
-                    "{{\"address\":\"{}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
-                    json_escape(&addr),
-                    state.format_balance(pid, bal),
-                    state.format_balance(pid, res),
-                    state.format_balance(pid, frz)
-                ));
-            }
-            (200, rpc_ok(id_json, &format!("[{}]", items.join(","))))
         }
         "omni_getproperty" => {
             if params.len() != 1 {
@@ -2605,6 +2667,245 @@ mod history_rpc_tests {
         );
         assert_eq!(st, 200, "got: {body}");
         assert!(body.contains("\"result\":[]"), "got: {body}");
+    }
+
+    /// `n` holders of #3 (`h0000000`, `h0000001`, ...), each one 8-decimal unit.
+    fn holder_state(n: usize) -> OmniState {
+        let mut state = OmniState::new(Network::Regtest);
+        let payload = OmniPayload::IssuanceManaged {
+            ecosystem: 1,
+            property_type: 2,
+            previous_property_id: 0,
+            category: String::new(),
+            subcategory: String::new(),
+            name: "TestUSD".to_string(),
+            url: String::new(),
+            data: String::new(),
+        };
+        let res = state.apply_tx(
+            &ParsedOmniTx {
+                txid: "11".repeat(32),
+                sender: "issuer".to_string(),
+                reference: None,
+                stm_outputs: BTreeMap::new(),
+                raw_payload: payload.encode(),
+                payload,
+            },
+            100,
+        );
+        assert!(res.valid);
+        for i in 0..n {
+            state.balances.insert((format!("h{i:07}"), 3), 100_000_000);
+        }
+        state
+    }
+
+    fn holders_call(state: &OmniState, params: &[JsonParam]) -> (u16, String) {
+        dispatch_omni_method("omni_getallbalancesforid", params, "1", state)
+    }
+
+    fn num(n: impl ToString) -> JsonParam {
+        JsonParam::Num(n.to_string())
+    }
+
+    fn text(s: &str) -> JsonParam {
+        JsonParam::Str(s.to_string())
+    }
+
+    /// Addresses in reply order.
+    fn reply_addresses(body: &str) -> Vec<String> {
+        body.split("\"address\":\"")
+            .skip(1)
+            .map(|s| s[..s.find('"').unwrap()].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_rpc_getallbalancesforid_pages_join_to_full_list() {
+        let mut state = holder_state(0);
+        // Balance only, reserved only, both, frozen, and a neighbour that extends
+        // another holder's address.
+        for (addr, bal, res) in [
+            ("addr1", 5, 0),
+            ("addr10", 0, 7),
+            ("addr2", 3, 4),
+            ("addr3", 9, 0),
+            ("addr4", 0, 1),
+        ] {
+            if bal > 0 {
+                state.balances.insert((addr.to_string(), 3), bal);
+            }
+            if res > 0 {
+                state.reserved.insert((addr.to_string(), 3), res);
+            }
+        }
+        state.frozen.insert(("addr3".to_string(), 3));
+        // Never listed: zero entries, and holders of other properties only.
+        state.balances.insert(("addr0".to_string(), 3), 0);
+        state.reserved.insert(("addr5".to_string(), 3), 0);
+        state.balances.insert(("addr1".to_string(), 1), 8);
+        state.balances.insert(("addr11".to_string(), 1), 8);
+        state.balances.insert(("addr2".to_string(), 4), 8);
+
+        let entry = |addr: &str, bal: u64, res: u64, frz: u64| {
+            format!(
+                "{{\"address\":\"{addr}\",\"balance\":\"{}\",\"reserved\":\"{}\",\"frozen\":\"{}\"}}",
+                state.format_balance(3, bal),
+                state.format_balance(3, res),
+                state.format_balance(3, frz)
+            )
+        };
+        let entries = [
+            entry("addr1", 5, 0, 0),
+            entry("addr10", 0, 7, 0),
+            entry("addr2", 3, 4, 0),
+            entry("addr3", 9, 0, 9),
+            entry("addr4", 0, 1, 0),
+        ];
+        let (st, full) = holders_call(&state, &[num(3)]);
+        assert_eq!(st, 200, "got: {full}");
+        assert_eq!(full, rpc_ok("1", &format!("[{}]", entries.join(","))));
+
+        for count in 1..=entries.len() + 1 {
+            let mut joined: Vec<String> = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let mut params = vec![num(3), num(count)];
+                params.extend(after.as_deref().map(text));
+                let (st, body) = holders_call(&state, &params);
+                assert_eq!(st, 200, "got: {body}");
+                let page = reply_addresses(&body);
+                let from = joined.len();
+                let to = entries.len().min(from + count);
+                assert_eq!(
+                    body,
+                    rpc_ok("1", &format!("[{}]", entries[from..to].join(","))),
+                    "count {count}, after {after:?}"
+                );
+                if page.is_empty() {
+                    break;
+                }
+                // A page that does not move forward would loop forever.
+                assert!(after.as_ref() < page.last(), "count {count}, after {after:?}");
+                after = page.last().cloned();
+                joined.extend(page);
+            }
+            assert_eq!(joined, reply_addresses(&full), "count {count}");
+        }
+
+        // `startafter` need not be a holder: it may have sold out between pages.
+        let (_, body) = holders_call(&state, &[num(3), num(1), text("addr15")]);
+        assert_eq!(reply_addresses(&body), ["addr2"]);
+        // Past the last holder is an empty page, not an error.
+        let (st, body) = holders_call(&state, &[num(3), num(1), text("zzz")]);
+        assert_eq!((st, body), (200, rpc_ok("1", "[]")));
+    }
+
+    #[test]
+    fn test_rpc_getallbalancesforid_rejects_bad_paging_params() {
+        use crate::state::MAX_HOLDER_LIST_COUNT;
+
+        let state = holder_state(2);
+        let long = "a".repeat(129);
+        for (params, code, msg) in [
+            (vec![], -32602, "requires [propertyid, count?, startafter?]"),
+            (
+                vec![num(3), num(1), text("a"), num(1)],
+                -32602,
+                "requires [propertyid, count?, startafter?]",
+            ),
+            (vec![num(3), text("1")], -32602, "count must be a u32"),
+            (vec![num(3), num(-1)], -32602, "count must be a u32"),
+            (vec![num(3), num(0)], -8, "count must be 1..=10000"),
+            (
+                vec![num(3), num(MAX_HOLDER_LIST_COUNT + 1)],
+                -8,
+                "count must be 1..=10000",
+            ),
+            (
+                vec![num(3), num(1), num(1)],
+                -32602,
+                "startafter must be a string",
+            ),
+            (vec![num(3), num(1), text("")], -8, "printable ASCII"),
+            (vec![num(3), num(1), text("a b")], -8, "printable ASCII"),
+            (vec![num(3), num(1), text(&long)], -8, "printable ASCII"),
+            (
+                vec![num(99), num(1)],
+                -8,
+                "Property identifier does not exist",
+            ),
+        ] {
+            let (st, body) = holders_call(&state, &params);
+            assert_eq!(st, 500, "{params:?} got: {body}");
+            assert!(
+                body.contains(&format!("\"code\":{code},")) && body.contains(msg),
+                "{params:?} got: {body}"
+            );
+        }
+        let (st, _) = holders_call(&state, &[num(3), num(MAX_HOLDER_LIST_COUNT)]);
+        assert_eq!(st, 200);
+        let (st, _) = holders_call(&state, &[num(3), num(1), text(&long[..128])]);
+        assert_eq!(st, 200);
+    }
+
+    #[test]
+    fn test_rpc_getallbalancesforid_response_byte_budget() {
+        use crate::state::{
+            MAX_HOLDER_LIST_COUNT, MAX_HOLDER_LIST_RESPONSE_BYTES, PROXY_DEFAULT_MAX_RESPONSE_BYTES,
+        };
+
+        assert_eq!(MAX_HOLDER_LIST_RESPONSE_BYTES, 7 * 1024 * 1024);
+        // Every entry is the same size, so the largest list that fits is exact.
+        let (_, one) = holders_call(&holder_state(1), &[num(3)]);
+        let envelope = rpc_ok("1", "[]").len();
+        let entry = one.len() - envelope;
+        let max_n = (MAX_HOLDER_LIST_RESPONSE_BYTES - envelope + 1) / (entry + 1);
+
+        let mut state = holder_state(max_n);
+        let (st, body) = holders_call(&state, &[num(3)]);
+        assert_eq!(st, 200);
+        assert!(body.len() <= MAX_HOLDER_LIST_RESPONSE_BYTES);
+        assert!(body.len() + entry + 1 > MAX_HOLDER_LIST_RESPONSE_BYTES);
+        assert_eq!(reply_addresses(&body).len(), max_n);
+
+        // One more holder: `-8`, never a partial list.
+        state
+            .balances
+            .insert((format!("h{max_n:07}"), 3), 100_000_000);
+        let (st, body) = holders_call(&state, &[num(3)]);
+        assert_eq!(st, 500);
+        assert!(
+            body.starts_with("{\"result\":null,\"error\":{\"code\":-8,")
+                && body.contains("page with [propertyid, count, startafter]"),
+            "got: {body}"
+        );
+
+        // The same list is still readable in full by paging.
+        let mut seen = Vec::new();
+        loop {
+            let mut params = vec![num(3), num(MAX_HOLDER_LIST_COUNT)];
+            params.extend(seen.last().map(|a: &String| text(a)));
+            let (st, body) = holders_call(&state, &params);
+            assert_eq!(st, 200);
+            assert!(body.len() < PROXY_DEFAULT_MAX_RESPONSE_BYTES);
+            let page = reply_addresses(&body);
+            if page.is_empty() {
+                break;
+            }
+            assert!(page.len() <= MAX_HOLDER_LIST_COUNT as usize);
+            assert!(seen.last() < page.last(), "page did not move forward");
+            seen.extend(page);
+        }
+        let want: Vec<String> = (0..=max_n).map(|i| format!("h{i:07}")).collect();
+        assert_eq!(seen, want);
+
+        // The budget also covers a page, here squeezed by an oversized echoed id.
+        let long_id = format!("\"{}\"", "i".repeat(MAX_HOLDER_LIST_RESPONSE_BYTES));
+        let (st, body) =
+            dispatch_omni_method("omni_getallbalancesforid", &[num(3), num(1)], &long_id, &state);
+        assert_eq!(st, 500);
+        assert!(body.contains("use a smaller count"));
     }
 
     #[test]
