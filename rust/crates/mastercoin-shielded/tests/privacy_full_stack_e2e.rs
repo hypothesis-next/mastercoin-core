@@ -219,9 +219,20 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let reorged = reorg_bg.load(Ordering::Relaxed);
                     let body = if req.contains(r#""getblockcount""#) {
-                        r#"{"result":101,"error":null,"id":"mc-bridge"}"#.to_string()
+                        // Tip 102: with min_confirmations = 2 the bridge scans up to 101,
+                        // so the 1-block reorg below hits a block it has scanned (#375).
+                        r#"{"result":102,"error":null,"id":"mc-bridge"}"#.to_string()
                     } else if req.contains(r#""getblockhash""#) {
-                        if req.contains("[100]") {
+                        if req.contains("[102]") {
+                            // A reorg at 101 also replaces every block above it.
+                            if reorged {
+                                r#"{"result":"hash_102_reorged","error":null,"id":"mc-bridge"}"#
+                                    .to_string()
+                            } else {
+                                r#"{"result":"hash_102_orig","error":null,"id":"mc-bridge"}"#
+                                    .to_string()
+                            }
+                        } else if req.contains("[100]") {
                             r#"{"result":"hash_100","error":null,"id":"mc-bridge"}"#.to_string()
                         } else if reorged {
                             r#"{"result":"hash_101_reorged","error":null,"id":"mc-bridge"}"#
