@@ -88,7 +88,10 @@ status stated plainly:
    pro-rata share, charging the sender 0.00000001 MSC per recipient
    (priced per recipient, because that one transaction makes the
    network update that many balances), a fee the live v0 rules credit
-   to no one. Status: live on mainnet since block 342650.
+   to no one. Status: live on mainnet since block 342650. It is the
+   one remaining case where a sender must hold MSC, and it is slated
+   for removal: Discussion #315 replaces the burn with a Bitcoin
+   miner-fee floor.
 3. **Opt-in operator and escrow-agent bonds.** Escrow agents, gasless
    sponsors and oracles of the commerce layer may post MSC bonds as a
    reputational signal, and wallets size a recommended maximum trade
@@ -125,6 +128,11 @@ never credited); and
 permissioned gate. Liquidity for MSC is thin. The status is stated plainly: the burn
 and the legacy DEx pair run today; the peg bond option is built and
 gated; operator bonds are opt-in, with no on-chain slashing yet.
+Optionality is the settled policy (18 Dec 2026): every use above is
+an option a holder or issuer may choose, never a requirement the
+protocol imposes — and beyond those options the protocol offers no
+functional reason to buy MSC. It is the original 2013 asset with a
+fixed supply; holding it is a matter of preference, not necessity.
 An earlier draft of this
 section promised that protocol fees distribute to MSC holders pro rata;
 that was wrong twice over — `FEATURE_FEES` was never activated on
