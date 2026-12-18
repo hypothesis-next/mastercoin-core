@@ -90,9 +90,11 @@ status stated plainly:
    network update that many balances), a fee the live v0 rules credit
    to no one. Status: live on mainnet since block 342650. It is the
    one remaining case where a sender must hold MSC. Discussion #315
-   proposes (proposed, not shipped) replacing the burn with a Bitcoin
-   miner-fee floor; until that consensus change ships and activates,
-   the v0 burn remains a live MSC requirement.
+   proposes replacing the burn with a Bitcoin
+   miner-fee floor, and the maintainer ruled on 18 Dec 2026 that the
+   change ships with the STOV1 activation; until that consensus
+   change ships and activates, the v0 burn remains a live MSC
+   requirement.
 3. **Opt-in operator and escrow-agent bonds.** Escrow agents, gasless
    sponsors and oracles of the commerce layer may post MSC bonds as a
    reputational signal, and wallets size a recommended maximum trade
@@ -130,7 +132,8 @@ permissioned gate. Liquidity for MSC is thin. The status is stated plainly: the 
 and the legacy DEx pair run today; the peg bond option is built and
 gated; operator bonds are opt-in, with no on-chain slashing yet.
 Optionality is the maintainer's stated policy direction going
-forward (Discussion #315, proposed, not shipped): no new MSC use
+forward (Discussion #315; the burn's removal decided 18 Dec 2026,
+shipping with the STOV1 activation): no new MSC use
 should be a requirement the protocol imposes. That is a forward
 policy, not a description of the live rules today — the
 Send-To-Owners burn (use 2) remains a live MSC requirement until
