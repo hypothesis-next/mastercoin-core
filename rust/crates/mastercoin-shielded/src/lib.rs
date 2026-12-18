@@ -28,6 +28,7 @@ pub mod pool_server;
 pub mod pq_kem;
 pub mod secp256k1;
 pub mod sha256;
+pub mod force_exit;
 pub mod shielded;
 pub mod shielded_m2;
 pub mod shielded_v2;

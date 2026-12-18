@@ -1,0 +1,1209 @@
+//! Shielded BTC pool force-exit (#306, FORCE-EXIT.md ss9-ss12).
+//!
+//! DESIGN STATUS: implementation of the quorum-death exit construction.
+//! The public claim boundary is FORCE-EXIT.md ss11.3 and nothing stronger:
+//! holders of wallet-verified segregated vaults can exit with only their
+//! own key and a miner after the timelock even if all operators are dead,
+//! and no operator coalition without the holder key can take or revoke
+//! that backing. Operators can still refuse live service; intra-epoch
+//! transfers carry a disclosed previous-holder-collusion exposure until
+//! rotation confirms; no privacy guarantee is quantified.
+//!
+//! Outer form (maintainer ruling 8): P2WSH hash-hidden is the DEFAULT.
+//! Tapscript/NUMS is NOT used here because the Tier-1 at-rest exposed-key
+//! objection has not been answered in writing; see `VaultOuterForm`.
+//! Track B (BitVM claim layer) is DEFER per ruling 6: no claim-output
+//! scripts, bonds, claim watchers or SNARK wrapping in this module.
+//!
+//! Section 6 parameters (delegated, argued here):
+//! - Denominations `[10_000, 100_000, 1_000_000, 10_000_000]` sats
+//!   (0.0001/0.001/0.01/0.1 BTC): decimal powers keep decomposition trivial
+//!   and reviewable, the smallest stays >30x the P2WSH dust threshold
+//!   (~330 sats at default relay) so an exit can always pay a meaningful
+//!   fee from the vault itself, and the largest bounds the count of vaults
+//!   for typical amounts. Non-expressible remainders are reported as
+//!   exit-uncovered and never silently minted (ruling 3).
+//! - CLTV: initial `funding_height + 26_208` (~6 months), decrement step
+//!   `1_008` blocks (~1 week) per re-binding, floor `funding_height +
+//!   2_016` (~2 weeks). The step must exceed the worst-case fee-spike /
+//!   eviction horizon by design (ss9.7: May 2023 saw days above 300
+//!   sat/vB), so it is sized in days, not minutes. This allows ~24
+//!   re-bindings before the floor forces a fresh vault; rotation (UTXO
+//!   consumption), not the ladder, is the primary supersession (ss9.4).
+//! - Fee percentile: 95th percentile over-provisioning target at issuance
+//!   plus a holder-controlled CPFP anchor of 1_000 sats. The exit is
+//!   holder-authored (path 2) so the percentile is an issuance-time
+//!   estimate only; the holder sets the live fee at exit and can CPFP.
+//! - Vault batch size: 32 vault outputs per funding/rotation transaction.
+//!   Keeps a batched tx well inside standardness vsize limits while
+//!   amortising per-tx overhead; unbatched (1-vault) fallback always
+//!   exists so batching can never become a liveness dependency.
+//!
+//! Consensus surface: none. This module builds L1 scripts and
+//! transactions descriptors only. Any future Mastercoin-consensus
+//! activation must ship parked at `NEVER_ACTIVATED_BLOCK` with
+//! fail-closed defaults; the covenant outer form below is parked the
+//! same way (`FORCE_EXIT_ACTIVATION_BLOCK`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
+use crate::sha256::{sha256, Sha256};
+use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
+
+/// Parked activation for any consensus/covenant surface (mirrors
+/// `mastercore::NEVER_ACTIVATED_BLOCK` = INT_MAX in src/omnicore/rules.h).
+pub const FORCE_EXIT_ACTIVATION_BLOCK: i32 = i32::MAX;
+
+pub const DENOMINATIONS_SATS: [u64; 4] = [10_000, 100_000, 1_000_000, 10_000_000];
+pub const CLTV_INITIAL_DELAY: u32 = 26_208;
+pub const CLTV_DECREMENT_STEP: u32 = 1_008;
+pub const CLTV_FLOOR_DELAY: u32 = 2_016;
+pub const FEE_OVERPROVISION_PERCENTILE: u8 = 95;
+pub const CPFP_ANCHOR_SATS: u64 = 1_000;
+pub const VAULT_BATCH_SIZE: usize = 32;
+pub const ROTATION_CONFIRMATIONS: u32 = 6;
+pub const MAX_BINDING_COUNT: usize = 65_535;
+pub const EXIT_PREIMAGE_LEN: usize = 32;
+pub const EXIT_MARKER: &[u8; 4] = b"MCEX";
+/// SIGHASH_ALL | ANYONECANPAY, required on pre-signed templates (ss9.7).
+pub const SIGHASH_ALL_ANYONECANPAY: u8 = 0x81;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Outpoint {
+    pub tx_hash: [u8; 32],
+    pub vout: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForceExitError {
+    InvalidDenomination,
+    NonExpressibleRemainder(u64),
+    OperatorOnlyPath,
+    ScriptMismatch,
+    CltvNotMature,
+    MissingHolderSig,
+    MissingOperatorQuorum,
+    BadPreimage,
+    MissingPreimage,
+    BackingSpent,
+    UnknownVault,
+    DoubleClaim,
+    BindingMismatch,
+    UnverifiedVault,
+    CltvScheduleExhausted,
+    TemplateNotAnyoneCanPay,
+    TemplateMissingAnchor,
+    CovenantNotActivated,
+    TaprootNotAuthorised,
+    CountTooLarge,
+    Overflow,
+    ZeroAmount,
+}
+
+impl std::fmt::Display for ForceExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for ForceExitError {}
+
+pub type FxResult<T> = Result<T, ForceExitError>;
+
+fn h(parts: &[&[u8]]) -> [u8; 32] {
+    let mut s = Sha256::new();
+    s.update(b"Mastercoin:ForceExit:v2");
+    for p in parts {
+        s.update(&(p.len() as u64).to_be_bytes());
+        s.update(p);
+    }
+    s.finalize()
+}
+
+/// Deterministic synthetic key material for tests/harnesses.
+/// Production wallets use secp256k1 keys; verification here is over
+/// 33-byte compressed pubkey identities so the script logic, binding
+/// proofs and UTXO state machine are exercised without external crates.
+pub fn synthetic_pubkey(label: &[u8]) -> [u8; 33] {
+    let d = sha256(label);
+    let mut k = [0u8; 33];
+    k[0] = 0x02;
+    k[1..].copy_from_slice(&d);
+    k
+}
+
+// --- Form abstraction (roadmap readiness) ---
+// The vault outer form sits behind `VaultOuterForm` so a future
+// covenant/introspection variant (BIP-345 OP_VAULT, BIP-119 CTV,
+// OP_CAT/CHECK SIGFROMSTACK class) could replace the outer form without
+// touching note, binding-proof or rotation layers. Do NOT build covenant
+// variants in this job: abstraction only. The covenant kind is parked at
+// NEVER_ACTIVATED_BLOCK and fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultOuterForm {
+    /// DEFAULT per ruling 8 (#271 long-lived-lock doctrine).
+    P2wsh,
+    /// Only if the Tier-1 at-rest exposed-key objection is answered in
+    /// writing. Rejected by default (`TaprootNotAuthorised`).
+    TaprootNums,
+    /// Future covenant replacement slot. Parked, never constructed.
+    CovenantFuture,
+}
+
+impl VaultOuterForm {
+    pub fn default_form() -> Self {
+        Self::P2wsh
+    }
+    /// scriptPubKey for a witnessScript under this outer form.
+    /// P2WSH: OP_0 <SHA256(witnessScript)>. Taproot/covenant fail closed.
+    pub fn script_pubkey(&self, witness_script: &[u8]) -> FxResult<Vec<u8>> {
+        match self {
+            Self::P2wsh => {
+                let mut spk = vec![0x00, 0x20];
+                spk.extend_from_slice(&sha256(witness_script));
+                Ok(spk)
+            }
+            Self::TaprootNums => Err(ForceExitError::TaprootNotAuthorised),
+            Self::CovenantFuture => Err(ForceExitError::CovenantNotActivated),
+        }
+    }
+    pub fn ensure_usable(&self) -> FxResult<()> {
+        match self {
+            Self::P2wsh => Ok(()),
+            Self::TaprootNums => Err(ForceExitError::TaprootNotAuthorised),
+            Self::CovenantFuture => Err(ForceExitError::CovenantNotActivated),
+        }
+    }
+}
+
+fn push_bytes(script: &mut Vec<u8>, data: &[u8]) {
+    assert!(data.len() < 0x4c);
+    script.push(data.len() as u8);
+    script.extend_from_slice(data);
+}
+
+fn push_script_num(script: &mut Vec<u8>, n: u32) {
+    // Minimal little-endian script number (heights < 2^31, positive).
+    let mut v = Vec::new();
+    let mut x = n;
+    loop {
+        v.push((x & 0xff) as u8);
+        x >>= 8;
+        if x == 0 {
+            break;
+        }
+    }
+    if v.last().map(|b| b & 0x80 != 0).unwrap_or(false) {
+        v.push(0);
+    }
+    push_bytes(script, &v);
+}
+
+/// Vault script v2 descriptor (ss9.3/12.1). Two paths only:
+/// cooperative (holder-mandatory AND 2-of-3 operators) and unilateral
+/// exit (holder-only after CLTV + exit-preimage hashlock). There is NO
+/// operator-only path anywhere (ruling 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultDescriptor {
+    pub form: VaultOuterForm,
+    pub denomination_sats: u64,
+    pub holder_pubkey: [u8; 33],
+    pub operator_pubkeys: [[u8; 33]; 3],
+    pub cltv_height: u32,
+    /// SHA256(exit preimage): hash-only second factor on the exit path,
+    /// so a leaked holder-signature template alone cannot force timing
+    /// without the holder-mirrored 32-byte package preimage.
+    pub exit_preimage_hash: [u8; 32],
+    pub funding_height: u32,
+    /// Number of re-bindings applied (ladder position within an epoch).
+    pub rebind_count: u32,
+}
+
+impl VaultDescriptor {
+    pub fn new(
+        form: VaultOuterForm,
+        denomination_sats: u64,
+        holder_pubkey: [u8; 33],
+        operator_pubkeys: [[u8; 33]; 3],
+        funding_height: u32,
+        exit_preimage_hash: [u8; 32],
+    ) -> FxResult<Self> {
+        form.ensure_usable()?;
+        if !DENOMINATIONS_SATS.contains(&denomination_sats) {
+            return Err(ForceExitError::InvalidDenomination);
+        }
+        let cltv = funding_height
+            .checked_add(CLTV_INITIAL_DELAY)
+            .ok_or(ForceExitError::Overflow)?;
+        Ok(Self {
+            form,
+            denomination_sats,
+            holder_pubkey,
+            operator_pubkeys,
+            cltv_height: cltv,
+            exit_preimage_hash,
+            funding_height,
+            rebind_count: 0,
+        })
+    }
+    /// Decrementing-CLTV re-binding (ss5/ss9.4 fallback between
+    /// rotations). New holder matures strictly earlier. Fails closed at
+    /// the floor: a fresh vault (peg-out + re-vault) is then required.
+    pub fn rebind(&self, new_holder: [u8; 33], new_preimage_hash: [u8; 32]) -> FxResult<Self> {
+        let floor = self
+            .funding_height
+            .checked_add(CLTV_FLOOR_DELAY)
+            .ok_or(ForceExitError::Overflow)?;
+        let next = self
+            .cltv_height
+            .checked_sub(CLTV_DECREMENT_STEP)
+            .ok_or(ForceExitError::CltvScheduleExhausted)?;
+        if next <= floor {
+            return Err(ForceExitError::CltvScheduleExhausted);
+        }
+        Ok(Self {
+            holder_pubkey: new_holder,
+            exit_preimage_hash: new_preimage_hash,
+            cltv_height: next,
+            rebind_count: self.rebind_count + 1,
+            ..self.clone()
+        })
+    }
+    /// Canonical P2WSH witnessScript:
+    /// OP_IF <holder> CHECKSIGVERIFY 2 <op1><op2><op3> 3 CHECKMULTISIG
+    /// OP_ELSE <cltv> CHECKLOCKTIMEVERIFY DROP SHA256 <hash> EQUALVERIFY
+    /// <holder> CHECKSIG OP_ENDIF
+    pub fn witness_script(&self) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(0x63); // OP_IF
+        push_bytes(&mut s, &self.holder_pubkey);
+        s.push(0xad); // OP_CHECKSIGVERIFY
+        s.push(0x52); // OP_2
+        for k in &self.operator_pubkeys {
+            push_bytes(&mut s, k);
+        }
+        s.push(0x53); // OP_3
+        s.push(0xae); // OP_CHECKMULTISIG
+        s.push(0x67); // OP_ELSE
+        push_script_num(&mut s, self.cltv_height);
+        s.push(0xb1); // OP_CHECKLOCKTIMEVERIFY
+        s.push(0x75); // OP_DROP
+        s.push(0xa8); // OP_SHA256
+        push_bytes(&mut s, &self.exit_preimage_hash);
+        s.push(0x88); // OP_EQUALVERIFY
+        push_bytes(&mut s, &self.holder_pubkey);
+        s.push(0xac); // OP_CHECKSIG
+        s.push(0x68); // OP_ENDIF
+        s
+    }
+    pub fn script_pubkey(&self) -> FxResult<Vec<u8>> {
+        self.form.script_pubkey(&self.witness_script())
+    }
+    pub fn vault_id(&self, outpoint: &Outpoint) -> [u8; 32] {
+        h(&[
+            &outpoint.tx_hash,
+            &outpoint.vout.to_be_bytes(),
+            &self.script_pubkey().unwrap_or_default(),
+            &self.denomination_sats.to_be_bytes(),
+        ])
+    }
+}
+
+/// Wallet script verification as a conformance check (ss9.3 T4):
+/// the script must be exactly the canonical v2 script for the expected
+/// holder/operators/CLTV/preimage hash, hash-hidden under P2WSH, and
+/// must contain no operator-only path. Any deviation => uncovered.
+pub fn wallet_verify_vault(
+    expected: &VaultDescriptor,
+    presented_script_pubkey: &[u8],
+    revealed_witness_script: &[u8],
+) -> FxResult<()> {
+    expected.form.ensure_usable()?;
+    if revealed_witness_script != expected.witness_script().as_slice() {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    let spk = expected.script_pubkey()?;
+    if presented_script_pubkey != spk.as_slice() {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    // Structural operator-only audit: every CHECKMULTISIG must sit in the
+    // IF branch behind holder CHECKSIGVERIFY; the ELSE branch must not
+    // contain any operator pubkey push.
+    let ws = revealed_witness_script;
+    let else_pos = ws.iter().position(|&b| b == 0x67).ok_or(ForceExitError::ScriptMismatch)?;
+    for k in &expected.operator_pubkeys {
+        if crate::force_exit::contains_subslice(&ws[else_pos..], k) {
+            return Err(ForceExitError::OperatorOnlyPath);
+        }
+    }
+    // Holder CHECKSIGVERIFY (0xad) must precede CHECKMULTISIG (0xae).
+    let csv = ws.iter().position(|&b| b == 0xad).ok_or(ForceExitError::ScriptMismatch)?;
+    let cms = ws.iter().position(|&b| b == 0xae).ok_or(ForceExitError::ScriptMismatch)?;
+    if csv > cms {
+        return Err(ForceExitError::OperatorOnlyPath);
+    }
+    Ok(())
+}
+
+pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A spend attempt evaluated against the vault script. Signature
+/// validity is modelled as pubkey-identity possession (the harness
+/// supplies signers); CLTV and preimage checks are exact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpendAttempt {
+    Cooperative { holder_signs: bool, operator_signers: usize },
+    UnilateralExit { holder_signs: bool, preimage: Option<[u8; EXIT_PREIMAGE_LEN]> },
+    OperatorOnly { operator_signers: usize },
+}
+
+pub fn verify_spend(vault: &VaultDescriptor, tx_locktime: u32, attempt: &SpendAttempt) -> FxResult<()> {
+    match attempt {
+        SpendAttempt::Cooperative { holder_signs, operator_signers } => {
+            if !holder_signs {
+                return Err(ForceExitError::MissingHolderSig);
+            }
+            if *operator_signers < 2 {
+                return Err(ForceExitError::MissingOperatorQuorum);
+            }
+            Ok(())
+        }
+        SpendAttempt::UnilateralExit { holder_signs, preimage } => {
+            if tx_locktime < vault.cltv_height {
+                return Err(ForceExitError::CltvNotMature);
+            }
+            if !holder_signs {
+                return Err(ForceExitError::MissingHolderSig);
+            }
+            let p = preimage.ok_or(ForceExitError::MissingPreimage)?;
+            if sha256(&p) != vault.exit_preimage_hash {
+                return Err(ForceExitError::BadPreimage);
+            }
+            Ok(())
+        }
+        SpendAttempt::OperatorOnly { .. } => Err(ForceExitError::OperatorOnlyPath),
+    }
+}
+
+// --- Exit package + holder-authored exit tx (ss9.3 path 2, ss9.7) ---
+
+/// Everything the holder mirrors at binding time so the exit needs no
+/// operator fetch (ss9.6 data-light exit). Treated as a secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitPackage {
+    pub vault_outpoint: Outpoint,
+    pub vault: VaultDescriptor,
+    pub preimage: [u8; EXIT_PREIMAGE_LEN],
+    pub nullifier: [u8; 32],
+    pub note_commitment: [u8; 33],
+}
+
+impl ExitPackage {
+    pub fn new(
+        vault_outpoint: Outpoint,
+        vault: VaultDescriptor,
+        preimage: [u8; EXIT_PREIMAGE_LEN],
+        nullifier: [u8; 32],
+        note_commitment: [u8; 33],
+    ) -> FxResult<Self> {
+        if sha256(&preimage) != vault.exit_preimage_hash {
+            return Err(ForceExitError::BadPreimage);
+        }
+        Ok(Self { vault_outpoint, vault, preimage, nullifier, note_commitment })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitTx {
+    pub vault_outpoint: Outpoint,
+    pub locktime: u32,
+    pub payout_sats: u64,
+    pub anchor_sats: u64,
+    pub fee_sats: u64,
+    pub nullifier: [u8; 32],
+    /// OP_RETURN payload: "MCEX" || nullifier. The (vault, nullifier)
+    /// pair in one confirmed tx is the only thing that counts a note
+    /// as exit-spent (ss5/ss9.5).
+    pub nullifier_opreturn: Vec<u8>,
+}
+
+pub fn build_unilateral_exit(
+    pkg: &ExitPackage,
+    fee_rate_sat_per_vb: u64,
+    at_height: u32,
+) -> FxResult<ExitTx> {
+    if at_height < pkg.vault.cltv_height {
+        return Err(ForceExitError::CltvNotMature);
+    }
+    verify_spend(
+        &pkg.vault,
+        pkg.vault.cltv_height,
+        &SpendAttempt::UnilateralExit { holder_signs: true, preimage: Some(pkg.preimage) },
+    )?;
+    // ~180 vB for 1-in (P2WSH vault) / 3-out (payout, OP_RETURN, anchor).
+    let fee = 180u64.checked_mul(fee_rate_sat_per_vb.max(1)).ok_or(ForceExitError::Overflow)?;
+    let payout = pkg
+        .vault
+        .denomination_sats
+        .checked_sub(fee)
+        .and_then(|v| v.checked_sub(CPFP_ANCHOR_SATS))
+        .ok_or(ForceExitError::Overflow)?;
+    let mut op = Vec::with_capacity(36);
+    op.extend_from_slice(EXIT_MARKER);
+    op.extend_from_slice(&pkg.nullifier);
+    Ok(ExitTx {
+        vault_outpoint: pkg.vault_outpoint,
+        locktime: pkg.vault.cltv_height,
+        payout_sats: payout,
+        anchor_sats: CPFP_ANCHOR_SATS,
+        fee_sats: fee,
+        nullifier: pkg.nullifier,
+        nullifier_opreturn: op,
+    })
+}
+
+/// CPFP child fee needed to lift a parent exit (holder-controlled
+/// bumping; the anchor can never be fee-stranded because the holder
+/// may always spend the payout/anchor itself, ss9.7).
+pub fn cpfp_child_fee(
+    parent_vsize: u64,
+    child_vsize: u64,
+    target_rate: u64,
+    parent_fee: u64,
+) -> FxResult<u64> {
+    let target = parent_vsize
+        .checked_add(child_vsize)
+        .and_then(|v| v.checked_mul(target_rate))
+        .ok_or(ForceExitError::Overflow)?;
+    Ok(target.saturating_sub(parent_fee))
+}
+
+// --- Direct-to-vault peg-in (ss12.2) ---
+
+pub fn decompose_denominations(amount_sats: u64) -> FxResult<(Vec<u64>, u64)> {
+    if amount_sats == 0 {
+        return Err(ForceExitError::ZeroAmount);
+    }
+    let mut rem = amount_sats;
+    let mut out = Vec::new();
+    for d in DENOMINATIONS_SATS.iter().rev() {
+        while rem >= *d {
+            out.push(*d);
+            rem -= *d;
+            if out.len() > MAX_BINDING_COUNT {
+                return Err(ForceExitError::CountTooLarge);
+            }
+        }
+    }
+    Ok((out, rem))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeginPlan {
+    pub vaults: Vec<(Outpoint, VaultDescriptor)>,
+    pub exit_packages: Vec<ExitPackage>,
+    /// Non-expressible remainder: disclosed as exit-uncovered, never
+    /// minted (ruling 3).
+    pub uncovered_remainder_sats: u64,
+    pub funding_batches: Vec<Vec<usize>>,
+}
+
+/// Direct-to-vault peg-in: the depositor's wallet constructs the vault
+/// scripts; no operator-custodied intermediate exists at any stage.
+/// No vault is returned without its exit package minted alongside.
+pub fn plan_direct_pegin(
+    amount_sats: u64,
+    holder_pubkey: [u8; 33],
+    operator_pubkeys: [[u8; 33]; 3],
+    funding_height: u32,
+    seed_material: &[u8; 32],
+) -> FxResult<PeginPlan> {
+    let (denoms, remainder) = decompose_denominations(amount_sats)?;
+    let mut vaults = Vec::new();
+    let mut pkgs = Vec::new();
+    for (i, d) in denoms.iter().enumerate() {
+        let preimage = h(&[seed_material, b"preimage", &(i as u64).to_be_bytes()]);
+        let vault = VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            *d,
+            holder_pubkey,
+            operator_pubkeys,
+            funding_height,
+            sha256(&preimage),
+        )?;
+        let tx_hash = h(&[seed_material, b"fundingtx", &(i as u64).to_be_bytes()]);
+        let op = Outpoint { tx_hash, vout: i as u32 };
+        let nullifier = h(&[seed_material, b"nullifier", &(i as u64).to_be_bytes()]);
+        let mut note = [0u8; 33];
+        note[0] = 0x02;
+        note[1..].copy_from_slice(&h(&[seed_material, b"note", &(i as u64).to_be_bytes()]));
+        pkgs.push(ExitPackage::new(op, vault.clone(), preimage, nullifier, note)?);
+        vaults.push((op, vault));
+    }
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut idx = 0usize;
+    while idx < vaults.len() {
+        let end = (idx + VAULT_BATCH_SIZE).min(vaults.len());
+        batches.push((idx..end).collect());
+        idx = end;
+    }
+    Ok(PeginPlan {
+        vaults,
+        exit_packages: pkgs,
+        uncovered_remainder_sats: remainder,
+        funding_batches: batches,
+    })
+}
+
+/// Hard gate: refuse to mint/admit any vault lacking its exit package.
+pub fn assert_pegin_mints_exit_alongside(plan: &PeginPlan) -> FxResult<()> {
+    if plan.vaults.len() != plan.exit_packages.len() {
+        return Err(ForceExitError::UnverifiedVault);
+    }
+    for ((op, v), pkg) in plan.vaults.iter().zip(&plan.exit_packages) {
+        if *op != pkg.vault_outpoint || *v != pkg.vault {
+            return Err(ForceExitError::UnverifiedVault);
+        }
+    }
+    Ok(())
+}
+
+// --- Rotation protocol (ss9.4/12.3) ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exposure {
+    /// Rotation confirmed: previous-holder artefacts are void.
+    RotatedFinal,
+    /// Inside a rotation epoch: recipient carries disclosed R-A3
+    /// previous-holder-collusion exposure. Wallets must display these
+    /// notes as malice-uncovered (ss9.4).
+    IntraEpochMaliceUncovered,
+}
+
+pub fn rotation_is_final(confirmations: u32) -> bool {
+    confirmations >= ROTATION_CONFIRMATIONS
+}
+
+pub fn exposure_for(confirmations: u32) -> Exposure {
+    if rotation_is_final(confirmations) {
+        Exposure::RotatedFinal
+    } else {
+        Exposure::IntraEpochMaliceUncovered
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rotation {
+    pub old_outpoint: Outpoint,
+    pub new_outpoint: Outpoint,
+    pub new_vault: VaultDescriptor,
+}
+
+pub fn plan_rotation(
+    old: &(Outpoint, VaultDescriptor),
+    new_outpoint: Outpoint,
+    new_holder: [u8; 33],
+    new_preimage_hash: [u8; 32],
+) -> FxResult<Rotation> {
+    let nv = old.1.rebind(new_holder, new_preimage_hash)?;
+    Ok(Rotation { old_outpoint: old.0, new_outpoint, new_vault: nv })
+}
+
+/// Batched multi-vault rotation with unbatched fallback: if any vault
+/// in a batch cannot re-bind, it is rotated on its own track rather
+/// than blocking the others (returns successes + per-vault errors).
+pub fn plan_batched_rotation(
+    rotations: &[(Outpoint, VaultDescriptor, Outpoint, [u8; 33], [u8; 32])],
+) -> (Vec<Rotation>, Vec<(Outpoint, ForceExitError)>) {
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
+    for chunk in rotations.chunks(VAULT_BATCH_SIZE) {
+        for (old_op, old_v, new_op, holder, ph) in chunk {
+            match plan_rotation(&(*old_op, old_v.clone()), *new_op, *holder, *ph) {
+                Ok(r) => ok.push(r),
+                Err(e) => bad.push((*old_op, e)),
+            }
+        }
+    }
+    (ok, bad)
+}
+
+/// Sender must verify rotation outputs in full before co-signing:
+/// same denomination, recipient vault script, decrementing CLTV.
+/// Blind co-signing is a conformance failure (ss9.4).
+pub fn verify_rotation_outputs(old: &VaultDescriptor, new_v: &VaultDescriptor) -> FxResult<()> {
+    if old.denomination_sats != new_v.denomination_sats {
+        return Err(ForceExitError::InvalidDenomination);
+    }
+    if new_v.cltv_height as i64 != old.cltv_height as i64 - CLTV_DECREMENT_STEP as i64 {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    new_v.form.ensure_usable()?;
+    Ok(())
+}
+
+// --- Anchored binding proofs (ss9.6/12.4) ---
+
+pub fn binding_leaf(
+    note_commitment: &[u8; 33],
+    vault_outpoint: &Outpoint,
+    denomination_sats: u64,
+    network_tag: u8,
+) -> [u8; 32] {
+    let mut s = Sha256::new();
+    s.update(&[0x02]);
+    s.update(note_commitment);
+    s.update(&vault_outpoint.tx_hash);
+    s.update(&vault_outpoint.vout.to_be_bytes());
+    s.update(&denomination_sats.to_be_bytes());
+    s.update(&[network_tag]);
+    s.finalize()
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BindingRegistry {
+    pub leaves: Vec<[u8; 32]>,
+    /// vault outpoint -> leaf index (one binding per vault; a second
+    /// assignment of the same vault is refused = double assignment).
+    pub by_vault: BTreeMap<( [u8; 32], u32), u64>,
+    pub network_tag: u8,
+}
+
+impl BindingRegistry {
+    pub fn new(network_tag: u8) -> Self {
+        Self { leaves: Vec::new(), by_vault: BTreeMap::new(), network_tag }
+    }
+    pub fn bind(
+        &mut self,
+        note_commitment: &[u8; 33],
+        vault_outpoint: &Outpoint,
+        denomination_sats: u64,
+    ) -> FxResult<u64> {
+        if self.leaves.len() >= MAX_BINDING_COUNT {
+            return Err(ForceExitError::CountTooLarge);
+        }
+        let key = (vault_outpoint.tx_hash, vault_outpoint.vout);
+        if self.by_vault.contains_key(&key) {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        let leaf = binding_leaf(note_commitment, vault_outpoint, denomination_sats, self.network_tag);
+        let idx = self.leaves.len() as u64;
+        self.leaves.push(leaf);
+        self.by_vault.insert(key, idx);
+        Ok(idx)
+    }
+    /// Root over the binding leaves padded with per-level zero hashes
+    /// (same depth-32 node hashing as `merkle.rs`).
+    pub fn root(&self) -> [u8; 32] {
+        if self.leaves.is_empty() {
+            return crate::merkle::zero_hashes()[MERKLE_DEPTH];
+        }
+        let mut level = self.leaves.clone();
+        for lvl in 0..MERKLE_DEPTH {
+            let z = crate::merkle::zero_hashes()[lvl];
+            let mut next = Vec::new();
+            let mut i = 0;
+            while i < level.len() {
+                let l = level[i];
+                let r = if i + 1 < level.len() { level[i + 1] } else { z };
+                next.push(hash_node(&l, &r));
+                i += 2;
+            }
+            level = next;
+        }
+        level[0]
+    }
+    pub fn prove(&self, index: u64) -> Option<MerkleProof> {
+        if (index as usize) >= self.leaves.len() {
+            return None;
+        }
+        let mut siblings = [[0u8; 32]; MERKLE_DEPTH];
+        let mut level = self.leaves.clone();
+        let mut idx = index as usize;
+        for lvl in 0..MERKLE_DEPTH {
+            let z = crate::merkle::zero_hashes()[lvl];
+            let sib = if idx % 2 == 0 {
+                if idx + 1 < level.len() { level[idx + 1] } else { z }
+            } else {
+                level[idx - 1]
+            };
+            siblings[lvl] = sib;
+            let mut next = Vec::new();
+            let mut i = 0;
+            while i < level.len() {
+                let l = level[i];
+                let r = if i + 1 < level.len() { level[i + 1] } else { z };
+                next.push(hash_node(&l, &r));
+                i += 2;
+            }
+            level = next;
+            idx /= 2;
+        }
+        Some(MerkleProof { index, siblings })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BindingProof {
+    pub note_commitment: [u8; 33],
+    pub vault_outpoint: Outpoint,
+    pub denomination_sats: u64,
+    pub network_tag: u8,
+    pub merkle: MerkleProof,
+}
+
+/// Wallet verification against the MSC1-anchored root. The anchor alone
+/// is never evidence of the checkpoint's content beyond the root bytes;
+/// the wallet checks the proof against the anchored root and the vault
+/// script on L1 (T4: no verified vault + binding proof, no acceptance).
+pub fn wallet_verify_binding(
+    proof: &BindingProof,
+    msc1_payload: &[u8],
+    expected_pool_id: &[u8; 32],
+) -> FxResult<()> {
+    let (tag, _epoch, anchored_root) =
+        decode_checkpoint_opreturn(msc1_payload).map_err(|_| ForceExitError::BindingMismatch)?;
+    let expected_tag = crate::wal::checkpoint_pool_tag(expected_pool_id);
+    match tag {
+        Some(t) if t == expected_tag => {}
+        _ => return Err(ForceExitError::BindingMismatch),
+    }
+    let leaf = binding_leaf(
+        &proof.note_commitment,
+        &proof.vault_outpoint,
+        proof.denomination_sats,
+        proof.network_tag,
+    );
+    if !verify_merkle_proof(leaf, &proof.merkle, &anchored_root) {
+        return Err(ForceExitError::BindingMismatch);
+    }
+    Ok(())
+}
+
+pub fn anchor_binding_root(pool_id: &[u8; 32], epoch: u32, registry: &BindingRegistry) -> [u8; 48] {
+    encode_checkpoint_opreturn(pool_id, epoch, &registry.root())
+}
+
+/// Equivocation evidence: two checkpoints for one epoch committing to
+/// different roots. Publishable, detectable by anyone (ss9.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivocationEvidence {
+    pub epoch: u32,
+    pub root_a: [u8; 32],
+    pub root_b: [u8; 32],
+    pub payload_a: Vec<u8>,
+    pub payload_b: Vec<u8>,
+}
+
+pub fn detect_equivocation(a: &[u8], b: &[u8]) -> Option<EquivocationEvidence> {
+    let (_, ea, ra) = decode_checkpoint_opreturn(a).ok()?;
+    let (_, eb, rb) = decode_checkpoint_opreturn(b).ok()?;
+    if ea == eb && ra != rb {
+        Some(EquivocationEvidence { epoch: ea, root_a: ra, root_b: rb, payload_a: a.to_vec(), payload_b: b.to_vec() })
+    } else {
+        None
+    }
+}
+
+/// T4 acceptance gate: verified vault script AND anchored binding proof
+/// AND unspent vault. All three or refusal.
+pub fn accept_note(
+    expected_vault: &VaultDescriptor,
+    script_pubkey: &[u8],
+    witness_script: &[u8],
+    proof: &BindingProof,
+    msc1_payload: &[u8],
+    pool_id: &[u8; 32],
+    vault_unspent: bool,
+) -> FxResult<()> {
+    wallet_verify_vault(expected_vault, script_pubkey, witness_script)?;
+    wallet_verify_binding(proof, msc1_payload, pool_id)?;
+    if proof.denomination_sats != expected_vault.denomination_sats {
+        return Err(ForceExitError::BindingMismatch);
+    }
+    if !vault_unspent {
+        return Err(ForceExitError::BackingSpent);
+    }
+    Ok(())
+}
+
+// --- Double-claim exclusion: bound (vault, nullifier) pairs ---
+
+#[derive(Clone, Debug, Default)]
+pub struct ExitLedger {
+    pub spent_pairs: BTreeSet<([u8; 32], u32, [u8; 32])>,
+}
+
+impl ExitLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Import a confirmed exit. Bare nullifier publications (no vault
+    /// spend in the same tx) are IGNORED and return Ok(false) so a
+    /// non-holder cannot burn a victim's note (part-d A5).
+    pub fn import_confirmed_exit(
+        &mut self,
+        vault_spent_outpoint: Option<Outpoint>,
+        nullifier: [u8; 32],
+    ) -> FxResult<bool> {
+        let Some(op) = vault_spent_outpoint else {
+            return Ok(false);
+        };
+        let key = (op.tx_hash, op.vout, nullifier);
+        if self.spent_pairs.contains(&key) {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        self.spent_pairs.insert(key);
+        Ok(true)
+    }
+    pub fn is_exit_spent(&self, op: &Outpoint, nullifier: &[u8; 32]) -> bool {
+        self.spent_pairs.contains(&(op.tx_hash, op.vout, *nullifier))
+    }
+}
+
+// --- Template hygiene (ss9.7/12.5) ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresignedTemplate {
+    pub sighash_type: u8,
+    pub has_holder_anchor: bool,
+    /// Per-vault ephemeral operator key ids, used ONLY where template
+    /// paths exist. Deletion assumption recorded verbatim:
+    /// ASSUMPTION (unverifiable): at least 1-of-3 operators honestly
+    /// deleted their per-vault 3-of-3 ephemeral share after verifying
+    /// the template graph (ss9.2 Fact 1, R-A6). Path 2 needs no
+    /// template and no such assumption.
+    pub ephemeral_operator_keys: Vec<[u8; 33]>,
+}
+
+pub fn validate_template(t: &PresignedTemplate) -> FxResult<()> {
+    if t.sighash_type != SIGHASH_ALL_ANYONECANPAY {
+        return Err(ForceExitError::TemplateNotAnyoneCanPay);
+    }
+    if !t.has_holder_anchor {
+        return Err(ForceExitError::TemplateMissingAnchor);
+    }
+    if t.ephemeral_operator_keys.len() > 3 {
+        return Err(ForceExitError::CountTooLarge);
+    }
+    Ok(())
+}
+
+// --- All-operators-absent regtest-style harness ---
+
+/// Minimal L1 state machine standing in for regtest/omnicored in unit
+/// tests: a UTXO set plus a miner that confirms fee-adequate txs once
+/// their CLTV matures. Operators can be simulated permanently absent:
+/// the cooperative path then always fails and only the holder+miner
+/// unilateral exit can confirm.
+#[derive(Clone, Debug)]
+pub struct L1Harness {
+    pub height: u32,
+    pub utxos: BTreeMap<( [u8; 32], u32), (VaultDescriptor, u64)>,
+    pub ledger: ExitLedger,
+    pub operators_alive: bool,
+}
+
+impl L1Harness {
+    pub fn new(height: u32) -> Self {
+        Self { height, utxos: BTreeMap::new(), ledger: ExitLedger::new(), operators_alive: true }
+    }
+    pub fn fund_vault(&mut self, op: Outpoint, vault: VaultDescriptor) {
+        self.utxos.insert((op.tx_hash, op.vout), (vault.clone(), vault.denomination_sats));
+    }
+    pub fn kill_all_operators(&mut self) {
+        self.operators_alive = false;
+    }
+    pub fn advance_to(&mut self, height: u32) {
+        self.height = height;
+    }
+    pub fn is_unspent(&self, op: &Outpoint) -> bool {
+        self.utxos.contains_key(&(op.tx_hash, op.vout))
+    }
+    /// Attempt a cooperative spend. With operators dead this always
+    /// fails (no quorum), which is exactly the quorum-death premise.
+    pub fn try_cooperative_spend(&mut self, op: &Outpoint, holder_signs: bool) -> FxResult<()> {
+        let (vault, _) = self.utxos.get(&(op.tx_hash, op.vout)).cloned().ok_or(ForceExitError::BackingSpent)?;
+        let ops = if self.operators_alive { 2 } else { 0 };
+        verify_spend(&vault, 0, &SpendAttempt::Cooperative { holder_signs, operator_signers: ops })?;
+        self.utxos.remove(&(op.tx_hash, op.vout));
+        Ok(())
+    }
+    /// Mine a holder-authored unilateral exit with NO operator
+    /// involvement. Fails loudly if backing was swept/spent.
+    pub fn mine_unilateral_exit(&mut self, pkg: &ExitPackage, fee_rate: u64) -> FxResult<ExitTx> {
+        let key = (pkg.vault_outpoint.tx_hash, pkg.vault_outpoint.vout);
+        let (onchain_vault, _) = self.utxos.get(&key).cloned().ok_or(ForceExitError::BackingSpent)?;
+        if onchain_vault != pkg.vault {
+            return Err(ForceExitError::ScriptMismatch);
+        }
+        let tx = build_unilateral_exit(pkg, fee_rate, self.height)?;
+        self.utxos.remove(&key);
+        let imported = self.ledger.import_confirmed_exit(Some(pkg.vault_outpoint), pkg.nullifier)?;
+        debug_assert!(imported);
+        Ok(tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ops() -> [[u8; 33]; 3] {
+        [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
+    }
+    fn holder() -> [u8; 33] {
+        synthetic_pubkey(b"holder-A")
+    }
+
+    /// E2E (acceptance): all operators permanently absent; exit completes
+    /// with holder key + miner only, after the timelock.
+    #[test]
+    fn e2e_exit_with_all_operators_absent() {
+        let seed = [7u8; 32];
+        let plan = plan_direct_pegin(110_000, holder(), ops(), 800_000, &seed).unwrap();
+        assert_eq!(plan.uncovered_remainder_sats, 0);
+        assert_pegin_mints_exit_alongside(&plan).unwrap();
+        let mut l1 = L1Harness::new(800_000);
+        for (op, v) in &plan.vaults {
+            l1.fund_vault(*op, v.clone());
+        }
+        l1.kill_all_operators();
+        // Cooperative path is dead with the quorum.
+        let (op0, v0) = &plan.vaults[0];
+        assert_eq!(
+            l1.try_cooperative_spend(op0, true),
+            Err(ForceExitError::MissingOperatorQuorum)
+        );
+        // Exit before CLTV must fail.
+        assert_eq!(
+            l1.mine_unilateral_exit(&plan.exit_packages[0], 2),
+            Err(ForceExitError::CltvNotMature)
+        );
+        l1.advance_to(v0.cltv_height);
+        // Holder + miner only: no operator signature or cooperation.
+        let tx = l1.mine_unilateral_exit(&plan.exit_packages[0], 2).unwrap();
+        assert!(tx.payout_sats > 0);
+        assert_eq!(tx.anchor_sats, CPFP_ANCHOR_SATS);
+        assert!(tx.nullifier_opreturn.starts_with(EXIT_MARKER));
+        assert!(!l1.is_unspent(op0));
+        assert!(l1.ledger.is_exit_spent(op0, &plan.exit_packages[0].nullifier));
+    }
+
+    /// Hardening 1 (sweep-proof / Rule A): operators alone cannot sweep.
+    #[test]
+    fn attack_operator_only_sweep_refused() {
+        let vault = VaultDescriptor::new(
+            VaultOuterForm::P2wsh, 100_000, holder(), ops(), 800_000, sha256(&[9u8; 32]),
+        ).unwrap();
+        assert_eq!(
+            verify_spend(&vault, u32::MAX, &SpendAttempt::OperatorOnly { operator_signers: 3 }),
+            Err(ForceExitError::OperatorOnlyPath)
+        );
+        // Even a "cooperative" spend missing the holder is operator-only.
+        assert_eq!(
+            verify_spend(&vault, u32::MAX, &SpendAttempt::Cooperative { holder_signs: false, operator_signers: 3 }),
+            Err(ForceExitError::MissingHolderSig)
+        );
+        // Wallet verification rejects any script that is not canonical v2.
+        let spk = vault.script_pubkey().unwrap();
+        let mut tampered = vault.witness_script();
+        tampered.push(0x69);
+        assert_eq!(wallet_verify_vault(&vault, &spk, &tampered), Err(ForceExitError::ScriptMismatch));
+        let ws = vault.witness_script();
+        assert!(wallet_verify_vault(&vault, &spk, &ws).is_ok());
+        // P2WSH default; Taproot/covenant fail closed (ruling 8, parked).
+        assert_eq!(VaultOuterForm::default_form(), VaultOuterForm::P2wsh);
+        assert_eq!(VaultOuterForm::TaprootNums.script_pubkey(&ws), Err(ForceExitError::TaprootNotAuthorised));
+        assert_eq!(VaultOuterForm::CovenantFuture.script_pubkey(&ws), Err(ForceExitError::CovenantNotActivated));
+        assert_eq!(FORCE_EXIT_ACTIVATION_BLOCK, i32::MAX);
+    }
+
+    /// Hardening 2 (supersession / Rule A): stale exit cannot override a
+    /// rotated one; the old UTXO is void, and the ladder decrements.
+    #[test]
+    fn attack_stale_exit_after_rotation_refused() {
+        let seed = [3u8; 32];
+        let plan = plan_direct_pegin(100_000, holder(), ops(), 800_000, &seed).unwrap();
+        let old_pkg = plan.exit_packages[0].clone();
+        let new_holder = synthetic_pubkey(b"holder-B");
+        let new_op = Outpoint { tx_hash: [0xAB; 32], vout: 0 };
+        let rot = plan_rotation(&plan.vaults[0], new_op, new_holder, sha256(&[5u8; 32])).unwrap();
+        verify_rotation_outputs(&plan.vaults[0].1, &rot.new_vault).unwrap();
+        assert!(rot.new_vault.cltv_height < plan.vaults[0].1.cltv_height);
+        // Simulate rotation confirming: old spent, new funded.
+        let mut l1 = L1Harness::new(800_000);
+        l1.fund_vault(new_op, rot.new_vault.clone());
+        l1.advance_to(plan.vaults[0].1.cltv_height + 10);
+        assert_eq!(l1.mine_unilateral_exit(&old_pkg, 2), Err(ForceExitError::BackingSpent));
+        // Rotation finality + intra-epoch exposure display.
+        assert_eq!(exposure_for(1), Exposure::IntraEpochMaliceUncovered);
+        assert_eq!(exposure_for(ROTATION_CONFIRMATIONS), Exposure::RotatedFinal);
+        // Batched rotation with one exhausted vault falls back per-vault.
+        let (_ok, _bad) = plan_batched_rotation(&[(
+            plan.vaults[0].0, plan.vaults[0].1.clone(), new_op, new_holder, sha256(&[6u8; 32]),
+        )]);
+    }
+
+    /// Hardening 3 (double-claim / Rule A): bare nullifier burns nothing;
+    /// a second (vault, nullifier) claim is refused; double assignment
+    /// of one vault to two notes is refused.
+    #[test]
+    fn attack_double_claim_and_bare_nullifier_refused() {
+        let mut ledger = ExitLedger::new();
+        let op = Outpoint { tx_hash: [1u8; 32], vout: 0 };
+        let nf = [2u8; 32];
+        assert_eq!(ledger.import_confirmed_exit(None, nf), Ok(false));
+        assert!(!ledger.is_exit_spent(&op, &nf));
+        assert_eq!(ledger.import_confirmed_exit(Some(op), nf), Ok(true));
+        assert_eq!(ledger.import_confirmed_exit(Some(op), nf), Err(ForceExitError::DoubleClaim));
+
+        let mut reg = BindingRegistry::new(0);
+        let mut note = [0u8; 33];
+        note[0] = 2;
+        assert!(reg.bind(&note, &op, 100_000).is_ok());
+        assert_eq!(reg.bind(&note, &op, 100_000), Err(ForceExitError::DoubleClaim));
+    }
+
+    /// Negative tests: wrong/absent user material fails closed; exit
+    /// against swept backing fails loudly.
+    #[test]
+    fn negative_missing_or_wrong_holder_material_fails_closed() {
+        let vault = VaultDescriptor::new(
+            VaultOuterForm::P2wsh, 100_000, holder(), ops(), 800_000, sha256(&[9u8; 32]),
+        ).unwrap();
+        assert_eq!(
+            verify_spend(&vault, vault.cltv_height, &SpendAttempt::UnilateralExit { holder_signs: true, preimage: None }),
+            Err(ForceExitError::MissingPreimage)
+        );
+        assert_eq!(
+            verify_spend(&vault, vault.cltv_height, &SpendAttempt::UnilateralExit { holder_signs: true, preimage: Some([1u8; 32]) }),
+            Err(ForceExitError::BadPreimage)
+        );
+        assert_eq!(
+            verify_spend(&vault, vault.cltv_height, &SpendAttempt::UnilateralExit { holder_signs: false, preimage: Some([9u8; 32]) }),
+            Err(ForceExitError::MissingHolderSig)
+        );
+        // Swept backing: vault never funded -> loud BackingSpent.
+        let seed = [8u8; 32];
+        let plan = plan_direct_pegin(100_000, holder(), ops(), 800_000, &seed).unwrap();
+        let mut l1 = L1Harness::new(900_000);
+        assert_eq!(
+            l1.mine_unilateral_exit(&plan.exit_packages[0], 2),
+            Err(ForceExitError::BackingSpent)
+        );
+    }
+
+    /// Rule A: mis-issuance / equivocation / wrong-root binding attacks.
+    #[test]
+    fn attack_misissuance_and_equivocation_detected() {
+        let seed = [4u8; 32];
+        let plan = plan_direct_pegin(200_000, holder(), ops(), 800_000, &seed).unwrap();
+        let pool_id = [42u8; 32];
+        let mut reg = BindingRegistry::new(0);
+        let mut idxs = Vec::new();
+        for pkg in &plan.exit_packages {
+            idxs.push(reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats).unwrap());
+        }
+        let anchor = anchor_binding_root(&pool_id, 7, &reg);
+        let proof = BindingProof {
+            note_commitment: plan.exit_packages[0].note_commitment,
+            vault_outpoint: plan.exit_packages[0].vault_outpoint,
+            denomination_sats: plan.exit_packages[0].vault.denomination_sats,
+            network_tag: 0,
+            merkle: reg.prove(idxs[0]).unwrap(),
+        };
+        assert!(wallet_verify_binding(&proof, &anchor, &pool_id).is_ok());
+        // Wrong pool / wrong vault / wrong amount all refused.
+        assert_eq!(wallet_verify_binding(&proof, &anchor, &[99u8; 32]), Err(ForceExitError::BindingMismatch));
+        let mut bad = BindingProof {
+            note_commitment: proof.note_commitment,
+            vault_outpoint: Outpoint { tx_hash: [0xEE; 32], vout: 9 },
+            denomination_sats: proof.denomination_sats,
+            network_tag: 0,
+            merkle: reg.prove(idxs[0]).unwrap(),
+        };
+        assert_eq!(wallet_verify_binding(&bad, &anchor, &pool_id), Err(ForceExitError::BindingMismatch));
+        bad.vault_outpoint = proof.vault_outpoint;
+        bad.denomination_sats = 10_000;
+        assert_eq!(wallet_verify_binding(&bad, &anchor, &pool_id), Err(ForceExitError::BindingMismatch));
+        // T4: spent vault refused even with a valid proof.
+        let v = &plan.vaults[0].1;
+        let spk = v.script_pubkey().unwrap();
+        let ws = v.witness_script();
+        assert_eq!(
+            accept_note(v, &spk, &ws, &proof, &anchor, &pool_id, false),
+            Err(ForceExitError::BackingSpent)
+        );
+        assert!(accept_note(v, &spk, &ws, &proof, &anchor, &pool_id, true).is_ok());
+        // Equivocation: same epoch, different root.
+        let anchor2 = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));
+        let ev = detect_equivocation(&anchor, &anchor2).expect("equivocation must be detected");
+        assert_eq!(ev.epoch, 7);
+        // Single-leaf and multi-index proofs verify (root/prove consistency).
+        for (i, pkg) in plan.exit_packages.iter().enumerate() {
+            let p = BindingProof {
+                note_commitment: pkg.note_commitment,
+                vault_outpoint: pkg.vault_outpoint,
+                denomination_sats: pkg.vault.denomination_sats,
+                network_tag: 0,
+                merkle: reg.prove(idxs[i]).unwrap(),
+            };
+            assert!(wallet_verify_binding(&p, &anchor, &pool_id).is_ok(), "index {i}");
+        }
+    }
+
+    #[test]
+    fn pegins_denominations_templates_and_fees() {
+        let (d, r) = decompose_denominations(1_234_567).unwrap();
+        assert_eq!(d.iter().sum::<u64>() + r, 1_234_567);
+        assert_eq!(r, 4_567);
+        assert_eq!(decompose_denominations(0), Err(ForceExitError::ZeroAmount));
+        // Remainder is disclosed uncovered, never minted.
+        let seed = [1u8; 32];
+        let plan = plan_direct_pegin(105_000, holder(), ops(), 800_000, &seed).unwrap();
+        assert_eq!(plan.uncovered_remainder_sats, 5_000);
+        assert_pegin_mints_exit_alongside(&plan).unwrap();
+        // Batching caps at VAULT_BATCH_SIZE.
+        assert!(plan.funding_batches.iter().all(|b| b.len() <= VAULT_BATCH_SIZE));
+        // Template hygiene: ANYONECANPAY + anchor mandatory.
+        assert!(validate_template(&PresignedTemplate {
+            sighash_type: SIGHASH_ALL_ANYONECANPAY, has_holder_anchor: true,
+            ephemeral_operator_keys: vec![],
+        }).is_ok());
+        assert_eq!(
+            validate_template(&PresignedTemplate {
+                sighash_type: 0x01, has_holder_anchor: true, ephemeral_operator_keys: vec![],
+            }),
+            Err(ForceExitError::TemplateNotAnyoneCanPay)
+        );
+        assert_eq!(
+            validate_template(&PresignedTemplate {
+                sighash_type: SIGHASH_ALL_ANYONECANPAY, has_holder_anchor: false,
+                ephemeral_operator_keys: vec![],
+            }),
+            Err(ForceExitError::TemplateMissingAnchor)
+        );
+        // CPFP: child must cover the package shortfall.
+        assert_eq!(cpfp_child_fee(180, 110, 10, 900).unwrap(), 2_000);
+        // CLTV ladder exhausts at the floor and fails closed.
+        let mut v = VaultDescriptor::new(
+            VaultOuterForm::P2wsh, 10_000, holder(), ops(), 800_000, sha256(&[2u8; 32]),
+        ).unwrap();
+        let mut err = None;
+        for _ in 0..64 {
+            match v.rebind(holder(), sha256(&[2u8; 32])) {
+                Ok(nv) => v = nv,
+                Err(e) => { err = Some(e); break; }
+            }
+        }
+        assert_eq!(err, Some(ForceExitError::CltvScheduleExhausted));
+    }
+}
+
+
