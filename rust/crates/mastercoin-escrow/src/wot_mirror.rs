@@ -314,6 +314,9 @@ impl WotMirrorServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        // macOS/BSD inherit O_NONBLOCK from the listener; restore blocking mode
+                        // so a request that arrives in pieces is waited for, not rejected.
+                        let _ = stream.set_nonblocking(false);
                         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_CONCURRENT_CONNS {
                             active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -1910,6 +1913,21 @@ mod tests {
         let mut b = [0u8; 32];
         b[31] = seed;
         SecretKey::from_bytes(b, Network::Regtest).unwrap()
+    }
+
+    #[test]
+    fn mirror_waits_for_a_request_that_arrives_in_pieces() {
+        let server = WotMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut s = TcpStream::connect(server.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // Let the server accept and start reading before each piece arrives.
+        for piece in ["GET /wot/health HTTP/1.1\r\n", "Host: 127.0.0.1\r\n\r\n"] {
+            thread::sleep(Duration::from_millis(200));
+            s.write_all(piece.as_bytes()).unwrap();
+        }
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 "), "got: {resp}");
     }
 
     #[test]
