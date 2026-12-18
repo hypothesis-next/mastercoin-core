@@ -88,7 +88,13 @@ status stated plainly:
    pro-rata share, charging the sender 0.00000001 MSC per recipient
    (priced per recipient, because that one transaction makes the
    network update that many balances), a fee the live v0 rules credit
-   to no one. Status: live on mainnet since block 342650.
+   to no one. Status: live on mainnet since block 342650. It is the
+   one remaining case where a sender must hold MSC. Discussion #315
+   proposes replacing the burn with a Bitcoin
+   miner-fee floor, and the maintainer ruled on 18 Dec 2026 that the
+   change ships with the STOV1 activation; until that consensus
+   change ships and activates, the v0 burn remains a live MSC
+   requirement.
 3. **Opt-in operator and escrow-agent bonds.** Escrow agents, gasless
    sponsors and oracles of the commerce layer may post MSC bonds as a
    reputational signal, and wallets size a recommended maximum trade
@@ -125,6 +131,23 @@ never credited); and
 permissioned gate. Liquidity for MSC is thin. The status is stated plainly: the burn
 and the legacy DEx pair run today; the peg bond option is built and
 gated; operator bonds are opt-in, with no on-chain slashing yet.
+Optionality is the maintainer's stated policy direction going
+forward (Discussion #315; the burn's removal decided 18 Dec 2026,
+shipping with the STOV1 activation): no new MSC use
+should be a requirement the protocol imposes. That is a forward
+policy, not a description of the live rules today — the
+Send-To-Owners burn (use 2) remains a live MSC requirement until
+the Discussion #315 consensus change ships and activates. Beyond
+the options the protocol offers no functional reason to buy MSC.
+
+On distribution: the protocol takes no position on MSC's price and
+promises nothing to holders. If MSC is to matter beyond provenance,
+it will be because it circulated — held and used by many people for
+their own reasons — the way Bitcoin itself first became real by
+being spent. Any distribution by the project's stewards would be a
+gift in the plain sense: no toll, no pitch, no promised return. It is the original 2013 asset with a
+fixed supply; holding it is a matter of preference, not necessity,
+once that change is live.
 An earlier draft of this
 section promised that protocol fees distribute to MSC holders pro rata;
 that was wrong twice over — `FEATURE_FEES` was never activated on
@@ -146,11 +169,19 @@ issue #70.
    plus cross-platform release bundles (Linux, macOS, Windows — PR #119)
    publishing unsigned binaries and GPG-signed `SHA256SUMS` (key in
    `SECURITY.md`). Gate: green CI on `main` + verifiable release
-   artifacts.
+   artifacts. (Status, 18 Dec 2026: the bundle machinery merged in
+   PR #119 and issue #62 is closed; the first signed release has not
+   yet been cut, so this gate remains open.)
 2. **Stage 0 mainnet replay proof.** Mainnet replay of `main`
    capturing `omni_getcurrentconsensushash` checkpoints as the authoritative
    consensus oracle against v0.12.0.1. Gate: replay reaches tip;
-   consensus hashes published with the release notes.
+   consensus hashes published with the release notes. (Status,
+   18 Dec 2026: a full reparse to tip completed on 17 Dec 2026 with
+   zero mismatches against the embedded checkpoints
+   (design/FAST-SYNC-STATE-SNAPSHOT.md §2). Oracle publication is
+   held pending a consensus-hash cross-check (issue #449); that
+   cross-check is in motion (issue #425). The oracle is published
+   only once the cross-check completes.)
 
 *(Note: `port/core-v32.1`, whose Stage 1 CMake baseline landed at
 `de927bbe`, is tracked as a secondary C++ maintenance line rather than a
@@ -158,22 +189,28 @@ Phase 0 release gate. Once the Stage 0 consensus-hash oracle lands, the
 standalone Rust L1 indexer in Phase 5 is the primary exit from the
 perpetual Bitcoin Core fork tax.)*
 
-## Phase 1 — Retire the dead-feature overhang (dispositions merged; C++ enforcement in PR #125)
+## Phase 1 — Retire the dead-feature overhang (complete)
 
 3. **Sentinel cleanup & formal disposition registry — DONE.** PR #13
    replaced the block-999999 placeholders with `NEVER_ACTIVATED_BLOCK`
    (`INT_MAX`) on `maintained`. PR #124 established the enforced
    disposition registry in
    `contrib/mastercoin/tools/feature_gate_inventory.py --check
-   doc/mastercoin/FEATURE-GATES.md` covering all 32 gates (19 active,
-   11 planned, 2 retired, 0 undecided/unparsed):
+   doc/mastercoin/FEATURE-GATES.md` covering all 33 gates in the
+   generated registry (19 active, 12 planned, 2 retired,
+   0 undecided/unparsed). One recorded gap: the inventory parser
+   misses `PEGGED_FEATURE_BLOCK` (FEATURE-GATE-PARSER-FIX-SPEC.md),
+   so `src/omnicore/rules.h` carries 34 gate fields (13 planned)
+   until the F-1 parser fix lands;
+   `FEATURE_SAVINGS`, `FEATURE_RATELIMIT` and `FEATURE_VOTING` are
+   spec-only and carry no gate constant yet:
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
      abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
      ID 9 — permanently off on mainnet by principle: no trade tax).
-     Mainnet `ActivateFeature()` refusal is open for maintainer review
-     in PR #125 (`#123`).
-   - **Planned (11):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
-     `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
+     Mainnet `ActivateFeature()` refusal merged in PR #125
+     (13 Dec 2026; `#123` closed).
+   - **Planned (12):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
+     `QSB_ID_V2_BLOCK`, `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
      `FEATURE_NONFUNGIBLE_ISSUER` (18), `FEATURE_NFTS` (20),
      `FEATURE_AMOUNTBOUNDS` (21), `FEATURE_SEND_TO_MANY` (19 — public
      disclosure complete; gated on `FEATURE_AMOUNTBOUNDS` and authority
@@ -184,7 +221,9 @@ perpetual Bitcoin Core fork tax.)*
      feature activation, block 702250); the original inventory listed
      both as planned because `rules.cpp` only holds the pre-activation
      default.
-   Gate passed: zero unowned activation placeholders remain.
+   Gate passed on the generated registry: zero unowned activation
+   placeholders remain in it, with the parser gap above named rather
+   than hidden.
 
 ## Phase 2 — Non-custodial Rust & commerce rails (complete)
 
@@ -213,7 +252,7 @@ verified end-to-end against live `omnicored -regtest` via
    seed corpus generator (`contrib/mastercoin/tools/gen_omni_fuzz_corpus.py`),
    and C++ parser/fuzz hardening (PR #117).
 
-## Phase 3 — L1 protocol upgrades & whitepaper completion (next)
+## Phase 3 — L1 protocol upgrades & whitepaper completion (in progress)
 
 Every mainnet L1 consensus change ships behind a `NEVER_ACTIVATED_BLOCK`
 gate on its own feature branch, verified against the Stage 0 consensus
@@ -225,7 +264,9 @@ maintainer height decision. Activation sequence:
    `AUTHORITY_ROTATION_BLOCK` (`doc/mastercoin/authority-rotation.md`),
    then activate `FEATURE_AMOUNTBOUNDS` (ID 21) to close signed 64-bit
    range hazards in DEx sell offers and Send-to-Many prior to new L1
-   feature activations.
+   feature activations. (Status, 18 Dec 2026: not yet executed — the
+   rotation and the activation remain open, and Send-to-Many waits
+   behind both.)
 9. **Quantum-Safe Bitcoin (QSB) spend authorization (issues #41, #65).**
    Core QSB recognition, Bech32 addressing (`qs1`/`qst1`/`qsrt1`), and
    wallet/pregen/RPC tooling are landed on `maintained` (PRs #108,
@@ -255,6 +296,7 @@ maintainer height decision. Activation sequence:
     - **Reversible sends & rate-limited addresses (PR #95, specs merged
       13 Dec 2026; not yet implemented):**
       L1 guardian-reversible savings and rate-limited wallet safety.
+      Implementation is currently parked.
     - **Cross-property STO v1 (`FEATURE_STOV1` [10]), freeze notice
       (`FEATURE_FREEZENOTICE` [14]).** (FreeDEx, `FEATURE_FREEDEX` [15], is
       already active on mainnet since block 627250.)
