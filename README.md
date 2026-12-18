@@ -234,8 +234,8 @@ v2 stack.
 - **Stage 0 consensus-hash oracle publication** — the full mainnet replay
   of `main` against `v0.12.0.1` completed to chain tip on 17 Dec 2026 with
   zero mismatches against the embedded checkpoints; publication of the
-  oracle is held pending a cross-check against the upstream maintainer's
-  indexer records, which does not yet agree.
+  oracle is held pending a consensus-hash cross-check (issue #449);
+  that cross-check is in motion (issue #425).
 - **Independent second-builder Guix attestation**
   ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before
   tagging the first public release.

@@ -61,8 +61,8 @@ and no Guix, replay, or packaging run was performed for it.
   consensus mismatches against the embedded checkpoints
   ([design/FAST-SYNC-STATE-SNAPSHOT.md](design/FAST-SYNC-STATE-SNAPSHOT.md)
   §2). What remains open is publication of the oracle, held pending a
-  cross-check against the upstream maintainer's indexer records, which
-  does not yet agree.
+  consensus-hash cross-check (issue #449); that cross-check is in
+  motion (issue #425).
 
 ### 1.6 `omni_getcurrentconsensushash` checkpoints published with the release notes — open
 - Requires: consensus-hash checkpoints captured and published with release notes.

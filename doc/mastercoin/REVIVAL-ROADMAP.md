@@ -89,9 +89,10 @@ status stated plainly:
    (priced per recipient, because that one transaction makes the
    network update that many balances), a fee the live v0 rules credit
    to no one. Status: live on mainnet since block 342650. It is the
-   one remaining case where a sender must hold MSC, and it is slated
-   for removal: Discussion #315 replaces the burn with a Bitcoin
-   miner-fee floor.
+   one remaining case where a sender must hold MSC. Discussion #315
+   proposes (proposed, not shipped) replacing the burn with a Bitcoin
+   miner-fee floor; until that consensus change ships and activates,
+   the v0 burn remains a live MSC requirement.
 3. **Opt-in operator and escrow-agent bonds.** Escrow agents, gasless
    sponsors and oracles of the commerce layer may post MSC bonds as a
    reputational signal, and wallets size a recommended maximum trade
@@ -128,11 +129,12 @@ never credited); and
 permissioned gate. Liquidity for MSC is thin. The status is stated plainly: the burn
 and the legacy DEx pair run today; the peg bond option is built and
 gated; operator bonds are opt-in, with no on-chain slashing yet.
-Optionality is the adopted policy direction (18 Dec 2026): every
-use above is an option a holder or issuer may choose, never a
-requirement the protocol imposes — with one live exception: the
-Send-To-Owners burn (use 2) is still a mandatory MSC cost today,
-and its removal is proposed, not shipped (Discussion #315). Beyond
+Optionality is the maintainer's stated policy direction going
+forward (Discussion #315, proposed, not shipped): no new MSC use
+should be a requirement the protocol imposes. That is a forward
+policy, not a description of the live rules today — the
+Send-To-Owners burn (use 2) remains a live MSC requirement until
+the Discussion #315 consensus change ships and activates. Beyond
 the options the protocol offers no functional reason to buy MSC.
 
 On distribution: the protocol takes no position on MSC's price and
@@ -141,7 +143,8 @@ it will be because it circulated — held and used by many people for
 their own reasons — the way Bitcoin itself first became real by
 being spent. Any distribution by the project's stewards would be a
 gift in the plain sense: no toll, no pitch, no promised return. It is the original 2013 asset with a
-fixed supply; holding it is a matter of preference, not necessity.
+fixed supply; holding it is a matter of preference, not necessity,
+once that change is live.
 An earlier draft of this
 section promised that protocol fees distribute to MSC holders pro rata;
 that was wrong twice over — `FEATURE_FEES` was never activated on
@@ -172,11 +175,10 @@ issue #70.
    consensus hashes published with the release notes. (Status,
    18 Dec 2026: a full reparse to tip completed on 17 Dec 2026 with
    zero mismatches against the embedded checkpoints
-   (design/FAST-SYNC-STATE-SNAPSHOT.md §2). Publication is held: a
-   cross-check against the upstream maintainer's indexer records does
-   not yet agree, and the diagnosis is in progress with the upstream
-   maintainer looped in. The oracle is published only once the two
-   records agree.)
+   (design/FAST-SYNC-STATE-SNAPSHOT.md §2). Oracle publication is
+   held pending a consensus-hash cross-check (issue #449); that
+   cross-check is in motion (issue #425). The oracle is published
+   only once the cross-check completes.)
 
 *(Note: `port/core-v32.1`, whose Stage 1 CMake baseline landed at
 `de927bbe`, is tracked as a secondary C++ maintenance line rather than a
@@ -195,7 +197,8 @@ perpetual Bitcoin Core fork tax.)*
    generated registry (19 active, 12 planned, 2 retired,
    0 undecided/unparsed). One recorded gap: the inventory parser
    misses `PEGGED_FEATURE_BLOCK` (FEATURE-GATE-PARSER-FIX-SPEC.md),
-   so the true gate count is 34 (13 planned) once that fix lands;
+   so `src/omnicore/rules.h` carries 34 gate fields (13 planned)
+   until the F-1 parser fix lands;
    `FEATURE_SAVINGS`, `FEATURE_RATELIMIT` and `FEATURE_VOTING` are
    spec-only and carry no gate constant yet:
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
@@ -290,8 +293,7 @@ maintainer height decision. Activation sequence:
     - **Reversible sends & rate-limited addresses (PR #95, specs merged
       13 Dec 2026; not yet implemented):**
       L1 guardian-reversible savings and rate-limited wallet safety.
-      Implementation is parked until issue #65 closes (maintainer
-      ruling, 17 Dec 2026).
+      Implementation is currently parked.
     - **Cross-property STO v1 (`FEATURE_STOV1` [10]), freeze notice
       (`FEATURE_FREEZENOTICE` [14]).** (FreeDEx, `FEATURE_FREEDEX` [15], is
       already active on mainnet since block 627250.)
