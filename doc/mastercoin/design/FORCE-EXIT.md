@@ -476,28 +476,25 @@ everything that must work with no operator live. §9.3 specifies it.
 ### 9.3 Maximal stock-Script construction (Track A recommendation)
 
 One change to §5 carries most of the weight: **there is no
-operator-only spend path over a vault, ever.** The vault is a Taproot
-output (BIP-340/341/342) over a fixed denomination with these paths —
-and the holder's wallet must verify, before funding or accepting, that
-the script tree contains exactly these paths and no others, **and
-that the Taproot internal key is a nothing-up-my-sleeve point with no
-known discrete logarithm**, so the key-spending path is unusable by
-anyone (an operator-aggregate internal key would bypass the script
-tree entirely and silently restore the §5 quorum path; a vault whose
-internal key is not verifiably NUMS is uncovered by definition):
+operator-only spend path over a vault, ever.** The vault is a P2WSH
+output over a fixed denomination with the two paths below
+(maintainer ruling 8: P2WSH hash-hidden is the default; the Taproot/
+NUMS form is not used until the Tier-1 at-rest exposed-key objection
+is answered in writing) — and the holder's wallet must verify,
+before funding or accepting, that the witness script is exactly
+the canonical v2 script with these paths and no others:
 
 1. **Cooperative path (live operation):** current holder key **AND**
-   2-of-3 operator keys (Tapscript `CHECKSIG`/`CHECKSIGADD` threshold
-   with the holder signature mandatory; a MuSig-style aggregate with a
-   mandatory holder participant is equivalent). Every live spend —
+   2-of-3 operator keys (`CHECKSIGVERIFY` + `CHECKMULTISIG`
+   with the holder signature mandatory). Every live spend —
    transfer rotation (§9.4), ordinary peg-out, denomination split —
    takes this path. Two malicious operators without the holder's key
    cannot satisfy it; one honest operator's refusal cannot block it,
    because the holder plus any two operators suffice and a refusing
    pair is answered by path 2.
 2. **Unilateral exit path (no operator live):** current holder key
-   alone **after `CLTV_T`** (BIP-65 absolute timelock in a Tapscript
-   leaf; `nSequence` set explicitly on every transaction that relies
+   alone **after `CLTV_T`** (BIP-65 absolute timelock in the
+   `OP_ELSE` branch; `nSequence` set explicitly on every transaction that relies
    on a locktime, per the Mercury scar tissue in the L2-lessons
    report, T1). The exit transaction is created and signed by the
    holder at exit time — no operator signature is involved, so no
@@ -1207,10 +1204,11 @@ this document's closing status note governs.
 
 ## 12. Round-2 protocol deltas (additive to §6; estimates labelled)
 
-1. **Vault script v2 (§9.3):** Taproot vault with holder-mandatory
-   cooperative leaf and holder-only CLTV leaf; no operator-only leaf;
-   wallet script-tree verification as a conformance test. Supersedes
-   §6 item 1. The optional claim leaf is *excluded* until D1 (§10.8).
+1. **Vault script v2 (§9.3):** P2WSH vault (ruling 8) with
+   holder-mandatory cooperative branch and holder-only CLTV branch;
+   no operator-only path; wallet canonical-script verification as a
+   conformance test. Supersedes §6 item 1. The optional claim leaf
+   is *excluded* until D1 (§10.8).
 2. **Direct-to-vault peg-in:** depositor-funded vault outputs; no
    operator-custodied peg-in intermediate at any stage (§9.3).
 3. **Rotation protocol (§9.4):** batched multi-vault rotation

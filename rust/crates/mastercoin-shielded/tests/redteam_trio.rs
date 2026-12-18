@@ -53,7 +53,7 @@ fn f1_note_double_binding_to_two_vaults_refused() {
     assert_eq!(reg.bind(&n, &vault_a, 100_000), Err(ForceExitError::DoubleClaim));
     // A proof for vault A does not verify when presented for vault B.
     let pool_id = [42u8; 32];
-    let anchor = anchor_binding_root(&pool_id, 1, &reg);
+    let checkpoint = quorum_checkpoint(&pool_id, 1, &reg, vec![ops()[0], ops()[1]]);
     let proof_a = BindingProof {
         note_commitment: n,
         vault_outpoint: vault_a,
@@ -61,7 +61,7 @@ fn f1_note_double_binding_to_two_vaults_refused() {
         network_tag: 0,
         merkle: reg.prove(idx_a).unwrap(),
     };
-    assert!(wallet_verify_binding(&proof_a, &anchor, &pool_id).is_ok());
+    assert!(wallet_verify_binding(&proof_a, &checkpoint, &pool_id, &ops(), 1).is_ok());
     let proof_b = BindingProof {
         note_commitment: n,
         vault_outpoint: vault_b,
@@ -70,7 +70,7 @@ fn f1_note_double_binding_to_two_vaults_refused() {
         merkle: reg.prove(idx_a).unwrap(),
     };
     assert_eq!(
-        wallet_verify_binding(&proof_b, &anchor, &pool_id),
+        wallet_verify_binding(&proof_b, &checkpoint, &pool_id, &ops(), 1),
         Err(ForceExitError::BindingMismatch)
     );
     // Distinct notes still bind to distinct vaults (no over-blocking).
@@ -86,17 +86,24 @@ fn f2_nullifier_reuse_across_vaults_refused() {
     let mut ledger = ExitLedger::new();
     let vault_a = Outpoint { tx_hash: [0xA1; 32], vout: 0 };
     let vault_b = Outpoint { tx_hash: [0xB2; 32], vout: 1 };
-    let nf = [7u8; 32];
-    assert_eq!(ledger.import_confirmed_exit(Some(vault_a), nf), Ok(true));
+    let nf = derive_nullifier(&note(7), &vault_a);
+    assert_eq!(ledger.import_confirmed_exit(Some(vault_a), nf, &note(7)), Ok(true));
+    // Same pair again is the global double claim.
     assert_eq!(
-        ledger.import_confirmed_exit(Some(vault_b), nf),
+        ledger.import_confirmed_exit(Some(vault_a), nf, &note(7)),
         Err(ForceExitError::DoubleClaim),
+        "same (vault, nullifier) pair presented twice must be refused"
+    );
+    // Same nullifier against a second vault fails pair verification.
+    assert!(
+        ledger.import_confirmed_exit(Some(vault_b), nf, &note(7)).is_err(),
         "same nullifier presented against a second vault must be refused"
     );
     assert!(ledger.is_nullifier_spent(&nf));
     assert!(ledger.is_exit_spent(&vault_b, &nf), "note is exit-spent globally");
-    // A different nullifier against vault B is unaffected.
-    assert_eq!(ledger.import_confirmed_exit(Some(vault_b), [8u8; 32]), Ok(true));
+    // A different note's own pair against vault B is unaffected.
+    let nf_b = derive_nullifier(&note(8), &vault_b);
+    assert_eq!(ledger.import_confirmed_exit(Some(vault_b), nf_b, &note(8)), Ok(true));
 
     // End to end: the second vault's exit cannot be mined with the same
     // nullifier, and its backing is left unspent by the failed attempt.
@@ -247,14 +254,14 @@ fn double_assignment_of_one_vault_to_two_notes_refused() {
 fn bare_nullifier_publication_burns_nothing() {
     let mut ledger = ExitLedger::new();
     let op = Outpoint { tx_hash: [1u8; 32], vout: 0 };
-    let nf = [2u8; 32];
-    assert_eq!(ledger.import_confirmed_exit(None, nf), Ok(false));
+    let nf = derive_nullifier(&note(2), &op);
+    assert_eq!(ledger.import_confirmed_exit(None, nf, &note(2)), Ok(false));
     assert!(!ledger.is_nullifier_spent(&nf));
     assert!(!ledger.is_exit_spent(&op, &nf));
     // The victim's real exit still counts afterwards, exactly once.
-    assert_eq!(ledger.import_confirmed_exit(Some(op), nf), Ok(true));
+    assert_eq!(ledger.import_confirmed_exit(Some(op), nf, &note(2)), Ok(true));
     assert_eq!(
-        ledger.import_confirmed_exit(Some(op), nf),
+        ledger.import_confirmed_exit(Some(op), nf, &note(2)),
         Err(ForceExitError::DoubleClaim)
     );
 }
@@ -272,7 +279,7 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
                 .unwrap(),
         );
     }
-    let anchor = anchor_binding_root(&pool_id, 3, &reg);
+    let checkpoint = quorum_checkpoint(&pool_id, 3, &reg, vec![ops()[0], ops()[1]]);
     let (op0, v0) = &plan.vaults[0];
     let spk = v0.script_pubkey().unwrap();
     let ws = v0.witness_script();
@@ -290,8 +297,10 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
         &spk,
         &ws,
         &proof0,
-        &anchor,
+        &checkpoint,
         &pool_id,
+        &ops(),
+        3,
         true
     )
     .is_ok());
@@ -304,7 +313,7 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
         network_tag: 0,
         merkle: reg.prove(idxs[1]).unwrap(),
     };
-    assert!(wallet_verify_binding(&proof1, &anchor, &pool_id).is_ok());
+    assert!(wallet_verify_binding(&proof1, &checkpoint, &pool_id, &ops(), 3).is_ok());
     assert_eq!(
         accept_note(
             v0,
@@ -313,8 +322,10 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
             &spk,
             &ws,
             &proof1,
-            &anchor,
+            &checkpoint,
             &pool_id,
+            &ops(),
+            3,
             true
         ),
         Err(ForceExitError::BindingMismatch)
@@ -328,6 +339,7 @@ fn binding_wrong_pool_or_epoch_equivocation_detected() {
     let idx = reg.bind(&note(5), &op, 100_000).unwrap();
     let pool_id = [42u8; 32];
     let anchor = anchor_binding_root(&pool_id, 7, &reg);
+    let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, vec![ops()[0], ops()[1]]);
     let proof = BindingProof {
         note_commitment: note(5),
         vault_outpoint: op,
@@ -335,9 +347,9 @@ fn binding_wrong_pool_or_epoch_equivocation_detected() {
         network_tag: 0,
         merkle: reg.prove(idx).unwrap(),
     };
-    assert!(wallet_verify_binding(&proof, &anchor, &pool_id).is_ok());
+    assert!(wallet_verify_binding(&proof, &checkpoint, &pool_id, &ops(), 7).is_ok());
     assert_eq!(
-        wallet_verify_binding(&proof, &anchor, &[99u8; 32]),
+        wallet_verify_binding(&proof, &checkpoint, &[99u8; 32], &ops(), 7),
         Err(ForceExitError::BindingMismatch)
     );
     let other = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));

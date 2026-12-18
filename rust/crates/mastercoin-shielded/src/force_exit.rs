@@ -44,6 +44,15 @@
 //! activation must ship parked at `NEVER_ACTIVATED_BLOCK` with
 //! fail-closed defaults; the covenant outer form below is parked the
 //! same way (`FORCE_EXIT_ACTIVATION_BLOCK`).
+//!
+//! Layering notes (QA minors M5/M6, tier-(c) PR #416):
+//! - `nSequence`: every locktime-reliant transaction must set
+//!   `nSequence` explicitly (ss9.3). `ExitTx` carries the value
+//!   (`EXIT_SEQUENCE`); the future L1 serialization layer owns
+//!   writing it into the actual transaction and must not drop it.
+//! - Anchored binding roots are accepted only as quorum-signed
+//!   checkpoints (`QuorumCheckpoint`), never as a bare MSC1 anchor
+//!   (ss9.6/A7), and only at the wallet's expected current epoch.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -99,6 +108,12 @@ pub enum ForceExitError {
     CountTooLarge,
     Overflow,
     ZeroAmount,
+    /// Anchored checkpoint lacks a 2-of-3 operator quorum attestation.
+    CheckpointNotAuthenticated,
+    /// Anchored checkpoint epoch is not the wallet's current epoch.
+    StaleCheckpoint,
+    /// Operator keys are duplicated or the holder is also an operator.
+    DegenerateQuorum,
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -232,6 +247,15 @@ impl VaultDescriptor {
         if !DENOMINATIONS_SATS.contains(&denomination_sats) {
             return Err(ForceExitError::InvalidDenomination);
         }
+        // M1: the 2-of-3 quorum must be three distinct operators, and
+        // the holder must not be one of them, or the quorum silently
+        // degenerates (signer counting cannot rescue duplicate keys).
+        let distinct = operator_pubkeys[0] != operator_pubkeys[1]
+            && operator_pubkeys[0] != operator_pubkeys[2]
+            && operator_pubkeys[1] != operator_pubkeys[2];
+        if !distinct || operator_pubkeys.contains(&holder_pubkey) {
+            return Err(ForceExitError::DegenerateQuorum);
+        }
         let cltv = funding_height
             .checked_add(CLTV_INITIAL_DELAY)
             .ok_or(ForceExitError::Overflow)?;
@@ -326,22 +350,11 @@ pub fn wallet_verify_vault(
     if presented_script_pubkey != spk.as_slice() {
         return Err(ForceExitError::ScriptMismatch);
     }
-    // Structural operator-only audit: every CHECKMULTISIG must sit in the
-    // IF branch behind holder CHECKSIGVERIFY; the ELSE branch must not
-    // contain any operator pubkey push.
-    let ws = revealed_witness_script;
-    let else_pos = ws.iter().position(|&b| b == 0x67).ok_or(ForceExitError::ScriptMismatch)?;
-    for k in &expected.operator_pubkeys {
-        if crate::force_exit::contains_subslice(&ws[else_pos..], k) {
-            return Err(ForceExitError::OperatorOnlyPath);
-        }
-    }
-    // Holder CHECKSIGVERIFY (0xad) must precede CHECKMULTISIG (0xae).
-    let csv = ws.iter().position(|&b| b == 0xad).ok_or(ForceExitError::ScriptMismatch)?;
-    let cms = ws.iter().position(|&b| b == 0xae).ok_or(ForceExitError::ScriptMismatch)?;
-    if csv > cms {
-        return Err(ForceExitError::OperatorOnlyPath);
-    }
+    // The exact-equality check above is the operator-only audit: the
+    // canonical script has exactly two paths and the holder key is
+    // mandatory on both, so any operator-only path is a different
+    // script and already refused as ScriptMismatch. (M4: an earlier
+    // naive byte scan here was unreachable dead weight; removed.)
     Ok(())
 }
 
@@ -392,6 +405,20 @@ pub fn verify_spend(vault: &VaultDescriptor, tx_locktime: u32, attempt: &SpendAt
 
 // --- Exit package + holder-authored exit tx (ss9.3 path 2, ss9.7) ---
 
+/// The one effective nullifier for a (note, vault) pair (ss5 item 3,
+/// ss9.5): derived from the bound note commitment and vault outpoint,
+/// so a nullifier minted for one pair can never be presented as the
+/// nullifier of any other pair. Verification re-derives this value at
+/// package construction, at exit building, and at confirmed-exit
+/// import — the (vault, nullifier) pair is always verified as a pair.
+pub fn derive_nullifier(note_commitment: &[u8; 33], vault_outpoint: &Outpoint) -> [u8; 32] {
+    h(&[
+        note_commitment,
+        &vault_outpoint.tx_hash,
+        &vault_outpoint.vout.to_be_bytes(),
+    ])
+}
+
 /// Everything the holder mirrors at binding time so the exit needs no
 /// operator fetch (ss9.6 data-light exit). Treated as a secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,14 +441,26 @@ impl ExitPackage {
         if sha256(&preimage) != vault.exit_preimage_hash {
             return Err(ForceExitError::BadPreimage);
         }
+        // Pair binding (Q1/F3): the nullifier must be the one derived
+        // for exactly this (note, vault) pair.
+        if nullifier != derive_nullifier(&note_commitment, &vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
         Ok(Self { vault_outpoint, vault, preimage, nullifier, note_commitment })
     }
 }
+
+/// `nSequence` for locktime-reliant exit transactions (ss9.3): must
+/// not be `0xFFFFFFFF` or the CLTV locktime is ignored. The L1
+/// serialization layer must write this value verbatim (M5).
+pub const EXIT_SEQUENCE: u32 = 0xFFFF_FFFE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitTx {
     pub vault_outpoint: Outpoint,
     pub locktime: u32,
+    /// Input `nSequence`, set explicitly per ss9.3 (see `EXIT_SEQUENCE`).
+    pub sequence: u32,
     pub payout_sats: u64,
     pub anchor_sats: u64,
     pub fee_sats: u64,
@@ -441,6 +480,12 @@ pub fn build_unilateral_exit(
     if at_height < pkg.vault.cltv_height {
         return Err(ForceExitError::CltvNotMature);
     }
+    // Pair re-verification (Q1/F3): package fields are holder-mirrored
+    // data; a swapped nullifier must fail here even if it was mutated
+    // after `ExitPackage::new` checked it.
+    if pkg.nullifier != derive_nullifier(&pkg.note_commitment, &pkg.vault_outpoint) {
+        return Err(ForceExitError::BindingMismatch);
+    }
     verify_spend(
         &pkg.vault,
         pkg.vault.cltv_height,
@@ -454,12 +499,17 @@ pub fn build_unilateral_exit(
         .checked_sub(fee)
         .and_then(|v| v.checked_sub(CPFP_ANCHOR_SATS))
         .ok_or(ForceExitError::Overflow)?;
+    // M2: a zero-payout exit pays nothing and must never build.
+    if payout == 0 {
+        return Err(ForceExitError::ZeroAmount);
+    }
     let mut op = Vec::with_capacity(36);
     op.extend_from_slice(EXIT_MARKER);
     op.extend_from_slice(&pkg.nullifier);
     Ok(ExitTx {
         vault_outpoint: pkg.vault_outpoint,
         locktime: pkg.vault.cltv_height,
+        sequence: EXIT_SEQUENCE,
         payout_sats: payout,
         anchor_sats: CPFP_ANCHOR_SATS,
         fee_sats: fee,
@@ -539,10 +589,10 @@ pub fn plan_direct_pegin(
         )?;
         let tx_hash = h(&[seed_material, b"fundingtx", &(i as u64).to_be_bytes()]);
         let op = Outpoint { tx_hash, vout: i as u32 };
-        let nullifier = h(&[seed_material, b"nullifier", &(i as u64).to_be_bytes()]);
         let mut note = [0u8; 33];
         note[0] = 0x02;
         note[1..].copy_from_slice(&h(&[seed_material, b"note", &(i as u64).to_be_bytes()]));
+        let nullifier = derive_nullifier(&note, &op);
         pkgs.push(ExitPackage::new(op, vault.clone(), preimage, nullifier, note)?);
         vaults.push((op, vault));
     }
@@ -637,9 +687,33 @@ pub fn plan_batched_rotation(
 /// Sender must verify rotation outputs in full before co-signing:
 /// same denomination, recipient vault script, decrementing CLTV.
 /// Blind co-signing is a conformance failure (ss9.4).
-pub fn verify_rotation_outputs(old: &VaultDescriptor, new_v: &VaultDescriptor) -> FxResult<()> {
+///
+/// The caller must state the intended recipient (`expected_holder`,
+/// `expected_preimage_hash`); a rotation naming anyone else — in
+/// particular the old holder with the old preimage hash — is refused.
+/// There is deliberately no overload without the recipient: a caller
+/// that cannot name the recipient must not co-sign (F4).
+pub fn verify_rotation_outputs(
+    old: &VaultDescriptor,
+    new_v: &VaultDescriptor,
+    expected_holder: &[u8; 33],
+    expected_preimage_hash: &[u8; 32],
+) -> FxResult<()> {
     if old.denomination_sats != new_v.denomination_sats {
         return Err(ForceExitError::InvalidDenomination);
+    }
+    if &new_v.holder_pubkey != expected_holder
+        || &new_v.exit_preimage_hash != expected_preimage_hash
+    {
+        return Err(ForceExitError::ScriptMismatch);
+    }
+    // Nothing else may change: same operators, same funding height,
+    // exactly one ladder step earlier, one more re-binding.
+    if new_v.operator_pubkeys != old.operator_pubkeys
+        || new_v.funding_height != old.funding_height
+        || new_v.rebind_count != old.rebind_count + 1
+    {
+        return Err(ForceExitError::ScriptMismatch);
     }
     if new_v.cltv_height as i64 != old.cltv_height as i64 - CLTV_DECREMENT_STEP as i64 {
         return Err(ForceExitError::ScriptMismatch);
@@ -672,17 +746,22 @@ pub fn binding_leaf(
     s.finalize()
 }
 
+/// Binding registry. All state is private (F5): the only way to add
+/// a leaf is `bind`, which enforces one binding per vault and one
+/// binding per note. Direct leaf/index manipulation previously let
+/// callers anchor a root under which two proofs for one note both
+/// verified, bypassing the F1 fix without ever calling `bind`.
 #[derive(Clone, Debug, Default)]
 pub struct BindingRegistry {
-    pub leaves: Vec<[u8; 32]>,
+    leaves: Vec<[u8; 32]>,
     /// vault outpoint -> leaf index (one binding per vault; a second
     /// assignment of the same vault is refused = double assignment).
-    pub by_vault: BTreeMap<( [u8; 32], u32), u64>,
+    by_vault: BTreeMap<( [u8; 32], u32), u64>,
     /// note commitment -> leaf index (one binding per note; a second
     /// assignment of the same note to ANY vault is refused, so one
     /// note can never be bound to two vaults — red-team finding F1).
-    pub by_note: BTreeMap<[u8; 33], u64>,
-    pub network_tag: u8,
+    by_note: BTreeMap<[u8; 33], u64>,
+    network_tag: u8,
 }
 
 impl BindingRegistry {
@@ -697,6 +776,42 @@ impl BindingRegistry {
     /// Leaf index of the note's single binding, if it has one.
     pub fn binding_index_for_note(&self, note_commitment: &[u8; 33]) -> Option<u64> {
         self.by_note.get(note_commitment).copied()
+    }
+    /// Leaf index of the vault's single binding, if it has one.
+    pub fn binding_index_for_vault(&self, vault_outpoint: &Outpoint) -> Option<u64> {
+        self.by_vault.get(&(vault_outpoint.tx_hash, vault_outpoint.vout)).copied()
+    }
+    /// Read-only view of the binding leaves, in leaf-index order.
+    pub fn leaves(&self) -> &[[u8; 32]] {
+        &self.leaves
+    }
+    pub fn leaf_count(&self) -> usize {
+        self.leaves.len()
+    }
+    pub fn network_tag(&self) -> u8 {
+        self.network_tag
+    }
+    /// Audit the registry invariants a wallet cannot prove from an
+    /// inclusion proof alone: both indexes must cover exactly the
+    /// leaf set, each index a unique leaf. With private state this
+    /// cannot fail through the public API; it guards future
+    /// deserialization or internal changes (F5).
+    pub fn audit(&self) -> FxResult<()> {
+        if self.by_vault.len() != self.leaves.len() || self.by_note.len() != self.leaves.len() {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        // Each map must be a permutation of 0..leaf_count.
+        for map_len_ok in [
+            self.by_vault.values().copied().collect::<BTreeSet<_>>(),
+            self.by_note.values().copied().collect::<BTreeSet<_>>(),
+        ] {
+            if map_len_ok.len() != self.leaves.len()
+                || map_len_ok.iter().any(|i| (*i as usize) >= self.leaves.len())
+            {
+                return Err(ForceExitError::BindingMismatch);
+            }
+        }
+        Ok(())
     }
     pub fn bind(
         &mut self,
@@ -785,21 +900,60 @@ pub struct BindingProof {
     pub merkle: MerkleProof,
 }
 
-/// Wallet verification against the MSC1-anchored root. The anchor alone
-/// is never evidence of the checkpoint's content beyond the root bytes;
-/// the wallet checks the proof against the anchored root and the vault
-/// script on L1 (T4: no verified vault + binding proof, no acceptance).
+/// A quorum-signed checkpoint (ss9.6/A7): the MSC1 anchor payload
+/// plus the operator keys attesting to it. Signature validity is
+/// modelled, as elsewhere in this module, as possession of the
+/// attesting keys; production replaces `signer_pubkeys` with real
+/// signature verification over the payload. The anchor alone — a
+/// publicly derivable pool tag over arbitrary root bytes — is never
+/// accepted as evidence (F6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuorumCheckpoint {
+    pub payload: Vec<u8>,
+    pub signer_pubkeys: Vec<[u8; 33]>,
+}
+
+pub fn quorum_checkpoint(
+    pool_id: &[u8; 32],
+    epoch: u32,
+    registry: &BindingRegistry,
+    signer_pubkeys: Vec<[u8; 33]>,
+) -> QuorumCheckpoint {
+    QuorumCheckpoint {
+        payload: anchor_binding_root(pool_id, epoch, registry).to_vec(),
+        signer_pubkeys,
+    }
+}
+
+/// Wallet verification against the quorum-signed, MSC1-anchored root.
+/// Refuses unauthenticated anchors (fewer than 2 distinct expected
+/// operators attesting) and stale-epoch anchors (`expected_epoch` is
+/// the wallet's current epoch), then checks the proof against the
+/// anchored root (T4: no verified vault + binding proof, no acceptance).
 pub fn wallet_verify_binding(
     proof: &BindingProof,
-    msc1_payload: &[u8],
+    checkpoint: &QuorumCheckpoint,
     expected_pool_id: &[u8; 32],
+    expected_operators: &[[u8; 33]; 3],
+    expected_epoch: u32,
 ) -> FxResult<()> {
-    let (tag, _epoch, anchored_root) =
-        decode_checkpoint_opreturn(msc1_payload).map_err(|_| ForceExitError::BindingMismatch)?;
+    let (tag, epoch, anchored_root) =
+        decode_checkpoint_opreturn(&checkpoint.payload).map_err(|_| ForceExitError::BindingMismatch)?;
     let expected_tag = crate::wal::checkpoint_pool_tag(expected_pool_id);
     match tag {
         Some(t) if t == expected_tag => {}
         _ => return Err(ForceExitError::BindingMismatch),
+    }
+    if epoch != expected_epoch {
+        return Err(ForceExitError::StaleCheckpoint);
+    }
+    let distinct_attesters: BTreeSet<&[u8; 33]> = checkpoint
+        .signer_pubkeys
+        .iter()
+        .filter(|k| expected_operators.contains(*k))
+        .collect();
+    if distinct_attesters.len() < 2 {
+        return Err(ForceExitError::CheckpointNotAuthenticated);
     }
     let leaf = binding_leaf(
         &proof.note_commitment,
@@ -829,8 +983,13 @@ pub struct EquivocationEvidence {
 }
 
 pub fn detect_equivocation(a: &[u8], b: &[u8]) -> Option<EquivocationEvidence> {
-    let (_, ea, ra) = decode_checkpoint_opreturn(a).ok()?;
-    let (_, eb, rb) = decode_checkpoint_opreturn(b).ok()?;
+    let (ta, ea, ra) = decode_checkpoint_opreturn(a).ok()?;
+    let (tb, eb, rb) = decode_checkpoint_opreturn(b).ok()?;
+    // M3: equivocation is per-pool — different pools at the same epoch
+    // with different roots are not equivocation.
+    if ta.is_none() || ta != tb {
+        return None;
+    }
     if ea == eb && ra != rb {
         Some(EquivocationEvidence { epoch: ea, root_a: ra, root_b: rb, payload_a: a.to_vec(), payload_b: b.to_vec() })
     } else {
@@ -843,6 +1002,7 @@ pub fn detect_equivocation(a: &[u8], b: &[u8]) -> Option<EquivocationEvidence> {
 /// note and the vault outpoint being accepted, not merely some valid
 /// binding under the anchored root (a proof for vault B must never
 /// validate a note presented against vault A).
+#[allow(clippy::too_many_arguments)]
 pub fn accept_note(
     expected_vault: &VaultDescriptor,
     expected_vault_outpoint: &Outpoint,
@@ -850,8 +1010,10 @@ pub fn accept_note(
     script_pubkey: &[u8],
     witness_script: &[u8],
     proof: &BindingProof,
-    msc1_payload: &[u8],
+    checkpoint: &QuorumCheckpoint,
     pool_id: &[u8; 32],
+    expected_operators: &[[u8; 33]; 3],
+    expected_epoch: u32,
     vault_unspent: bool,
 ) -> FxResult<()> {
     wallet_verify_vault(expected_vault, script_pubkey, witness_script)?;
@@ -860,7 +1022,7 @@ pub fn accept_note(
     {
         return Err(ForceExitError::BindingMismatch);
     }
-    wallet_verify_binding(proof, msc1_payload, pool_id)?;
+    wallet_verify_binding(proof, checkpoint, pool_id, expected_operators, expected_epoch)?;
     if proof.denomination_sats != expected_vault.denomination_sats {
         return Err(ForceExitError::BindingMismatch);
     }
@@ -894,16 +1056,23 @@ impl ExitLedger {
     }
     /// Import a confirmed exit. Bare nullifier publications (no vault
     /// spend in the same tx) are IGNORED and return Ok(false) so a
-    /// non-holder cannot burn a victim's note (part-d A5). A nullifier
-    /// already spent against ANY vault is a double claim.
+    /// non-holder cannot burn a victim's note (part-d A5). The
+    /// (vault, nullifier) pair is verified as a pair (Q1/F3): the
+    /// nullifier must be the one derived for the bound note of the
+    /// spent vault, or the import is refused and nothing is spent.
+    /// A nullifier already spent against ANY vault is a double claim.
     pub fn import_confirmed_exit(
         &mut self,
         vault_spent_outpoint: Option<Outpoint>,
         nullifier: [u8; 32],
+        note_commitment: &[u8; 33],
     ) -> FxResult<bool> {
         let Some(op) = vault_spent_outpoint else {
             return Ok(false);
         };
+        if nullifier != derive_nullifier(note_commitment, &op) {
+            return Err(ForceExitError::BindingMismatch);
+        }
         if self.spent_nullifiers.contains(&nullifier) {
             return Err(ForceExitError::DoubleClaim);
         }
@@ -1007,7 +1176,8 @@ impl L1Harness {
         }
         let tx = build_unilateral_exit(pkg, fee_rate, self.height)?;
         self.utxos.remove(&key);
-        let imported = self.ledger.import_confirmed_exit(Some(pkg.vault_outpoint), pkg.nullifier)?;
+        let imported =
+            self.ledger.import_confirmed_exit(Some(pkg.vault_outpoint), pkg.nullifier, &pkg.note_commitment)?;
         debug_assert!(imported);
         Ok(tx)
     }
@@ -1097,7 +1267,7 @@ mod tests {
         let new_holder = synthetic_pubkey(b"holder-B");
         let new_op = Outpoint { tx_hash: [0xAB; 32], vout: 0 };
         let rot = plan_rotation(&plan.vaults[0], new_op, new_holder, sha256(&[5u8; 32])).unwrap();
-        verify_rotation_outputs(&plan.vaults[0].1, &rot.new_vault).unwrap();
+        verify_rotation_outputs(&plan.vaults[0].1, &rot.new_vault, &new_holder, &sha256(&[5u8; 32])).unwrap();
         assert!(rot.new_vault.cltv_height < plan.vaults[0].1.cltv_height);
         // Simulate rotation confirming: old spent, new funded.
         let mut l1 = L1Harness::new(800_000);
@@ -1123,15 +1293,17 @@ mod tests {
         let mut ledger = ExitLedger::new();
         let op = Outpoint { tx_hash: [1u8; 32], vout: 0 };
         let other_vault = Outpoint { tx_hash: [3u8; 32], vout: 1 };
-        let nf = [2u8; 32];
-        assert_eq!(ledger.import_confirmed_exit(None, nf), Ok(false));
+        let mut note_c = [0u8; 33];
+        note_c[0] = 2;
+        note_c[1] = 7;
+        let nf = derive_nullifier(&note_c, &op);
+        assert_eq!(ledger.import_confirmed_exit(None, nf, &note_c), Ok(false));
         assert!(!ledger.is_exit_spent(&op, &nf));
-        assert_eq!(ledger.import_confirmed_exit(Some(op), nf), Ok(true));
-        assert_eq!(ledger.import_confirmed_exit(Some(op), nf), Err(ForceExitError::DoubleClaim));
-        assert_eq!(
-            ledger.import_confirmed_exit(Some(other_vault), nf),
-            Err(ForceExitError::DoubleClaim)
-        );
+        assert_eq!(ledger.import_confirmed_exit(Some(op), nf, &note_c), Ok(true));
+        assert_eq!(ledger.import_confirmed_exit(Some(op), nf, &note_c), Err(ForceExitError::DoubleClaim));
+        // Same nullifier against another vault fails the pair check
+        // (and, being already spent, would also be a double claim).
+        assert!(ledger.import_confirmed_exit(Some(other_vault), nf, &note_c).is_err());
         assert!(ledger.is_nullifier_spent(&nf));
         assert!(ledger.is_exit_spent(&other_vault, &nf));
 
@@ -1185,6 +1357,7 @@ mod tests {
             idxs.push(reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats).unwrap());
         }
         let anchor = anchor_binding_root(&pool_id, 7, &reg);
+        let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, vec![ops()[0], ops()[1]]);
         let proof = BindingProof {
             note_commitment: plan.exit_packages[0].note_commitment,
             vault_outpoint: plan.exit_packages[0].vault_outpoint,
@@ -1192,9 +1365,9 @@ mod tests {
             network_tag: 0,
             merkle: reg.prove(idxs[0]).unwrap(),
         };
-        assert!(wallet_verify_binding(&proof, &anchor, &pool_id).is_ok());
+        assert!(wallet_verify_binding(&proof, &checkpoint, &pool_id, &ops(), 7).is_ok());
         // Wrong pool / wrong vault / wrong amount all refused.
-        assert_eq!(wallet_verify_binding(&proof, &anchor, &[99u8; 32]), Err(ForceExitError::BindingMismatch));
+        assert_eq!(wallet_verify_binding(&proof, &checkpoint, &[99u8; 32], &ops(), 7), Err(ForceExitError::BindingMismatch));
         let mut bad = BindingProof {
             note_commitment: proof.note_commitment,
             vault_outpoint: Outpoint { tx_hash: [0xEE; 32], vout: 9 },
@@ -1202,21 +1375,21 @@ mod tests {
             network_tag: 0,
             merkle: reg.prove(idxs[0]).unwrap(),
         };
-        assert_eq!(wallet_verify_binding(&bad, &anchor, &pool_id), Err(ForceExitError::BindingMismatch));
+        assert_eq!(wallet_verify_binding(&bad, &checkpoint, &pool_id, &ops(), 7), Err(ForceExitError::BindingMismatch));
         bad.vault_outpoint = proof.vault_outpoint;
         bad.denomination_sats = 10_000;
-        assert_eq!(wallet_verify_binding(&bad, &anchor, &pool_id), Err(ForceExitError::BindingMismatch));
+        assert_eq!(wallet_verify_binding(&bad, &checkpoint, &pool_id, &ops(), 7), Err(ForceExitError::BindingMismatch));
         // T4: spent vault refused even with a valid proof.
         let (accepted_op, v) = &plan.vaults[0];
         let spk = v.script_pubkey().unwrap();
         let ws = v.witness_script();
         let accepted_note = &plan.exit_packages[0].note_commitment;
         assert_eq!(
-            accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &anchor, &pool_id, false),
+            accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &checkpoint, &pool_id, &ops(), 7, false),
             Err(ForceExitError::BackingSpent)
         );
-        assert!(accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &anchor, &pool_id, true).is_ok());
-        // Equivocation: same epoch, different root.
+        assert!(accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &checkpoint, &pool_id, &ops(), 7, true).is_ok());
+        // Equivocation: same pool, same epoch, different root.
         let anchor2 = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));
         let ev = detect_equivocation(&anchor, &anchor2).expect("equivocation must be detected");
         assert_eq!(ev.epoch, 7);
@@ -1229,7 +1402,7 @@ mod tests {
                 network_tag: 0,
                 merkle: reg.prove(idxs[i]).unwrap(),
             };
-            assert!(wallet_verify_binding(&p, &anchor, &pool_id).is_ok(), "index {i}");
+            assert!(wallet_verify_binding(&p, &checkpoint, &pool_id, &ops(), 7).is_ok(), "index {i}");
         }
     }
 
