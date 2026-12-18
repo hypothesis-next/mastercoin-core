@@ -12,3 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }
+
+[dev-dependencies]
+mastercoin-indexer = { path = "../mastercoin-indexer" }

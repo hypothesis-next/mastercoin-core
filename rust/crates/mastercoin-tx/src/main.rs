@@ -8,8 +8,8 @@ use mastercoin_tx::{
     audit_tx_quantum_exposure, build_class_c_tx, build_pq_recovery_bind_tx,
     build_send_to_many_with_hygiene, build_simple_send_with_hygiene, sign_p2pkh_input,
     sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
-    BuildSendToManyRequest, BuildSimpleSendRequest, PrevOut, QuantumHygienePolicy, SecretKey,
-    SendToManyRecipient, SpendingKind, UtxoInput,
+    BuildSendToManyRequest, BuildSimpleSendRequest, BuiltTransaction, PrevOut,
+    QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::pq_hash::{
@@ -22,7 +22,7 @@ use mastercoin_wire::vote::{
     offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
     FLAG_ALLOW_OFFCHAIN_BALLOTS, FLAG_INCLUDE_RESERVES,
 };
-use mastercoin_wire::{hex, Address, Network, OmniPayload, OutPoint, Transaction};
+use mastercoin_wire::{hex, Address, AddressKind, Network, OmniPayload, OutPoint, Transaction};
 
 fn usage() {
     eprintln!(
@@ -1146,28 +1146,155 @@ fn cmd_payload_managed(sub: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_build_managed(sub: &str, args: &[String]) -> Result<(), String> {
+/// Derive the sender address from the first sender UTXO carrying a key.
+/// Comparison is by scriptPubKey elsewhere, so the WIF network (testnet for
+/// regtest keys) does not affect the result.
+fn sender_address_from_inputs(inputs: &[UtxoInput]) -> Option<Address> {
+    let first = inputs.iter().find(|u| u.secret_key.is_some())?;
+    let sk = first.secret_key.as_ref()?;
+    let addr = match first.kind {
+        SpendingKind::P2pkh => {
+            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), sk.network)
+        }
+        SpendingKind::P2shP2wpkh => {
+            Address::p2sh_p2wpkh_from_pubkey(&sk.compressed_pubkey(), sk.network)
+        }
+        SpendingKind::P2wpkh => {
+            Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), sk.network)
+        }
+        SpendingKind::P2tr => Address::p2tr_from_xonly(&sk.taproot_output_xonly(), sk.network),
+    };
+    Some(addr)
+}
+
+fn script_pubkey_to_address(spk: &[u8], network: Network) -> Option<Address> {
+    use mastercoin_wire::script::{OP_0, OP_1, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160};
+    if spk.len() == 25 && spk[0] == OP_DUP && spk[1] == OP_HASH160 && spk[2] == 20 && spk[23] == OP_EQUALVERIFY && spk[24] == OP_CHECKSIG {
+        let mut h = [0u8; 20]; h.copy_from_slice(&spk[3..23]);
+        return Some(Address { network, kind: AddressKind::P2pkh(h) });
+    }
+    if spk.len() == 23 && spk[0] == OP_HASH160 && spk[1] == 20 && spk[22] == OP_EQUAL {
+        let mut h = [0u8; 20]; h.copy_from_slice(&spk[2..22]);
+        return Some(Address { network, kind: AddressKind::P2sh(h) });
+    }
+    if spk.len() == 22 && spk[0] == OP_0 && spk[1] == 20 {
+        let mut h = [0u8; 20]; h.copy_from_slice(&spk[2..22]);
+        return Some(Address { network, kind: AddressKind::P2wpkh(h) });
+    }
+    if spk.len() == 34 && spk[0] == OP_0 && spk[1] == 32 {
+        let mut h = [0u8; 32]; h.copy_from_slice(&spk[2..34]);
+        return Some(Address { network, kind: AddressKind::P2wsh(h) });
+    }
+    if spk.len() == 34 && spk[0] == OP_1 && spk[1] == 32 {
+        let mut x = [0u8; 32]; x.copy_from_slice(&spk[2..34]);
+        return Some(Address { network, kind: AddressKind::P2tr(x) });
+    }
+    None
+}
+
+fn is_exodus_script_address(addr: &Address) -> bool {
+    const EXODUS_MAINNET_PKH: [u8; 20] = [0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b, 0xcb, 0x67, 0xeb, 0x2b, 0x23, 0x39, 0xd2, 0x42];
+    const EXODUS_TESTNET_PKH: [u8; 20] = [0x64, 0x3c, 0xe1, 0x2b, 0x15, 0x90, 0x63, 0x30, 0x77, 0xb8, 0x62, 0x03, 0x16, 0xf4, 0x3a, 0x93, 0x62, 0xef, 0x18, 0xe5];
+    matches!(addr.kind, AddressKind::P2pkh(h) if h == EXODUS_MAINNET_PKH || h == EXODUS_TESTNET_PKH)
+}
+
+/// Which output `parse_class_c_tx` / omnicore.cpp will pick as the reference:
+/// highest-vout non-Exodus spendable output, skipping the first output that
+/// pays the sender. On mainnet witness outputs are never activated in
+/// omnicore (WITNESS_V0/V1_BLOCK = NEVER_ACTIVATED), so they are ignored there.
+fn parser_reference_address(tx: &Transaction, sender_spk: Option<&[u8]>, network: Network) -> Option<Address> {
+    let mut candidates: Vec<Address> = Vec::new();
+    for txo in &tx.outputs {
+        if let Some(addr) = script_pubkey_to_address(&txo.script_pubkey, network) {
+            if is_exodus_script_address(&addr) { continue; }
+            if network == Network::Mainnet && addr.is_witness() { continue; }
+            candidates.push(addr);
+        }
+    }
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+    let mut change_removed = false;
+    let mut selected: Option<Address> = None;
+    for addr in candidates {
+        if !change_removed {
+            if let Some(spk) = sender_spk {
+                if addr.script_pubkey() == spk {
+                    change_removed = true;
+                    continue;
+                }
+            }
+        }
+        selected = Some(addr);
+    }
+    selected
+}
+
+fn build_managed_tx(sub: &str, args: &[String]) -> Result<BuiltTransaction, String> {
     let parsed = parse_managed_op(sub, args)?;
-    let change = parsed.change_addr.ok_or("--change is required")?;
+    let change = parsed.change_addr.clone().ok_or("--change is required")?;
+    let sender = sender_address_from_inputs(&parsed.sender_inputs);
     let recipient = match sub {
-        // Grant: reference output goes to --to; when --to is omitted this is a
-        // self-grant and the reference output goes to the change (issuer) address.
-        "grant" => Some(parsed.to.unwrap_or_else(|| change.clone())),
-        // Freeze/unfreeze: the reference output identifies the frozen address.
-        "freeze" | "unfreeze" => Some(parsed.target.ok_or("--address is required")?),
-        // Revoke and close-crowdsale carry no recipient reference output.
+        "grant" => Some(parsed.to.clone().unwrap_or_else(|| change.clone())),
+        "freeze" | "unfreeze" => Some(parsed.target.clone().ok_or("--address is required")?),
         _ => None,
     };
+    // Intended recipient: --to for a grant, the sender for a self-grant
+    // (falling back to the reference recipient when the sender is unknown
+    // because no sender UTXO carries a key), the target for freeze/unfreeze.
+    // Revoke and close-crowdsale debit/act on the sender and imply no recipient.
+    let intended: Option<Address> = match sub {
+        "grant" => Some(match &parsed.to {
+            Some(to) => to.clone(),
+            None => sender.clone().unwrap_or_else(|| recipient.clone().unwrap()),
+        }),
+        "freeze" | "unfreeze" => recipient.clone(),
+        _ => None,
+    };
+    // Refuse witness recipients on mainnet explicitly: omnicore never
+    // activates witness outputs there, so such a reference would be ignored
+    // and the tokens would be credited to the change/sponsor output instead.
+    for addr in [&intended, &recipient].into_iter().flatten() {
+        if addr.network == Network::Mainnet && addr.is_witness() {
+            return Err(format!(
+                "refusing {}: witness recipient {} cannot be a Class C reference on mainnet (witness outputs are ignored there and the tokens would be credited to another output)",
+                sub, addr.encode()
+            ));
+        }
+    }
     let built = build_class_c_tx(&BuildClassCRequest {
         payload: parsed.payload,
         recipient,
         sender_inputs: parsed.sender_inputs,
         fee_inputs: parsed.fee_inputs,
-        change_address: change,
+        change_address: change.clone(),
         fee_rate_sat_vb: parsed.fee_rate,
         min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         reference_amount_sats: None,
     })?;
+    // Never hand out a signed transaction whose parsed-back reference differs
+    // from the intended recipient.
+    if let Some(intended_addr) = &intended {
+        let sender_spk = sender.as_ref().map(|a| a.script_pubkey());
+        let network = intended_addr.network;
+        // Regtest/testnet encodings share scripts; script comparison below is
+        // network-insensitive, so the choice of network here only affects the
+        // mainnet witness filter, which the pre-check already handled.
+        let parsed_ref = parser_reference_address(&built.tx, sender_spk.as_deref(), network);
+        let matches = parsed_ref.as_ref().map(|a| a.script_pubkey()) == Some(intended_addr.script_pubkey());
+        if !matches {
+            let got = parsed_ref.as_ref().map(|a| a.encode()).unwrap_or_else(|| "<none>".to_string());
+            return Err(format!(
+                "refusing {}: the reference output the parser will pick is {} instead of the intended recipient {}; the built transaction was discarded and not signed for broadcast",
+                sub, got, intended_addr.encode()
+            ));
+        }
+    }
+    Ok(built)
+}
+
+fn cmd_build_managed(sub: &str, args: &[String]) -> Result<(), String> {
+    let built = build_managed_tx(sub, args)?;
     let raw_hex = hex::encode(&built.tx.serialize());
     println!(
         "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
@@ -2531,6 +2658,85 @@ mod tests {
         assert!(cmd_build_managed("grant", &exodus_args).is_err());
     }
 
+
+    #[test]
+    fn test_managed_grant_recipient_divergence_table() {
+        use mastercoin_indexer::parse_class_c_tx;
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        let issuer_sk = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
+        let other_sk = SecretKey::from_bytes([0x32; 32], Network::Regtest).unwrap();
+        let sponsor_sk = SecretKey::from_bytes([0x33; 32], Network::Regtest).unwrap();
+        let other2_sk = SecretKey::from_bytes([0x34; 32], Network::Regtest).unwrap();
+        let issuer = Address::p2pkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Regtest);
+        let other = Address::p2pkh_from_pubkey(&other_sk.compressed_pubkey(), Network::Regtest);
+        let sponsor = Address::p2pkh_from_pubkey(&sponsor_sk.compressed_pubkey(), Network::Regtest);
+        let other2 = Address::p2pkh_from_pubkey(&other2_sk.compressed_pubkey(), Network::Regtest);
+        let (issuer_s, other_s, sponsor_s, other2_s) = (issuer.encode(), other.encode(), sponsor.encode(), other2.encode());
+        let sender_utxo = format!("{}:0:200000:p2pkh:{}", "aa".repeat(32), issuer_sk.to_wif());
+        let fee_utxo = format!("{}:0:200000:p2pkh:{}", "bb".repeat(32), sponsor_sk.to_wif());
+        let receiver = |built: &BuiltTransaction| -> String {
+            parse_class_c_tx(&built.tx, issuer_s.clone(), Network::Regtest)
+                .unwrap().expect("class c tx").reference.expect("reference")
+        };
+        // Row: no --to, --change <issuer> -> credits issuer
+        let a = s(&["--property", "3", "--amount", "10", "--utxo", &sender_utxo, "--change", &issuer_s, "--rate", "5"]);
+        let built = build_managed_tx("grant", &a).unwrap();
+        assert_eq!(receiver(&built), issuer_s);
+        // Row: no --to, --change <other> -> must refuse (would credit change)
+        let a = s(&["--property", "3", "--amount", "10", "--utxo", &sender_utxo, "--change", &other_s, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_err(), "self-grant to other change must refuse");
+        assert!(cmd_build_managed("grant", &a).is_err());
+        // Row: --to <issuer> --change <other> -> must refuse (would credit change)
+        let a = s(&["--property", "3", "--amount", "10", "--to", &issuer_s, "--utxo", &sender_utxo, "--change", &other_s, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_err(), "grant to issuer with other change must refuse");
+        // Row: --to <issuer> --fee-utxo <sponsor> --change <sponsor> -> must refuse (would credit sponsor)
+        let a = s(&["--property", "3", "--amount", "10", "--to", &issuer_s, "--utxo", &sender_utxo, "--fee-utxo", &fee_utxo, "--change", &sponsor_s, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_err(), "grant to issuer with sponsor change must refuse");
+        // Row: no --to, --fee-utxo <sponsor> --change <sponsor> -> must refuse
+        let a = s(&["--property", "3", "--amount", "10", "--utxo", &sender_utxo, "--fee-utxo", &fee_utxo, "--change", &sponsor_s, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_err());
+        // Row: --to <issuer> --fee-utxo <sponsor> --change <issuer> -> credits issuer
+        let a = s(&["--property", "3", "--amount", "10", "--to", &issuer_s, "--utxo", &sender_utxo, "--fee-utxo", &fee_utxo, "--change", &issuer_s, "--rate", "5"]);
+        let built = build_managed_tx("grant", &a).unwrap();
+        assert_eq!(receiver(&built), issuer_s);
+        // Row: --to <other legacy>, any change -> credits that address
+        for change in [&issuer_s, &other2_s, &sponsor_s] {
+            let a = s(&["--property", "3", "--amount", "10", "--to", &other_s, "--utxo", &sender_utxo, "--change", change, "--rate", "5"]);
+            let built = build_managed_tx("grant", &a).unwrap();
+            assert_eq!(receiver(&built), other_s, "change={change}");
+            let parsed = parse_class_c_tx(&built.tx, issuer_s.clone(), Network::Regtest).unwrap().unwrap();
+            assert!(matches!(parsed.payload, OmniPayload::Grant { property_id: 3, amount: 10, .. }));
+        }
+        // Mainnet witness rows: --to bc1q... must refuse explicitly
+        let m_issuer_sk = SecretKey::from_bytes([0x41; 32], Network::Mainnet).unwrap();
+        let m_other_sk = SecretKey::from_bytes([0x42; 32], Network::Mainnet).unwrap();
+        let m_sponsor_sk = SecretKey::from_bytes([0x43; 32], Network::Mainnet).unwrap();
+        let m_issuer = Address::p2pkh_from_pubkey(&m_issuer_sk.compressed_pubkey(), Network::Mainnet);
+        let m_sponsor = Address::p2pkh_from_pubkey(&m_sponsor_sk.compressed_pubkey(), Network::Mainnet);
+        let m_witness = Address::p2wpkh_from_pubkey(&m_other_sk.compressed_pubkey(), Network::Mainnet);
+        assert!(m_witness.encode().starts_with("bc1q"));
+        let m_sender_utxo = format!("{}:0:200000:p2pkh:{}", "cc".repeat(32), m_issuer_sk.to_wif());
+        let m_fee_utxo = format!("{}:0:200000:p2pkh:{}", "dd".repeat(32), m_sponsor_sk.to_wif());
+        let (mi, mw, ms) = (m_issuer.encode(), m_witness.encode(), m_sponsor.encode());
+        let a = s(&["--property", "3", "--amount", "10", "--to", &mw, "--utxo", &m_sender_utxo, "--change", &mi, "--rate", "5"]);
+        let err = build_managed_tx("grant", &a).unwrap_err();
+        assert!(err.contains("mainnet") && err.contains("witness"), "got: {err}");
+        let a = s(&["--property", "3", "--amount", "10", "--to", &mw, "--utxo", &m_sender_utxo, "--fee-utxo", &m_fee_utxo, "--change", &ms, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_err());
+        // Freeze/unfreeze: same reference shape. Target == sender with other change must refuse.
+        let a = s(&["--property", "3", "--amount", "10", "--address", &issuer_s, "--utxo", &sender_utxo, "--change", &other_s, "--rate", "5"]);
+        assert!(build_managed_tx("freeze", &a).is_err(), "freeze of sender with other change must refuse");
+        assert!(build_managed_tx("unfreeze", &a).is_err());
+        // Freeze of other with issuer change credits/parses to the target.
+        let a = s(&["--property", "3", "--amount", "10", "--address", &other_s, "--utxo", &sender_utxo, "--change", &issuer_s, "--rate", "5"]);
+        let built = build_managed_tx("freeze", &a).unwrap();
+        assert_eq!(receiver(&built), other_s);
+        // Revoke / close-crowdsale imply no recipient: a distinct change must not block them.
+        let a = s(&["--property", "3", "--amount", "10", "--utxo", &sender_utxo, "--change", &other_s, "--rate", "5"]);
+        assert!(build_managed_tx("revoke", &a).is_ok());
+        let a = s(&["--property", "3", "--utxo", &sender_utxo, "--change", &other_s, "--rate", "5"]);
+        assert!(build_managed_tx("close-crowdsale", &a).is_ok());
+    }
 
     #[test]
     fn test_proposal_create_and_vote_cli_payload_parsing_and_tx_build() {

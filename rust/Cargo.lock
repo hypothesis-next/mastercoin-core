@@ -90,6 +90,7 @@ dependencies = [
 name = "mastercoin-tx"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-indexer",
  "mastercoin-wire",
 ]
 
