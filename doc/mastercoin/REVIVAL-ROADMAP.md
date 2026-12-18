@@ -133,7 +133,14 @@ use above is an option a holder or issuer may choose, never a
 requirement the protocol imposes — with one live exception: the
 Send-To-Owners burn (use 2) is still a mandatory MSC cost today,
 and its removal is proposed, not shipped (Discussion #315). Beyond
-the options the protocol offers no functional reason to buy MSC. It is the original 2013 asset with a
+the options the protocol offers no functional reason to buy MSC.
+
+On distribution: the protocol takes no position on MSC's price and
+promises nothing to holders. If MSC is to matter beyond provenance,
+it will be because it circulated — held and used by many people for
+their own reasons — the way Bitcoin itself first became real by
+being spent. Any distribution by the project's stewards would be a
+gift in the plain sense: no toll, no pitch, no promised return. It is the original 2013 asset with a
 fixed supply; holding it is a matter of preference, not necessity.
 An earlier draft of this
 section promised that protocol fees distribute to MSC holders pro rata;
