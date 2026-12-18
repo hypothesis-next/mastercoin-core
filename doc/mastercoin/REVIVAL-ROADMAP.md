@@ -165,24 +165,25 @@ perpetual Bitcoin Core fork tax.)*
    (`INT_MAX`) on `maintained`. PR #124 established the enforced
    disposition registry in
    `contrib/mastercoin/tools/feature_gate_inventory.py --check
-   doc/mastercoin/FEATURE-GATES.md` covering all 32 gates (18 active,
-   12 planned, 2 retired, 0 undecided/unparsed):
+   doc/mastercoin/FEATURE-GATES.md` covering all 32 gates (19 active,
+   11 planned, 2 retired, 0 undecided/unparsed):
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
      abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
      ID 9 — permanently off on mainnet by principle: no trade tax).
      Mainnet `ActivateFeature()` refusal is open for maintainer review
      in PR #125 (`#123`).
-   - **Planned (12):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
+   - **Planned (11):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
      `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
-     `FEATURE_DELEGATEDISSUANCE` (17), `FEATURE_NONFUNGIBLE_ISSUER`
-     (18), `FEATURE_NFTS` (20), `FEATURE_AMOUNTBOUNDS` (21),
-     `FEATURE_SEND_TO_MANY` (19 — public disclosure complete; gated on
-     `FEATURE_AMOUNTBOUNDS` and authority rotation), `FEATURE_STOV1`
-     (10), and `FEATURE_FREEZENOTICE` (14).
+     `FEATURE_NONFUNGIBLE_ISSUER` (18), `FEATURE_NFTS` (20),
+     `FEATURE_AMOUNTBOUNDS` (21), `FEATURE_SEND_TO_MANY` (19 — public
+     disclosure complete; gated on `FEATURE_AMOUNTBOUNDS` and authority
+     rotation), `FEATURE_STOV1` (10), and `FEATURE_FREEZENOTICE` (14).
    - **Corrected Dec 2026:** `FEATURE_FREEDEX` (15) is active on mainnet
-     (on-chain feature activation, block 627250); the original inventory
-     listed it as planned because `rules.cpp` only holds the
-     pre-activation default.
+     (on-chain feature activation, block 627250) and
+     `FEATURE_DELEGATEDISSUANCE` (17) is active on mainnet (on-chain
+     feature activation, block 702250); the original inventory listed
+     both as planned because `rules.cpp` only holds the pre-activation
+     default.
    Gate passed: zero unowned activation placeholders remain.
 
 ## Phase 2 — Non-custodial Rust & commerce rails (complete)
@@ -243,9 +244,8 @@ maintainer height decision. Activation sequence:
       and 3× dust multiplier review to cut L1 lockup and vsize costs.
     - Approved feature activations behind dated heights: NFTs
       (`FEATURE_NONFUNGIBLE` [16], `FEATURE_NONFUNGIBLE_ISSUER` [18],
-      `FEATURE_NFTS` [20]), delegated issuance
-      (`FEATURE_DELEGATEDISSUANCE` [17]), and Send-to-Many
-      (`FEATURE_SEND_TO_MANY` [19], gated on `FEATURE_AMOUNTBOUNDS`).
+      `FEATURE_NFTS` [20]) and Send-to-Many (`FEATURE_SEND_TO_MANY` [19],
+      gated on `FEATURE_AMOUNTBOUNDS`).
 11. **Whitepaper completions.** Whitepaper gap audit published in
     `doc/mastercoin/WHITEPAPER-AUDIT.md` (3 exists / 2 partial / 5
     missing). Active design & implementation tracks:
