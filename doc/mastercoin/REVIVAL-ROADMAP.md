@@ -128,10 +128,12 @@ never credited); and
 permissioned gate. Liquidity for MSC is thin. The status is stated plainly: the burn
 and the legacy DEx pair run today; the peg bond option is built and
 gated; operator bonds are opt-in, with no on-chain slashing yet.
-Optionality is the settled policy (18 Dec 2026): every use above is
-an option a holder or issuer may choose, never a requirement the
-protocol imposes — and beyond those options the protocol offers no
-functional reason to buy MSC. It is the original 2013 asset with a
+Optionality is the adopted policy direction (18 Dec 2026): every
+use above is an option a holder or issuer may choose, never a
+requirement the protocol imposes — with one live exception: the
+Send-To-Owners burn (use 2) is still a mandatory MSC cost today,
+and its removal is proposed, not shipped (Discussion #315). Beyond
+the options the protocol offers no functional reason to buy MSC. It is the original 2013 asset with a
 fixed supply; holding it is a matter of preference, not necessity.
 An earlier draft of this
 section promised that protocol fees distribute to MSC holders pro rata;
@@ -161,12 +163,13 @@ issue #70.
    capturing `omni_getcurrentconsensushash` checkpoints as the authoritative
    consensus oracle against v0.12.0.1. Gate: replay reaches tip;
    consensus hashes published with the release notes. (Status,
-   18 Dec 2026: the replay reached tip on 17 Dec 2026 with the parser
-   caught up. Publication is held: a cross-check against the upstream
-   maintainer's indexer records shows a consensus-hash divergence
-   somewhere after the embedded-checkpoint range, under active
-   diagnosis with the upstream maintainer looped in. The oracle is
-   published only once the two records agree.)
+   18 Dec 2026: a full reparse to tip completed on 17 Dec 2026 with
+   zero mismatches against the embedded checkpoints
+   (design/FAST-SYNC-STATE-SNAPSHOT.md §2). Publication is held: a
+   cross-check against the upstream maintainer's indexer records does
+   not yet agree, and the diagnosis is in progress with the upstream
+   maintainer looped in. The oracle is published only once the two
+   records agree.)
 
 *(Note: `port/core-v32.1`, whose Stage 1 CMake baseline landed at
 `de927bbe`, is tracked as a secondary C++ maintenance line rather than a
@@ -181,15 +184,20 @@ perpetual Bitcoin Core fork tax.)*
    (`INT_MAX`) on `maintained`. PR #124 established the enforced
    disposition registry in
    `contrib/mastercoin/tools/feature_gate_inventory.py --check
-   doc/mastercoin/FEATURE-GATES.md` covering all 32 gates (19 active,
-   11 planned, 2 retired, 0 undecided/unparsed):
+   doc/mastercoin/FEATURE-GATES.md` covering all 33 gates in the
+   generated registry (19 active, 12 planned, 2 retired,
+   0 undecided/unparsed). One recorded gap: the inventory parser
+   misses `PEGGED_FEATURE_BLOCK` (FEATURE-GATE-PARSER-FIX-SPEC.md),
+   so the true gate count is 34 (13 planned) once that fix lands;
+   `FEATURE_SAVINGS`, `FEATURE_RATELIMIT` and `FEATURE_VOTING` are
+   spec-only and carry no gate constant yet:
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
      abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
      ID 9 — permanently off on mainnet by principle: no trade tax).
      Mainnet `ActivateFeature()` refusal merged in PR #125
      (13 Dec 2026; `#123` closed).
-   - **Planned (11):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
-     `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
+   - **Planned (12):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
+     `QSB_ID_V2_BLOCK`, `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
      `FEATURE_NONFUNGIBLE_ISSUER` (18), `FEATURE_NFTS` (20),
      `FEATURE_AMOUNTBOUNDS` (21), `FEATURE_SEND_TO_MANY` (19 — public
      disclosure complete; gated on `FEATURE_AMOUNTBOUNDS` and authority
@@ -200,7 +208,9 @@ perpetual Bitcoin Core fork tax.)*
      feature activation, block 702250); the original inventory listed
      both as planned because `rules.cpp` only holds the pre-activation
      default.
-   Gate passed: zero unowned activation placeholders remain.
+   Gate passed on the generated registry: zero unowned activation
+   placeholders remain in it, with the parser gap above named rather
+   than hidden.
 
 ## Phase 2 — Non-custodial Rust & commerce rails (complete)
 

@@ -23,8 +23,9 @@ HTTPS progression: touch Bitcoin L1 for sovereign issuance and settlement, and
 move everyday private circulation, atomic swaps, and bilateral commerce to L2.
 
 > **Experimental software:** `main` is an active integration branch (Bitcoin
-> Core 24.1 base; Stage 0 full mainnet replay against `v0.12.0.1` is in
-> progress and not yet completed to chain tip). Use on mainnet at your own risk.
+> Core 24.1 base; the Stage 0 full mainnet replay against `v0.12.0.1`
+> reached chain tip on 17 Dec 2026, and the consensus-hash oracle is not
+> yet published). Use on mainnet at your own risk.
 
 ---
 
@@ -230,10 +231,11 @@ v2 stack.
 
 **Not proven yet (pre-release gates):**
 
-- **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1`
-  (`-reindex` complete; network catch-up passed block 651,728 of 979,904
-  headers as of 12 Dec 2026 — consensus parity to chain tip is not confirmed
-  until catch-up finishes).
+- **Stage 0 consensus-hash oracle publication** — the full mainnet replay
+  of `main` against `v0.12.0.1` completed to chain tip on 17 Dec 2026 with
+  zero mismatches against the embedded checkpoints; publication of the
+  oracle is held pending a cross-check against the upstream maintainer's
+  indexer records, which does not yet agree.
 - **Independent second-builder Guix attestation**
   ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before
   tagging the first public release.

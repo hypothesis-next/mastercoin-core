@@ -53,12 +53,16 @@ and no Guix, replay, or packaging run was performed for it.
   "Gate: green CI on `main` + verifiable release artifacts").
 - Evidence: CI results are not determinable from the tree.
 
-### 1.5 Stage 0 mainnet replay to chain tip — open
-- Requires: mainnet replay of `main` reaching tip (Stage 0 proof).
+### 1.5 Stage 0 mainnet replay to chain tip — replay complete; oracle publication open
+- Requires: mainnet replay of `main` reaching tip (Stage 0 proof), and
+  publication of the resulting consensus-hash oracle.
 - Defined in: [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) (Phase 0, item 2).
-- Evidence: [README.md](../../README.md) ("Status & Verification") reports
-  the replay in progress (block 651,728 of 979,904 headers as of
-  12 Dec 2026) and consensus parity to tip not confirmed.
+- Evidence: a full reparse to tip completed on 17 Dec 2026 with zero
+  consensus mismatches against the embedded checkpoints
+  ([design/FAST-SYNC-STATE-SNAPSHOT.md](design/FAST-SYNC-STATE-SNAPSHOT.md)
+  §2). What remains open is publication of the oracle, held pending a
+  cross-check against the upstream maintainer's indexer records, which
+  does not yet agree.
 
 ### 1.6 `omni_getcurrentconsensushash` checkpoints published with the release notes — open
 - Requires: consensus-hash checkpoints captured and published with release notes.
