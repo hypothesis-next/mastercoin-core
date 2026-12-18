@@ -1093,6 +1093,12 @@ fn dispatch_omni_method(
             let Some(height) = params[0].as_u32() else {
                 return (500, rpc_err(id_json, -32602, "height must be a u32"));
             };
+            // Parity with omnicored `RequireHeightInChain` (rpcrequirements.cpp):
+            // a block that does not exist yet must not look like one without Omni
+            // transactions.
+            if height > state.tip_height {
+                return (500, rpc_err(id_json, -8, "Block height is out of range"));
+            }
             let items: Vec<String> = state
                 .block_txs
                 .get(&height)
@@ -2413,6 +2419,52 @@ mod history_rpc_tests {
             assert_eq!(st, 500, "got: {body}");
             assert!(body.contains("-32602"), "got: {body}");
         }
+    }
+
+    #[test]
+    fn test_rpc_listblocktransactions_rejects_heights_above_tip() {
+        let call = |state: &OmniState, height: &str| {
+            dispatch_omni_method(
+                "omni_listblocktransactions",
+                &[JsonParam::Num(height.to_string())],
+                "1",
+                state,
+            )
+        };
+        let out_of_range = (500, rpc_err("1", -8, "Block height is out of range"));
+
+        let mut idx = crate::state::ReorgSafeIndexer::new(Network::Regtest, 8);
+        let payload = OmniPayload::SimpleSend {
+            property_id: 1,
+            amount: 1,
+        };
+        let txid = "aa".repeat(32);
+        let tx = ParsedOmniTx {
+            txid: txid.clone(),
+            sender: "alice".to_string(),
+            reference: Some("bob".to_string()),
+            stm_outputs: BTreeMap::new(),
+            raw_payload: payload.encode(),
+            payload,
+        };
+        let listed = (200, rpc_ok("1", &format!("[\"{txid}\"]")));
+        let empty = (200, rpc_ok("1", "[]"));
+
+        idx.connect_block(100, "h100".to_string(), &[]);
+        assert_eq!(call(&idx.state, "101"), out_of_range);
+        assert_eq!(call(&idx.state, &u32::MAX.to_string()), out_of_range);
+
+        // The tip itself is served, with or without Omni transactions.
+        assert_eq!(call(&idx.state, "100"), empty);
+        idx.connect_block(101, "h101".to_string(), &[tx]);
+        assert_eq!(call(&idx.state, "101"), listed);
+        assert_eq!(call(&idx.state, "100"), empty);
+        assert_eq!(call(&idx.state, "102"), out_of_range);
+
+        // A rolled-back block is above the tip again.
+        idx.rollback_to_before(101).expect("rollback");
+        assert_eq!(call(&idx.state, "101"), out_of_range);
+        assert_eq!(call(&idx.state, "100"), empty);
     }
 
     #[test]
