@@ -185,7 +185,7 @@ adopt.
 | 7 | Vesting journals (Rust) | — | REFERENCE | Competent code for TradeLayer tokenomics that Mastercoin does not have |
 | 8 | Spot exchange types 5/6 (Rust) | Phase 5 DEX (item 12a) | LIFT | MIT with independent reference scenarios; research subset only, default-deny edges suit our activation discipline |
 | 9 | Registry transitions 0,7,8,9,13,14,15 (Rust) | Rust L1 indexer (post-Stage-0 trigger); Phase 5 issuer tooling (item 11) | LIFT | MIT; whitelists/attestations/oracle lifecycle are exactly the issuer-tooling surface |
-| 10 | Checkpoint/journal formats (Rust) | Rust L1 indexer differential harness | LIFT | MIT; versioned formats + replay IDs fit the `omni_getconsensushash` oracle plan |
+| 10 | Checkpoint/journal formats (Rust) | Rust L1 indexer differential harness | LIFT | MIT; versioned formats + replay IDs fit the `omni_getcurrentconsensushash` oracle plan |
 | 11 | Supply-chain gate (Rust) | Rust-first policy (all phases) | LIFT | A process, not code: adopt the zero-dep gate for the `rust/` workspace as-is |
 | 12 | Wire v1 + legacy wire analysis/vectors (Rust) | Track 2b (item 6); Rust indexer | LIFT | MIT; the legacy analysis is evidence, and v1 is a clean starting point — but it is *not* activated upstream, so adopting it is our own design decision |
 | 13 | Ledger, checked `u128` (Rust) | Rust L1 indexer | LIFT | MIT; invariants tested, boundaries explicit |

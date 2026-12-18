@@ -229,7 +229,7 @@ To eliminate external `crates.io` supply-chain attacks and ensure reproducible o
 
 ## 6. Verification, Reproducibility & Security Posture
 
-1. **Stage 0 Mainnet Consensus Oracle:** Full mainnet replay of `main` against `v0.12.0.1` capturing `omni_getconsensushash` checkpoints ([REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) Phase 0). `mastercoin-indexer` is differentially tested against `omnicored` state hashes.
+1. **Stage 0 Mainnet Consensus Oracle:** Full mainnet replay of `main` against `v0.12.0.1` capturing `omni_getcurrentconsensushash` checkpoints ([REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) Phase 0). `mastercoin-indexer` is differentially tested against `omnicored` state hashes.
 2. **Continuous Fuzzing & Differential Suites:** C++ libFuzzer targets (`src/test/fuzz/omni_{payload_parse,script_parse,parse_tx}.cpp`, [fuzzing-omni.md](fuzzing-omni.md)) + Rust adversarial fuzz/property tests across `mastercoin-wire`, `mastercoin-shielded`, and `mastercoin-swap`.
 3. **Full-Stack Live Non-Custodial Regtest E2E:** `contrib/mastercoin/tools/regtest_rust_e2e.py` exercises `omnicored` + `mastercoin-proxy` + `mastercoin-issuer` + `mastercoin-tx` (incl. Taproot `bcrt1p`) + `mastercoin-sponsor` (gasless send, live MetaDEx swap, live `MSC` `#1` operator bond check) + `mastercoin-indexer` end-to-end in ~10 seconds.
 4. **Reproducible Builds:** Guix deterministic build pipeline and independent builder attestation ([reproducible-build.md](reproducible-build.md), issues #62, #211).

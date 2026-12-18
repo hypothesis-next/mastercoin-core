@@ -60,7 +60,7 @@ and no Guix, replay, or packaging run was performed for it.
   the replay in progress (block 651,728 of 979,904 headers as of
   12 Dec 2026) and consensus parity to tip not confirmed.
 
-### 1.6 `omni_getconsensushash` checkpoints published with the release notes — open
+### 1.6 `omni_getcurrentconsensushash` checkpoints published with the release notes — open
 - Requires: consensus-hash checkpoints captured and published with release notes.
 - Defined in: [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) (Phase 0, item 2).
 - Evidence: no checkpoint file and no Mastercoin release notes exist in the
