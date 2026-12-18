@@ -426,9 +426,10 @@ pub struct ExitTx {
     pub anchor_sats: u64,
     pub fee_sats: u64,
     pub nullifier: [u8; 32],
-    /// OP_RETURN payload: "MCEX" || nullifier. The (vault, nullifier)
-    /// pair in one confirmed tx is the only thing that counts a note
-    /// as exit-spent (ss5/ss9.5).
+    /// OP_RETURN payload: "MCEX" || nullifier. A confirmed spend of the
+    /// vault outpoint publishing this nullifier counts the note as
+    /// exit-spent; the nullifier is globally unique across vaults, so
+    /// the same nullifier can never count a second time (ss5/ss9.5).
     pub nullifier_opreturn: Vec<u8>,
 }
 
@@ -649,6 +650,12 @@ pub fn verify_rotation_outputs(old: &VaultDescriptor, new_v: &VaultDescriptor) -
 
 // --- Anchored binding proofs (ss9.6/12.4) ---
 
+/// The proven statement: a leaf commits to exactly ONE note bound to
+/// exactly ONE vault outpoint at one denomination, so a Merkle proof
+/// for vault A cannot verify when presented for vault B. Uniqueness of
+/// the note across vaults is enforced by `BindingRegistry::by_note`;
+/// `accept_note` additionally requires the proof's note and vault
+/// outpoint to be the ones being accepted.
 pub fn binding_leaf(
     note_commitment: &[u8; 33],
     vault_outpoint: &Outpoint,
@@ -671,12 +678,25 @@ pub struct BindingRegistry {
     /// vault outpoint -> leaf index (one binding per vault; a second
     /// assignment of the same vault is refused = double assignment).
     pub by_vault: BTreeMap<( [u8; 32], u32), u64>,
+    /// note commitment -> leaf index (one binding per note; a second
+    /// assignment of the same note to ANY vault is refused, so one
+    /// note can never be bound to two vaults — red-team finding F1).
+    pub by_note: BTreeMap<[u8; 33], u64>,
     pub network_tag: u8,
 }
 
 impl BindingRegistry {
     pub fn new(network_tag: u8) -> Self {
-        Self { leaves: Vec::new(), by_vault: BTreeMap::new(), network_tag }
+        Self {
+            leaves: Vec::new(),
+            by_vault: BTreeMap::new(),
+            by_note: BTreeMap::new(),
+            network_tag,
+        }
+    }
+    /// Leaf index of the note's single binding, if it has one.
+    pub fn binding_index_for_note(&self, note_commitment: &[u8; 33]) -> Option<u64> {
+        self.by_note.get(note_commitment).copied()
     }
     pub fn bind(
         &mut self,
@@ -691,10 +711,18 @@ impl BindingRegistry {
         if self.by_vault.contains_key(&key) {
             return Err(ForceExitError::DoubleClaim);
         }
+        // F1: a note binds to exactly ONE vault. Without this check the
+        // same note could be bound to a second vault, and — because the
+        // binding leaf commits to the vault outpoint — both binding
+        // proofs would verify against the anchored root.
+        if self.by_note.contains_key(note_commitment) {
+            return Err(ForceExitError::DoubleClaim);
+        }
         let leaf = binding_leaf(note_commitment, vault_outpoint, denomination_sats, self.network_tag);
         let idx = self.leaves.len() as u64;
         self.leaves.push(leaf);
         self.by_vault.insert(key, idx);
+        self.by_note.insert(*note_commitment, idx);
         Ok(idx)
     }
     /// Root over the binding leaves padded with per-level zero hashes
@@ -811,9 +839,14 @@ pub fn detect_equivocation(a: &[u8], b: &[u8]) -> Option<EquivocationEvidence> {
 }
 
 /// T4 acceptance gate: verified vault script AND anchored binding proof
-/// AND unspent vault. All three or refusal.
+/// AND unspent vault. All three or refusal. The proof must be for the
+/// note and the vault outpoint being accepted, not merely some valid
+/// binding under the anchored root (a proof for vault B must never
+/// validate a note presented against vault A).
 pub fn accept_note(
     expected_vault: &VaultDescriptor,
+    expected_vault_outpoint: &Outpoint,
+    expected_note_commitment: &[u8; 33],
     script_pubkey: &[u8],
     witness_script: &[u8],
     proof: &BindingProof,
@@ -822,6 +855,11 @@ pub fn accept_note(
     vault_unspent: bool,
 ) -> FxResult<()> {
     wallet_verify_vault(expected_vault, script_pubkey, witness_script)?;
+    if proof.vault_outpoint != *expected_vault_outpoint
+        || proof.note_commitment != *expected_note_commitment
+    {
+        return Err(ForceExitError::BindingMismatch);
+    }
     wallet_verify_binding(proof, msc1_payload, pool_id)?;
     if proof.denomination_sats != expected_vault.denomination_sats {
         return Err(ForceExitError::BindingMismatch);
@@ -832,11 +870,22 @@ pub fn accept_note(
     Ok(())
 }
 
-// --- Double-claim exclusion: bound (vault, nullifier) pairs ---
+// --- Double-claim exclusion: GLOBAL nullifier set ---
+//
+// A nullifier identifies the NOTE, so it may be spent at most once in
+// the whole pool, never once per vault. Keying this set by
+// (vault, nullifier) let the same nullifier be spent once against
+// every vault (red-team finding F2); the set below is therefore keyed
+// by the nullifier alone.
 
 #[derive(Clone, Debug, Default)]
 pub struct ExitLedger {
-    pub spent_pairs: BTreeSet<([u8; 32], u32, [u8; 32])>,
+    /// Globally spent nullifiers, across all vaults.
+    pub spent_nullifiers: BTreeSet<[u8; 32]>,
+    /// Audit record: nullifier -> the vault outpoint whose confirmed
+    /// spend first spent it. Diagnostic only; exclusion never depends
+    /// on the vault.
+    pub first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
 }
 
 impl ExitLedger {
@@ -845,7 +894,8 @@ impl ExitLedger {
     }
     /// Import a confirmed exit. Bare nullifier publications (no vault
     /// spend in the same tx) are IGNORED and return Ok(false) so a
-    /// non-holder cannot burn a victim's note (part-d A5).
+    /// non-holder cannot burn a victim's note (part-d A5). A nullifier
+    /// already spent against ANY vault is a double claim.
     pub fn import_confirmed_exit(
         &mut self,
         vault_spent_outpoint: Option<Outpoint>,
@@ -854,15 +904,23 @@ impl ExitLedger {
         let Some(op) = vault_spent_outpoint else {
             return Ok(false);
         };
-        let key = (op.tx_hash, op.vout, nullifier);
-        if self.spent_pairs.contains(&key) {
+        if self.spent_nullifiers.contains(&nullifier) {
             return Err(ForceExitError::DoubleClaim);
         }
-        self.spent_pairs.insert(key);
+        self.spent_nullifiers.insert(nullifier);
+        self.first_spent_by.insert(nullifier, (op.tx_hash, op.vout));
         Ok(true)
     }
-    pub fn is_exit_spent(&self, op: &Outpoint, nullifier: &[u8; 32]) -> bool {
-        self.spent_pairs.contains(&(op.tx_hash, op.vout, *nullifier))
+    /// Whether this nullifier has been spent anywhere in the pool.
+    pub fn is_nullifier_spent(&self, nullifier: &[u8; 32]) -> bool {
+        self.spent_nullifiers.contains(nullifier)
+    }
+    /// Whether the note is exit-spent. The answer is GLOBAL: once its
+    /// nullifier is spent, the note is spent no matter which vault the
+    /// claim is presented against (`_op` is kept for call-site clarity
+    /// and is deliberately not part of the key).
+    pub fn is_exit_spent(&self, _op: &Outpoint, nullifier: &[u8; 32]) -> bool {
+        self.is_nullifier_spent(nullifier)
     }
 }
 
@@ -937,6 +995,11 @@ impl L1Harness {
     /// Mine a holder-authored unilateral exit with NO operator
     /// involvement. Fails loudly if backing was swept/spent.
     pub fn mine_unilateral_exit(&mut self, pkg: &ExitPackage, fee_rate: u64) -> FxResult<ExitTx> {
+        // Globally-spent nullifier: refuse before touching the UTXO set,
+        // so a rejected double claim never consumes the second vault.
+        if self.ledger.is_nullifier_spent(&pkg.nullifier) {
+            return Err(ForceExitError::DoubleClaim);
+        }
         let key = (pkg.vault_outpoint.tx_hash, pkg.vault_outpoint.vout);
         let (onchain_vault, _) = self.utxos.get(&key).cloned().ok_or(ForceExitError::BackingSpent)?;
         if onchain_vault != pkg.vault {
@@ -1051,23 +1114,34 @@ mod tests {
     }
 
     /// Hardening 3 (double-claim / Rule A): bare nullifier burns nothing;
-    /// a second (vault, nullifier) claim is refused; double assignment
-    /// of one vault to two notes is refused.
+    /// a second claim of the same nullifier is refused against ANY
+    /// vault (F2: the set is global, never keyed by (vault, nullifier));
+    /// double assignment of one vault to two notes is refused, and one
+    /// note cannot be bound to two vaults (F1).
     #[test]
     fn attack_double_claim_and_bare_nullifier_refused() {
         let mut ledger = ExitLedger::new();
         let op = Outpoint { tx_hash: [1u8; 32], vout: 0 };
+        let other_vault = Outpoint { tx_hash: [3u8; 32], vout: 1 };
         let nf = [2u8; 32];
         assert_eq!(ledger.import_confirmed_exit(None, nf), Ok(false));
         assert!(!ledger.is_exit_spent(&op, &nf));
         assert_eq!(ledger.import_confirmed_exit(Some(op), nf), Ok(true));
         assert_eq!(ledger.import_confirmed_exit(Some(op), nf), Err(ForceExitError::DoubleClaim));
+        assert_eq!(
+            ledger.import_confirmed_exit(Some(other_vault), nf),
+            Err(ForceExitError::DoubleClaim)
+        );
+        assert!(ledger.is_nullifier_spent(&nf));
+        assert!(ledger.is_exit_spent(&other_vault, &nf));
 
         let mut reg = BindingRegistry::new(0);
         let mut note = [0u8; 33];
         note[0] = 2;
         assert!(reg.bind(&note, &op, 100_000).is_ok());
         assert_eq!(reg.bind(&note, &op, 100_000), Err(ForceExitError::DoubleClaim));
+        assert_eq!(reg.bind(&note, &other_vault, 100_000), Err(ForceExitError::DoubleClaim));
+        assert_eq!(reg.binding_index_for_note(&note), Some(0));
     }
 
     /// Negative tests: wrong/absent user material fails closed; exit
@@ -1133,14 +1207,15 @@ mod tests {
         bad.denomination_sats = 10_000;
         assert_eq!(wallet_verify_binding(&bad, &anchor, &pool_id), Err(ForceExitError::BindingMismatch));
         // T4: spent vault refused even with a valid proof.
-        let v = &plan.vaults[0].1;
+        let (accepted_op, v) = &plan.vaults[0];
         let spk = v.script_pubkey().unwrap();
         let ws = v.witness_script();
+        let accepted_note = &plan.exit_packages[0].note_commitment;
         assert_eq!(
-            accept_note(v, &spk, &ws, &proof, &anchor, &pool_id, false),
+            accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &anchor, &pool_id, false),
             Err(ForceExitError::BackingSpent)
         );
-        assert!(accept_note(v, &spk, &ws, &proof, &anchor, &pool_id, true).is_ok());
+        assert!(accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &anchor, &pool_id, true).is_ok());
         // Equivocation: same epoch, different root.
         let anchor2 = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));
         let ev = detect_equivocation(&anchor, &anchor2).expect("equivocation must be detected");
