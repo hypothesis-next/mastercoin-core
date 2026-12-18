@@ -357,24 +357,21 @@ Also outside the `omni_*` namespace: 6 QSB wallet RPCs
 `exportqsbgrind`, `createqsbspend`) registered under category `"qsb"` in
 `src/omnicore/qsb/qsb_rpc.cpp:1173-1187`.
 
-### R-1. `rpc_help.py` expects category `Qsb`, code registers `qsb` (wrong-today)
+### R-1. QSB help category casing — no defect (cosmetic; corrected in QA)
 
-Evidence:
+Originally filed as a wrong-today mismatch: `rpc_help.py` expects the
+category title `'Qsb'` while `qsb_rpc.cpp` registers `"qsb"`. QA review
+(issue #384 comparison, 17 Dec 2026) refuted it: `src/rpc/server.cpp`
+renders category titles through `Capitalize()`, so the registered `"qsb"`
+displays as `Qsb` and the test expectation is correct. There is no
+help-surface mismatch. The only residue is stylistic: the bare `"qsb"`
+category name differs in style from the `"omni layer (…)"` categories.
+No fix required.
 
-- `test/functional/rpc_help.py:100-106` builds the expected category titles
-  list with `'Qsb'` (capital Q) when wallet support is compiled.
-- `src/omnicore/qsb/qsb_rpc.cpp:1177-1182` registers the six commands with
-  category `"qsb"` (lowercase). The RPC help output prints the registered
-  category verbatim and `assert_equal(titles, sorted(components))` compares
-  exact strings, so `Qsb` vs `qsb` is a mismatch on the help surface.
+### R-2. Proxy allowlist vs backend topology is undecided in-tree (drift-risk)
 
-Fix: pick the intended category casing and align both
-`src/omnicore/qsb/qsb_rpc.cpp` and `test/functional/rpc_help.py` (and any
-docs/UI references) in one change.
-
-### R-2. Proxy allowlist has 5 methods not served by `omnicored`, and misses `omni_getpeginfo` (wrong-today / drift-risk)
-
-Proxy upstream is `omnicored` (`rust/crates/mastercoin-proxy/src/upstream.rs:1`).
+Proxy upstream is declared as `omnicored`
+(`rust/crates/mastercoin-proxy/src/upstream.rs:1`).
 The proxy `READ_ALLOWLIST` contains five methods not registered by the C++ node:
 
 - `omni_getpegstatus` (`allowlist.rs:38`)
@@ -386,10 +383,19 @@ The proxy `READ_ALLOWLIST` contains five methods not registered by the C++ node:
 All five are served by `mastercoin-indexer` (`server.rs:974,1355,1377,1399,1482`)
 and documented as indexer methods in `INDEXER-WITH-ELECTRS.md:135,137-140`.
 Conversely, the node implements `omni_getpeginfo` in the data-retrieval category
-(`src/omnicore/rpc.cpp:3249,3451`) but the proxy allowlist omits it. Today a
-Light Mode client asking the proxy for `omni_getpeginfo` gets a method-not-found
-from the backend; asking for `omni_getpegstatus` through a node-backed proxy
-gets a method-not-found from `omnicored`.
+(`src/omnicore/rpc.cpp:3249,3451`) but the proxy allowlist omits it, so a
+proxied `omni_getpeginfo` request is rejected by the proxy's own allowlist
+before any backend is consulted.
+
+QA review (issue #384 comparison, 17 Dec 2026) softened this finding from
+wrong-today to drift-risk: the allowlist comments show the indexer methods
+were added deliberately, phase by phase, and desktop/MCP call
+`omni_getpegstatus` — so whether the proxy is meant to front the node or an
+indexer is genuinely undecided in the tree, not a present falsehood.
+
+- Related (folded in from the #389 audit, F5.2): `omni_getstatehash` is
+  served by the indexer but absent from the proxy allowlist — the same
+  topology question.
 
 Fix: decide the intended proxy backend topology explicitly. If proxy fronts
 the node, remove or clearly gate indexer-only methods and add `omni_getpeginfo`
