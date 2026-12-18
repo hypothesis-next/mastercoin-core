@@ -158,7 +158,7 @@ Phase 0 release gate. Once the Stage 0 consensus-hash oracle lands, the
 standalone Rust L1 indexer in Phase 5 is the primary exit from the
 perpetual Bitcoin Core fork tax.)*
 
-## Phase 1 — Retire the dead-feature overhang (dispositions merged; C++ enforcement in PR #125)
+## Phase 1 — Retire the dead-feature overhang (complete)
 
 3. **Sentinel cleanup & formal disposition registry — DONE.** PR #13
    replaced the block-999999 placeholders with `NEVER_ACTIVATED_BLOCK`
@@ -170,8 +170,8 @@ perpetual Bitcoin Core fork tax.)*
    - **Retired (2):** `FEATURE_BETTING` (`MSC_BET_BLOCK`, ID 3 —
      abandoned 2014 stub) and `FEATURE_FEES` (`FEES_FEATURE_BLOCK`,
      ID 9 — permanently off on mainnet by principle: no trade tax).
-     Mainnet `ActivateFeature()` refusal is open for maintainer review
-     in PR #125 (`#123`).
+     Mainnet `ActivateFeature()` refusal merged in PR #125
+     (13 Dec 2026; `#123` closed).
    - **Planned (11):** `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`,
      `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `FEATURE_NONFUNGIBLE` (16),
      `FEATURE_NONFUNGIBLE_ISSUER` (18), `FEATURE_NFTS` (20),
