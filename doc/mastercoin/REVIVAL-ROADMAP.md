@@ -146,11 +146,19 @@ issue #70.
    plus cross-platform release bundles (Linux, macOS, Windows — PR #119)
    publishing unsigned binaries and GPG-signed `SHA256SUMS` (key in
    `SECURITY.md`). Gate: green CI on `main` + verifiable release
-   artifacts.
+   artifacts. (Status, 18 Dec 2026: the bundle machinery merged in
+   PR #119 and issue #62 is closed; the first signed release has not
+   yet been cut, so this gate remains open.)
 2. **Stage 0 mainnet replay proof.** Mainnet replay of `main`
    capturing `omni_getcurrentconsensushash` checkpoints as the authoritative
    consensus oracle against v0.12.0.1. Gate: replay reaches tip;
-   consensus hashes published with the release notes.
+   consensus hashes published with the release notes. (Status,
+   18 Dec 2026: the replay reached tip on 17 Dec 2026 with the parser
+   caught up. Publication is held: a cross-check against the upstream
+   maintainer's indexer records shows a consensus-hash divergence
+   somewhere after the embedded-checkpoint range, under active
+   diagnosis with the upstream maintainer looped in. The oracle is
+   published only once the two records agree.)
 
 *(Note: `port/core-v32.1`, whose Stage 1 CMake baseline landed at
 `de927bbe`, is tracked as a secondary C++ maintenance line rather than a
@@ -213,7 +221,7 @@ verified end-to-end against live `omnicored -regtest` via
    seed corpus generator (`contrib/mastercoin/tools/gen_omni_fuzz_corpus.py`),
    and C++ parser/fuzz hardening (PR #117).
 
-## Phase 3 — L1 protocol upgrades & whitepaper completion (next)
+## Phase 3 — L1 protocol upgrades & whitepaper completion (in progress)
 
 Every mainnet L1 consensus change ships behind a `NEVER_ACTIVATED_BLOCK`
 gate on its own feature branch, verified against the Stage 0 consensus
@@ -225,7 +233,9 @@ maintainer height decision. Activation sequence:
    `AUTHORITY_ROTATION_BLOCK` (`doc/mastercoin/authority-rotation.md`),
    then activate `FEATURE_AMOUNTBOUNDS` (ID 21) to close signed 64-bit
    range hazards in DEx sell offers and Send-to-Many prior to new L1
-   feature activations.
+   feature activations. (Status, 18 Dec 2026: not yet executed — the
+   rotation and the activation remain open, and Send-to-Many waits
+   behind both.)
 9. **Quantum-Safe Bitcoin (QSB) spend authorization (issues #41, #65).**
    Core QSB recognition, Bech32 addressing (`qs1`/`qst1`/`qsrt1`), and
    wallet/pregen/RPC tooling are landed on `maintained` (PRs #108,
@@ -255,6 +265,8 @@ maintainer height decision. Activation sequence:
     - **Reversible sends & rate-limited addresses (PR #95, specs merged
       13 Dec 2026; not yet implemented):**
       L1 guardian-reversible savings and rate-limited wallet safety.
+      Implementation is parked until issue #65 closes (maintainer
+      ruling, 17 Dec 2026).
     - **Cross-property STO v1 (`FEATURE_STOV1` [10]), freeze notice
       (`FEATURE_FREEZENOTICE` [14]).** (FreeDEx, `FEATURE_FREEDEX` [15], is
       already active on mainnet since block 627250.)
