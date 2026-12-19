@@ -280,7 +280,7 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         2,
     );
     watcher.register_pegin_intent("tb1qalice", alice_wallet.address());
-    watcher.frozen_exit_addresses.insert("tb1qfrozen".to_string());
+    watcher.frozen_exit_addresses.insert("tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string());
 
     // 1. Scan blocks 100..=101 -> auto-mints Alice's 25.0 MSC peg-in note into ShieldedPoolServer!
     let (minted, reorged) = watcher.scan_and_mint_pegins(100).unwrap();
@@ -303,19 +303,19 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
         amount_atomic: 10 * 100_000_000,
-        exit_address: "tb1qclean".to_string(),
+        exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
-    });
+    }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
         amount_atomic: 5 * 100_000_000,
-        exit_address: "tb1qfrozen".to_string(),
+        exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
         release_after_epoch: 0,
-    });
+    }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent, vec!["tx_pegout_clean".to_string()]);
     assert_eq!(blocked.len(), 1);
-    assert_eq!(blocked[0].exit_address, "tb1qfrozen");
+    assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
 
     // 5. RustL1AnchorVerifier reorg rollback + equivocation rejection
     let mut anchor_v = RustL1AnchorVerifier::default();

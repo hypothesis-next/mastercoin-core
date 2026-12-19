@@ -274,6 +274,197 @@ pub fn split_canonical_denominations(amount_atomic: u64, max_chunks: usize) -> V
     out
 }
 
+/// Bech32 data character set (BIP-173 / BIP-350).
+const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+fn bech32_polymod(values: &[u8]) -> u32 {
+    const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    let mut chk: u32 = 1;
+    for &v in values {
+        let b = chk >> 25;
+        chk = ((chk & 0x01ff_ffff) << 5) ^ v as u32;
+        for (i, g) in GEN.iter().enumerate() {
+            if (b >> i) & 1 == 1 {
+                chk ^= g;
+            }
+        }
+    }
+    chk
+}
+
+fn bech32_hrp_expand(hrp: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = hrp.bytes().map(|b| b >> 5).collect();
+    out.push(0);
+    out.extend(hrp.bytes().map(|b| b & 31));
+    out
+}
+
+/// Convert `from`-bit groups to `to`-bit groups (BIP-173 convertbits). With
+/// `pad = false` any excess or non-zero padding is an error, as required for
+/// witness programs.
+fn convertbits_no_pad(data: &[u8], from: u32, to: u32) -> Result<Vec<u8>, String> {
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::new();
+    let maxv: u32 = (1 << to) - 1;
+    for &v in data {
+        acc = (acc << from) | v as u32;
+        bits += from;
+        while bits >= to {
+            bits -= to;
+            out.push(((acc >> bits) & maxv) as u8);
+        }
+    }
+    if bits >= from {
+        return Err("excess padding in bech32 data".to_string());
+    }
+    if bits > 0 && ((acc << (to - bits)) & maxv) != 0 {
+        return Err("non-zero padding in bech32 data".to_string());
+    }
+    Ok(out)
+}
+
+/// Validate a segwit (bech32 / bech32m) exit address: checksum, HRP, witness
+/// version and witness-program length, per BIP-173 / BIP-350.
+fn validate_segwit_address(address: &str, hrp: &str, data_part: &str) -> Result<(), String> {
+    let bad = |why: &str| format!("invalid exit address {address:?}: {why}");
+    if address.len() > 90 {
+        return Err(bad("exceeds the 90-character bech32 limit"));
+    }
+    let has_lower = address.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = address.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return Err(bad("mixed-case bech32 string"));
+    }
+    let lower = address.to_ascii_lowercase();
+    let data_str = &lower[hrp.len() + 1..];
+    let _ = data_part;
+    if data_str.len() < 7 {
+        return Err(bad("bech32 data part too short"));
+    }
+    let mut data: Vec<u8> = Vec::with_capacity(data_str.len());
+    for c in data_str.bytes() {
+        match BECH32_CHARSET.iter().position(|&x| x == c) {
+            Some(p) => data.push(p as u8),
+            None => return Err(bad("character outside the bech32 charset")),
+        }
+    }
+    let mut pm_input = bech32_hrp_expand(hrp);
+    pm_input.extend_from_slice(&data);
+    let polymod = bech32_polymod(&pm_input);
+    let encoding = match polymod {
+        1 => "bech32",
+        0x2bc8_30a3 => "bech32m",
+        _ => return Err(bad("bech32 checksum mismatch")),
+    };
+    let payload = &data[..data.len() - 6];
+    let version = payload[0];
+    if version > 16 {
+        return Err(bad("witness version above 16"));
+    }
+    let program = convertbits_no_pad(&payload[1..], 5, 8).map_err(|e| bad(&e))?;
+    if program.len() < 2 || program.len() > 40 {
+        return Err(bad("witness program length outside 2..=40 bytes"));
+    }
+    if version == 0 {
+        if encoding != "bech32" {
+            return Err(bad("witness version 0 must use bech32, not bech32m"));
+        }
+        if program.len() != 20 && program.len() != 32 {
+            return Err(bad("witness version 0 program must be 20 or 32 bytes"));
+        }
+    } else {
+        if encoding != "bech32m" {
+            return Err(bad("witness version 1+ must use bech32m, not bech32"));
+        }
+        if version == 1 && program.len() != 32 {
+            return Err(bad("taproot (version 1) program must be 32 bytes"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a legacy base58check exit address (P2PKH / P2SH, mainnet or
+/// testnet): alphabet, 25-byte length, version byte and the double-SHA256
+/// checksum. Omni property exits have historically used base58 addresses, so
+/// the queue accepts them only with a fully valid checksum.
+fn validate_base58check_address(address: &str) -> Result<(), String> {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let bad = |why: &str| format!("invalid exit address {address:?}: {why}");
+    // Little-endian base-256 accumulator.
+    let mut le: Vec<u8> = Vec::new();
+    for c in address.bytes() {
+        let mut carry = match ALPHABET.iter().position(|&x| x == c) {
+            Some(p) => p as u32,
+            None => return Err(bad("character outside the base58 alphabet")),
+        };
+        for b in le.iter_mut() {
+            let cur = (*b as u32) * 58 + carry;
+            *b = (cur & 0xff) as u8;
+            carry = cur >> 8;
+        }
+        while carry > 0 {
+            le.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let leading_zeros = address.bytes().take_while(|&b| b == b'1').count();
+    let mut payload = vec![0u8; leading_zeros];
+    payload.extend(le.iter().rev());
+    if payload.len() != 25 {
+        return Err(bad("base58check payload must be 25 bytes"));
+    }
+    match payload[0] {
+        0x00 | 0x05 | 0x6f | 0xc4 => {}
+        v => return Err(bad(&format!("unknown base58 version byte 0x{v:02x}"))),
+    }
+    let checksum = sha256(&sha256(&payload[..21]));
+    if checksum[..4] != payload[21..] {
+        return Err(bad("base58check checksum mismatch"));
+    }
+    Ok(())
+}
+
+/// Fully validate an L1 peg-out destination address at queue time
+/// (PR #398 finding 2). Before this check, `queue_pegout` accepted any string
+/// (e.g. `bc1qnotarealaddress`): the node only refused it at broadcast time,
+/// after the exit had already been counted against the reserve, permanently
+/// burning reserve headroom until an operator intervened. A rejected address
+/// must never be persisted as a pending exit, so this runs first in every
+/// queue/admission path (before any reserve/turnstile accounting, once the
+/// turnstile ledger from the #271/#345 stack lands on this branch).
+///
+/// Accepted forms — exactly what the node will accept for the actual send:
+/// segwit bech32 (witness v0) / bech32m (v1+) with HRP `bc` or `tb`, and
+/// legacy base58check P2PKH/P2SH (mainnet or testnet version bytes).
+pub fn validate_exit_address(address: &str) -> Result<(), String> {
+    if address.is_empty() || address.trim() != address {
+        return Err(format!(
+            "invalid exit address {address:?}: empty or whitespace-padded"
+        ));
+    }
+    if let Some(pos) = address.rfind('1') {
+        let (hrp_raw, _) = address.split_at(pos);
+        let hrp = hrp_raw.to_ascii_lowercase();
+        let data_part = &address[pos + 1..];
+        let looks_bech32 = !hrp.is_empty()
+            && hrp.bytes().all(|b| b.is_ascii_alphabetic())
+            && data_part.len() >= 7
+            && data_part
+                .bytes()
+                .all(|b| BECH32_CHARSET.contains(&b.to_ascii_lowercase()));
+        if looks_bech32 {
+            if hrp != "bc" && hrp != "tb" {
+                return Err(format!(
+                    "invalid exit address {address:?}: unsupported bech32 HRP {hrp:?} (expected bc or tb)"
+                ));
+            }
+            return validate_segwit_address(address, &hrp, data_part);
+        }
+    }
+    validate_base58check_address(address)
+}
+
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPegout {
@@ -713,27 +904,44 @@ impl L1BridgeWatcher {
         Ok((minted, reorg_detected))
     }
 
-    /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is set).
-    pub fn queue_pegout(&mut self, exit: PendingPegout) {
+    /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is
+    /// set). FAIL-CLOSED: rejected with `Err` if the exit address is not a fully valid
+    /// bech32/bech32m or base58check L1 address (see `validate_exit_address`).
+    pub fn queue_pegout(&mut self, exit: PendingPegout) -> Result<(), String> {
+        // PR #398 finding 2 (PR #410): validate the destination at queue time,
+        // so a malformed address is never persisted as a pending exit and the
+        // rejection is logged.
+        if let Err(e) = validate_exit_address(&exit.exit_address) {
+            eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
+            return Err(e);
+        }
         self.pending_pegouts.push(exit);
         let _ = self.save_state();
+        Ok(())
     }
 
     /// Queue a peg-out exit at `current_epoch`, applying `self.pegout_delay_epochs`.
+    /// FAIL-CLOSED: rejected with `Err` on an invalid exit address (see `queue_pegout`).
     pub fn queue_pegout_at_epoch(
         &mut self,
         asset_id: u32,
         amount_atomic: u64,
         exit_address: impl Into<String>,
         current_epoch: u32,
-    ) {
+    ) -> Result<(), String> {
+        let exit_address = exit_address.into();
+        if let Err(e) = validate_exit_address(&exit_address) {
+            eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
+            return Err(e);
+        }
         self.pending_pegouts.push(PendingPegout {
             asset_id,
             amount_atomic,
-            exit_address: exit_address.into(),
+            exit_address,
             release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
         });
         let _ = self.save_state();
+        Ok(())
     }
 
     /// Dispatch all mature (`release_after_epoch <= current_epoch`), non-frozen peg-outs on L1
@@ -1821,4 +2029,79 @@ fn extract_decimal_8_atomic(json: &str, key: &str) -> Option<u64> {
     }
     let frac: u64 = frac_pad.parse().ok()?;
     whole.checked_mul(100_000_000)?.checked_add(frac)
+}
+
+#[cfg(test)]
+mod exit_address_tests {
+    use super::*;
+
+    fn watcher() -> L1BridgeWatcher {
+        L1BridgeWatcher::new(
+            OmniRpcClient::new("127.0.0.1:1"),
+            "127.0.0.1:1",
+            "00",
+            "tb1qpeg",
+            &[0, 1, 31],
+            1,
+        )
+    }
+
+    fn exit(asset: u32, amount: u64) -> PendingPegout {
+        PendingPegout {
+            asset_id: asset,
+            amount_atomic: amount,
+            exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
+            release_after_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn exit_address_validation_accepts_valid_and_rejects_malformed() {
+        // Valid segwit addresses (BIP-173 / BIP-350 reference vectors).
+        for ok in [
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+        ] {
+            assert!(validate_exit_address(ok).is_ok(), "must accept {ok}");
+        }
+        // The PR #398 finding-2 examples and other malformed forms.
+        for bad in [
+            "bc1qnotarealaddress",
+            "tb1qnotarealaddress",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty",
+            "bc1Qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4P",
+            "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "tb1qqqqqqqqqqqqqqxcr0ye",
+            "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq4fa825",
+            "tb1pqqqqqqqqqqqqqnw7mz6",
+            "tb1qexit",
+            "",
+            "not-an-address",
+        ] {
+            assert!(validate_exit_address(bad).is_err(), "must reject {bad}");
+        }
+        // Valid legacy base58check (Satoshi-era P2PKH, checksum-verified).
+        assert!(validate_exit_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").is_ok());
+        assert!(validate_exit_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb").is_err());
+    }
+
+    #[test]
+    fn malformed_exit_address_is_refused_and_never_queued() {
+        // Adversarial: an invalid/non-bech32 exit address in a queue path is
+        // refused and must never be persisted as a pending exit (PR #410).
+        let mut w = watcher();
+        let mut bad_exit = exit(1, 500);
+        bad_exit.exit_address = "bc1qnotarealaddress".to_string();
+        assert!(w.queue_pegout(bad_exit).is_err());
+        assert!(w.pending_pegouts.is_empty(), "rejected exit must not persist");
+        assert!(w.queue_pegout_at_epoch(1, 500, "tb1qnotarealaddress", 0).is_err());
+        assert!(w.pending_pegouts.is_empty());
+        assert!(w.queue_pegout_at_epoch(1, 500, "not-an-address", 0).is_err());
+        assert!(w.pending_pegouts.is_empty());
+        // A well-formed exit still queues normally.
+        assert!(w.queue_pegout(exit(1, 500)).is_ok());
+        assert_eq!(w.pending_pegouts.len(), 1);
+    }
 }
