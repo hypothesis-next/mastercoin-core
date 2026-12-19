@@ -65,6 +65,7 @@ dependencies = [
 name = "mastercoin-shielded"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-tx",
  "mastercoin-wire",
 ]
 

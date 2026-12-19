@@ -18,8 +18,12 @@
 //!   `QuorumCoordinator` retiring CPython from live secret-handling paths.
 //! - [`subaddress`]: PQ-safe Monero-style shielded subaddresses (`msc1...` v2 + Envelope v3)
 //!   with O(1) scanning, off-chain unlinkability, and read-only view keys.
+//! - [`exit_l1`]: L1 production wiring for the #306 force-exit — `ExitTx` serializer
+//!   (mempool-standard signed raw tx) and the confirmed-block `ConfirmedExitEvidence`
+//!   producer with reorg-checked import.
 
 pub mod bulletproofs;
+pub mod exit_l1;
 pub mod keccak;
 pub mod l1_bridge;
 pub mod merkle;
