@@ -117,13 +117,13 @@ curl -s -u <serve-user>:<serve-pass> -H 'Content-Type: application/json' \
 
 | Method | Params | Returns |
 |---|---|---|
-| `omni_gettransaction` | `[txid]` | `txid`, `sendingaddress`, `referenceaddress` (if any), `version`, `type_int`, `type`, `propertyid`, `divisible`, `amount`, `valid`, `invalidreason` (if invalid), `block`, `positioninblock`, `confirmations`. `ismine` is always `false`. Returns error `-5` if the txid is not an indexed Omni transaction. |
+| `omni_gettransaction` | `[txid]` | `txid`, `sendingaddress`, `referenceaddress` (if any), `version`, `type_int`, `type`, `propertyid`, `divisible`, `amount`, `valid`, `invalidreason` (if invalid), `block`, `positioninblock`, `confirmations`. `ismine` is always `false`. Returns error `-5` if the txid is not an indexed Omni transaction. After a snapshot load (or a partial `--from-height` sync), the `-5` message adds that history prior to `historyfromheight` (see `omni_getinfo`) was not indexed, so `-5` must not be read as proof the txid is not a Mastercoin transaction when the tx could be below that height. `omni_getpayload` uses the same `-5` wording. |
 | `omni_listblocktransactions` | `[height]` | Array of indexed Omni txids in that block. Returns error `-8` if the height is above the indexer's tip. |
 
 **Address history is not served yet.** The indexer has no per-address transaction history method on `main`. Until one exists, a wallet can build history itself:
 
 1. Ask electrs for the address's Bitcoin transaction history (the Electrum `blockchain.scripthash.get_history` call).
-2. For each txid, call `omni_gettransaction` on the indexer. A `-5` error means the transaction is not a Mastercoin transaction, so skip it.
+2. For each txid, call `omni_gettransaction` on the indexer. On a genesis sync (`historyfromheight` is `0`, see `omni_getinfo`), a `-5` error means the transaction is not a Mastercoin transaction, so skip it. After a snapshot load, `-5` stays `-5` but its message notes that history prior to `historyfromheight` was not indexed; check `omni_getinfo`'s `historyfromheight` first and skip on `-5` only when the tx cannot be below that height.
 3. Keep the results where `sendingaddress` or `referenceaddress` is the address.
 
 This works today but costs one indexer call per Bitcoin transaction of the address. `omni_getaddresstxhistory` is tracked in [#240](https://github.com/mastercoin-MSC/mastercoin-core/issues/240), with an implementation in open [PR #332](https://github.com/mastercoin-MSC/mastercoin-core/pull/332). It is **planned**, not shipped.
@@ -146,6 +146,8 @@ This works today but costs one indexer call per Bitcoin transaction of the addre
 | `omni_getproposal` | `[proposalid]` |
 | `omni_getpqrecovery` | `[address]` or `[address, cutoff_height]` |
 | `omni_verifypqclaim` | `[sender_address, cutoff_height, new_pq_destination, sig_hex]`, optional 5th `network` |
+
+`omni_getinfo` returns `omnicoreversion`, `block`, `blocktime`, `totaltransactions`, `validtransactions`, `state_hash`, `mastercoin_indexer`, and `historyfromheight` (numeric): the lowest height from which transaction history is indexed, `0` on a genesis sync and snapshot `tip + 1` after a snapshot load. Prefer this field over parsing `-5` error text when deciding whether a missing txid could pre-date the index.
 
 `omni_getpayload` and `omni_listblockstransactions` are **not** on `main`. They are part of #240 / PR #332 (**planned**).
 
