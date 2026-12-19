@@ -148,7 +148,7 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     watcher.canonical_split_enabled = true;
 
     // Queue at epoch 1 -> matures at epoch 3
-    watcher.queue_pegout_at_epoch(1, 25_0000_0000, "tb1qbob", 1); // 25 MSC -> [10, 10, 1, 1, 1, 2]
+    watcher.queue_pegout_at_epoch(1, 25_0000_0000, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 1).unwrap(); // 25 MSC -> [10, 10, 1, 1, 1, 2]
     let (sent_e2, _) = watcher.flush_pegouts_for_epoch(2).unwrap();
     assert!(sent_e2.is_empty(), "must NOT release before delay expires");
     assert_eq!(watcher.pending_pegouts.len(), 1);

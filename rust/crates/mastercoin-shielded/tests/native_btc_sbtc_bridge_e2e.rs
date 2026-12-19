@@ -223,26 +223,26 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
     assert_eq!(david.balances().get(&BTC_ASSET_ID).copied(), Some(40_000));
 
     // 9. Native BTC/sBTC peg-out dispatches via `sendtoaddress` (respecting freeze list!)
-    watcher.frozen_exit_addresses.insert("tb1qfrozen".to_string());
+    watcher.frozen_exit_addresses.insert("tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string());
     watcher.queue_pegout(PendingPegout {
         asset_id: BTC_ASSET_ID,
         amount_atomic: 60_000,
-        exit_address: "tb1qantonyexit".to_string(),
+        exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
-    });
+    }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: BTC_ASSET_ID,
         amount_atomic: 10_000,
-        exit_address: "tb1qfrozen".to_string(),
+        exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
         release_after_epoch: 0,
-    });
+    }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(blocked.len(), 1);
-    assert_eq!(blocked[0].exit_address, "tb1qfrozen");
+    assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
     let calls = sent_btc_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].contains(r#"["tb1qantonyexit","0.00060000"]"#), "got: {}", calls[0]);
+    assert!(calls[0].contains(r#"["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","0.00060000"]"#), "got: {}", calls[0]);
 
     stop.store(true, Ordering::Relaxed);
     let _ = rpc_thread.join();

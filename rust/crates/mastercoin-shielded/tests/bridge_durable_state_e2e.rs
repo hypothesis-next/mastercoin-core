@@ -118,9 +118,9 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         w1.queue_pegout(PendingPegout {
             asset_id: BTC_ASSET_ID,
             amount_atomic: 50_000,
-            exit_address: "tb1qdelayedexit".to_string(),
+            exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 5,
-        });
+        }).unwrap();
         assert!(state_file.is_file());
     }
 
@@ -141,7 +141,7 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         assert_eq!(w2.last_scanned_height, Some(400));
         assert_eq!(w2.minted_txids.len(), 1);
         assert_eq!(w2.pending_pegouts.len(), 1);
-        assert_eq!(w2.pending_pegouts[0].exit_address, "tb1qdelayedexit");
+        assert_eq!(w2.pending_pegouts[0].exit_address, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx");
 
         let (minted_again, reorged) = w2.scan_and_mint_pegins(400).unwrap();
         assert_eq!(minted_again, 0, "restarted watcher must NEVER double-mint");
@@ -158,7 +158,7 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
 
     // 4. Tampering with 1 byte of the persisted state file MUST fail closed!
     let orig = fs::read_to_string(&state_file).unwrap();
-    let tampered = orig.replacen("tb1qdelayedexit", "tb1qattacker999", 1);
+    let tampered = orig.replacen("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "tb1qattacker999", 1);
     assert_ne!(orig, tampered);
     fs::write(&state_file, &tampered).unwrap();
 
