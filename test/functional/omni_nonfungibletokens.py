@@ -731,6 +731,16 @@ class OmniNonFungibleTokensTest(BitcoinTestFramework):
         # disconnected blocks in its mempool, and relaying them to node0 can
         # take longer than the 60 s mempool sync timeout.
         self.sync_blocks()
+        # sync_blocks only waits for the same block tip. Omni state is
+        # updated on the validation-interface queue (BlockConnected /
+        # BlockDisconnected, including the reorg rewind), which can still
+        # be processing the disconnected blocks and the 15 new blocks when
+        # the tips already match. Flush that queue before reading Omni
+        # state, as sync_mempools (via sync_all) used to do implicitly;
+        # without this the read below can observe pre-reorg data under
+        # parallel CI load.
+        self.nodes[0].syncwithvalidationinterfacequeue()
+        self.nodes[1].syncwithvalidationinterfacequeue()
 
         result = self.nodes[1].omni_getnonfungibletokendata(property_id, 102)
         assert_equal(result[0]['holderdata'], 'New holderdata')
