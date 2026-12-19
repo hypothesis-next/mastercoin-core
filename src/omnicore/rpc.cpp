@@ -41,6 +41,8 @@
 #include <omnicore/walletfetchtxs.h>
 #include <omnicore/walletutils.h>
 
+#include <validationinterface.h>
+
 #include <consensus/amount.h>
 #include <base58.h>
 #include <chainparams.h>
@@ -2965,7 +2967,17 @@ static UniValue omni_getactivations(const JSONRPCRequest& request)
 
     UniValue response(UniValue::VOBJ);
 
+    // Pending activations are moved to the completed list by
+    // CheckLiveActivations() from BlockConnected on the validation
+    // interface thread. Sync with that queue before reading the lists, so
+    // a feature whose activation block has been connected is not still
+    // reported as pending just because its BlockConnected callback has
+    // not run yet (issue #431). Must not hold cs_tally here:
+    // BlockConnected takes it.
+    SyncWithValidationInterfaceQueue();
+
     LOCK(cs_tally);
+    CheckLiveActivations(GetHeight());
     UniValue arrayPendingActivations(UniValue::VARR);
     std::vector<FeatureActivation> vecPendingActivations = GetPendingActivations();
     for (std::vector<FeatureActivation>::iterator it = vecPendingActivations.begin(); it != vecPendingActivations.end(); ++it) {

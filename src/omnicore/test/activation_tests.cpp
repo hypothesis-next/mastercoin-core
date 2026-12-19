@@ -143,4 +143,44 @@ BOOST_AUTO_TEST_CASE(activation_manual_sources_across_rotation)
     MutableConsensusParams().AUTHORITY_ROTATION_BLOCK = oldRotationBlock;
 }
 
+BOOST_AUTO_TEST_CASE(pending_activation_completes_at_activation_block)
+{
+    // Regression test for issue #431: once the activation block is
+    // reached, the feature must leave the pending list (and appear in
+    // the completed list) -- omni_getactivations must not keep
+    // reporting it as pending.
+    ClearActivations();
+
+    const uint16_t featureId = FEATURE_TRADEALLPAIRS; // feature 8 in #431
+    const int activationBlock = 112; // activation height in the #431 log
+    AddPendingActivation(featureId, activationBlock, 0, GetFeatureName(featureId));
+    AddPendingActivation(FEATURE_FEES, activationBlock + 23, 0, GetFeatureName(FEATURE_FEES));
+
+    auto hasFeature = [](const std::vector<FeatureActivation>& vec, uint16_t id) {
+        for (const auto& act : vec) {
+            if (act.featureId == id) return true;
+        }
+        return false;
+    };
+
+    // Before the activation block: still pending, not completed.
+    CheckLiveActivations(activationBlock - 1);
+    BOOST_CHECK(hasFeature(GetPendingActivations(), featureId));
+    BOOST_CHECK(!hasFeature(GetCompletedActivations(), featureId));
+
+    // At the activation block: completed, no longer pending. The later
+    // FEATURE_FEES activation (feature 9) stays pending.
+    CheckLiveActivations(activationBlock);
+    BOOST_CHECK(!hasFeature(GetPendingActivations(), featureId));
+    BOOST_CHECK(hasFeature(GetCompletedActivations(), featureId));
+    BOOST_CHECK(hasFeature(GetPendingActivations(), FEATURE_FEES));
+
+    // Re-checking at a later height must not duplicate the entry.
+    CheckLiveActivations(activationBlock + 1);
+    BOOST_CHECK(!hasFeature(GetPendingActivations(), featureId));
+    BOOST_CHECK_EQUAL(GetCompletedActivations().size(), 1U);
+
+    ClearActivations();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
