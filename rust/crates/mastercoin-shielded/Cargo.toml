@@ -8,3 +8,4 @@ description = "Zero-dependency production Mastercoin Phase 4 shielded pool engin
 
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }
