@@ -6,13 +6,14 @@ Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-t
 
 ## 1. Overview, Roadmap & Registries
 
-- **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — Canonical Mastercoin v2 Protocol Specification.
+- **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — Canonical Mastercoin v2 Protocol Specification, including the §1.3 terminology block (`MSC` = property `#1`; "Mastercoin-layer asset" = any property issued on the layer).
 - **[DISCUSSIONS-RFC-V2-SPEC.md](DISCUSSIONS-RFC-V2-SPEC.md)** — Pinned GitHub Discussions "Start Here / RFC on the v2 Spec" overview and review prompts.
 - **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 execution plan, `MSC` value-proposition thesis, and standing merge/activation gates.
 - **[WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md)** — Source audit of all 10 capabilities promised in *The Second Bitcoin Whitepaper* against `src/omnicore/`, with links to every shipped or specified completion.
 - **[COHESION-AUDIT.md](COHESION-AUDIT.md)** — Codebase consistency and cohesion audit (issue #384): seven-dimension review with reproducible checks, file/line evidence and severity ratings.
-- **[FEATURE-GATES.md](FEATURE-GATES.md)** — Machine-verified inventory of all 33 `src/omnicore/rules.{h,cpp}` activation gates (`python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`).
-- **[OPERATOR-CONFIG.md](OPERATOR-CONFIG.md)** — Machine-verified inventory of all 13 C++ `-omni*` daemon flags and 68 Rust service configuration fields with `secret`/`public` sensitivity and MCP redaction parity (`python3 contrib/mastercoin/tools/operator_config_inventory.py --check doc/mastercoin/OPERATOR-CONFIG.md --require-mcp-redaction`).
+- **[FEATURE-GATES.md](FEATURE-GATES.md)** — Machine-verified inventory of the `src/omnicore/rules.{h,cpp}` activation gates. The generated table currently parses 33 gates (19 active on mainnet, 12 planned, 2 retired), while `src/omnicore/rules.h` carries 34 gate fields: the parser misses brace-initialized `PEGGED_FEATURE_BLOCK` (`FEATURE_PEGGED`) until the F-1 parser fix lands (`python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`).
+- **[FEATURE-GATE-PARSER-FIX-SPEC.md](FEATURE-GATE-PARSER-FIX-SPEC.md)** — F-1 fix specification for the feature-gate inventory parser (parse brace-initialized `PEGGED_FEATURE_BLOCK`, add the `FEATURE_PEGGED` row, fail on a `FEATURE_*` constant with no parsed gate). Not yet implemented.
+- **[OPERATOR-CONFIG.md](OPERATOR-CONFIG.md)** — Machine-verified inventory of all 13 C++ `-omni*` daemon flags and 72 Rust service configuration fields with `secret`/`public` sensitivity and MCP redaction parity (`python3 contrib/mastercoin/tools/operator_config_inventory.py --check doc/mastercoin/OPERATOR-CONFIG.md --require-mcp-redaction`).
 - **[authority-rotation.md](authority-rotation.md)** — Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for feature activations, deactivations, and alerts.
 - **[COST-MODEL.md](COST-MODEL.md)** — What a transfer costs and why: one compact Bitcoin fee vs Ethereum L1 gas-metered execution, with the congestion, L2 and no-general-computation caveats attached. Sizes from [FEES.md](FEES.md).
 - **[ISSUER-QUICKSTART.md](ISSUER-QUICKSTART.md)** — Short issuer quick-start: get test coins, issue a token, send it, and check balances on signet (or regtest).
@@ -34,6 +35,7 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 - **[PRIVACY-EDGE-CORRELATION.md](PRIVACY-EDGE-CORRELATION.md)** — Draft spec for mitigations to peg-in/peg-out amount and timing edge correlation (denomination buckets, withdrawal queueing, decoys).
 - **[MEMBERSHIP-PROOF-UPGRADE-SPEC.md](MEMBERSHIP-PROOF-UPGRADE-SPEC.md)** — Draft spec moving shielded membership proofs from Triptych sampled rings to full-set membership.
 - **[design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md)** — Design only, not built: consensus-enforced shielded pool for Mastercoin-native assets (shield, transfer and unshield verified by every node, per-property turnstile, per-block verification cap), off until an approved activation height. Marks the 2-of-3 federation pool signet/prototype-only.
+- **[design/FORCE-EXIT.md](design/FORCE-EXIT.md)** — Design only, not built: complete design for the shielded BTC / federation pool force-exit (issue #306), including the pre-signed-exit family evaluation and BitVM claim-track assessment. Evidence report: [evidence/306-SUPERSESSION-DRILL.md](evidence/306-SUPERSESSION-DRILL.md) (drill written; not run live in that session).
 - **[QSB-ADOPTION.md](QSB-ADOPTION.md)** — Quantum-Safe Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) bare-script spend authorization, `qs1`/`qsb1` addressing, and multi-GPU grinding. Runbooks: [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md).
 - **[QSB-MAINNET-RUN.md](QSB-MAINNET-RUN.md)** — QSB mainnet run plan (#65): preparation only, no spend, gated on the signet rehearsal and maintainer go.
 - **[QSB-V2-GRIND-REDUCTION.md](QSB-V2-GRIND-REDUCTION.md)** — QSB grind-cost reduction and v2 profile fit analysis (Fireblocks PQB and Espresso PQSB).
@@ -62,3 +64,15 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 - **Operations, fuzzing & releases:** [reproducible-build.md](reproducible-build.md) (Guix deterministic builds), [RELEASE-READINESS.md](RELEASE-READINESS.md) (first-release checklist and doc gaps; releases and tags need maintainer approval), [QT5-HOMEBREW-PLAN.md](QT5-HOMEBREW-PLAN.md) (Qt 5/Homebrew transition plan), [design/FAST-SYNC-STATE-SNAPSHOT.md](design/FAST-SYNC-STATE-SNAPSHOT.md) (fast fresh sync and verified state snapshot design, issue #425), [fuzzing-omni.md](fuzzing-omni.md) (C++ libFuzzer & differential fuzzing), [state-backup.md](state-backup.md) (Omni state DB backup/restore), and [assets/README.md](assets/README.md) (official brand assets).
 - **[FIRST-PR.md](FIRST-PR.md)** — Contributor quickstart: open a first PR in 30 minutes using the `std`-only Rust workspace.
 - **[SECURITY-REVIEW-CHECKLIST.md](SECURITY-REVIEW-CHECKLIST.md)** — Contributor security review checklist: attack tests, the 12 Omni pitfalls, and PR-description rules.
+
+## 6. Review, QA & Retrospective Records
+
+- **[rereview/516-QA-PACK.md](rereview/516-QA-PACK.md)** — QA evidence pack for PR #516 (main Linux CI failure diagnosis/fix).
+- **[rereview/CODE-WAVE-20261214.md](rereview/CODE-WAVE-20261214.md)** — Independent re-review of ordinary-code PRs merged 14–17 Dec 2026.
+- **[rereview/DOCS-WAVE-20261214.md](rereview/DOCS-WAVE-20261214.md)** — Independent re-review of documentation-heavy PRs merged 14–18 Dec 2026.
+- **[rereview/RETRO-AUDIT-20261218-MERGES.md](rereview/RETRO-AUDIT-20261218-MERGES.md)** — Retro-audit of PRs merged after the 18 Dec 2026 code-wave close.
+- **[rereview/RETRO-AUDIT-20261219-MERGES.md](rereview/RETRO-AUDIT-20261219-MERGES.md)** — Retro-audit of PRs merged into `main` on 19 Dec 2026.
+- **[rereview/SETTLEMENT-340-FIX-AUDIT.md](rereview/SETTLEMENT-340-FIX-AUDIT.md)** — Independent audit of the PR #340 shielded-v3 settlement fix.
+- **[rereview/VERDICT-446.md](rereview/VERDICT-446.md)**, **[rereview/VERDICT-447.md](rereview/VERDICT-447.md)**, **[rereview/VERDICT-459.md](rereview/VERDICT-459.md)** — Independent verdicts on PRs #446, #447, and #459.
+- **[rereview/REVERDICT-446-447.md](rereview/REVERDICT-446-447.md)**, **[rereview/REVERDICT2-446-447.md](rereview/REVERDICT2-446-447.md)** — Delta re-verdicts on corrected PR #446 / #447 heads.
+- **[rereview/REVERDICT-459.md](rereview/REVERDICT-459.md)** — Delta re-verdict on PR #459.

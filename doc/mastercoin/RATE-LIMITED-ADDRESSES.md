@@ -1,5 +1,9 @@
 # Rate-limited addresses — design spec sketch
 
+> **SUPERSEDED** by [design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md):
+> the Stage 1 implementation-ready L1 design for `FEATURE_RATELIMIT = 24`,
+> Types `12` and `14`. This file is kept as prior-art history only.
+
 **Status:** Design sketch only. No implementation. This document codifies
 WHITEPAPER-AUDIT.md item 3 (rate-limited addresses, **MISSING — never
 implemented**) so an implementation job can be written against it.

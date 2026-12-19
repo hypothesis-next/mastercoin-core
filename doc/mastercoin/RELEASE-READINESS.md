@@ -248,10 +248,12 @@ without a fix, and no existing doc was changed.
    GPG-signed community hardware (which that doc says is still welcome on
    #211) rather than the recorded GitHub-runner rebuilds. Needs a
    maintainer ruling before it can gate the release.
-4. **Contradiction: Rust crate count.** — [README.md](../../README.md)
-   ("Building") and [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) ("Rust-first
-   architecture policy") say 11 crates, while the README comparison table
-   and "Testing" section say 12. The tree has 12 crate directories under
+4. **Resolved (19 Dec 2026): Rust crate count.** — [README.md](../../README.md)
+   ("Building"), [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) ("Rust-first
+   architecture policy"), [DISCUSSIONS-RFC-V2-SPEC.md](DISCUSSIONS-RFC-V2-SPEC.md),
+   [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md), and
+   [WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md) now all say 12 crates,
+   matching the 12 crate directories under
    `rust/crates/` (including `mastercoin-mobile-ffi`).
 5. **`release-process.md` is entirely upstream.** — It describes
    bitcoincore.org uploads, Transifex `bitcoin` resources,
@@ -265,9 +267,13 @@ without a fix, and no existing doc was changed.
    workflow packages "Mastercoin Core ... and mastercoin-shielded", but the
    jobs bundle 14 `rust/` binaries plus the `poc-rs` binary (workflow text,
    out of docs scope; listed for the maintainer).
-7. **Ambiguity: canonical release artifact naming.** — The README says
-   user-facing binaries "build as" `mastercoin-qt` / `mastercoind` /
-   `mastercoin-cli` (true for the autotools aliases in
-   [src/Makefile.am](../../src/Makefile.am)), but Guix outputs and CI
-   tarballs ship `omnicore-*` names with `mastercoin-*` symlinks/copies
-   alongside. No doc states which naming is canonical for release artifacts.
+7. **Resolved (19 Dec 2026): canonical release artifact naming.** — The
+   primary binaries are `omnicore-*` in every channel: autotools targets
+   (`omnicore-qt`, `omnicored`, `omnicore-cli` in
+   [src/Makefile.am](../../src/Makefile.am)), Guix output tarballs and
+   contents, and CI bundles. The `mastercoin-*` names are aliases installed
+   or packaged alongside them (relative symlinks on Unix, copies on Windows).
+   [README.md](../../README.md), [ISSUER-QUICKSTART.md](ISSUER-QUICKSTART.md),
+   [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), and
+   [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md) now state
+   this.

@@ -1,8 +1,8 @@
 # Mastercoin Whitepaper Audit — promised features vs `main`
 
 - **Baseline L1 audit:** `2026-12-11` (`20261211-1310-muse-mastercoin-whitepaper-audit`, [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) Phase 3) against `src/omnicore/` @ `abb7cace4157515efb04b1caf79eb47680225e73` (line-number citations in the baseline findings below refer to that snapshot).
-- **Updated against `main`:** `2026-12-13` — cross-referenced with the canonical v2 specification ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §4) and all Phase 2/3 implementations and design specs merged on `main`.
-- **Method:** source audit of `src/omnicore/` (`tx.cpp`, `omnicore.h`, `rules.{h,cpp}`, `rpctx.cpp`), `test/functional/omni_*.py`, the 11-crate `std`-only Rust workspace under `rust/crates/`, and the normative protocol specifications in `doc/mastercoin/`.
+- **Updated against `main`:** `2026-12-15` — cross-referenced with the canonical v2 specification ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §4) and all Phase 2/3 implementations and design specs merged on `main`.
+- **Method:** source audit of `src/omnicore/` (`tx.cpp`, `omnicore.h`, `rules.{h,cpp}`, `rpctx.cpp`), `test/functional/omni_*.py`, the 12-crate `std`-only Rust workspace under `rust/crates/`, and the normative protocol specifications in `doc/mastercoin/`.
 
 ## Sources for the promised feature list
 
@@ -17,7 +17,7 @@
 
 ## Summary
 
-| # | Promised feature | L1 Baseline (`v0.12.0.1`) | Layer Placement | Current Status on `main` (13 Dec 2026) | Implementation / Normative Spec |
+| # | Promised feature | L1 Baseline (`v0.12.0.1`) | Layer Placement | Current Status on `main` (15 Dec 2026) | Implementation / Normative Spec |
 |---|---|---|---|---|---|
 | 1 | Distributed exchange (DEx + MetaDEx) | **EXISTS** (Mainnet) | Dual (L1 + L2) | **LIVE (L1) + BUILT (L2)** | `src/omnicore/{dex,mdex}.cpp`; gasless swaps in `mastercoin-sponsor`; cross-chain/blinded swaps in `mastercoin-swap` & `mastercoin-shielded` |
 | 2 | Savings / reversible sends | **MISSING** (enum only) | Dual (L1 + L2) | **SPECIFIED (L1) + PoC BUILT (L2)** | L1 `FEATURE_SAVINGS = 23`, Types `10/11`, `0 v1` ([design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)); L2 [`vault.py`](../../contrib/mastercoin/poc/vault.py) |
@@ -31,7 +31,7 @@
 | 10 | DAC / voting shares | **PARTIAL** (STO only) | Dual (L1 + L2) | **LIVE (STO) + BUILT (Tier 1 Voting)** | Tier 1 `AnyData` (`MCVT` v1) built in `mastercoin-wire` + `mastercoin-indexer` (`omni_listproposals`/`omni_getproposal`) + `mastercoin-proxy` (PR #231), plus `mastercoin-tx` offline builders & `mastercoin-mcp` read tools (PR #233); optional Tier 2 `FEATURE_VOTING = 25`, Types `80–82` ([DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
 
 - **11 Dec 2026 `v0.12.0.1` L1 Baseline Counts:** `EXISTS 3, PARTIAL 2, MISSING 5` — the trading, currency creation, and crowdsale core ran on mainnet for years, while the wallet-safety, pegged-asset, contract, oracle, e-commerce, and voting half remained unbuilt beyond registry placeholders.
-- **13 Dec 2026 `main` Status (`10/10` Accounted For):** All ten whitepaper capabilities are now **live on mainnet**, **built & regtest-E2E-verified in `rust/`**, or **specified to wire-format precision** across L1 and L2 (see [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) for the complete architecture, including post-whitepaper Hybrid-PQ Shielded Privacy, Quantum-Safe Bitcoin `QSB`, pair-agnostic multi-chain atomic swaps, gasless sponsorship, and 0-Download Light Mode).
+- **15 Dec 2026 `main` Status (`10/10` Accounted For):** All ten whitepaper capabilities are now **live on mainnet**, **built & regtest-E2E-verified in `rust/`**, or **specified to wire-format precision** across L1 and L2 (see [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) for the complete architecture, including post-whitepaper Hybrid-PQ Shielded Privacy, Quantum-Safe Bitcoin `QSB`, pair-agnostic multi-chain atomic swaps, gasless sponsorship, and 0-Download Light Mode).
 
 ## Per-feature findings
 

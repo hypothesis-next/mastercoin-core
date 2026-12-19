@@ -10,7 +10,7 @@ figures are estimates. QA owner for any later implementation: Muse.
 **Scope:** Mastercoin-native properties (MSC and user-issued tokens). Shielding BTC
 itself is out of scope here; it would need a bridge, and the least-trust bridge
 option on Bitcoin today is a 1-of-N BitVM2-style design
-([BITVM-BRIDGE.md](BITVM-BRIDGE.md), [BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md), #59).
+([BITVM-BRIDGE.md](../BITVM-BRIDGE.md), [BITVM-WATCHER-DESIGN.md](../BITVM-WATCHER-DESIGN.md), #59).
 
 ---
 
@@ -20,15 +20,15 @@ The current shielded pool is run by a 2-of-3 operator federation:
 
 - Only a 48-byte `MSC1` state-root checkpoint is written to Bitcoin, and
   Mastercoin consensus does not validate it
-  ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.3).
+  ([PRIVACY-FOUNDATION.md](../PRIVACY-FOUNDATION.md) §2.3).
 - The federation holds the note list and nullifier set, so data availability
-  depends on the operators ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.3,
+  depends on the operators ([PRIVACY-FOUNDATION.md](../PRIVACY-FOUNDATION.md) §2.3,
   `GET /transcript`).
 - In-pool transfers cost 0 L1 vB because they are unpublished federation state
-  ([POC-MEASUREMENTS.md](POC-MEASUREMENTS.md), "In-pool shielded transfer").
+  ([POC-MEASUREMENTS.md](../POC-MEASUREMENTS.md), "In-pool shielded transfer").
 - A pre-signed `nLockTime` refund covers only un-admitted peg-ins. After the
   first in-pool transfer, exit depends on the quorum
-  ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4.4). The quorum-death exit is
+  ([PRIVACY-FOUNDATION.md](../PRIVACY-FOUNDATION.md) §2.4.4). The quorum-death exit is
   open in #306, and no construction is specified there yet.
 
 Mastercoin-native tokens exist only as state that every Mastercoin node derives
@@ -46,12 +46,12 @@ mainnet path.
 All three are new Mastercoin types behind one new feature gate,
 `FEATURE_SHIELDED_CONSENSUS`, parked at `NEVER_ACTIVATED_BLOCK` until the
 lead maintainer sets an activation height. Type numbers are to be assigned in
-the §3.2 registry of [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) when specified.
+the §3.2 registry of [MASTERCOIN-SPEC.md](../MASTERCOIN-SPEC.md) when specified.
 
 ### 2.1 SHIELD (public balance -> pool)
 
 - Sender: `vin[0]` address, as for every Class C transaction
-  ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §3.4).
+  ([MASTERCOIN-SPEC.md](../MASTERCOIN-SPEC.md) §3.4).
 - Payload: version, `property_id`, amount, note commitment, encrypted note.
 - Effect: debit the sender's public balance by `amount`, credit the pool's
   per-property balance (the turnstile, §3), append the note commitment to the
@@ -123,7 +123,7 @@ A M2 transfer is 3,136 B at ring 16 and 3,590 B at ring 64 (measured,
 limited by `MAX_OP_RETURN_RELAY = 83` bytes, so it cannot carry a proof.
 Mainnet Omni accepts multisig outputs (Class B, `MULTISIG_BLOCK = 0`), while
 native witness inputs are parked at `NEVER_ACTIVATED_BLOCK`
-([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §3.1).
+([MASTERCOIN-SPEC.md](../MASTERCOIN-SPEC.md) §3.1).
 
 The Phase 1 spec job must choose and size the carrier (Class B chunks,
 witness data behind a `P2SH` wrapper, or another option), with measured
@@ -133,7 +133,7 @@ sizes and relay behaviour. This document does not pick one.
 
 The cost of publishing every proof on Bitcoin is the price of removing custody.
 Computed estimates (model in the path study, checked against the 154 vB P2TR
-anchor in [FEES.md](FEES.md)):
+anchor in [FEES.md](../FEES.md)):
 
 | Design | Per private transfer at batch 100 | Per private transfer at batch 1,000 |
 |---|---:|---:|
