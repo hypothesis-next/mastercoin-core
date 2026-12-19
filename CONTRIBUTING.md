@@ -29,6 +29,62 @@ New here? Follow
 30 minutes* — from clone to open pull request on the Rust workspace, without
 building the C++ daemon.
 
+Working on Mastercoin Core
+--------------------------
+
+**No claims needed.** Pick an issue —
+[`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue)
+and
+[`help wanted`](https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted)
+are scoped to be finishable — check the open PRs so you don't duplicate work
+already in flight, and open a PR when it's ready. The first good PR gets
+reviewed. You're welcome to say in the issue thread that you're working on
+something; it helps others coordinate, but it isn't a reservation — and the
+same goes for any maintainer or automated work you see on an issue: it stays
+open to everyone until a PR lands. Want to team up? Coordinate in the issue
+thread or Discussions before submitting.
+
+Every PR gets CI on its exact head and an independent QA verdict with test
+counts, posted on the PR — the author doesn't grade their own work, and
+consensus and cryptography get two independent verdicts. Merge follows the
+classes in *Pull request flow & review classes* below.
+
+Security issues are never posted publicly — see `SECURITY.md` for private
+reporting. And if you'd rather try to break something than build it, that is
+welcome too: a finding with evidence gets a verdict the same way a PR does.
+
+The culture
+-----------
+
+Mastercoin is a protocol layer on Bitcoin. Nobody owns it, nobody rents
+it, and nobody needs permission to use it or to help build it.
+
+- **No tolls.** The protocol charges nothing and requires nothing — not
+  its own token, not anyone's approval. Where a cost exists, it is
+  Bitcoin's fee, paid to miners. One legacy exception is still live: the
+  2013 Send-To-Owners rule burns a willet of MSC per recipient, the one
+  place a sender must still hold MSC. It ends when the STOV1 change
+  ships and activates.
+- **Nothing promised.** We make no claims about price and no promises to
+  holders. What we publish is what is true, including the parts that are
+  unfinished or wrong — errata over spin, every time.
+- **Goods first.** Substance before presentation. We would rather be
+  quiet for a year and ship something real than announce something
+  early. We have one first impression with everyone; we spend it
+  carefully.
+- **Given freely.** What the project gives — code, review, the asset
+  itself — is given without pitch or promised return. A gift with
+  conditions is a sale wearing a costume.
+- **Free people.** Contributors show up for the work. There is no turf,
+  no claims on tasks, no hierarchy of permission — the first good work
+  gets reviewed, whoever wrote it. Thank-yous are gifts, never wages.
+- **Stewardship, not ownership.** Maintainers keep the protocol; they do
+  not rule it. The exit is guaranteed, the record is public, and anyone
+  may leave, fork, or disagree.
+
+The same statement lives in the companion repository as
+[`CULTURE.md`](https://github.com/mastercoin-MSC/why-mastercoin-matters/blob/main/CULTURE.md).
+
 Where to start & codebase layout
 --------------------------------
 
@@ -166,9 +222,10 @@ Pull request flow & review classes
 ----------------------------------
 
 1. **Coordinate in the open:** Check open issues and pull requests first so you
-   do not collide with in-flight work. Leaving an informational comment on an
-   issue ("Working on #N") helps avoid duplicate effort, though comments do not
-   permanently lock an issue.
+   do not collide with in-flight work. No need to claim an issue or announce
+   yourself — open a PR when it's ready; the first good PR gets reviewed. A
+   comment saying you're working on something is welcome for coordination,
+   but it isn't a reservation.
 2. **Design first for consensus work:** Anything touching L1 consensus,
    transaction parsing, or activation heights starts as a design issue or
    Discussion (like issue #41 for QSB or issue #38 for pegged currencies) and

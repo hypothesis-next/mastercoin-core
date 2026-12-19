@@ -7,7 +7,8 @@ use std::process::ExitCode;
 use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::{
     add_delegate, attest_price, batch_send_to_many, bind_pq_recovery, burn_revoke, change_issuer,
-    deposit_bond, enable_freezing, fetch_compliance_report, freeze_address, issue_against_bond,
+    deposit_bond, disable_freezing, enable_freezing, fetch_compliance_report, freeze_address,
+    issue_against_bond,
     issue_managed_property, issue_pegged_property, mint_grant, redeem_request, remove_delegate,
     unfreeze_address, update_oracle_set, withdraw_bond, IssuerFunding, ProxyRpcClient,
 };
@@ -25,6 +26,7 @@ Usage:
   mastercoin-issuer report --proxy <host:port> --api-key <key> --property <id> [--auditor-view-key <id>]
   mastercoin-issuer issue-managed --name <name> [--category <c>] [--subcategory <s>] [--url <u>] [--data <d>] [--ecosystem 1] [--divisible] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer enable-freezing --property <id> <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer disable-freezing --property <id> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer mint --property <id> --amount <willets> [--to <addr>] [--memo <text>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer burn --property <id> --amount <willets> [--memo <text>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer freeze --property <id> --target <addr> <funding-flags> [<broadcast-flags>]
@@ -80,6 +82,7 @@ fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
     })
 }
 
+#[derive(Debug)]
 struct CommonFlags {
     funding: IssuerFunding,
     proxy: Option<SocketAddr>,
@@ -526,6 +529,9 @@ fn parse_common_and_build(
         "enable-freezing" => {
             enable_freezing(property_id.ok_or("--property is required")?, &common.funding)?
         }
+        "disable-freezing" => {
+            disable_freezing(property_id.ok_or("--property is required")?, &common.funding)?
+        }
         "mint" => mint_grant(
             property_id.ok_or("--property is required")?,
             amount.ok_or("--amount is required")?,
@@ -777,5 +783,77 @@ mod tests {
             OmniPayload::decode(&hex::decode(&bind_tx.payload_hex).unwrap()).unwrap(),
             OmniPayload::AnyData { ref data } if data.len() == 38 && &data[..4] == b"MCQR"
         ));
+    }
+
+    #[test]
+    fn test_cli_disable_freezing_dry_run_and_rejections() {
+        let issuer_sk = SecretKey::from_bytes([0x21; 32], Network::Regtest).unwrap();
+        let change_sk = SecretKey::from_bytes([0x22; 32], Network::Regtest).unwrap();
+        let change_addr =
+            Address::p2wpkh_from_pubkey(&change_sk.compressed_pubkey(), Network::Regtest).encode();
+        let utxo_spec = format!("{}:0:100000:p2wpkh:{}", "aa".repeat(32), issuer_sk.to_wif());
+
+        // 1. Dry-run (no --broadcast) builds a Type 72 DisableFreezing payload
+        let (built, common) = parse_common_and_build(
+            "disable-freezing",
+            &[
+                "--property".into(),
+                "42".into(),
+                "--utxo".into(),
+                utxo_spec.clone(),
+                "--change".into(),
+                change_addr.clone(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!common.broadcast);
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&built.payload_hex).unwrap()).unwrap(),
+            OmniPayload::DisableFreezing { property_id: 42 }
+        );
+
+        // 2. Missing --property is rejected, mirroring enable-freezing
+        let err = parse_common_and_build(
+            "disable-freezing",
+            &[
+                "--utxo".into(),
+                utxo_spec.clone(),
+                "--change".into(),
+                change_addr.clone(),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err, "--property is required");
+
+        // 3. Property 0 is rejected
+        assert!(parse_common_and_build(
+            "disable-freezing",
+            &[
+                "--property".into(),
+                "0".into(),
+                "--utxo".into(),
+                utxo_spec.clone(),
+                "--change".into(),
+                change_addr.clone(),
+            ]
+        )
+        .is_err());
+
+        // 4. Unknown flags are rejected
+        let err = parse_common_and_build(
+            "disable-freezing",
+            &[
+                "--property".into(),
+                "42".into(),
+                "--frobnicate".into(),
+                "--utxo".into(),
+                utxo_spec,
+                "--change".into(),
+                change_addr,
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err, "unknown flag '--frobnicate'");
     }
 }

@@ -30,7 +30,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine version label
         id: ver
@@ -64,7 +64,7 @@ jobs:
             qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev ccache
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-release-linux-${{ github.run_id }}
@@ -121,7 +121,7 @@ jobs:
           cat "dist/${PKG}.tar.gz.sha256"
 
       - name: Upload Linux x86_64 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: |
@@ -136,7 +136,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine version label
         id: ver
@@ -166,7 +166,7 @@ jobs:
           brew install automake libtool pkg-config boost libevent qt@5 qrencode ccache
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-release-macos-${{ github.run_id }}
@@ -231,7 +231,7 @@ jobs:
           cat "dist/${PKG}.tar.gz.sha256"
 
       - name: Upload macOS arm64 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: |
@@ -246,7 +246,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine version label
         id: ver
@@ -282,7 +282,7 @@ jobs:
 
       - name: Cache depends (x86_64-w64-mingw32)
         id: cache-depends
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             depends/built
@@ -293,7 +293,7 @@ jobs:
             depends-win64-
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-release-win64-${{ github.run_id }}
@@ -367,7 +367,7 @@ jobs:
           cat dist/*.sha256
 
       - name: Upload Windows x86_64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: |
@@ -380,7 +380,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download all available release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
@@ -392,7 +392,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mastercoin-core-release-bundle
           path: |

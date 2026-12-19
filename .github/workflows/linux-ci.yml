@@ -13,9 +13,6 @@ on:
       - maintained
       - 'ci/**'
   pull_request:
-    branches:
-      - main
-      - maintained
     paths:
       - 'src/**'
       - 'test/**'
@@ -46,7 +43,7 @@ jobs:
       CCACHE_MAXSIZE: 1G
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
 
@@ -73,7 +70,7 @@ jobs:
           fi
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-${{ runner.os }}-${{ github.run_id }}

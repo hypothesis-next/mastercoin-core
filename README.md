@@ -23,8 +23,9 @@ HTTPS progression: touch Bitcoin L1 for sovereign issuance and settlement, and
 move everyday private circulation, atomic swaps, and bilateral commerce to L2.
 
 > **Experimental software:** `main` is an active integration branch (Bitcoin
-> Core 24.1 base; Stage 0 full mainnet replay against `v0.12.0.1` is in
-> progress and not yet completed to chain tip). Use on mainnet at your own risk.
+> Core 24.1 base; the Stage 0 full mainnet replay against `v0.12.0.1`
+> reached chain tip on 17 Dec 2026, and the consensus-hash oracle is not
+> yet published). Use on mainnet at your own risk.
 
 ---
 
@@ -43,7 +44,7 @@ Start with the canonical specification and architecture suite:
 | Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`main`) | Current Maturity |
 | --- | --- | --- | --- |
 | **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` CMake port in progress) | **Built & CI-tested** on `main` |
-| **Mainnet L1 consensus** | Omni `v0.12.0.1` (12 unactivated features left at block `999999`, ~Apr 2027 — [OmniCore #1330](https://github.com/OmniLayer/omnicore/issues/1330)) | Targets 100% `v0.12.0.1` consensus compatibility; `999999` placeholders replaced with `NEVER_ACTIVATED_BLOCK`; `FEATURE_BETTING` & `FEATURE_FEES` retired; `SendToMany` overflow/crash fixes ([#1340](https://github.com/OmniLayer/omnicore/pull/1340), [#1341](https://github.com/OmniLayer/omnicore/pull/1341)) | **Built** (Stage 0 mainnet replay to tip in progress) |
+| **Mainnet L1 consensus** | Omni `v0.12.0.1` (12 unactivated features left at block `999999`, ~Apr 2027 — [OmniCore #1330](https://github.com/OmniLayer/omnicore/issues/1330)) | Targets 100% `v0.12.0.1` consensus compatibility; `999999` placeholders replaced with `NEVER_ACTIVATED_BLOCK`; `FEATURE_BETTING` & `FEATURE_FEES` retired; `SendToMany` overflow/crash fixes ([#1340](https://github.com/OmniLayer/omnicore/pull/1340), [#1341](https://github.com/OmniLayer/omnicore/pull/1341)) | **Built** (Stage 0 mainnet replay reached chain tip 17 Dec 2026; oracle publication held pending the consensus-hash cross-check) |
 | **Desktop & Light Mode** | Classic `omnicore-qt` (full sync required) | **`mastercoin-qt`** (`Mastercoin-Qt`, alias `omnicore-qt`) + **`mastercoin-desktop`**: Quantum (`Alt+0`), Shielded (`Alt+8`), Commerce (`Alt+9`), **`-light` 0-Download Light Mode**, `MCW1` encrypted backups | **Built & GUI-CI tested** |
 | **Quantum-Safe Bitcoin (QSB)** | Not supported | Hash-based `QSB_BLOCK` / `QSB_ID_V2_BLOCK` spend authorization (`qs1`/`qst1`/`qsrt1`, `qsb1` payment codes, encrypted `wallet.dat` persistence, 2-helper Class C spends, public-only GPU grind export) | **Built, gated** (`NEVER_ACTIVATED_BLOCK` on mainnet; audit [#118](https://github.com/mastercoin-MSC/mastercoin-core/issues/118) & Signet [#65](https://github.com/mastercoin-MSC/mastercoin-core/issues/65) open) |
 | **Hybrid-PQ Privacy Layer** | None (all transfers public on L1) | `mastercoin-shielded`: `ML-KEM-768 + X25519` note envelopes, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed compliance disclosure, 2-of-3 Tor quorum, `"MSC1"` L1 anchors | **Built on `main`** (awaiting external crypto audit & multi-operator testnet pilot). Federation pool is **signet/prototype-only**; consensus-enforced pool is design only, not built ([doc](doc/mastercoin/design/SHIELDED-CONSENSUS-POOL.md)) |
@@ -230,10 +231,11 @@ v2 stack.
 
 **Not proven yet (pre-release gates):**
 
-- **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1`
-  (`-reindex` complete; network catch-up passed block 651,728 of 979,904
-  headers as of 12 Dec 2026 — consensus parity to chain tip is not confirmed
-  until catch-up finishes).
+- **Stage 0 consensus-hash oracle publication** — the full mainnet replay
+  of `main` against `v0.12.0.1` completed to chain tip on 17 Dec 2026 with
+  zero mismatches against the embedded checkpoints; publication of the
+  oracle is held pending a consensus-hash cross-check (issue #449);
+  that cross-check is in motion (issue #425).
 - **Independent second-builder Guix attestation**
   ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before
   tagging the first public release.

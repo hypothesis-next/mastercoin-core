@@ -6,10 +6,14 @@
 //!   `SHA-256` collision/second-preimage resistance and `HMAC-SHA256` PRF/preimage security
 //!   (128-bit Grover post-quantum bound).
 //! - **[`NoteOpeningV3`]** (`Drop`-zeroized blinding entropy): commits to `(asset_id, amount,
-//!   owner_pq_root, blinding)` via `SHA256("Mastercoin:NoteCommit:v3\0" || ...)`, eliminating the
-//!   Tier-2/Tier-3 Pedersen discrete-log supply-forgery vector (`log_G(H_asset)`).
+//!   owner_pq_root, prf_seed_hash, blinding)` via `SHA256("Mastercoin:NoteCommit:v3\0" || ...)`.
+//!   Committing the domain-separated hash of the owner's nullifier PRF seed binds the seed to
+//!   the note, so a note cannot be re-spent under fresh seeds for fresh nullifiers; it also
+//!   eliminates the Tier-2/Tier-3 Pedersen discrete-log supply-forgery vector (`log_G(H_asset)`).
 //! - **[`derive_nullifier_v3`]**: domain-separated `HMAC-SHA256` PRF binding the owner's dedicated
-//!   nullifier PRF seed, the 32-byte note commitment, and the 32-bit tree leaf position.
+//!   nullifier PRF seed, the 32-byte note commitment, and the 32-bit tree leaf position. The seed
+//!   is only meaningful because [`ShieldedV3Bundle::verify_with_openings`] checks it against the
+//!   `prf_seed_hash` committed in the note (see [`prf_seed_hash_v3`]).
 //! - **[`NoteMerkleFrontierV3`], [`SparseNoteTreeV3`], and [`NoteMerkleProofV3`]**: depth-20
 //!   (`1,048,576`-note) append-only binary Merkle tree with strict leaf/empty/level domain
 //!   separation and a `640`-byte $O(\text{depth})$ incremental frontier.
@@ -56,6 +60,7 @@ pub const MAX_SHIELDED_V3_OUTPUTS: usize = 8;
 pub const SHIELDED_V3_VERSION: u8 = 3;
 
 const DOMAIN_NOTE_COMMIT_V3: &[u8] = b"Mastercoin:NoteCommit:v3\0";
+const DOMAIN_PRF_SEED_HASH_V3: &[u8] = b"Mastercoin:ShieldedV3:PrfSeedHash:v1\0";
 const DOMAIN_NULLIFIER_PRF_SEED_V3: &[u8] = b"Mastercoin:ShieldedV3:NullifierPrfKey:v1";
 const DOMAIN_NULLIFIER_V3: &[u8] = b"Mastercoin:Nullifier:v3";
 const DOMAIN_EMPTY_LEAF_V3: &[u8] = b"Mastercoin:ShieldedV3:EmptyLeaf:v1\0";
@@ -108,11 +113,14 @@ impl ShieldedV3Network {
 /// Secret note opening for a pure-hash `shielded v3` note commitment.
 ///
 /// Zeroizes `blinding` and `amount` via volatile writes on `Drop` and redacts `blinding` in `Debug`.
+/// `prf_seed_hash` is [`prf_seed_hash_v3`] of the owner's nullifier PRF seed: committing it binds
+/// the seed to the note, so settlement can refuse a spend that presents any other seed.
 #[derive(Clone)]
 pub struct NoteOpeningV3 {
     pub asset_id: u32,
     pub amount: u64,
     pub owner_pq_root: [u8; 32],
+    pub prf_seed_hash: [u8; 32],
     blinding: [u8; 32],
 }
 
@@ -131,6 +139,7 @@ impl fmt::Debug for NoteOpeningV3 {
             .field("asset_id", &self.asset_id)
             .field("amount", &self.amount)
             .field("owner_pq_root", &self.owner_pq_root)
+            .field("prf_seed_hash", &self.prf_seed_hash)
             .field("blinding", &"[redacted]")
             .finish()
     }
@@ -138,10 +147,14 @@ impl fmt::Debug for NoteOpeningV3 {
 
 impl NoteOpeningV3 {
     /// Construct a validated `shielded v3` note opening, scrubbing `blinding` on any error.
+    ///
+    /// `prf_seed_hash` must be [`prf_seed_hash_v3`] of the owner's nullifier PRF seed; it is
+    /// committed in [`Self::commitment`] and re-checked at spend time, binding the seed to the note.
     pub fn new(
         asset_id: u32,
         amount: u64,
         owner_pq_root: [u8; 32],
+        prf_seed_hash: [u8; 32],
         mut blinding: [u8; 32],
     ) -> Result<Self, WireError> {
         if asset_id == 0 {
@@ -163,6 +176,12 @@ impl NoteOpeningV3 {
                 "NoteOpeningV3 owner_pq_root must not be all-zero".into(),
             ));
         }
+        if ct_eq_32(&prf_seed_hash, &[0u8; 32]) {
+            zeroize_bytes(&mut blinding);
+            return Err(WireError::InvalidPayload(
+                "NoteOpeningV3 prf_seed_hash must not be all-zero".into(),
+            ));
+        }
         if ct_eq_32(&blinding, &[0u8; 32]) {
             zeroize_bytes(&mut blinding);
             return Err(WireError::InvalidPayload(
@@ -173,6 +192,7 @@ impl NoteOpeningV3 {
             asset_id,
             amount,
             owner_pq_root,
+            prf_seed_hash,
             blinding,
         })
     }
@@ -198,6 +218,11 @@ impl NoteOpeningV3 {
                 "NoteOpeningV3 owner_pq_root must not be all-zero".into(),
             ));
         }
+        if ct_eq_32(&self.prf_seed_hash, &[0u8; 32]) {
+            return Err(WireError::InvalidPayload(
+                "NoteOpeningV3 prf_seed_hash must not be all-zero".into(),
+            ));
+        }
         if ct_eq_32(&self.blinding, &[0u8; 32]) {
             return Err(WireError::InvalidPayload(
                 "NoteOpeningV3 blinding must not be all-zero".into(),
@@ -206,16 +231,17 @@ impl NoteOpeningV3 {
         Ok(())
     }
 
-    /// Compute `SHA256("Mastercoin:NoteCommit:v3\0" || asset_id_u32_be || amount_u64_be || owner_pq_root_32 || blinding_32)`.
+    /// Compute `SHA256("Mastercoin:NoteCommit:v3\0" || asset_id_u32_be || amount_u64_be || owner_pq_root_32 || prf_seed_hash_32 || blinding_32)`.
     pub fn commitment(&self) -> Result<[u8; 32], WireError> {
         self.validate()?;
         let d_len = DOMAIN_NOTE_COMMIT_V3.len();
-        let mut buf = [0u8; DOMAIN_NOTE_COMMIT_V3.len() + 4 + 8 + 32 + 32];
+        let mut buf = [0u8; DOMAIN_NOTE_COMMIT_V3.len() + 4 + 8 + 32 + 32 + 32];
         buf[..d_len].copy_from_slice(DOMAIN_NOTE_COMMIT_V3);
         buf[d_len..d_len + 4].copy_from_slice(&self.asset_id.to_be_bytes());
         buf[d_len + 4..d_len + 12].copy_from_slice(&self.amount.to_be_bytes());
         buf[d_len + 12..d_len + 44].copy_from_slice(&self.owner_pq_root);
-        buf[d_len + 44..d_len + 76].copy_from_slice(&self.blinding);
+        buf[d_len + 44..d_len + 76].copy_from_slice(&self.prf_seed_hash);
+        buf[d_len + 76..d_len + 108].copy_from_slice(&self.blinding);
         let out = sha256(&buf);
         zeroize_bytes(&mut buf);
         Ok(out)
@@ -236,6 +262,30 @@ pub fn derive_nullifier_prf_seed(
     let raw = hmac_sha256(pq_master_seed.as_bytes(), DOMAIN_NULLIFIER_PRF_SEED_V3);
     let mut raw = raw;
     ZeroizingSeed::from_mut_array(&mut raw)
+}
+
+/// Domain-separated hash of an owner's nullifier PRF seed, committed in every
+/// [`NoteOpeningV3`] so the spend-time seed is bound to the note it claims to open:
+/// `SHA256("Mastercoin:ShieldedV3:PrfSeedHash:v1\0" || nullifier_prf_seed_32)`.
+pub fn prf_seed_hash_v3(nullifier_prf_seed: &ZeroizingSeed) -> [u8; 32] {
+    let d_len = DOMAIN_PRF_SEED_HASH_V3.len();
+    let mut buf = [0u8; DOMAIN_PRF_SEED_HASH_V3.len() + 32];
+    buf[..d_len].copy_from_slice(DOMAIN_PRF_SEED_HASH_V3);
+    buf[d_len..d_len + 32].copy_from_slice(nullifier_prf_seed.as_bytes());
+    let out = sha256(&buf);
+    zeroize_bytes(&mut buf);
+    out
+}
+
+/// Single-use L1 funding reference (`txid:vout`) for a `shielded v3` public deposit.
+///
+/// A bundle with a non-zero `public_deposit_amount` must carry the [`L1DepositId`] of the L1
+/// output that funds it; settlement records each accepted id and refuses any later bundle
+/// that references the same one, so a deposit-only bundle cannot settle twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct L1DepositId {
+    pub txid: [u8; 32],
+    pub vout: u32,
 }
 
 /// Compute the deterministic `shielded v3` nullifier:
@@ -576,6 +626,9 @@ pub struct ShieldedV3AuthorizedInput {
 
 /// Post-algebraic `shielded v3` transfer bundle binding Merkle inclusion, nullifiers, pure-`SHA-256`
 /// `HashMerkleSignature` spend authorization, cross-network replay protection, and public L1 flow.
+///
+/// `l1_deposit_id` is `Some` exactly when `public_deposit_amount` is non-zero: it names the
+/// single-use L1 output funding the deposit, and is covered by [`Self::sighash`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShieldedV3Bundle {
     pub version: u8,
@@ -587,6 +640,7 @@ pub struct ShieldedV3Bundle {
     pub public_deposit_amount: u64,
     pub public_withdraw_amount: u64,
     pub public_binding_context: [u8; 32],
+    pub l1_deposit_id: Option<L1DepositId>,
 }
 
 impl ShieldedV3Bundle {
@@ -635,6 +689,18 @@ impl ShieldedV3Bundle {
         {
             return Err(WireError::InvalidPayload(
                 "ShieldedV3Bundle public deposit/withdraw exceeds MAX_INT_8_BYTES".into(),
+            ));
+        }
+        if self.public_deposit_amount > 0 && self.l1_deposit_id.is_none() {
+            return Err(WireError::InvalidPayload(
+                "ShieldedV3Bundle with non-zero public_deposit_amount must reference its single-use L1DepositId"
+                    .into(),
+            ));
+        }
+        if self.public_deposit_amount == 0 && self.l1_deposit_id.is_some() {
+            return Err(WireError::InvalidPayload(
+                "ShieldedV3Bundle l1_deposit_id must be None when public_deposit_amount is zero"
+                    .into(),
             ));
         }
         if !self.inputs.is_empty() && ct_eq_32(&self.anchor_root, &[0u8; 32]) {
@@ -697,6 +763,8 @@ impl ShieldedV3Bundle {
         let mut preimage = Vec::with_capacity(
             DOMAIN_BUNDLE_SIGHASH_V3.len()
                 + 64
+                + 1
+                + 36
                 + self.inputs.len() * 100
                 + self.output_commitments.len() * 32,
         );
@@ -717,6 +785,14 @@ impl ShieldedV3Bundle {
             preimage.extend_from_slice(out_c);
         }
         preimage.extend_from_slice(&self.public_deposit_amount.to_be_bytes());
+        match &self.l1_deposit_id {
+            None => preimage.push(0),
+            Some(id) => {
+                preimage.push(1);
+                preimage.extend_from_slice(&id.txid);
+                preimage.extend_from_slice(&id.vout.to_be_bytes());
+            }
+        }
         preimage.extend_from_slice(&self.public_withdraw_amount.to_be_bytes());
         preimage.extend_from_slice(&self.public_binding_context);
         Ok(sha256(&preimage))
@@ -753,9 +829,15 @@ impl ShieldedV3Bundle {
         Ok(true)
     }
 
-    /// Full pure-`SHA-256` verification including note openings, nullifier PRF derivation,
-    /// asset-ID binding, and `i64::MAX`-bounded value conservation (used directly for audited /
-    /// bridge settlements and mirroring the exact relation enforced by a `shielded v3` STARK proof).
+    /// Full pure-`SHA-256` verification including note openings, nullifier PRF seed binding,
+    /// nullifier PRF derivation, asset-ID binding, and `i64::MAX`-bounded value conservation (used
+    /// directly for audited / bridge settlements and mirroring the exact relation enforced by a
+    /// `shielded v3` STARK proof).
+    ///
+    /// Each input witness seed is hashed with [`prf_seed_hash_v3`] and compared against the
+    /// `prf_seed_hash` committed in that note's opening, so a note can only be spent with the
+    /// seed it was created for — presenting any other seed fails even though it would derive a
+    /// fresh, unspent nullifier.
     pub fn verify_with_openings(
         &self,
         input_witnesses: &[(NoteOpeningV3, ZeroizingSeed)],
@@ -777,6 +859,9 @@ impl ShieldedV3Bundle {
                 return Ok(false);
             }
             if !ct_eq_32(&opening.owner_pq_root, &inp.owner_pq_root) {
+                return Ok(false);
+            }
+            if !ct_eq_32(&prf_seed_hash_v3(prf_seed), &opening.prf_seed_hash) {
                 return Ok(false);
             }
             if !opening.verify_commitment(&inp.merkle_proof.note_commitment)? {
@@ -829,8 +914,14 @@ mod tests {
             let mut blind = [0u8; 32];
             blind[0] = 0xa0 + idx;
             blind[31] = idx + 1;
-            let op = NoteOpeningV3::new(3, 1_000_000 * ((idx as u64) + 1), owner_kp.root(), blind)
-                .unwrap();
+            let op = NoteOpeningV3::new(
+                3,
+                1_000_000 * ((idx as u64) + 1),
+                owner_kp.root(),
+                [0x5e; 32],
+                blind,
+            )
+            .unwrap();
             let c = op.commitment().unwrap();
             let (p1, r1) = frontier.append(c).unwrap();
             let (p2, r2) = sparse.append(c).unwrap();
@@ -872,10 +963,17 @@ mod tests {
         let mut alice_kp = HashMerkleKeypair::from_zeroizing_seed(&alice_seed, 3).unwrap();
         let bob_kp = HashMerkleKeypair::from_zeroizing_seed(&bob_seed, 2).unwrap();
         let alice_prf = derive_nullifier_prf_seed(&alice_seed).unwrap();
+        let bob_prf = derive_nullifier_prf_seed(&bob_seed).unwrap();
+        let alice_prf_hash = prf_seed_hash_v3(&alice_prf);
+        let bob_prf_hash = prf_seed_hash_v3(&bob_prf);
 
         // Alice holds two shielded notes of asset #3 (60.0 + 40.0 = 100.0 units)
-        let in_op_0 = NoteOpeningV3::new(3, 60_0000_0000, alice_kp.root(), [0x11; 32]).unwrap();
-        let in_op_1 = NoteOpeningV3::new(3, 40_0000_0000, alice_kp.root(), [0x22; 32]).unwrap();
+        let in_op_0 =
+            NoteOpeningV3::new(3, 60_0000_0000, alice_kp.root(), alice_prf_hash, [0x11; 32])
+                .unwrap();
+        let in_op_1 =
+            NoteOpeningV3::new(3, 40_0000_0000, alice_kp.root(), alice_prf_hash, [0x22; 32])
+                .unwrap();
         let c_in_0 = in_op_0.commitment().unwrap();
         let c_in_1 = in_op_1.commitment().unwrap();
 
@@ -889,8 +987,12 @@ mod tests {
         assert_ne!(nf_0, nf_1);
 
         // Alice pays 75.0 to Bob in-pool, keeps 15.0 shielded change, and withdraws 10.0 to L1
-        let out_bob = NoteOpeningV3::new(3, 75_0000_0000, bob_kp.root(), [0x33; 32]).unwrap();
-        let out_chg = NoteOpeningV3::new(3, 15_0000_0000, alice_kp.root(), [0x44; 32]).unwrap();
+        let out_bob =
+            NoteOpeningV3::new(3, 75_0000_0000, bob_kp.root(), bob_prf_hash, [0x33; 32])
+                .unwrap();
+        let out_chg =
+            NoteOpeningV3::new(3, 15_0000_0000, alice_kp.root(), alice_prf_hash, [0x44; 32])
+                .unwrap();
         let c_out_bob = out_bob.commitment().unwrap();
         let c_out_chg = out_chg.commitment().unwrap();
 
@@ -919,6 +1021,7 @@ mod tests {
             public_deposit_amount: 0,
             public_withdraw_amount: 10_0000_0000,
             public_binding_context: sha256(b"l1-withdraw-qs1q..."),
+            l1_deposit_id: None,
         };
 
         let sighash = bundle.sighash().unwrap();
@@ -948,7 +1051,8 @@ mod tests {
 
         // 2. Cross-asset confusion attempt (output committed under asset #1 instead of asset #3) MUST fail!
         let wrong_asset_out =
-            NoteOpeningV3::new(1, 75_0000_0000, bob_kp.root(), [0x33; 32]).unwrap();
+            NoteOpeningV3::new(1, 75_0000_0000, bob_kp.root(), bob_prf_hash, [0x33; 32])
+                .unwrap();
         assert!(!bundle
             .verify_with_openings(
                 &input_witnesses,

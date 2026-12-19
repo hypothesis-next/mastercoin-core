@@ -41,7 +41,7 @@ use crate::json::{obj, parse_json, Json};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const COLAB_NOTEBOOK_URL: &str =
-    "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/maintained/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
+    "https://colab.research.google.com/github/mastercoin-MSC/mastercoin-core/blob/main/contrib/mastercoin/qsb/qsb_colab_grinder.ipynb";
 
 pub(crate) const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "preimage",
@@ -624,6 +624,22 @@ fn tool_definitions() -> Vec<Json> {
             ),
         ),
         tool_def(
+            "omni_get_active_markets",
+            "List live MetaDEx markets with open trading activity via omni_getactivemarkets (read-only).",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "omni_get_orderbook",
+            "Query the MetaDEx orderbook for a property ID, optionally against a desired property ID, via omni_getorderbook (read-only).",
+            schema_obj(
+                vec![
+                    ("property_id", prop_num("Omni property ID offered (1..=4294967295)")),
+                    ("property_id_desired", prop_num("Optional desired Omni property ID (1..=4294967295)")),
+                ],
+                vec!["property_id"],
+            ),
+        ),
+        tool_def(
             "omni_get_nfts",
             "Query confirmed non-fungible tokens (NFTs) owned by a Bitcoin address via omni_getnonfungibletokens.",
             schema_obj(
@@ -705,6 +721,8 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "commerce_verify_operator_bond" => tool_commerce_verify_operator_bond(args, cfg),
         "commerce_get_balance" => tool_commerce_get_balance(args, cfg),
         "omni_get_peg_status" => tool_omni_get_peg_status(args, cfg),
+        "omni_get_active_markets" => tool_omni_get_active_markets(cfg),
+        "omni_get_orderbook" => tool_omni_get_orderbook(args, cfg),
         "omni_get_nfts" => tool_omni_get_nfts(args, cfg),
         "omni_list_proposals" => tool_omni_list_proposals(args, cfg),
         "omni_get_proposal" => tool_omni_get_proposal(args, cfg),
@@ -1557,6 +1575,38 @@ fn tool_omni_get_peg_status(args: &Json, cfg: &McpConfig) -> (bool, String) {
     }
 }
 
+fn tool_omni_get_active_markets(cfg: &McpConfig) -> (bool, String) {
+    match rpc_call(cfg, "omni_getactivemarkets", "[]") {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_getactivemarkets failed: {}", e)),
+    }
+}
+
+fn tool_omni_get_orderbook(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let Some(v) = args.get("property_id") else {
+        return (true, "missing required parameter 'property_id'".to_string());
+    };
+    let property_id = match parse_strict_u32(v, 1, u32::MAX, "property_id") {
+        Ok(n) => n,
+        Err(e) => return (true, e),
+    };
+    let mut param_items = vec![Json::Number(property_id as f64)];
+    if let Some(v) = args.get("property_id_desired") {
+        if !matches!(v, Json::Null) {
+            let desired = match parse_strict_u32(v, 1, u32::MAX, "property_id_desired") {
+                Ok(n) => n,
+                Err(e) => return (true, e),
+            };
+            param_items.push(Json::Number(desired as f64));
+        }
+    }
+    let params = Json::Array(param_items).to_json_string();
+    match rpc_call(cfg, "omni_getorderbook", &params) {
+        Ok(raw) => (false, raw),
+        Err(e) => (true, format!("omni_getorderbook failed: {}", e)),
+    }
+}
+
 fn tool_omni_get_nfts(args: &Json, cfg: &McpConfig) -> (bool, String) {
     let Some(raw_addr) = args.get("address").and_then(Json::as_str) else {
         return (true, "missing required parameter 'address'".to_string());
@@ -2113,7 +2163,7 @@ mod tests {
         let rpc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let rpc_addr = rpc_listener.local_addr().unwrap();
         let rpc_thread = thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..6 {
                 if let Ok((mut s, _)) = rpc_listener.accept() {
                     let mut buf = [0u8; 4096];
                     let n = s.read(&mut buf).unwrap_or(0);
@@ -2122,6 +2172,18 @@ mod tests {
                         && req.contains(r#""params":[7]"#)
                     {
                         r#"{"result":{"propertyid":7,"bonded":true,"coverage_bps":15000},"error":null,"id":1}"#
+                    } else if req.contains(r#""method":"omni_getactivemarkets""#)
+                        && req.contains(r#""params":[]"#)
+                    {
+                        r#"{"result":[{"propertyid":1,"propertyiddesired":2}],"error":null,"id":1}"#
+                    } else if req.contains(r#""method":"omni_getorderbook""#)
+                        && req.contains(r#""params":[1,2]"#)
+                    {
+                        r#"{"result":{"bids":[{"amount":"3.00000000"}],"asks":[]},"error":null,"id":1}"#
+                    } else if req.contains(r#""method":"omni_getorderbook""#)
+                        && req.contains(r#""params":[1]"#)
+                    {
+                        r#"{"result":{"bids":[{"amount":"3.00000000"}],"asks":[]},"error":null,"id":1}"#
                     } else if req.contains(r#""method":"omni_getnonfungibletokens""#)
                         && req.contains(r#""params":["1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",42]"#)
                     {
@@ -2158,6 +2220,8 @@ mod tests {
             "commerce_get_balance",
             "omni_get_peg_status",
             "omni_get_nfts",
+            "omni_get_active_markets",
+            "omni_get_orderbook",
         ] {
             assert!(list_resp.contains(name), "missing tool {name} in tools/list");
         }
@@ -2224,6 +2288,31 @@ mod tests {
         assert!(r_nft2.contains("\"isError\":false"), "got: {r_nft2}");
         assert!(r_nft2.contains("42"), "got: {r_nft2}");
 
+        // 6b. omni_get_active_markets and omni_get_orderbook
+        let r_mkt = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"omni_get_active_markets","arguments":{}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_mkt.contains("\"isError\":false"), "got: {r_mkt}");
+        assert!(r_mkt.contains("propertyiddesired"), "got: {r_mkt}");
+
+        let r_book1 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":1}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_book1.contains("\"isError\":false"), "got: {r_book1}");
+        assert!(r_book1.contains("3.00000000"), "got: {r_book1}");
+
+        let r_book2 = handle_mcp_line(
+            r#"{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":1,"property_id_desired":2}}}"#,
+            &cfg,
+        )
+        .unwrap();
+        assert!(r_book2.contains("\"isError\":false"), "got: {r_book2}");
+        assert!(r_book2.contains("3.00000000"), "got: {r_book2}");
+
         // 7. Adversarial input rejections (CRLF/query injection, fractional, out-of-range)
         for bad_call in [
             r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"commerce_verify_operator_bond","arguments":{"address":"1EXo\r\nInjected: 1"}}}"#,
@@ -2233,6 +2322,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"commerce_get_balance","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","property_id":0}}}"#,
             r#"{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"omni_get_peg_status","arguments":{"property_id":-1}}}"#,
             r#"{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"omni_get_nfts","arguments":{"address":"1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P","property_id":1.5}}}"#,
+            r#"{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":39,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":-1}}}"#,
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":1.5}}}"#,
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"omni_get_orderbook","arguments":{"property_id":1,"property_id_desired":0}}}"#,
         ] {
             let resp = handle_mcp_line(bad_call, &cfg).unwrap();
             assert!(resp.contains("\"isError\":true"), "expected error for {bad_call}, got: {resp}");

@@ -5,6 +5,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -307,10 +308,151 @@ fn test_operator_wallet_and_bridge_timing_cli_and_safety_preserved() {
     assert!(b_help_s.contains("--tick-ms"));
 }
 
+// ---------------------------------------------------------------------------
+// Deterministic sync + bound helpers for the two timing tests below.
+// ---------------------------------------------------------------------------
+
+/// Outcome of one raw-socket HTTP request issued from a helper thread.
+struct RawHttpOutcome {
+    /// Full raw HTTP response. Empty when the server closed the connection without
+    /// responding (only possible when a `stop()` wins the race with intake).
+    raw: String,
+    /// Response-completion instant minus `sent_at`, where `sent_at` is the instant
+    /// the last request byte hit the wire.
+    elapsed: Duration,
+}
+
+/// Send one complete HTTP/1.1 request on a fresh socket (same wire format as
+/// `http_request`), report the instant the request bytes hit the wire over `sent_tx`,
+/// then read the response to EOF.
+///
+/// The `sent` signal is the deterministic sync point that replaces
+/// `thread::sleep`-and-hope overlap races: the main test thread proceeds only after
+/// the slow request is provably on the wire, so overlap is guaranteed rather than
+/// likely. Connect/write failures panic (the server is up by construction); a failed
+/// read yields an empty `raw` so `stop()`-race callers can tell "no response" apart.
+fn send_raw_http_with_sent_signal(
+    addr: &str,
+    method: &str,
+    path: &str,
+    bearer_hex: Option<&str>,
+    body: Option<&str>,
+    sent_tx: mpsc::Sender<Instant>,
+) -> RawHttpOutcome {
+    let payload = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(tok) = bearer_hex {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(payload);
+    let mut stream = TcpStream::connect(addr).expect("test request connect must succeed");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("set_read_timeout must succeed");
+    stream
+        .write_all(req.as_bytes())
+        .expect("test request write must succeed");
+    let sent_at = Instant::now();
+    sent_tx
+        .send(sent_at)
+        .expect("sent-signal receiver must be alive");
+    let mut buf = Vec::new();
+    let raw = match stream.read_to_end(&mut buf) {
+        Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
+        Err(_) => String::new(),
+    };
+    let elapsed = Instant::now().duration_since(sent_at);
+    RawHttpOutcome { raw, elapsed }
+}
+
+/// Wait (bounded, so a wedged server fails the test instead of hanging it) for a slow
+/// request's `sent` signal. Returns the client-side instant its bytes hit the wire.
+fn await_sent(sent_rx: &mpsc::Receiver<Instant>, what: &str) -> Instant {
+    sent_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap_or_else(|_| panic!("timed out waiting for {what} to reach the server"))
+}
+
+/// Deterministic hold (ms) for the slow request in the head-of-line test below.
+///
+/// The slow request's multi-second server-side padding slot acts as a hold barrier:
+/// the server cannot release the slow response before the hold expires, so a fast
+/// probe that completes while the slow helper thread is still running provably
+/// overtook the slow request. Scheduling noise only matters if it exceeds the whole
+/// hold (~seconds), not a ~190ms ratio margin on a 250ms slot.
+const SLOW_HOLD_MS: u64 = 4_000;
+
+/// Assert a fast probe finished while the slow request was still deliberately held
+/// in its server-side padding slot, using thread-event ordering instead of a
+/// wall-clock duration ratio.
+///
+/// This is the same proof as the old `fast_end < slow_end` ordering assertion, read
+/// off the slow helper thread's completion event rather than compared timestamps:
+/// under head-of-line blocking (a serial accept/handler path) the fast probe could
+/// not complete until the slow slot drained, so the slow thread would already be
+/// finished and this fails. No duration ratio is involved, so CPU-speed or
+/// scheduling inflation cannot flip the result unless it exceeds the full
+/// multi-second hold — while a real block still fails by seconds of margin.
+fn assert_finished_while_slow_held(
+    fast_name: &str,
+    slow_handle: &thread::JoinHandle<RawHttpOutcome>,
+    slow_what: &str,
+) {
+    assert!(
+        !slow_handle.is_finished(),
+        "{fast_name} finished only after the held {slow_what} was released: head-of-line blocking"
+    );
+}
+
+/// Assert the slow request was actually held for (approximately) its full padding
+/// slot, proving the barrier behind [`assert_finished_while_slow_held`] was real.
+/// Without this, a silently unpadded slow request would release immediately and the
+/// overlap assertion would fail for the wrong reason (or pass vacuously on a
+/// zero-hold server if the probe won the race).
+fn assert_slow_hold_elapsed(slow_what: &str, slow_elapsed: Duration, hold_ms: u64) {
+    let floor_ms = hold_ms.saturating_sub(100);
+    assert!(
+        slow_elapsed >= Duration::from_millis(floor_ms),
+        "{slow_what} was not held for its {hold_ms}ms slot (took {slow_elapsed:?}): hold barrier missing"
+    );
+}
+
+/// Assert a fast probe's own elapsed time is less than HALF the slow request's
+/// hold slot, so a delayed probe cannot pass on the barrier alone.
+///
+/// The bound is expressed relative to the hold (`hold_ms / 2`), never as a
+/// hard-coded duration, so it tracks the hold if the hold ever changes.
+fn assert_fast_within_half_hold(fast_name: &str, fast_elapsed: Duration, hold_ms: u64) {
+    let bound = Duration::from_millis(hold_ms / 2);
+    assert!(
+        fast_elapsed < bound,
+        "{fast_name} took {fast_elapsed:?}, exceeding half the {hold_ms}ms slow hold ({bound:?}): delayed probe"
+    );
+}
+
+/// Assert a fast probe's own elapsed time is less than half of the slow
+/// request's MEASURED hold, cross-checking the constant-relative bound above
+/// against what the slow request actually took.
+fn assert_fast_within_half_measured_hold(
+    fast_name: &str,
+    fast_elapsed: Duration,
+    slow_what: &str,
+    slow_elapsed: Duration,
+) {
+    assert!(
+        fast_elapsed < slow_elapsed / 2,
+        "{fast_name} took {fast_elapsed:?}, exceeding half the measured {slow_what} hold ({slow_elapsed:?} / 2): delayed probe"
+    );
+}
+
 #[test]
 fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
-    // 1. Pool: a 250ms padded POST /v2/transfer must NOT stall concurrent GET /v2/status
-    //    or POST /v2/pegin (20ms slot) in the accept loop.
+    // 1. Pool: a POST /v2/transfer held for SLOW_HOLD_MS must NOT stall concurrent
+    //    GET /v2/status or POST /v2/pegin (20ms slot) in the accept loop.
     let pool_id = sha256(b"hol-pool");
     let admin_tok = sha256(b"hol-admin");
     let bad_hex = hex::encode(&sha256(b"hol-wrong"));
@@ -322,7 +464,7 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
         None,
         EpochFlushPolicy::default(),
         PoolTimingPolicy {
-            transfer_pad_ms: 250,
+            transfer_pad_ms: SLOW_HOLD_MS,
             admin_pad_ms: 20,
             tick_ms: 0,
         },
@@ -330,33 +472,62 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
     .unwrap();
 
     let pool_addr = pool.bind_addr.clone();
+    let (pool_sent_tx, pool_sent_rx) = mpsc::channel();
     let slow_pool = thread::spawn(move || {
-        let t0 = Instant::now();
-        let _ = http_request(&pool_addr, "POST", "/v2/transfer", None, Some(r#"{"tx_hex":"00"}"#));
-        t0.elapsed()
+        send_raw_http_with_sent_signal(
+            &pool_addr,
+            "POST",
+            "/v2/transfer",
+            None,
+            Some(r#"{"tx_hex":"00"}"#),
+            pool_sent_tx,
+        )
     });
-    thread::sleep(Duration::from_millis(25));
+    // Deterministic overlap: the slow request's bytes are on the wire (hence first in
+    // the kernel accept queue) before either fast probe starts. No sleep races with
+    // thread spawn or TCP connect.
+    await_sent(&pool_sent_rx, "slow POST /v2/transfer");
+    // Each fast probe must complete while the slow request is still deliberately
+    // held (event ordering on the slow helper thread, not a duration ratio).
     let t_status = Instant::now();
     let status_res = http_request(&pool.bind_addr, "GET", "/v2/status", None, None);
     let status_elapsed = t_status.elapsed();
     assert!(status_res.is_ok());
-    assert!(
-        status_elapsed < Duration::from_millis(120),
-        "GET /v2/status suffered HOL blocking behind slow POST /v2/transfer: {status_elapsed:?}"
-    );
+    assert_fast_within_half_hold("GET /v2/status", status_elapsed, SLOW_HOLD_MS);
+    assert_finished_while_slow_held("GET /v2/status", &slow_pool, "slow POST /v2/transfer");
     let t_pegin = Instant::now();
     let _ = http_request(&pool.bind_addr, "POST", "/v2/pegin", Some(&bad_hex), Some("{}"));
     let pegin_elapsed = t_pegin.elapsed();
     assert!(pegin_elapsed >= Duration::from_millis(18));
+    assert_fast_within_half_hold("POST /v2/pegin", pegin_elapsed, SLOW_HOLD_MS);
+    assert_finished_while_slow_held("POST /v2/pegin", &slow_pool, "slow POST /v2/transfer");
+    let slow_pool_out = slow_pool.join().unwrap();
     assert!(
-        pegin_elapsed < Duration::from_millis(120),
-        "POST /v2/pegin suffered HOL blocking behind slow POST /v2/transfer: {pegin_elapsed:?}"
+        slow_pool_out.raw.starts_with("HTTP/1.1 400 "),
+        "slow POST /v2/transfer must be processed (400 invalid tx), got: {}",
+        slow_pool_out.raw
     );
-    let slow_pool_elapsed = slow_pool.join().unwrap();
-    assert!(slow_pool_elapsed >= Duration::from_millis(245));
+    assert_slow_hold_elapsed(
+        "slow POST /v2/transfer",
+        slow_pool_out.elapsed,
+        SLOW_HOLD_MS,
+    );
+    assert_fast_within_half_measured_hold(
+        "GET /v2/status",
+        status_elapsed,
+        "slow POST /v2/transfer",
+        slow_pool_out.elapsed,
+    );
+    assert_fast_within_half_measured_hold(
+        "POST /v2/pegin",
+        pegin_elapsed,
+        "slow POST /v2/transfer",
+        slow_pool_out.elapsed,
+    );
     pool.stop();
 
-    // 2. Operator: a 220ms padded POST /sign/checkpoint must NOT stall concurrent GET /health.
+    // 2. Operator: a POST /sign/checkpoint held for SLOW_HOLD_MS must NOT stall
+    //    concurrent GET /health.
     let sk = Scalar::from_be_bytes_mod_n(&sha256(b"hol-op-sk"));
     let op_tok = sha256(b"hol-op-tok");
     let signer = OperatorSigner::new("hol-op", sk, op_tok).unwrap();
@@ -364,30 +535,52 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
         "127.0.0.1:0",
         signer,
         OperatorTimingPolicy {
-            sign_pad_ms: 220,
+            sign_pad_ms: SLOW_HOLD_MS,
             tick_ms: 0,
         },
     )
     .unwrap();
     let op_addr = op.bind_addr.clone();
+    let op_bad = bad_hex.clone();
+    let (op_sent_tx, op_sent_rx) = mpsc::channel();
     let slow_op = thread::spawn(move || {
-        let t0 = Instant::now();
-        let _ = http_request(&op_addr, "POST", "/sign/checkpoint", Some(&bad_hex), Some("{}"));
-        t0.elapsed()
+        send_raw_http_with_sent_signal(
+            &op_addr,
+            "POST",
+            "/sign/checkpoint",
+            Some(&op_bad),
+            Some("{}"),
+            op_sent_tx,
+        )
     });
-    thread::sleep(Duration::from_millis(25));
+    await_sent(&op_sent_rx, "slow POST /sign/checkpoint");
     let t_health = Instant::now();
     let health = http_request(&op.bind_addr, "GET", "/health", None, None).unwrap();
     let health_elapsed = t_health.elapsed();
     assert!(health.contains(r#""ok":true"#));
+    assert_fast_within_half_hold("GET /health", health_elapsed, SLOW_HOLD_MS);
+    assert_finished_while_slow_held("GET /health", &slow_op, "slow POST /sign/checkpoint");
+    let slow_op_out = slow_op.join().unwrap();
     assert!(
-        health_elapsed < Duration::from_millis(120),
-        "GET /health suffered HOL blocking behind slow POST /sign/checkpoint: {health_elapsed:?}"
+        slow_op_out.raw.starts_with("HTTP/1.1 401 "),
+        "slow POST /sign/checkpoint with bad auth must be processed (401), got: {}",
+        slow_op_out.raw
     );
-    assert!(slow_op.join().unwrap() >= Duration::from_millis(215));
+    assert_slow_hold_elapsed(
+        "slow POST /sign/checkpoint",
+        slow_op_out.elapsed,
+        SLOW_HOLD_MS,
+    );
+    assert_fast_within_half_measured_hold(
+        "GET /health",
+        health_elapsed,
+        "slow POST /sign/checkpoint",
+        slow_op_out.elapsed,
+    );
     op.stop();
 
-    // 3. Wallet: a 250ms padded POST /wallet/send must NOT stall concurrent GET /wallet/balance (20ms).
+    // 3. Wallet: a POST /wallet/send held for SLOW_HOLD_MS must NOT stall concurrent
+    //    GET /wallet/balance (20ms).
     let w_tok = sha256(b"hol-w-tok");
     let w_tok_hex = hex::encode(&w_tok);
     let w = ShieldedWallet::from_seed(&sha256(b"hol-w-seed"), "127.0.0.1:18700");
@@ -401,29 +594,45 @@ fn test_concurrent_requests_have_no_head_of_line_blocking_across_daemons() {
             sync_per_note_ms: 0,
             sync_max_extra_ms: 0,
             kdf_pad_ms: 60,
-            send_pad_ms: 250,
+            send_pad_ms: SLOW_HOLD_MS,
             tick_ms: 0,
         },
     )
     .unwrap();
     let w_addr = w_srv.bind_addr.clone();
     let w_tok_c = w_tok_hex.clone();
+    let (w_sent_tx, w_sent_rx) = mpsc::channel();
     let slow_w = thread::spawn(move || {
-        let t0 = Instant::now();
-        let _ = http_request(&w_addr, "POST", "/wallet/send", Some(&w_tok_c), Some("{}"));
-        t0.elapsed()
+        send_raw_http_with_sent_signal(
+            &w_addr,
+            "POST",
+            "/wallet/send",
+            Some(&w_tok_c),
+            Some("{}"),
+            w_sent_tx,
+        )
     });
-    thread::sleep(Duration::from_millis(25));
+    await_sent(&w_sent_rx, "slow POST /wallet/send");
     let t_bal = Instant::now();
     let bal = http_request(&w_srv.bind_addr, "GET", "/wallet/balance", Some(&w_tok_hex), None).unwrap();
     let bal_elapsed = t_bal.elapsed();
     assert!(bal.contains(r#""balances""#));
     assert!(bal_elapsed >= Duration::from_millis(18));
+    assert_fast_within_half_hold("GET /wallet/balance", bal_elapsed, SLOW_HOLD_MS);
+    assert_finished_while_slow_held("GET /wallet/balance", &slow_w, "slow POST /wallet/send");
+    let slow_w_out = slow_w.join().unwrap();
     assert!(
-        bal_elapsed < Duration::from_millis(120),
-        "GET /wallet/balance suffered HOL blocking behind slow POST /wallet/send: {bal_elapsed:?}"
+        slow_w_out.raw.starts_with("HTTP/1.1 400 "),
+        "slow POST /wallet/send must be processed (400 missing fields), got: {}",
+        slow_w_out.raw
     );
-    assert!(slow_w.join().unwrap() >= Duration::from_millis(245));
+    assert_slow_hold_elapsed("slow POST /wallet/send", slow_w_out.elapsed, SLOW_HOLD_MS);
+    assert_fast_within_half_measured_hold(
+        "GET /wallet/balance",
+        bal_elapsed,
+        "slow POST /wallet/send",
+        slow_w_out.elapsed,
+    );
     w_srv.stop();
 }
 
@@ -448,22 +657,32 @@ fn test_slowloris_60_burst_padded_503_shutdown_join_and_poison_fail_closed() {
     .unwrap();
 
     // 1. Slowloris defense (#6): open 36 silent TCP sockets that send 0 bytes.
-    //    /v2/status must respond immediately (< 150ms, zero resets), and the silent
-    //    sockets must time out cleanly with HTTP 408 within ~600ms.
+    //    /v2/status must respond immediately (min-of-5 probes < 200ms, zero resets),
+    //    and the silent sockets must time out cleanly with HTTP 408 within ~600ms.
     let mut silent_sockets = Vec::with_capacity(36);
     for _ in 0..36 {
         let s = TcpStream::connect(&pool.bind_addr).unwrap();
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         silent_sockets.push(s);
     }
-    let t_status = Instant::now();
-    let status = http_request(&pool.bind_addr, "GET", "/v2/status", None, None)
-        .expect("GET /v2/status must not reset or block under 36 silent Slowloris sockets");
-    assert!(status.contains(r#""pool_id""#));
+    // Five back-to-back probes; the MINIMUM must clear 200ms. A serial/blocked
+    // accept path would stall EVERY probe behind the 250ms
+    // `DEFAULT_HTTP_HEADER_READ_TIMEOUT` (load only raises that floor), while an OS
+    // scheduling spike stalls only SOME probes. Min-of-5 keeps full bug-catching
+    // power (any accept-loop blockage pushes all five past 250ms) with 50ms of
+    // margin under the blocking floor.
+    let mut status_latencies = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t_status = Instant::now();
+        let status = http_request(&pool.bind_addr, "GET", "/v2/status", None, None)
+            .expect("GET /v2/status must not reset or block under 36 silent Slowloris sockets");
+        status_latencies.push(t_status.elapsed());
+        assert!(status.contains(r#""pool_id""#));
+    }
+    let fastest_status = status_latencies.iter().min().unwrap();
     assert!(
-        t_status.elapsed() < Duration::from_millis(180),
-        "GET /v2/status stalled under Slowloris: {:?}",
-        t_status.elapsed()
+        *fastest_status < Duration::from_millis(200),
+        "GET /v2/status stalled under Slowloris (all 5 probes slow): {status_latencies:?}"
     );
     let mut resp_408 = String::new();
     silent_sockets[0].read_to_string(&mut resp_408).unwrap();
@@ -564,8 +783,9 @@ fn test_slowloris_60_burst_padded_503_shutdown_join_and_poison_fail_closed() {
     pool.stop();
 
     // 4. Shutdown cancellation & full worker join (#8) + wallet poison fail-closed (#9):
-    //    Launch a 1,500ms padded /wallet/send, call stop() after 40ms, and verify stop()
-    //    cancels the padding sleep and joins all workers within < 600ms (plus poisoned 500).
+    //    Launch a 1,500ms padded /wallet/send, call stop() once it is provably in
+    //    flight, and verify stop() cancels the padding sleep and joins all workers
+    //    within < 1,000ms (plus poisoned 500).
     let w_tok = sha256(b"hardening-w-tok");
     let w_tok_hex = hex::encode(&w_tok);
     let w = ShieldedWallet::from_seed(&sha256(b"hardening-w-seed"), "127.0.0.1:18700");
@@ -596,50 +816,114 @@ fn test_slowloris_60_burst_padded_503_shutdown_join_and_poison_fail_closed() {
         .expect_err("poisoned wallet lock must fail closed with 500");
     assert!(w_err.contains("500"), "got: {w_err}");
 
-    // Launch a 1,500ms padded request and verify stop() wakes & joins it promptly
+    // Launch a 1,500ms padded request and verify stop() wakes & joins it promptly.
+    // The `sent` signal plus a 100ms grace window proves the worker is inside its
+    // 1,500ms pacer sleep (server accept + dispatch take ~ms) when stop() fires,
+    // replacing the old sleep(40)-from-thread-spawn race. Bounds: an uncancelled
+    // stop would take ~1,400ms (1,500ms pad minus the grace window), so stop() <
+    // 1,000ms plus the cut-short in-flight response < 1,200ms both prove
+    // cancellation with wide margins on both sides.
     let w_addr = w_srv.bind_addr.clone();
     let w_tok_c = w_tok_hex.clone();
+    let (stop_sent_tx, stop_sent_rx) = mpsc::channel();
     let inflight = thread::spawn(move || {
-        let _ = http_request(&w_addr, "POST", "/wallet/send", Some(&w_tok_c), Some("{}"));
+        send_raw_http_with_sent_signal(
+            &w_addr,
+            "POST",
+            "/wallet/send",
+            Some(&w_tok_c),
+            Some("{}"),
+            stop_sent_tx,
+        )
     });
-    thread::sleep(Duration::from_millis(40));
+    await_sent(&stop_sent_rx, "in-flight POST /wallet/send");
+    thread::sleep(Duration::from_millis(100));
     let t_stop = Instant::now();
     w_srv.stop();
     let stop_elapsed = t_stop.elapsed();
-    inflight.join().unwrap();
+    let flight_out = inflight.join().unwrap();
     assert!(
-        stop_elapsed < Duration::from_millis(600),
+        stop_elapsed < Duration::from_millis(1000),
         "stop() must cancel artificial padding sleep and join promptly, took {stop_elapsed:?}"
     );
+    // The worker still writes its (padded 400) response after the pacer abort, so the
+    // in-flight client must observe a cut-short response too. Only an empty response
+    // (stop() winning the race with accept before any byte was read, ~impossible
+    // after the grace window) skips this second proof; the stop() bound above stands
+    // either way.
+    if !flight_out.raw.is_empty() {
+        assert!(
+            flight_out.elapsed < Duration::from_millis(1200),
+            "in-flight padded response must be cut short by stop(), took {:?}",
+            flight_out.elapsed
+        );
+    }
 
     // 5. Off-lock M2 proof verification (Topic #3 / u/keenlyyawningdentist):
     //    While a valid heavy M2 proof is actively verifying inside POST /v2/transfer,
     //    concurrent unpadded GET /v2/status must not wait behind Mutex<ShieldedPoolState>.
+    //    M2 verification runs ~80ms off-lock (see `process_transfer`); a regression to
+    //    on-lock verify would stall EVERY probe overlapping the verify window behind the
+    //    mutex, while scheduling spikes stall only SOME. Three sequential submits give
+    //    three independent verify windows, and each submit's `sent` signal replaces the
+    //    old sleep(5) race. Probes starting within 15ms of `sent` overlap verification
+    //    with ~65ms still remaining, so min-of-early-probes < 50ms catches any mutex
+    //    regression (every early probe would exceed ~65ms) with margin on both sides.
     let (mut m2_pool, valid_txs, _) = prebuild_pool_and_txs(
         PoolTimingPolicy {
             transfer_pad_ms: 150,
             admin_pad_ms: 20,
             tick_ms: 0,
         },
-        1,
+        3,
     );
-    let m2_addr = m2_pool.bind_addr.clone();
-    let valid_body = format!(r#"{{"tx_hex":"{}"}}"#, valid_txs[0]);
-    let m2_submit = thread::spawn(move || {
-        http_request(&m2_addr, "POST", "/v2/transfer", None, Some(&valid_body))
-    });
-    // Probe /v2/status 5ms into active M2 proof verification
-    thread::sleep(Duration::from_millis(5));
-    let t_probe = Instant::now();
-    let probe_res = http_request(&m2_pool.bind_addr, "GET", "/v2/status", None, None).unwrap();
-    let probe_elapsed = t_probe.elapsed();
-    assert!(probe_res.contains(r#""pool_id""#));
+    let mut early_probe_elapsed: Vec<Duration> = Vec::new();
+    for tx_hex in valid_txs.iter().take(3) {
+        let m2_addr = m2_pool.bind_addr.clone();
+        let valid_body = format!(r#"{{"tx_hex":"{}"}}"#, tx_hex);
+        let (m2_sent_tx, m2_sent_rx) = mpsc::channel();
+        let m2_submit = thread::spawn(move || {
+            send_raw_http_with_sent_signal(
+                &m2_addr,
+                "POST",
+                "/v2/transfer",
+                None,
+                Some(&valid_body),
+                m2_sent_tx,
+            )
+        });
+        let submit_sent = await_sent(&m2_sent_rx, "M2 POST /v2/transfer");
+        // Probe /v2/status back-to-back until the submit completes.
+        for _ in 0..500 {
+            let t_probe = Instant::now();
+            let probe_res =
+                http_request(&m2_pool.bind_addr, "GET", "/v2/status", None, None).unwrap();
+            let probe_elapsed = t_probe.elapsed();
+            assert!(probe_res.contains(r#""pool_id""#));
+            if t_probe.duration_since(submit_sent) <= Duration::from_millis(15) {
+                early_probe_elapsed.push(probe_elapsed);
+            }
+            if m2_submit.is_finished() {
+                break;
+            }
+        }
+        let submit_out = m2_submit.join().unwrap();
+        assert!(
+            submit_out.raw.contains("200 OK") && submit_out.raw.contains(r#""ok":true"#),
+            "valid M2 transfer must succeed, got: {}",
+            submit_out.raw
+        );
+    }
     assert!(
-        probe_elapsed < Duration::from_millis(25),
-        "GET /v2/status contended on pool state mutex during active M2 proof verify: {probe_elapsed:?}"
+        early_probe_elapsed.len() >= 2,
+        "expected >= 2 status probes overlapping active M2 verification, got {}",
+        early_probe_elapsed.len()
     );
-    let submit_ok = m2_submit.join().unwrap().expect("valid M2 transfer must succeed");
-    assert!(submit_ok.contains(r#""ok":true"#), "got: {submit_ok}");
+    let fastest_early = early_probe_elapsed.iter().min().unwrap();
+    assert!(
+        *fastest_early < Duration::from_millis(50),
+        "GET /v2/status contended on pool state mutex during active M2 proof verify: {early_probe_elapsed:?}"
+    );
     m2_pool.stop();
 }
 

@@ -357,15 +357,19 @@ class TestQsbCloudGpu(unittest.TestCase):
             self.assertIn("--sequence 12345", plan4["assemble_cmd"])
             self.assertIn("Load GPU Solution JSON", qcg.format_fleet_plan_text(plan4))
 
-    def test_fleet_plan_pinning_u32_clamping_and_atomic_failure(self):
+    def test_fleet_plan_pinning_cursor_domain_and_atomic_failure(self):
         import tempfile
 
         with tempfile.TemporaryDirectory() as td:
             ckpt_path = Path(td) / "grind_checkpoint.json"
             ckpt = qcg.init_checkpoint(SAMPLE_PUBLIC_BUNDLE, ckpt_path)
-            # Pre-seed near U32_MAX so worker 1 clamps to U32_MAX+1 and worker 2 fails cleanly
+            domain = qcg.pinning_cursor_domain()
+            # The sanctioned pinning domain is far past the old u32 cursor cap.
+            self.assertGreater(domain, qcg.U32_MAX + 1)
+            # Pre-seed near the end of the sanctioned domain so worker 1 clamps
+            # to the domain bound and worker 2 fails cleanly.
             ckpt["stage1_pinning"]["ranges_claimed"].append(
-                {"start": 0, "end": qcg.U32_MAX - 10, "worker": "prev", "claimed_utc": "2026-12-13T00:00:00Z"}
+                {"start": 0, "end": domain - 10, "worker": "prev", "claimed_utc": "2026-12-13T00:00:00Z"}
             )
             workers = qcg.parse_worker_specs("local:gpu1:1,colab:gpu2:1")
             before_count = len(ckpt["stage1_pinning"]["ranges_claimed"])
@@ -376,13 +380,66 @@ class TestQsbCloudGpu(unittest.TestCase):
             # Original checkpoint must not be partially mutated on error
             self.assertEqual(len(ckpt["stage1_pinning"]["ranges_claimed"]), before_count)
 
-            # Single worker succeeds and clamps cleanly to U32_MAX + 1
+            # Single worker succeeds and clamps cleanly to the domain bound
+            # (a range end far past U32_MAX + 1, across the old 2^32 wall).
             plan_ok = qcg.plan_multi_gpu_fleet(
                 SAMPLE_PUBLIC_BUNDLE, ckpt, qcg.parse_worker_specs("local:gpu1:1"),
                 base_size=100, ckpt_path=ckpt_path
             )
-            self.assertEqual(plan_ok["assignments"][0]["range_start"], qcg.U32_MAX - 10)
-            self.assertEqual(plan_ok["assignments"][0]["range_end"], qcg.U32_MAX + 1)
+            self.assertEqual(plan_ok["assignments"][0]["range_start"], domain - 10)
+            self.assertEqual(plan_ok["assignments"][0]["range_end"], domain)
+
+    def test_pinning_cursor_past_u32_boundary_and_domain(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_path = Path(td) / "grind_checkpoint.json"
+            ckpt = qcg.init_checkpoint(SAMPLE_PUBLIC_BUNDLE, ckpt_path)
+            two32 = 2 ** 32
+
+            # A pinning claim can start past 2^32 and is not clamped to U32_MAX + 1.
+            ckpt["stage1_pinning"]["ranges_claimed"].append(
+                {"start": 0, "end": two32, "worker": "prev", "claimed_utc": "2026-12-13T00:00:00Z"}
+            )
+            self.assertEqual(
+                qcg.claim_non_overlapping_range(ckpt, "pinning", 50_000_000, worker="gpu-1", ckpt_path=ckpt_path),
+                (two32, two32 + 50_000_000),
+            )
+            # Non-overlapping claims still hold across the old 2^32 boundary.
+            self.assertEqual(
+                qcg.claim_non_overlapping_range(ckpt, "pinning", 1000, worker="gpu-2", ckpt_path=ckpt_path),
+                (two32 + 50_000_000, two32 + 50_001_000),
+            )
+
+            # Exhaustion raises only past the true sanctioned domain bound,
+            # and a claim straddling the bound clamps to it.
+            domain = qcg.pinning_cursor_domain()
+            self.assertEqual(domain, (0xFFFFFFFE - 0x80000000 + 1) * 1_000_000_000)
+            ckpt2 = qcg.init_checkpoint(SAMPLE_PUBLIC_BUNDLE, Path(td) / "ckpt2.json")
+            ckpt2["stage1_pinning"]["ranges_claimed"].append(
+                {"start": 0, "end": domain - 10, "worker": "prev", "claimed_utc": "2026-12-13T00:00:00Z"}
+            )
+            self.assertEqual(
+                qcg.claim_non_overlapping_range(ckpt2, "pinning", 100, worker="gpu-1"),
+                (domain - 10, domain),
+            )
+            with self.assertRaises(ValueError):
+                qcg.claim_non_overlapping_range(ckpt2, "pinning", 100, worker="gpu-2")
+
+            # A non-default lt_span scales the domain correspondingly.
+            small_domain = qcg.pinning_cursor_domain(lt_span=10)
+            self.assertEqual(small_domain, (0xFFFFFFFE - 0x80000000 + 1) * 10)
+            self.assertEqual(qcg.pinning_cursor_domain(seq_base=0xFFFFFFFE, lt_span=7), 7)
+            ckpt3 = qcg.init_checkpoint(SAMPLE_PUBLIC_BUNDLE, Path(td) / "ckpt3.json")
+            ckpt3["stage1_pinning"]["ranges_claimed"].append(
+                {"start": 0, "end": small_domain - 5, "worker": "prev", "claimed_utc": "2026-12-13T00:00:00Z"}
+            )
+            self.assertEqual(
+                qcg.claim_non_overlapping_range(ckpt3, "pinning", 100, worker="gpu-1", lt_span=10),
+                (small_domain - 5, small_domain),
+            )
+            with self.assertRaises(ValueError):
+                qcg.claim_non_overlapping_range(ckpt3, "pinning", 100, worker="gpu-2", lt_span=10)
 
     def test_merge_checkpoints_combines_mixed_providers_and_enforces_pinning_binding(self):
         import tempfile

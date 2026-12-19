@@ -103,14 +103,22 @@ curl -s -u <serve-user>:<serve-pass> -H 'Content-Type: application/json' \
 |---|---|---|
 | `omni_getbalance` | `[address, propertyid]` | `{"balance","reserved","frozen"}` as decimal strings, matching omnicored. |
 | `omni_getallbalancesforaddress` | `[address]` | Array of `{"propertyid","name","balance","reserved","frozen"}` for every property where the address has a balance or reserved amount. This is the usual call for a wallet's asset list. |
-| `omni_getallbalancesforid` | `[propertyid]` | Array of `{"address","balance","reserved","frozen"}` for all holders of one property. |
+| `omni_getallbalancesforid` | `[propertyid]` or `[propertyid, count]` or `[propertyid, count, startafter]` | Array of `{"address","balance","reserved","frozen"}` for the holders of one property, sorted by address. |
+
+`omni_getallbalancesforid` with only a property id returns every holder, or error `-8` if the reply would exceed 7 MiB. To read a longer list, page through it:
+
+1. Call with a `count` from 1 to 10000.
+2. Pass the last `address` you received as `startafter` to get the next page.
+3. Stop when a page comes back empty.
+
+`count` and `startafter` exist only in the indexer, not in `omnicored`. Each page is read from the current state, so balances can change between pages if a block arrives. To detect that, compare `state_hash` from `omni_getinfo` before the first page and after the last one.
 
 ### Transaction details and history
 
 | Method | Params | Returns |
 |---|---|---|
 | `omni_gettransaction` | `[txid]` | `txid`, `sendingaddress`, `referenceaddress` (if any), `version`, `type_int`, `type`, `propertyid`, `divisible`, `amount`, `valid`, `invalidreason` (if invalid), `block`, `positioninblock`, `confirmations`. `ismine` is always `false`. Returns error `-5` if the txid is not an indexed Omni transaction. |
-| `omni_listblocktransactions` | `[height]` | Array of indexed Omni txids in that block. |
+| `omni_listblocktransactions` | `[height]` | Array of indexed Omni txids in that block. Returns error `-8` if the height is above the indexer's tip. |
 
 **Address history is not served yet.** The indexer has no per-address transaction history method on `main`. Until one exists, a wallet can build history itself:
 

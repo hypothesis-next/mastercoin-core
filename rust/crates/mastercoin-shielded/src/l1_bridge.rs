@@ -601,7 +601,16 @@ impl L1BridgeWatcher {
             BTreeSet::new()
         };
 
-        for height in scan_from..=tip {
+        // Only scan blocks that already have `min_confirmations`. The scan cursor
+        // (`last_scanned_height`) must never pass a block whose deposits were skipped for
+        // lacking confirmations, or they are never looked at again (#375).
+        // `min_confirmations` 0 means the same as 1: the tip itself has one confirmation.
+        let required_confs = self.min_confirmations.max(1);
+        let Some(scan_to) = tip.saturating_add(1).checked_sub(required_confs) else {
+            return Ok((minted, reorg_detected));
+        };
+
+        for height in scan_from..=scan_to {
             let bhash = self.rpc.get_block_hash(height)?;
             let confs = tip.saturating_sub(height).saturating_add(1);
 

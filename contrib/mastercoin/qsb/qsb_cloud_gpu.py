@@ -170,6 +170,27 @@ def build_copy_paste_command(bundle: Dict[str, Any], provider: str = "generic") 
 CHECKPOINT_SCHEMA = "qsb-grind-checkpoint-v1"
 SOLUTION_SCHEMA = "qsb-gpu-solution-v1"
 U32_MAX = 0xFFFFFFFF
+# Stage 1 (pinning) searches a flat uint64 cursor over the sanctioned
+# sequence x locktime plane (see qsb_grinder.cu): sequence in
+# [PINNING_SEQ_BASE, PINNING_SEQ_MAX], locktime spanning lt_span values
+# from lt_min. The cursor itself is NOT a u32; only the (sequence,
+# locktime) pair it decodes to is. Capping the cursor at U32_MAX + 1
+# covered only ~4.3 sequences at the default lt_span and made the
+# pinning grind exhaust its lease space almost immediately.
+PINNING_SEQ_BASE = 0x80000000
+PINNING_SEQ_MAX = 0xFFFFFFFE
+PINNING_LT_SPAN = 1_000_000_000
+
+
+def pinning_cursor_domain(seq_base: int = PINNING_SEQ_BASE, lt_span: int = PINNING_LT_SPAN) -> int:
+    """Total number of flat pinning cursor values in the sanctioned plane."""
+    if isinstance(seq_base, bool) or not isinstance(seq_base, int) or not (0 <= seq_base <= PINNING_SEQ_MAX):
+        raise ValueError("seq_base must be an integer in [0, 0xFFFFFFFE]")
+    if isinstance(lt_span, bool) or not isinstance(lt_span, int) or lt_span <= 0:
+        raise ValueError("lt_span must be a positive integer")
+    return (PINNING_SEQ_MAX - seq_base + 1) * lt_span
+
+
 MAX_WORKER_WEIGHT = 1024
 SUPPORTED_FLEET_PROVIDERS = frozenset({
     "local",
@@ -297,6 +318,8 @@ def claim_non_overlapping_range(
     size: int,
     worker: str = "gpu-worker",
     ckpt_path: Optional[Path] = None,
+    seq_base: int = PINNING_SEQ_BASE,
+    lt_span: int = PINNING_LT_SPAN,
 ) -> Tuple[int, int]:
     """Allocates the next non-overlapping `[start, end)` search range for a resumed or parallel GPU."""
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
@@ -314,9 +337,13 @@ def claim_non_overlapping_range(
         if int(r["end"]) > start:
             start = int(r["end"])
     if stage == "pinning":
-        if start > U32_MAX:
-            raise ValueError("u32 nSequence/nLockTime cursor exhausted")
-        end = min(start + size, U32_MAX + 1)
+        domain = pinning_cursor_domain(seq_base, lt_span)
+        if start >= domain:
+            raise ValueError(
+                "pinning cursor exhausted: sanctioned sequence x locktime domain "
+                f"({domain} cursor values) fully claimed"
+            )
+        end = min(start + size, domain)
     else:
         end = start + size
     claimed.append({"start": start, "end": end, "worker": worker, "claimed_utc": _now_utc_iso()})
@@ -1191,7 +1218,8 @@ class FleetCoordinator:
                 size = default_sz
 
             start, end = claim_non_overlapping_range(
-                self.ckpt, stage, size, worker=wname, ckpt_path=self.ckpt_path
+                self.ckpt, stage, size, worker=wname, ckpt_path=self.ckpt_path,
+                seq_base=self.seq_base, lt_span=self.lt_span,
             )
             lid = secrets.token_hex(12)
             lease = {

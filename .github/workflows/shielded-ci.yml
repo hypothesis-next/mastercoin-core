@@ -9,9 +9,6 @@ on:
       - main
       - maintained
   pull_request:
-    branches:
-      - main
-      - maintained
   workflow_dispatch:
 
 permissions:
@@ -27,7 +24,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Python cryptography
         run: |

@@ -54,7 +54,7 @@ We want reviewers looking at real code and honest boundaries — not vaporware c
   - **L1 Guardian-Reversible Savings & Rate-Limited Addresses (`FEATURE_SAVINGS = 23`, `FEATURE_RATELIMIT = 24`):** Specified in [`design/REVERSIBLE-SENDS.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/REVERSIBLE-SENDS.md) and [`design/RATE-LIMITED-ADDRESSES.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md) (L2 vault PoC in `contrib/mastercoin/poc/vault.py`).
   - **BitVM `1-of-N` Bridge & Challenger Watchers:** Specified in [`BITVM-BRIDGE.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/BITVM-BRIDGE.md) and [`BITVM-WATCHER-DESIGN.md`](https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/BITVM-WATCHER-DESIGN.md) ([#59](https://github.com/mastercoin-MSC/mastercoin-core/issues/59)).
 - **Not Proven Yet (Pre-Release Gates):**
-  - **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1` (`-reindex` done; catching up past block 651,728 toward tip before publishing `omni_getcurrentconsensushash` checkpoints).
+  - **Stage 0 full mainnet replay** comparing `main` against `v0.12.0.1` (full reparse reached chain tip on 17 Dec 2026 with zero mismatches against the embedded checkpoints; `omni_getcurrentconsensushash` checkpoint publication held pending the consensus-hash cross-check).
   - **Independent second-builder Guix verification** ([#211](https://github.com/mastercoin-MSC/mastercoin-core/issues/211)) before cutting the first tagged release.
 
 ---
