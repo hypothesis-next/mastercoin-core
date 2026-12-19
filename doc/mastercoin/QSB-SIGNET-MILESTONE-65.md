@@ -37,7 +37,7 @@ src/mastercoind -signet -acceptnonstdtxn=1 -daemon
 src/mastercoin-cli -signet createwallet qsb_signet
 src/mastercoin-cli -signet -rpcwallet=qsb_signet getnewaddress
 ```
-*(Backward-compatible aliases `src/omnicored` and `src/omnicore-cli` also remain available; `-txindex=1` is optional because `registerqsbfunding` reads confirmed outputs directly from the UTXO set.)*
+*(The autotools primary targets are `src/omnicored` and `src/omnicore-cli`; `src/mastercoind` and `src/mastercoin-cli` are aliases installed alongside them (symlinks on Unix, copies on Windows). `-txindex=1` is optional because `registerqsbfunding` reads confirmed outputs directly from the UTXO set.)*
 
 Fund that address from a Signet faucet with at least **0.002 sBTC** (enough for: a QSB funding output >= 35,000 sats, a small classical helper UTXO for `vin[0]`, and fees). Confirm at least 2 UTXOs in `listunspent` (one to fund QSB, one small UTXO to act as helper `vin[0]`).
 

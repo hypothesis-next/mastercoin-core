@@ -118,15 +118,12 @@ curl -s -u <serve-user>:<serve-pass> -H 'Content-Type: application/json' \
 | Method | Params | Returns |
 |---|---|---|
 | `omni_gettransaction` | `[txid]` | `txid`, `sendingaddress`, `referenceaddress` (if any), `version`, `type_int`, `type`, `propertyid`, `divisible`, `amount`, `valid`, `invalidreason` (if invalid), `block`, `positioninblock`, `confirmations`. `ismine` is always `false`. Returns error `-5` if the txid is not an indexed Omni transaction. After a snapshot load (or a partial `--from-height` sync), the `-5` message adds that history prior to `historyfromheight` (see `omni_getinfo`) was not indexed, so `-5` must not be read as proof the txid is not a Mastercoin transaction when the tx could be below that height. `omni_getpayload` uses the same `-5` wording. |
+| `omni_getpayload` | `[txid]` | `{"payload","payloadsize"}` for the indexed Omni transaction. Returns the same `-5` error wording as `omni_gettransaction` when the txid is not indexed. |
 | `omni_listblocktransactions` | `[height]` | Array of indexed Omni txids in that block. Returns error `-8` if the height is above the indexer's tip. |
+| `omni_listblockstransactions` | `[firstblock, lastblock]` | Array of indexed Omni txids across the inclusive block range. Returns error `-8` if the span exceeds 10,000 blocks or the response would exceed 7 MiB (fails closed, never truncates). |
+| `omni_getaddresstxhistory` | `[address, count?, skip?, startblock?, endblock?]` | Array of indexed Omni transaction objects (same shape as `omni_gettransaction`, most-recent-first) involving the address. Defaults: `count=10`, `skip=0`, `startblock=0`, `endblock=999999999`; error `-8` if `count` exceeds 1,000. |
 
-**Address history is not served yet.** The indexer has no per-address transaction history method on `main`. Until one exists, a wallet can build history itself:
-
-1. Ask electrs for the address's Bitcoin transaction history (the Electrum `blockchain.scripthash.get_history` call).
-2. For each txid, call `omni_gettransaction` on the indexer. On a genesis sync (`historyfromheight` is `0`, see `omni_getinfo`), a `-5` error means the transaction is not a Mastercoin transaction, so skip it. After a snapshot load, `-5` stays `-5` but its message notes that history prior to `historyfromheight` was not indexed; check `omni_getinfo`'s `historyfromheight` first and skip on `-5` only when the tx cannot be below that height.
-3. Keep the results where `sendingaddress` or `referenceaddress` is the address.
-
-This works today but costs one indexer call per Bitcoin transaction of the address. `omni_getaddresstxhistory` is tracked in [#240](https://github.com/mastercoin-MSC/mastercoin-core/issues/240), with an implementation in open [PR #332](https://github.com/mastercoin-MSC/mastercoin-core/pull/332). It is **planned**, not shipped.
+**Address history is served by `omni_getaddresstxhistory`.** The indexer returns indexed Omni transactions for the address, most-recent-first, with optional paging (`count`, `skip`) and block bounds (`startblock`, `endblock`). A wallet that prefers to combine electrs history with `omni_gettransaction` can still do so: ask electrs for the address's Bitcoin transaction history (the Electrum `blockchain.scripthash.get_history` call), then call `omni_gettransaction` for each txid and keep the results where `sendingaddress` or `referenceaddress` is the address. That costs one indexer call per Bitcoin transaction of the address. On a genesis sync (`historyfromheight` is `0`, see `omni_getinfo`), a `-5` error means the transaction is not a Mastercoin transaction; after a snapshot load, check `omni_getinfo`'s `historyfromheight` first and skip on `-5` only when the tx cannot be below that height.
 
 ### Other read-only methods
 
@@ -149,7 +146,7 @@ This works today but costs one indexer call per Bitcoin transaction of the addre
 
 `omni_getinfo` returns `omnicoreversion`, `block`, `blocktime`, `totaltransactions`, `validtransactions`, `state_hash`, `mastercoin_indexer`, and `historyfromheight` (numeric): the lowest height from which transaction history is indexed, `0` on a genesis sync and snapshot `tip + 1` after a snapshot load. Prefer this field over parsing `-5` error text when deciding whether a missing txid could pre-date the index.
 
-`omni_getpayload` and `omni_listblockstransactions` are **not** on `main`. They are part of #240 / PR #332 (**planned**).
+The 22 `omni_*` methods in the three tables above are all served on `main`; `omni_getpayload`, `omni_listblockstransactions`, and `omni_getaddresstxhistory` shipped via #240 / PR #332.
 
 The indexer also forwards these Bitcoin RPCs to the node: `getblockcount`, `getblockchaininfo`, `getblockhash`, `getblock`, `getrawtransaction`, `sendrawtransaction`, `testmempoolaccept`, `estimatesmartfee`, `getmempoolinfo`. A wallet that already uses electrs does not need them. Any other method returns `-32601 Method not found`.
 
@@ -169,8 +166,6 @@ The indexer also forwards these Bitcoin RPCs to the node: `getblockcount`, `getb
 
 ## Current gaps for wallets
 
-- No per-address transaction history method (planned in #240 / PR #332).
-- No `omni_getpayload` or `omni_listblockstransactions` (planned in #240 / PR #332).
 - No JSON-RPC batch requests.
 - No Electrum-protocol interface. Wallets speak HTTP JSON-RPC to the indexer.
 - No push notifications. Wallets poll, or watch electrs for new blocks and then query the indexer.

@@ -5,8 +5,10 @@ A short path for a small issuer to (1) get test coins, (2) issue a token,
 or on local regtest. Every command and argument order below was checked
 against the RPC definitions in this tree (see "Verify" at the end).
 
-Binary names: this tree builds `mastercoind` and `mastercoin-cli`
-(`omnicored` / `omnicore-cli` still work as legacy aliases).
+Binary names: the autotools primary targets are `omnicored` and `omnicore-cli`
+(also the Guix/CI artifact names). `mastercoind` and `mastercoin-cli` are
+installed aliases alongside them (symlinks on Unix, copies on Windows) and are
+used in the examples below.
 
 ## 0. Start the node
 
@@ -129,7 +131,7 @@ Every command and argument order above was checked against these files:
   `src/chainparams.cpp`; `[signet]` config section — `doc/bitcoin-conf.md`
 - Address-type gates — `src/omnicore/rules.cpp`
   (`WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`)
-- `mastercoind` / `mastercoin-cli` names — `README.md`
+- `mastercoind` / `mastercoin-cli` alias names — `src/Makefile.am` and `README.md`
 
 NOT BUILT, NOT TESTED: the node was not started and no command above was
 executed; this guide is verified against source only.

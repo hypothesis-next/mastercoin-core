@@ -95,7 +95,7 @@ stack ([MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md),
 | **High-consequence human/operator approvals** | `ApprovalLinkService` & `agent.Service`: scope-verified tenant token decryption + durable role-snapshotted approval events (`#175`, `#186`, `#201`, `#203`) | Steward consensus activation/deactivation ceremonies ([authority-rotation.md](authority-rotation.md)), `mastercoin-issuer` managed-property actions, and `mastercoin-mcp` / `mastercoin-desktop` spend confirmations |
 | **Budget & fee-drain enforcement** | `journal.SpendCaps`, `MarketService`, & `agent_rfq`: tenant/pool per-currency caps, fail-closed pricing outages, monotonic RFQ slot reservations, and signed `MarketSettlementCancelled` receipts without payout admission (`#174`, `#187`) | `mastercoin-sponsor` gasless fee-sponsorship policy (`SponsorPolicy`, `SenderQuotaTracker`), consensus pegged-currency failure rule ([PEG-DESIGN.md](PEG-DESIGN.md)), consensus rolling-window rate limits ([design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)), and paid agent-lane task caps |
 | **Work & relay routing** | `application/routing/bundle`: literal declarative YAML bundles, registered pool strategies (`weighted_round_robin`), and parse-time-validated CEL predicates (`#188`) | Multi-agent Fast Lane & peer-mesh job routing (`run_on` host affinity, `<= 85%` CPU guard, repo priority, GPU solver capability) plus `mastercoin-sponsor` / `mastercoin-escrow` Web-of-Trust (`WotGraph`) arbitrator selection |
-| **Configuration & gate drift prevention** | `tools/operator-config-inventory`: Go AST + doc scanner emitting embedded JSON with `secret`/`public` classification and CI SHA-256 drift gate (`#189`) | `contrib/mastercoin/tools/feature_gate_inventory.py` -> [FEATURE-GATES.md](FEATURE-GATES.md) (built, 33 gates + Phase 1 dispositions), extending next to `-omni*` daemon flags and `rust/` service config structs |
+| **Configuration & gate drift prevention** | `tools/operator-config-inventory`: Go AST + doc scanner emitting embedded JSON with `secret`/`public` classification and CI SHA-256 drift gate (`#189`) | `contrib/mastercoin/tools/feature_gate_inventory.py` -> [FEATURE-GATES.md](FEATURE-GATES.md) (built; currently parses 33 gates plus Phase 1 dispositions, with `src/omnicore/rules.h` carrying 34 gate fields — the parser misses `PEGGED_FEATURE_BLOCK` until the F-1 fix lands), extending next to `-omni*` daemon flags and `rust/` service config structs |
 | **Escrowed holds & dispute resolution** | Held market settlements with dispute freeze (`#173`) and balanced `refund_partial` postings with floor-prorated fees (`#209`) | `mastercoin-escrow` ([COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1): 2-of-3 / 3-of-5 BIP-67 P2SH multisig Class C Type 0 `SimpleSend` chains, `SettlementLeg` partial splits, `agent_fee_amount`, and pre-signed `nLockTime` refunds |
 | **Offline auditability & key rotation** | `ductor receipt-verify` (`#199`), ordered witness key-rotation trust manifests (`#205`), and bounded WORM S3 Object Lock anchors (`#210`) | Offline verification bundles for `mastercoin-sponsor`, `mastercoin-escrow`, BitVM challenger evidence ([BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md)), QSB grind audits (`mastercoin-mcp`), and steward / `wot_mirror.rs` trust manifests |
 | **Privacy-preserving audit proofs** | Selective-disclosure receipt proofs over RFC 9162 §2.1 domain-separated ordered Merkle trees (`#211`) | `mastercoin-shielded` programmable selective disclosure ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md), 48-byte `"MSC1"` Class C anchors) and `mastercoin-escrow/src/privacy.rs` |
@@ -115,7 +115,7 @@ flowchart TD
         M1["L1 Steward Ceremonies (authority-rotation.md) + mastercoin-mcp + mastercoin-issuer"]
         M2["mastercoin-sponsor (policy.rs) + PEG-DESIGN.md Failure Rule + Rate-Limited Addresses"]
         M3["Fast Lane / Peer-Mesh Declarative Router + WotGraph Arbitrator Pool Selection"]
-        M4["feature_gate_inventory.py -> FEATURE-GATES.md (33 Gates Built) + Rust/Daemon Config Inventory"]
+        M4["feature_gate_inventory.py -> FEATURE-GATES.md (33 gates parsed / 34 gate fields, F-1 gap named) + Rust/Daemon Config Inventory"]
         M5["mastercoin-escrow (flow.rs) Dispute Freeze & Prorated Chained Class C Splits"]
         M6["Sponsor/Escrow Offline Receipt Verifier + MSC1 / RFC 9162 Selective Disclosure"]
     end
@@ -135,7 +135,7 @@ flowchart TD
 | **1** | Scope-first key access & role-snapshotted approval audit | `#175`, `#186`, `#201`, `#203` | [`activation_approval_manifest.py`](../../contrib/mastercoin/tools/activation_approval_manifest.py), [`approval_audit.rs`](../../rust/crates/mastercoin-mcp/src/approval_audit.rs), [authority-rotation.md](authority-rotation.md) | **Built & enforced (`D-1`)** (steward pre-key scope verifier + `mastercoin-mcp` pre-key `allow_mainnet` gate & `0600` JSONL role-snapshot audit log) |
 | **2** | Multi-scope spend caps, fail-closed pricing & signed cancellation receipts | `#174`, `#187`, `#204`, `clearing-surfaces.md` | [`receipt.rs`](../../rust/crates/mastercoin-sponsor/src/receipt.rs), [`policy.rs`](../../rust/crates/mastercoin-sponsor/src/policy.rs), [`relay.rs`](../../rust/crates/mastercoin-sponsor/src/relay.rs), [PEG-DESIGN.md](PEG-DESIGN.md) | **Built & enforced (`D-2`)** (`SponsorCancellationReceipt` across 5 reason codes with zero UTXO lock, WAL-backed `EpochBudgetTracker`, fail-closed fee quotes, `ceil` rounding & normalized intent idempotency) |
 | **3** | Declarative routing bundles, strategy registry & CEL predicates | `#188`, `ADR 007`, `ADR 008` | [`routing_bundle_validator.py`](../../contrib/mastercoin/tools/routing_bundle_validator.py), [`example-fast-lane-routing.yaml`](../../contrib/mastercoin/tools/example-fast-lane-routing.yaml) | **Built & enforced (`D-3`)** (`stdlib` literal YAML/JSON parser, hand-written CEL-subset validator/evaluator & checked-in Fast Lane + `WotRole::Arbiter` routing bundle) |
-| **4** | Code-generated operator-config inventory & drift gate | `#189` | [`feature_gate_inventory.py`](../../contrib/mastercoin/tools/feature_gate_inventory.py) -> [FEATURE-GATES.md](FEATURE-GATES.md); [`operator_config_inventory.py`](../../contrib/mastercoin/tools/operator_config_inventory.py) -> [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md) | **Built & enforced (`D-0`, `D-4`)** (33 L1 consensus gates + 13 C++ `-omni*` flags & 68 Rust config fields with `secret`/`public` classification & 100% MCP redaction parity) |
+| **4** | Code-generated operator-config inventory & drift gate | `#189` | [`feature_gate_inventory.py`](../../contrib/mastercoin/tools/feature_gate_inventory.py) -> [FEATURE-GATES.md](FEATURE-GATES.md); [`operator_config_inventory.py`](../../contrib/mastercoin/tools/operator_config_inventory.py) -> [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md) | **Built & enforced (`D-0`, `D-4`)** (L1 consensus gates: 33 parsed by the inventory, 34 gate fields in `rules.h` pending the F-1 parser fix + 13 C++ `-omni*` flags & 72 Rust config fields with `secret`/`public` classification & 100% MCP redaction parity) |
 | **5** | Held-settlement dispute freeze & prorated partial-refund receipts | `#173`, `#209` | [`dispute.rs`](../../rust/crates/mastercoin-escrow/src/dispute.rs), [`flow.rs`](../../rust/crates/mastercoin-escrow/src/flow.rs), [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.3 | **Built & enforced (`D-5`)** (`HeldEscrowCoordinator` active-dispute hold freeze, checked `u128` floor-prorated `agent_fee_amount` splits & `SignedDisputeReceipt`) |
 | **6** | Offline settlement receipt verification & rotatable witness trust manifests | `#199`, `#205`, `#210` | [`receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs), [`receipt.rs`](../../rust/crates/mastercoin-sponsor/src/receipt.rs), [BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md) | **Built & enforced (`D-2`, `D-5`)** (`verify_offline_receipt_proof`, `OrderedTrustManifest` supporting `v1` genesis & rotated `v2` witness generations) |
 | **7** | RFC 9162 §2.1 ordered Merkle selective-disclosure receipt proofs | `#211` | [`receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs), `rust/crates/mastercoin-shielded`, [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) | **Built & enforced (`D-5`)** (RFC 9162 §2.1 `0x00`/`0x01` domain-separated non-padded Merkle trees & full-history-gated `export_selective_receipt_proof`) |
@@ -543,7 +543,7 @@ and shipped binaries via `tools/operator-config-inventory/main.go` (`#189`):
      `rpc_pass`, `proxy_api_key`, `shielded_token_hex`, and private key paths
      as `sensitivity: "secret"` and cross-checking that every secret field name
      is covered by `mastercoin-mcp`'s `FORBIDDEN_SECRET_SUBSTRINGS` guard.
-   The generated inventory covers the 13 C++ `-omni*` flags and 68 Rust
+   The generated inventory covers the 13 C++ `-omni*` flags and 72 Rust
    service/MCP config fields with `secret`/`public` classification and 100%
    MCP redaction parity, drift-gated in CI (`D-0`, `D-4`; see the status
    matrix, row 4).
@@ -601,25 +601,32 @@ python3 contrib/mastercoin/tools/feature_gate_inventory.py --markdown \
 python3 contrib/mastercoin/tools/feature_gate_inventory.py \
   --check doc/mastercoin/FEATURE-GATES.md
 
-# 4. Parser & live-repository invariant unit suite (7 tests, stdlib unittest):
+# 4. Parser & live-repository invariant unit suite (26 tests in
+#    test_feature_gate_inventory.py; 101 across contrib/mastercoin/tools/tests, stdlib unittest):
 python3 -m unittest discover -v -s contrib/mastercoin/tools/tests
 ```
 
 ### Current baseline on `main`
 
-- **Inventoried gates:** **33 gates** (`18` active on mainnet, `13` planned
-  behind `NEVER_ACTIVATED_BLOCK` — including `AUTHORITY_ROTATION_BLOCK`,
-  `QSB_BLOCK`, `QSB_ID_V2_BLOCK`, `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`,
-  `AMOUNTBOUNDS_FEATURE_BLOCK`, and
+- **Inventoried gates:** the generated inventory currently parses **33 gates**
+  (`19` active on mainnet, `12` planned behind `NEVER_ACTIVATED_BLOCK` —
+  including `AUTHORITY_ROTATION_BLOCK`, `QSB_BLOCK`, `QSB_ID_V2_BLOCK`,
+  `WITNESS_V0_BLOCK`, `WITNESS_V1_BLOCK`, `AMOUNTBOUNDS_FEATURE_BLOCK`, and
   `FREEZENOTICE_FEATURE_BLOCK` — and `2` permanently retired:
-  `FEES_FEATURE_BLOCK` and `MSC_BET_BLOCK`).
+  `FEES_FEATURE_BLOCK` and `MSC_BET_BLOCK`). `src/omnicore/rules.h` carries
+  **34 gate fields**: the parser misses brace-initialized
+  `PEGGED_FEATURE_BLOCK` (`FEATURE_PEGGED`), so this stays an explicit
+  33-parsed / 34-real parser gap until the F-1 parser fix
+  ([FEATURE-GATE-PARSER-FIX-SPEC.md](FEATURE-GATE-PARSER-FIX-SPEC.md)) lands.
 - **Unparsed / undecided items:** **0 `UNPARSED`** — see
   [FEATURE-GATES.md](FEATURE-GATES.md).
 - **Unit test coverage (`contrib/mastercoin/tools/tests/test_feature_gate_inventory.py`):**
-  **7/7 passing**, covering `FEATURE_*` extraction, Exodus bound exclusion,
-  `NEVER_ACTIVATED_BLOCK` / `INT_MAX` normalization, unparsed expression
-  flagging, `ActivateFeature()` mapping, missing Phase 1 disposition rejection,
-  and live-tree sync (`test_live_repo_has_zero_unparsed_and_doc_in_sync`).
+  **26/26 passing** in that module (101 tests across the six
+  `contrib/mastercoin/tools/tests/` modules), covering `FEATURE_*` extraction,
+  Exodus bound exclusion, `NEVER_ACTIVATED_BLOCK` / `INT_MAX` normalization,
+  unparsed expression flagging, `ActivateFeature()` mapping, missing Phase 1
+  disposition rejection, and live-tree sync
+  (`test_live_repo_has_zero_unparsed_and_doc_in_sync`).
   Issue `mastercoin-MSC/mastercoin-core#248` tracks extending `--check` to
   cross-verify [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) §3.1 against
   `src/omnicore/rules.{h,cpp}`.
@@ -755,14 +762,17 @@ rules on `main`, and carries the attribution block from [Credit](#credit).
 ### Deliverable D-0 — Consensus feature-gate inventory & drift gate (`#189` pattern, PR `#47` + Phase 1 dispositions) — **SHIPPED**
 
 - [x] `contrib/mastercoin/tools/feature_gate_inventory.py` (`stdlib`-only)
-      parses all `33` consensus feature gates across `src/omnicore/rules.{h,cpp}`
-      with `0 UNPARSED` items.
+      parses the 33 gates currently emitted into `FEATURE-GATES.md` across
+      `src/omnicore/rules.{h,cpp}` with `0 UNPARSED` items; `rules.h` carries
+      34 gate fields, with brace-initialized `PEGGED_FEATURE_BLOCK` missed
+      until the F-1 parser fix lands.
 - [x] `NEVER_ACTIVATED_BLOCK` / `INT_MAX` rendered explicitly as
       `NEVER (INT_MAX)`; `GENESIS_BLOCK` and `LAST_EXODUS_BLOCK` excluded.
 - [x] Every mainnet `NEVER_ACTIVATED_BLOCK` gate carries a mandatory `PLANNED`
       or `RETIRED` Phase 1 disposition; missing dispositions fail `--check`.
 - [x] `python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`
-      and all `7` unit tests in `contrib/mastercoin/tools/tests/` pass.
+      and all `101` unit tests in `contrib/mastercoin/tools/tests/` (26 in
+      `test_feature_gate_inventory.py`) pass.
 
 ### Deliverable D-1 — Steward & MCP pre-key scope fence + approval audit log (`#175` / `#186` / `#201` pattern, issue `#253`) — **SHIPPED**
 
@@ -825,7 +835,7 @@ rules on `main`, and carries the attribution block from [Credit](#credit).
 
 - [x] [`contrib/mastercoin/tools/operator_config_inventory.py`](../../contrib/mastercoin/tools/operator_config_inventory.py)
       inventories all `13` C++ `-omni*` daemon flags (isolating the `4`
-      consensus-authority overrides) and `68` fields across `12` Rust service
+      consensus-authority overrides) and `72` fields across `12` Rust service
       config structs (`McpConfig`, `SponsorPolicy`, `mastercoin-proxy`,
       `mastercoin-shielded`, `mastercoin-indexer`), rendering
       [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md) with `restart_required` and

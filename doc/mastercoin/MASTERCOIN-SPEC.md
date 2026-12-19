@@ -25,6 +25,18 @@ Mastercoin (later branded Omni Layer) invented user-issued tokens, crowdsales, a
 
 > **Shielded pool status (18 Dec 2026).** The 2-of-3 federation shielded pool is **signet/prototype-only**: its in-pool state is held and updated by the operator quorum, and after the first in-pool transfer exit depends on that quorum ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §2.4.4, #306). It is not a mainnet path. The approved direction for Mastercoin-native assets is a **consensus-enforced shielded pool**, where every Mastercoin node verifies shield, in-pool transfer and unshield, so the pooled tokens are held by protocol rules rather than keys. Shield, transfer and unshield would be **L1 / Dual** entries, while proving stays client-side. The consensus-enforced pool itself remains a design only: not built, not activated. Its exit for Mastercoin-native assets is the ordinary unshield. Separately, the shielded BTC / federation pool's force-exit — holder-only exit from pre-positioned vaults (issue #306) — is designed and in draft PR #416 (unmerged, not on `main`) under adversarial review. Neither is a mainnet path today, and no activation height is set for either ([design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md)).
 
+### 1.3 Terminology: layer, MSC, and Mastercoin-layer assets
+
+These words are not interchangeable:
+
+- **Mastercoin layer** — the Omni `v0.12.0.1`-compatible L1 protocol plus the `std`-only Rust L2 and commerce stack built on Bitcoin in this repository.
+- **`MSC`** — the base token of the Mastercoin layer (property `#1`; `TMSC` is property `#2` on test networks), the layer's own money. It is not a generic name for every property.
+- **Mastercoin-layer asset** — any property issued on the layer under its own rules (for example `MSC`, a user-issued token, a pegged currency, or shielded BTC / Grind Credits as described in [PQB-USE-CASE.md](PQB-USE-CASE.md)). `MSC` is one of these, the first and native one.
+- **Mastercoin asset / Mastercoin token** — older shorthand used in some documents; read as "Mastercoin-layer asset" unless the text explicitly means `MSC` (property `#1`).
+- **Quantum BTC (QSB)** — a Bitcoin-layer UTXO under hash-based spend authorization, not a Mastercoin-layer property; the Mastercoin layer recognizes and parses it (see [QSB-ADOPTION.md](QSB-ADOPTION.md)).
+
+See [PQB-USE-CASE.md](PQB-USE-CASE.md) §3 for the settled asset-type definition.
+
 ---
 
 ## 2. Monetary & Economic Model (`MSC` `#1`)
@@ -213,7 +225,7 @@ Normative specifications: [BITVM-BRIDGE.md](BITVM-BRIDGE.md), [BITVM-WATCHER-DES
 
 ### 5.7 Zero-Dependency (`std`-Only) Rust Workspace & Standalone L1 Indexer (`rust/`)
 
-To eliminate external `crates.io` supply-chain attacks and ensure reproducible offline/sandboxed builds everywhere, the entire modern Mastercoin stack is implemented across **11 pure-Rust (`std`-only) workspace crates** (`rust/Cargo.toml`):
+To eliminate external `crates.io` supply-chain attacks and ensure reproducible offline/sandboxed builds everywhere, the entire modern Mastercoin stack is implemented across **12 pure-Rust (`std`-only) workspace crates** (`rust/Cargo.toml`):
 
 | Crate | Role |
 |---|---|
@@ -228,6 +240,7 @@ To eliminate external `crates.io` supply-chain attacks and ensure reproducible o
 | `mastercoin-issuer` | Non-custodial managed-property lifecycle CLI (issuance, grant/revoke, freeze/unfreeze, programmable compliance reporting) |
 | `mastercoin-desktop` | Standalone local desktop UI & HTTP controller unifying L1, Light Mode, Shielded wallet, Escrow/WoT passports, Sponsor swaps, Pegs, and NFTs |
 | `mastercoin-mcp` | Model Context Protocol (MCP) JSON-RPC stdio server exposing deterministic read-only Mastercoin L1, Commerce, Bond, Peg, and NFT tools to AI agents |
+| `mastercoin-mobile-ffi` | Zero-dependency `std`-only Rust C-ABI core (`include/mastercoin_mobile.h`) for Mastercoin Mobile (iOS / Android / Flutter `dart:ffi`), wrapping the workspace's wire, transaction, shielded, and escrow primitives |
 
 ---
 

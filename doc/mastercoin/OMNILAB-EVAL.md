@@ -352,7 +352,17 @@ security model.
    response-size cap (a `getblock` verbosity-2 response is megabytes;
    cap or stream with a limit).
 
-**Hardened proxy — concrete spec.**
+**Hardened proxy — concrete spec (original design baseline; see implementation status below).**
+
+> **Implementation status (19 Dec 2026).** This section is the original design
+> baseline. The maintained implemented allowlists live in
+> [`rust/crates/mastercoin-proxy/src/allowlist.rs`](../../rust/crates/mastercoin-proxy/src/allowlist.rs):
+> `READ_ALLOWLIST` has 43 exact-match methods (including `estimatesmartfee` and
+> the later NFT, MetaDEx/DEx, DAC-voting, MCQR-recovery, and crowdsale/grant
+> reads), and `BROADCAST_ALLOWLIST` is `["sendrawtransaction"]` only;
+> `omni_sendrawtx` is explicitly rejected (covered by the forbidden-method test
+> in `allowlist.rs`). Where the baseline text below differs, `allowlist.rs` is
+> authoritative.
 
 - *Shape:* one Go (or Rust) process, three listeners: `:8332` JSON-RPC
   over HTTPS (read+broadcast, key-authed), an optional read-only HTTPS
@@ -362,19 +372,22 @@ security model.
 - *Read allowlist (exact match):* `getblockchaininfo`, `getnetworkinfo`,
   `getbestblockhash`, `getblockhash`, `getblockheader`, `getblock`,
   `getrawtransaction`, `gettxout`, `getmempoolinfo`, `estimatesmartfee`
-  (note: **absent from the current whitelist** — its absence is why
-  §3 lists fee estimation as broken through the stock proxy),
+  (note: this baseline list added `estimatesmartfee`; its absence from the
+  original stock proxy whitelist is why §3 lists fee estimation as broken
+  through the stock proxy),
   `omni_getinfo`, `omni_getproperty`, `omni_listproperties`,
   `omni_getbalance`, `omni_getallbalancesforaddress`,
   `omni_getallbalancesforid`, `omni_gettransaction`, `omni_getpayload`,
   `omni_listtransactions`, `omni_listblocktransactions`,
   `omni_listblockstransactions`, `omni_getactivations`,
   `omni_getcurrentconsensushash`.
-- *Broadcast allowlist (exact match, separate key class):*
+- *Broadcast allowlist (baseline design; implemented narrower):*
   `sendrawtransaction`, and `omni_sendrawtx` (rpctx.cpp:161) for callers
   who build Omni transactions with the createrawtx family against their
   own node and only need relay. Nothing else that moves funds is ever
-  proxied: all `omni_send*` wallet RPCs stay backend-local.
+  proxied: all `omni_send*` wallet RPCs stay backend-local. The implemented
+  proxy allowlists only `sendrawtransaction`; `omni_sendrawtx` is explicitly
+  rejected (`allowlist.rs`).
 - *Config sketch:*
 
   ```yaml

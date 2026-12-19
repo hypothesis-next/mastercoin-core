@@ -1,5 +1,10 @@
 # Bets and CFDs — design spec sketch
 
+> **SUPERSEDED** by [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md):
+> bets/CFDs are L2-only Adaptor-Signature DLCs; L1 Type 40
+> (`FEATURE_BETTING`, `MSC_BET_BLOCK`) is permanently retired. This file is
+> kept as historical context only.
+
 **Status:** Design sketch only. No implementation. This document codifies
 WHITEPAPER-AUDIT.md item 7 (bets / CFDs & prediction markets, **MISSING —
 stub, never-activated**) so an implementation job can be written against

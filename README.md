@@ -37,7 +37,7 @@ Start with the canonical specification and architecture suite:
 - **[Documentation Index (`doc/mastercoin/README.md`)](doc/mastercoin/README.md)** — Subsystem specs for pegged currencies, savings & rate-limited wallets, DAC voting, L2 DLC conditional contracts, hybrid-PQ shielded privacy, Quantum-Safe Bitcoin (`QSB`), atomic swaps, and BitVM bridges.
 - **[Why Mastercoin Matters](https://github.com/mastercoin-MSC/why-mastercoin-matters)** — The public research and briefing record (separate repository): why this protocol matters to the world, the evidence behind each claim, governance organised for perpetuity, and an open research programme for humans and AI agents.
 - **[Revival Roadmap (`doc/mastercoin/REVIVAL-ROADMAP.md`)](doc/mastercoin/REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 plan and merge/activation gates.
-- **[Feature Gate Inventory (`doc/mastercoin/FEATURE-GATES.md`)](doc/mastercoin/FEATURE-GATES.md)** & **[Whitepaper Audit (`doc/mastercoin/WHITEPAPER-AUDIT.md`)](doc/mastercoin/WHITEPAPER-AUDIT.md)** — Machine-checked disposition of all 33 `rules.{h,cpp}` activation gates and source-level audit of *The Second Bitcoin Whitepaper*.
+- **[Feature Gate Inventory (`doc/mastercoin/FEATURE-GATES.md`)](doc/mastercoin/FEATURE-GATES.md)** & **[Whitepaper Audit (`doc/mastercoin/WHITEPAPER-AUDIT.md`)](doc/mastercoin/WHITEPAPER-AUDIT.md)** — Machine-checked disposition of the `rules.{h,cpp}` activation gates (the generated inventory currently parses 33 gates; `src/omnicore/rules.h` has 34 gate fields because the parser misses `PEGGED_FEATURE_BLOCK` until the [F-1 parser fix](doc/mastercoin/FEATURE-GATE-PARSER-FIX-SPEC.md) lands) and source-level audit of *The Second Bitcoin Whitepaper*.
 
 ### Mastercoin Core vs. Legacy Omni Core (`v0.12.0.1`)
 
@@ -45,18 +45,21 @@ Start with the canonical specification and architecture suite:
 | --- | --- | --- | --- |
 | **Bitcoin Core base** | Bitcoin Core 0.20 line | Bitcoin Core 24.1 (`port/core-v32.1` CMake port in progress) | **Built & CI-tested** on `main` |
 | **Mainnet L1 consensus** | Omni `v0.12.0.1` (12 unactivated features left at block `999999`, ~Apr 2027 — [OmniCore #1330](https://github.com/OmniLayer/omnicore/issues/1330)) | Targets 100% `v0.12.0.1` consensus compatibility; `999999` placeholders replaced with `NEVER_ACTIVATED_BLOCK`; `FEATURE_BETTING` & `FEATURE_FEES` retired; `SendToMany` overflow/crash fixes ([#1340](https://github.com/OmniLayer/omnicore/pull/1340), [#1341](https://github.com/OmniLayer/omnicore/pull/1341)) | **Built** (Stage 0 mainnet replay reached chain tip 17 Dec 2026; oracle publication held pending the consensus-hash cross-check) |
-| **Desktop & Light Mode** | Classic `omnicore-qt` (full sync required) | **`mastercoin-qt`** (`Mastercoin-Qt`, alias `omnicore-qt`) + **`mastercoin-desktop`**: Quantum (`Alt+0`), Shielded (`Alt+8`), Commerce (`Alt+9`), **`-light` 0-Download Light Mode**, `MCW1` encrypted backups | **Built & GUI-CI tested** |
+| **Desktop & Light Mode** | Classic `omnicore-qt` (full sync required) | **Mastercoin-Qt** (`omnicore-qt`, installed alias `mastercoin-qt`) + **`mastercoin-desktop`**: Quantum (`Alt+0`), Shielded (`Alt+8`), Commerce (`Alt+9`), **`-light` 0-Download Light Mode**, `MCW1` encrypted backups | **Built & GUI-CI tested** |
 | **Quantum-Safe Bitcoin (QSB)** | Not supported | Hash-based `QSB_BLOCK` / `QSB_ID_V2_BLOCK` spend authorization (`qs1`/`qst1`/`qsrt1`, `qsb1` payment codes, encrypted `wallet.dat` persistence, 2-helper Class C spends, public-only GPU grind export) | **Built, gated** (`NEVER_ACTIVATED_BLOCK` on mainnet; audit [#118](https://github.com/mastercoin-MSC/mastercoin-core/issues/118) & Signet [#65](https://github.com/mastercoin-MSC/mastercoin-core/issues/65) open) |
 | **Hybrid-PQ Privacy Layer** | None (all transfers public on L1) | `mastercoin-shielded`: `ML-KEM-768 + X25519` note envelopes, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed compliance disclosure, 2-of-3 Tor quorum, `"MSC1"` L1 anchors | **Built on `main`** (awaiting external crypto audit & multi-operator testnet pilot). Federation pool is **signet/prototype-only**; consensus-enforced pool is design only, not built ([doc](doc/mastercoin/design/SHIELDED-CONSENSUS-POOL.md)) |
 | **Cross-Chain Atomic Swaps** | None | `mastercoin-swap`: pair-agnostic `SwapLeg` engine, BIP-340 Schnorr adaptors, hardened 128-round `secp256k1 ↔ ed25519` DLEQ proofs for `BTC/MSC ↔ XMR` | **Built** (live Regtest ↔ Stagenet execution tracked in [#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30) / PR [#232](https://github.com/mastercoin-MSC/mastercoin-core/pull/232)) |
 | **Commerce, DLCs, Voting & Indexer (`rust/`)** | None | 12 `std`-only Rust crates (zero `crates.io` deps): `mastercoin-wire`, `mastercoin-tx` (incl. Taproot), `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow` (2-of-3 escrow, WoT & Mode A1 L2 DLCs), `mastercoin-sponsor` (gasless PSBT + MetaDEx), `mastercoin-issuer`, `mastercoin-mcp`, `mastercoin-desktop`, `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-mobile-ffi` | **Built & regtest-E2E verified** |
 | **Whitepaper L1 Extensions** | Unimplemented stubs | Bonded pegged currencies ([`PEG-DESIGN.md`](doc/mastercoin/PEG-DESIGN.md), [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38)), guardian-reversible savings ([`REVERSIBLE-SENDS.md`](doc/mastercoin/design/REVERSIBLE-SENDS.md)), rate-limited addresses ([`RATE-LIMITED-ADDRESSES.md`](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md)), Tier 2 binding DAC execution ([`DAC-VOTING-DESIGN.md`](doc/mastercoin/DAC-VOTING-DESIGN.md)) | **Pegged C++ merged** ([#79](https://github.com/mastercoin-MSC/mastercoin-core/pull/79), 15 Dec 2026); reversible sends & rate-limited addresses **specified** ([#95](https://github.com/mastercoin-MSC/mastercoin-core/pull/95)); all gated at `NEVER_ACTIVATED_BLOCK` |
 
-User-facing binaries build as **`mastercoin-qt`** (`Mastercoin-Qt.app` on macOS,
-`mastercoin-qt.exe` on Windows), **`mastercoind`**, and **`mastercoin-cli`**.
-Legacy aliases (`omnicore-qt`, `omnicored`, `omnicore-cli`), `omni_*` JSON-RPC
-methods, and the `"omni"` Class C marker remain intact for drop-in
-compatibility. *(This repository was `voantony/omnicore` until 11 Dec 2026.)*
+Canonical binary naming: the autotools primary targets are **`omnicore-qt`**
+(`Mastercoin-Qt.app` on macOS, `omnicore-qt.exe` on Windows), **`omnicored`**,
+and **`omnicore-cli`**, and Guix/CI release artifacts ship those `omnicore-*`
+names. The **`mastercoin-qt`**, **`mastercoind`**, and **`mastercoin-cli`**
+names are installed aliases alongside them (relative symlinks on Unix, copies
+on Windows). `omni_*` JSON-RPC methods and the `"omni"` Class C marker remain
+intact for drop-in compatibility. *(This repository was `voantony/omnicore`
+until 11 Dec 2026.)*
 
 ---
 
@@ -64,17 +67,18 @@ compatibility. *(This repository was `voantony/omnicore` until 11 Dec 2026.)*
 
 ### 1. `std`-only Rust workspace (`rust/`) — fastest start
 
-The 11-crate Rust workspace (`mastercoin-wire`, `mastercoin-tx`,
+The 12-crate Rust workspace (`mastercoin-wire`, `mastercoin-tx`,
 `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`,
 `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`,
-`mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`) has **zero external
+`mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`,
+`mastercoin-mobile-ffi`) has **zero external
 `crates.io` dependencies** and builds offline with only `rustc` and `cargo`:
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml
 ```
 
-### 2. C++ L1 node (`mastercoind`) & `Mastercoin-Qt`
+### 2. C++ L1 node (`omnicored`, alias `mastercoind`) & `Mastercoin-Qt` (`omnicore-qt`, alias `mastercoin-qt`)
 
 Full platform notes live in [doc/build-unix.md](doc/build-unix.md) and
 [doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md](doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md).
@@ -101,8 +105,8 @@ Headless daemon (SQLite wallet only, without BDB):
 make -j"$(nproc)"
 ```
 
-With the **Mastercoin-Qt** desktop GUI (`src/qt/mastercoin-qt`, launchable with
-`-light` for 0-Download Light Mode):
+With the **Mastercoin-Qt** desktop GUI (`src/qt/omnicore-qt`, installed alias
+`src/qt/mastercoin-qt`; launchable with `-light` for 0-Download Light Mode):
 
 ```sh
 sudo apt-get install qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev
@@ -139,14 +143,15 @@ python3 contrib/mastercoin/tools/regtest_rust_e2e.py
 make -j"$(nproc)" check
 python3 test/functional/test_runner.py \
   omni_activemarkets.py omni_addresstxhistory.py omni_blocktxbatch.py \
-  omni_calculate_fee.py omni_clientexpiry.py omni_deactivation.py \
-  omni_delegation.py omni_dexversionsspec.py omni_feecache.py \
+  omni_calculate_fee.py omni_clientexpiry.py omni_crowdsale.py \
+  omni_deactivation.py omni_delegation.py omni_dexversionsspec.py \
+  omni_exoduscrowdsale.py omni_feecache.py omni_forceexit_drill.py \
   omni_freedexspec.py omni_freeze.py omni_funded_send.py \
   omni_getcoin_txindex.py omni_metadexphase3.py omni_metadexprices.py \
-  omni_nonfungibletokens.py omni_qsb_address.py omni_qsb_roundtrip.py \
-  omni_referenceamount.py omni_reorg.py omni_rest.py \
-  omni_rpclogging.py omni_safeaddress.py omni_sendtomany_limit.py \
-  omni_signet.py omni_stov1.py
+  omni_nonfungibletokens.py omni_peg_phase_b.py omni_peg_reorg.py \
+  omni_qsb_address.py omni_qsb_roundtrip.py omni_referenceamount.py \
+  omni_reorg.py omni_rest.py omni_rpclogging.py omni_safeaddress.py \
+  omni_sendtomany_limit.py omni_signet.py omni_stov1.py
 ```
 
 *(Note: `omni_freedexspec.py` skips automatically when compiled without BDB.
@@ -218,12 +223,12 @@ amount validation/overflow and Class C size bounds
 ([#1333](https://github.com/OmniLayer/omnicore/issues/1333)), empty fee-cache
 distribution ([#1334](https://github.com/OmniLayer/omnicore/issues/1334)), GCC
 13–15 compatibility, height-gated steward authority rotation
-(`AUTHORITY_ROTATION_BLOCK`), and the 11-crate `rust/` + `contrib/mastercoin/`
+(`AUTHORITY_ROTATION_BLOCK`), and the 12-crate `rust/` + `contrib/mastercoin/`
 v2 stack.
 
 **Verified in CI on `main` (December 2026):**
 
-- **Linux CI:** `make check` + all 26 `omni_*.py` functional tests.
+- **Linux CI:** `make check` + all 31 `omni_*.py` functional tests.
 - **Mastercoin-Qt GUI CI:** Qt5 offscreen GUI suite.
 - **Rust Crates CI:** `cargo test --release` across `ubuntu-latest` and `windows-latest`.
 - **Shielded Layer CI:** `contrib/mastercoin/poc-rs` + Python M1–M8 and `contrib/mastercoin/tools` suites.

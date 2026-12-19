@@ -6,7 +6,7 @@ A dead-simple, end-to-end guide for testing **Quantum-Safe Bitcoin (QSB)** and *
 > - Everything in this guide runs on **Signet** (free test coins, zero real BTC at risk).
 > - **Zero private keys or HORS preimages ever touch any GPU or AI.** Cloud GPUs only grind a public `nLockTime` nonce, `exportqsbgrind` works even while an encrypted wallet stays **locked**, and `mastercoin-mcp` keeps RPC/wallet secrets locally in memory and defaults to **dry-run previews** before spending.
 > - **Crash-proof durable `wallet.dat` persistence:** QSB pending/funded key material and one-time HORS spend latches persist across restarts in `wallet.dat` (AES-256-CBC encrypted when your wallet is encrypted). Run `encryptwallet` and back up `wallet.dat` after creating/funding QSB addresses.
-> - **Binary names & UI:** Run **`mastercoin-qt`** (`Mastercoin-Qt.app` on macOS, `mastercoin-qt.exe` on Windows — with the Mastercoin Blue sidebar UI and live **Settings → Theme** switcher), **`mastercoin-desktop`**, **`mastercoind`**, and **`mastercoin-cli`**. Backward-compatible `omnicore-*` aliases are also installed alongside them.
+> - **Binary names & UI:** Run **`mastercoin-qt`** (`Mastercoin-Qt.app` on macOS, `mastercoin-qt.exe` on Windows — with the Mastercoin Blue sidebar UI and live **Settings → Theme** switcher), **`mastercoin-desktop`**, **`mastercoind`**, and **`mastercoin-cli`**. These are installed aliases (symlinks on Unix, copies on Windows) of the primary `omnicore-qt`, `omnicored`, and `omnicore-cli` targets; Guix/CI artifacts ship the `omnicore-*` names.
 
 ---
 
