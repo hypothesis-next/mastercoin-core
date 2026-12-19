@@ -647,3 +647,192 @@ fn block_parser_never_panics_on_malformed_bytes() {
     absurd[BLOCK_HEADER_LEN] = 0xfe;
     assert!(parse_block(&absurd).is_err());
 }
+
+// --- Importer must verify caller-built evidence itself (P3) ---
+
+fn evidence_for(vault: Outpoint, nullifier: [u8; 32]) -> ConfirmedExitEvidence {
+    let mut payload = EXIT_MARKER.to_vec();
+    payload.extend_from_slice(&nullifier);
+    ConfirmedExitEvidence::from_l1_observation(vault, payload).unwrap()
+}
+
+/// P3 regression: a lying caller fabricates a `ScannedExit` from
+/// registry-public data (bound vault, pair-derived nullifier, a
+/// real block hash/height) with NO exit transaction on chain.
+/// The importer must refuse and burn nothing; the genuine exit
+/// for the same note must still import afterwards.
+#[test]
+fn importer_refuses_forged_scanned_evidence() {
+    let pkg = make_pkg(b"vault-forge", 100_000);
+    let other = make_pkg(b"vault-forge-other", 100_000);
+    let mut registry = registry_with(&pkg);
+    registry
+        .bind(
+            &other.note_commitment,
+            &other.vault_outpoint,
+            other.vault.denomination_sats(),
+        )
+        .unwrap();
+    // Genuine exits for BOTH vaults in one block at height 2.
+    let mut chain = FakeChain::default();
+    chain.append(&[], 1);
+    chain.append(&[], 2);
+    chain.append(&[signed_exit_tx(&pkg), signed_exit_tx(&other)], 3);
+    for n in 4..=8 {
+        chain.append(&[], n);
+    }
+    let exit_height = 2;
+    let scan = scan_block_at_height(&chain, exit_height, &registry, 6).unwrap();
+    assert_eq!(scan.exits.len(), 2);
+    let genuine = scan
+        .exits
+        .iter()
+        .find(|s| s.evidence.vault_outpoint == pkg.vault_outpoint)
+        .unwrap()
+        .clone();
+    let other_exit = scan
+        .exits
+        .iter()
+        .find(|s| s.evidence.vault_outpoint == other.vault_outpoint)
+        .unwrap()
+        .clone();
+    let mut ledger = ExitLedger::new();
+    let refused = |ledger: &mut ExitLedger, forged: &ScannedExit| {
+        import_scanned_exit(ledger, &registry, &chain, forged, 6)
+    };
+
+    // (a) Forged txid: no transaction with this txid is in the block.
+    let mut forged = genuine.clone();
+    forged.txid = [0xAB; 32];
+    assert!(matches!(
+        refused(&mut ledger, &forged),
+        Err(ExitL1Error::NotAnExitTx(_))
+    ));
+
+    // (b) Real txid in the block, but not an exit for this vault:
+    // the block's coinbase.
+    let coinbase_txid = parse_block(&chain.raw_at(exit_height)).unwrap().txs[0].txid_bytes();
+    let mut forged = genuine.clone();
+    forged.txid = coinbase_txid;
+    assert_eq!(
+        refused(&mut ledger, &forged),
+        Err(ExitL1Error::VaultOutpointMismatch)
+    );
+
+    // (c) Real txid, but it is the OTHER vault's exit, claimed
+    // against this vault's evidence.
+    let mut forged = genuine.clone();
+    forged.txid = other_exit.txid;
+    assert_eq!(
+        refused(&mut ledger, &forged),
+        Err(ExitL1Error::VaultOutpointMismatch)
+    );
+
+    // (d) Wrong height, right hash: the genuine block hash
+    // presented one height too low.
+    let mut forged = genuine.clone();
+    forged.block_height = exit_height - 1;
+    assert_eq!(refused(&mut ledger, &forged), Err(ExitL1Error::ReorgedOut));
+
+    // (e) Right height, wrong hash: another real block's hash.
+    let mut forged = genuine.clone();
+    forged.block_hash = chain.blocks[&(exit_height - 1)].0;
+    assert_eq!(refused(&mut ledger, &forged), Err(ExitL1Error::ReorgedOut));
+
+    // (f) The original P3 shape: evidence built purely from
+    // registry-public data against an EMPTY (exit-free) block.
+    let empty_height = 1;
+    let forged = ScannedExit {
+        evidence: evidence_for(pkg.vault_outpoint, pkg.nullifier),
+        block_hash: chain.blocks[&empty_height].0,
+        block_height: empty_height,
+        txid: [0xAB; 32],
+        confirmations_at_scan: 6,
+    };
+    assert!(matches!(
+        refused(&mut ledger, &forged),
+        Err(ExitL1Error::NotAnExitTx(_))
+    ));
+
+    // No refusal above consumed anything, and the honest path is
+    // unchanged: the genuine scanned exit imports exactly once.
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    assert!(!ledger.is_nullifier_spent(&pkg.nullifier));
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &genuine, 6),
+        Ok(true)
+    );
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+}
+
+/// A real on-chain vault spend whose MCEX marker carries a
+/// DIFFERENT note's nullifier must refuse at import, whether the
+/// presented evidence repeats the wrong on-chain nullifier or
+/// asserts the correct pair-derived one the tx never published.
+#[test]
+fn importer_refuses_real_tx_with_wrong_nullifier() {
+    let pkg = make_pkg(b"vault-wrongnull", 100_000);
+    let other = make_pkg(b"vault-wrongnull-other", 100_000);
+    let registry = registry_with(&pkg);
+    let mut wrong_nullifier = signed_exit_tx(&pkg);
+    wrong_nullifier.outputs[1].script_pubkey = nullifier_opreturn_script(&other.nullifier);
+    let bad_txid = wrong_nullifier.txid_bytes();
+    let mut no_marker = signed_exit_tx(&pkg);
+    no_marker.outputs[1].script_pubkey = vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef];
+    let no_marker_txid = no_marker.txid_bytes();
+
+    let mut chain = FakeChain::default();
+    chain.append(&[], 1);
+    chain.append(&[wrong_nullifier, no_marker], 2); // height 1
+    for n in 3..=7 {
+        chain.append(&[], n);
+    }
+    let height = 1;
+    let hash = chain.blocks[&height].0;
+    let mut ledger = ExitLedger::new();
+    let claim = |txid: [u8; 32], nullifier: [u8; 32]| ScannedExit {
+        evidence: evidence_for(pkg.vault_outpoint, nullifier),
+        block_hash: hash,
+        block_height: height,
+        txid,
+        confirmations_at_scan: 6,
+    };
+    // Evidence asserts the correct pair nullifier; the tx
+    // published a different note's.
+    assert_eq!(
+        import_scanned_exit(
+            &mut ledger,
+            &registry,
+            &chain,
+            &claim(bad_txid, pkg.nullifier),
+            6
+        ),
+        Err(ExitL1Error::NullifierMismatch)
+    );
+    // Evidence repeats the tx's wrong nullifier; the importer's
+    // own pair derivation still refuses it.
+    assert_eq!(
+        import_scanned_exit(
+            &mut ledger,
+            &registry,
+            &chain,
+            &claim(bad_txid, other.nullifier),
+            6
+        ),
+        Err(ExitL1Error::NullifierMismatch)
+    );
+    // A real vault spend publishing no MCEX marker at all.
+    assert!(matches!(
+        import_scanned_exit(
+            &mut ledger,
+            &registry,
+            &chain,
+            &claim(no_marker_txid, pkg.nullifier),
+            6
+        ),
+        Err(ExitL1Error::NotAnExitTx(_))
+    ));
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    assert!(!ledger.is_nullifier_spent(&pkg.nullifier));
+    assert!(!ledger.is_nullifier_spent(&other.nullifier));
+}
