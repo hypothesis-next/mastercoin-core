@@ -79,6 +79,45 @@
 //!   refuse. Consumers (`wallet_verify_vault`, `verify_spend`,
 //!   `verify_rotation_outputs`, `ExitPackage::new`) re-validate as
 //!   defence in depth.
+//!
+//! Rotation binding (verdict follow-on N1 on PR #416):
+//! - The registry was append-only, so a note could not be re-bound
+//!   to its rotated vault (`bind` refused with `DoubleClaim`) and
+//!   `plan_rotation` returned only the L1 rotation with no note, no
+//!   registry call and no exit package — FORCE-EXIT.md ss9.4
+//!   circulation was not implementable with the shipped registry.
+//! - `BindingRegistry::rotate` moves a note's LIVE binding from the
+//!   old vault to the rotated vault by replacing the binding leaf
+//!   in place (same leaf index, recomputed leaf) inside one `&mut`
+//!   operation whose checks all run before any mutation, so no
+//!   observable state binds the note twice or leaves it unbound.
+//!   The superseded (note, vault, denomination) pair is retained in
+//!   `superseded_bindings` as audit history ONLY: it is never in
+//!   either live index, `bound_note_for_vault` never resolves it,
+//!   and neither `bind` nor `rotate` may re-bind a superseded
+//!   vault (a spent/rotated vault backs nothing ever again, ss9.5).
+//!   Retaining history while replacing the live leaf is the
+//!   inventory-rule choice — the holder keeps publishable evidence
+//!   of the old binding but can never exit against it again, and an
+//!   old binding proof no longer verifies under the new root.
+//! - Rotation requires the same holder authority the exit requires:
+//!   the authorizing key must be the OLD vault's holder key (in this
+//!   module authority is modelled as pubkey-identity possession, as
+//!   in `SpendAttempt`/`QuorumCheckpoint`). An operator key — or any
+//!   key that is not the old holder — is `MissingHolderSig`: there
+//!   is no operator-only re-binding.
+//! - Rotation consults the `ExitLedger` per-note spent set: a note
+//!   spent before rotation stays spent and cannot be rotated
+//!   (`DoubleClaim`), and after rotation a confirmed-exit import
+//!   against the old vault is refused (no live bound pair) while
+//!   the new pair imports exactly once.
+//! - `plan_note_rotation` is the `plan_rotation` successor for the
+//!   registry half: it takes the note, verifies the rotated vault
+//!   (`verify_rotation_outputs` shape), mints the fresh exit
+//!   package against the new vault BEFORE touching the registry
+//!   (so a failed rotation moves nothing and the holder's
+//!   pre-positioned exit survives rotation), then rotates the live
+//!   binding. `plan_rotation` stays as the pure L1 half.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -789,6 +828,76 @@ pub fn plan_batched_rotation(
     (ok, bad)
 }
 
+/// A note rotation with its registry half completed: the L1
+/// rotation, the note's (unchanged) live binding leaf index, and
+/// the fresh exit package minted against the NEW vault, so the
+/// holder's pre-positioned exit survives rotation (N1 item 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteRotation {
+    pub rotation: Rotation,
+    pub note_commitment: [u8; 33],
+    pub binding_index: u64,
+    pub new_exit_package: ExitPackage,
+}
+
+/// `plan_rotation` successor carrying the registry half of ss9.4
+/// circulation: takes the note, produces the new binding plus a
+/// fresh exit package against the new vault.
+///
+/// Ordering is load-bearing (inventory rule — the holder must
+/// never be worse off): the rotated vault and the new exit
+/// package are fully constructed and verified BEFORE the
+/// registry is touched, and `BindingRegistry::rotate` re-checks
+/// everything before mutating. Any failure therefore leaves the
+/// old live binding and the old exit package exactly as they
+/// were; success moves the live binding and hands back a package
+/// whose (note, new vault) nullifier is already derived.
+///
+/// `new_preimage` is the new holder's secret exit preimage; only
+/// its hash enters the vault script. `authorizing_holder_pubkey`
+/// must be the OLD vault's holder (see `BindingRegistry::rotate`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_note_rotation(
+    registry: &mut BindingRegistry,
+    ledger: &ExitLedger,
+    note_commitment: &[u8; 33],
+    old: &(Outpoint, VaultDescriptor),
+    new_outpoint: Outpoint,
+    new_holder: [u8; 33],
+    new_preimage: [u8; EXIT_PREIMAGE_LEN],
+    authorizing_holder_pubkey: &[u8; 33],
+) -> FxResult<NoteRotation> {
+    // L1 half first (pure): one verified re-binding step.
+    let rotation = plan_rotation(old, new_outpoint, new_holder, sha256(&new_preimage))?;
+    // Fresh pre-positioned exit against the new vault, minted
+    // before the binding moves; `ExitPackage::new` verifies the
+    // preimage hash and the (note, new vault) nullifier pair.
+    let new_exit_package = ExitPackage::new(
+        new_outpoint,
+        rotation.new_vault.clone(),
+        new_preimage,
+        derive_nullifier(note_commitment, &new_outpoint),
+        *note_commitment,
+    )?;
+    // Registry half: atomic live-binding move (all checks first).
+    let binding_index = registry.rotate(
+        note_commitment,
+        &old.0,
+        &old.1,
+        &new_outpoint,
+        &rotation.new_vault,
+        &new_holder,
+        authorizing_holder_pubkey,
+        ledger,
+    )?;
+    Ok(NoteRotation {
+        rotation,
+        note_commitment: *note_commitment,
+        binding_index,
+        new_exit_package,
+    })
+}
+
 /// Sender must verify rotation outputs in full before co-signing:
 /// same denomination, recipient vault script, decrementing CLTV.
 /// Blind co-signing is a conformance failure (ss9.4).
@@ -859,7 +968,9 @@ pub fn binding_leaf(
 
 /// Binding registry. All state is private (F5): the only way to add
 /// a leaf is `bind`, which enforces one binding per vault and one
-/// binding per note. Direct leaf/index manipulation previously let
+/// binding per note; the only way to move one is `rotate`, which
+/// replaces a leaf in place under the same one-live-binding rule.
+/// Direct leaf/index manipulation previously let
 /// callers anchor a root under which two proofs for one note both
 /// verified, bypassing the F1 fix without ever calling `bind`.
 #[derive(Clone, Debug, Default)]
@@ -876,6 +987,12 @@ pub struct BindingRegistry {
     /// importers can source the vault's bound note from the registry
     /// instead of trusting a caller-supplied note (round-2 / N1).
     bindings: Vec<([u8; 33], Outpoint, u64)>,
+    /// Superseded (note, vault, denomination) pairs retired by
+    /// `rotate`, in rotation order. Audit history ONLY: never in
+    /// either live index, never resolved by `bound_note_for_vault`,
+    /// and a superseded vault may never be bound again (ss9.5: a
+    /// spent/rotated vault backs nothing ever again).
+    superseded: Vec<([u8; 33], Outpoint, u64)>,
     network_tag: u8,
 }
 
@@ -886,8 +1003,20 @@ impl BindingRegistry {
             by_vault: BTreeMap::new(),
             by_note: BTreeMap::new(),
             bindings: Vec::new(),
+            superseded: Vec::new(),
             network_tag,
         }
+    }
+    /// Superseded (note, vault, denomination) pairs retired by
+    /// `rotate`, in rotation order. Publishable audit history only:
+    /// none of these pairs is live, and `bound_note_for_vault`
+    /// never resolves a superseded vault.
+    pub fn superseded_bindings(&self) -> &[([u8; 33], Outpoint, u64)] {
+        &self.superseded
+    }
+    /// Whether this vault's binding was retired by a rotation.
+    pub fn is_superseded_vault(&self, vault_outpoint: &Outpoint) -> bool {
+        self.superseded.iter().any(|(_, v, _)| v == vault_outpoint)
     }
     /// Leaf index of the note's single binding, if it has one.
     pub fn binding_index_for_note(&self, note_commitment: &[u8; 33]) -> Option<u64> {
@@ -953,6 +1082,14 @@ impl BindingRegistry {
                 return Err(ForceExitError::BindingMismatch);
             }
         }
+        // Superseded history must never be live: no superseded vault
+        // may appear in the live vault index, or registry-sourced
+        // import could resurrect an exit against a rotated vault.
+        for (_, vault, _) in &self.superseded {
+            if self.by_vault.contains_key(&(vault.tx_hash, vault.vout)) {
+                return Err(ForceExitError::BindingMismatch);
+            }
+        }
         Ok(())
     }
     pub fn bind(
@@ -968,6 +1105,12 @@ impl BindingRegistry {
         if self.by_vault.contains_key(&key) {
             return Err(ForceExitError::DoubleClaim);
         }
+        // A vault retired by rotation backs nothing ever again
+        // (ss9.5): re-binding it — to any note — is a double claim
+        // on spent backing, even though it left the live index.
+        if self.is_superseded_vault(vault_outpoint) {
+            return Err(ForceExitError::DoubleClaim);
+        }
         // F1: a note binds to exactly ONE vault. Without this check the
         // same note could be bound to a second vault, and — because the
         // binding leaf commits to the vault outpoint — both binding
@@ -981,6 +1124,124 @@ impl BindingRegistry {
         self.by_vault.insert(key, idx);
         self.by_note.insert(*note_commitment, idx);
         self.bindings.push((*note_commitment, *vault_outpoint, denomination_sats));
+        Ok(idx)
+    }
+    /// Move a note's LIVE binding from its current vault to the
+    /// rotated vault (ss9.4 circulation; verdict follow-on N1).
+    ///
+    /// Atomicity: every check below runs before any mutation, and
+    /// the live leaf is replaced IN PLACE at the note's existing
+    /// leaf index, so no observable registry state binds the note
+    /// twice or leaves it unbound-and-spendable. `bind` is never
+    /// used for this and still refuses a second live binding.
+    ///
+    /// Holder authority: `authorizing_holder_pubkey` must be the
+    /// OLD vault's holder key — the same authority the unilateral
+    /// exit and the cooperative rotation spend require (modelled,
+    /// as elsewhere in this module, as pubkey-identity possession).
+    /// An operator key, the NEW holder's key alone, or any other
+    /// key is `MissingHolderSig`: no operator-only re-binding.
+    ///
+    /// The caller must state the intended new holder
+    /// (`expected_new_holder`, F4); a `new_vault` naming anyone
+    /// else — a vault the stated holder does not control — is
+    /// refused, as is any new vault that is not exactly one
+    /// verified re-binding step from the old (`verify_rotation_outputs`).
+    ///
+    /// Spent exclusion: `ledger` is consulted before anything
+    /// moves. A note spent before rotation (per-note set, or its
+    /// old pair-derived nullifier) stays spent and cannot rotate
+    /// (`DoubleClaim`). After a successful rotation the old pair
+    /// has no live binding, so confirmed-exit import against the
+    /// old vault is refused while the new pair imports once.
+    ///
+    /// On success the superseded pair is appended to
+    /// `superseded_bindings` (audit history only) and the note's
+    /// unchanged leaf index is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate(
+        &mut self,
+        note_commitment: &[u8; 33],
+        old_vault_outpoint: &Outpoint,
+        old_vault: &VaultDescriptor,
+        new_vault_outpoint: &Outpoint,
+        new_vault: &VaultDescriptor,
+        expected_new_holder: &[u8; 33],
+        authorizing_holder_pubkey: &[u8; 33],
+        ledger: &ExitLedger,
+    ) -> FxResult<u64> {
+        // Spent before rotation stays spent: refuse before any
+        // other work, and under either spent key (per-note set is
+        // the load-bearing one; the old pair nullifier is defence
+        // in depth for ledgers imported under another registry view).
+        if ledger.is_note_spent(note_commitment)
+            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, old_vault_outpoint))
+            || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
+        {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        // The note's single live binding must be the old pair.
+        let idx = self
+            .binding_index_for_note(note_commitment)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        let (bound_note, bound_vault, bound_denom) = self
+            .bindings
+            .get(idx as usize)
+            .copied()
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if bound_note != *note_commitment
+            || bound_vault != *old_vault_outpoint
+            || bound_denom != old_vault.denomination_sats
+        {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        // Holder authority (no operator-only re-binding): only the
+        // old holder may authorize moving the binding. Quorum
+        // validation guarantees the holder is not an operator, so
+        // an operator key can never satisfy this equality.
+        old_vault.validate()?;
+        if authorizing_holder_pubkey != &old_vault.holder_pubkey {
+            return Err(ForceExitError::MissingHolderSig);
+        }
+        // The rotated vault must be the stated holder's vault and
+        // exactly one verified re-binding step from the old vault
+        // (same denomination/operators/funding, ladder decremented).
+        verify_rotation_outputs(
+            old_vault,
+            new_vault,
+            expected_new_holder,
+            &new_vault.exit_preimage_hash,
+        )?;
+        if new_vault.denomination_sats != bound_denom {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        // The destination must be a fresh vault: not the old
+        // outpoint, not any live vault, not a retired one.
+        if new_vault_outpoint == old_vault_outpoint {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let new_key = (new_vault_outpoint.tx_hash, new_vault_outpoint.vout);
+        if self.by_vault.contains_key(&new_key)
+            || self.is_superseded_vault(new_vault_outpoint)
+        {
+            return Err(ForceExitError::DoubleClaim);
+        }
+        // All checks passed: move the live binding in place. The
+        // leaf index (and `by_note`) never changes, the old vault
+        // leaves the live index in the same operation that inserts
+        // the new one, and the old pair survives only as history.
+        let new_leaf = binding_leaf(
+            note_commitment,
+            new_vault_outpoint,
+            bound_denom,
+            self.network_tag,
+        );
+        self.leaves[idx as usize] = new_leaf;
+        self.by_vault
+            .remove(&(old_vault_outpoint.tx_hash, old_vault_outpoint.vout));
+        self.by_vault.insert(new_key, idx);
+        self.bindings[idx as usize] = (*note_commitment, *new_vault_outpoint, bound_denom);
+        self.superseded.push((bound_note, bound_vault, bound_denom));
         Ok(idx)
     }
     /// Root over the binding leaves padded with per-level zero hashes
