@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mastercoin_wire::{hex, Network, Transaction};
 
-use crate::parse::{parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
+use crate::parse::{is_allowed_input_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cap for full 4MB blocks in JSON
 
@@ -182,8 +182,9 @@ impl BitcoinRpcClient {
         &self,
         block_hash: &str,
         network: Network,
+        block_height: u32,
     ) -> Result<Vec<ParsedOmniTx>, String> {
-        let (_prev, txs) = self.fetch_block_omni_txs_with_prev(block_hash, network)?;
+        let (_prev, txs) = self.fetch_block_omni_txs_with_prev(block_hash, network, block_height)?;
         Ok(txs)
     }
 
@@ -193,8 +194,10 @@ impl BitcoinRpcClient {
         &self,
         block_hash: &str,
         network: Network,
+        block_height: u32,
     ) -> Result<(Option<String>, Vec<ParsedOmniTx>), String> {
-        let (prev, _time, txs) = self.fetch_block_omni_txs_with_meta(block_hash, network)?;
+        let (prev, _time, txs) =
+            self.fetch_block_omni_txs_with_meta(block_hash, network, block_height)?;
         Ok((prev, txs))
     }
 
@@ -203,6 +206,7 @@ impl BitcoinRpcClient {
         &self,
         block_hash: &str,
         network: Network,
+        block_height: u32,
     ) -> Result<(Option<String>, u64, Vec<ParsedOmniTx>), String> {
         let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
         let res_obj = extract_top_level_json_raw(&resp, "result")
@@ -223,7 +227,7 @@ impl BitcoinRpcClient {
         if block_time == 0 {
             return Err("block 'time' must be non-zero".to_string());
         }
-        let txs = parse_getblock_v3_omni_txs(&resp, network)?;
+        let txs = parse_getblock_v3_omni_txs(&resp, network, block_height)?;
         Ok((prev, block_time, txs))
     }
 
@@ -278,10 +282,13 @@ impl BitcoinRpcClient {
     }
 }
 
-/// Parse a Bitcoin Core `getblock(hash, 3)` JSON response into `Vec<ParsedOmniTx>`.
+/// Parse a Bitcoin Core `getblock(hash, 3)` JSON response into `Vec<ParsedOmniTx>`
+/// for the block at `block_height` (used for the allow-list gates in
+/// [`parse_class_c_tx`]).
 pub fn parse_getblock_v3_omni_txs(
     block_json: &str,
     network: Network,
+    block_height: u32,
 ) -> Result<Vec<ParsedOmniTx>, String> {
     let tx_arr_rest = extract_json_raw(block_json, "tx")
         .ok_or("missing tx array in getblock response")?
@@ -326,10 +333,15 @@ pub fn parse_getblock_v3_omni_txs(
         let Some(sender_addr) = script_pubkey_to_address(&spk_bytes, network) else {
             continue;
         };
+        // F-3: omnicore.cpp -109 — a vin[0] prevout type not allowed at this
+        // height means this is not an Omni transaction at all.
+        if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
+            continue;
+        }
 
         // Malformed or truncated `"omni"` OP_RETURN payloads are non-fatal (skip like omnicored)
         // so an arbitrary on-chain OP_RETURN can never halt block synchronization.
-        if let Ok(Some(parsed)) = parse_class_c_tx(&tx, sender_addr.encode(), network) {
+        if let Ok(Some(parsed)) = parse_class_c_tx(&tx, sender_addr.encode(), network, block_height) {
             out.push(parsed);
         }
     }

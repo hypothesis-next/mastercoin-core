@@ -140,7 +140,7 @@ pub fn sync_indexer_once(
     let mut connected = 0u32;
     for h in start_h..=live_tip {
         let hash = client.get_block_hash(h)?;
-        let (prev_hash, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network)?;
+        let (prev_hash, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
         let mut guard = shared.write().map_err(|_| "indexer lock poisoned")?;
         if guard.state.tip_height + 1 != h {
             break;
@@ -3007,7 +3007,7 @@ mod history_rpc_tests {
                 ],
                 lock_time: 0,
             };
-            parse_class_c_tx(&tx, sender.clone(), Network::Regtest)
+            parse_class_c_tx(&tx, sender.clone(), Network::Regtest, 0)
                 .expect("parse must succeed")
                 .expect("must be an omni tx")
         };

@@ -194,7 +194,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
     if start_height <= tip {
         for h in start_height..=tip {
             let hash = client.get_block_hash(h)?;
-            let (_prev, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network)?;
+            let (_prev, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
             indexer.connect_block_with_time(h, hash, block_time, &txs);
         }
     }
