@@ -376,6 +376,7 @@ BASE_SCRIPTS = [
     'omni_qsb_address.py',
     'omni_qsb_roundtrip.py',
     'omni_crowdsale.py',
+    'omni_forceexit_drill.py',
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
 ]
