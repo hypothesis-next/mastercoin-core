@@ -21,9 +21,13 @@
 //! - [`exit_l1`]: L1 production wiring for the #306 force-exit — `ExitTx` serializer
 //!   (mempool-standard signed raw tx) and the confirmed-block `ConfirmedExitEvidence`
 //!   producer with reorg-checked import.
+//! - [`exit_wallet`]: holder-side #306 exit wallet — position + observed vault UTXO
+//!   state to deterministic unsigned L1 exit bytes, strict raw-byte parsing, a
+//!   documented payout floor the fee can never eat below, and finalize/audit.
 
 pub mod bulletproofs;
 pub mod exit_l1;
+pub mod exit_wallet;
 pub mod keccak;
 pub mod l1_bridge;
 pub mod merkle;
