@@ -200,8 +200,12 @@ never assigned enum entries: address lists (types 32/33), child currencies (type
      `FEATURE_AMOUNTBOUNDS`.
    - **Pegged currencies (§5, Types 57–62)** — C++ implementation merged in PR #79
      (15 Dec 2026); parked at `NEVER_ACTIVATED_BLOCK` on mainnet.
-   - **Non-fungible tokens (Types 5, 201)** — complete
-     interpreters and functional tests on `main`; mainnet activation height is the remaining gate.
+   - **Non-fungible tokens (Types 5, 201)** — complete interpreters and functional tests on `main`;
+     already active on mainnet since block 711500 by an on-chain feature activation (November 2021;
+     activation tx `8662a331ac3244d196efbcc5571cd9b508e0696296886b3e9b2caf56b2b27c12`, confirmed in
+     block 708460). `MSC_NONFUNGIBLE_BLOCK = NEVER_ACTIVATED_BLOCK` in the mainnet constructor is
+     only the pre-activation default. (The companion `FEATURE_NFTS`/`MSC_NFT_BLOCK` and
+     `FEATURE_NONFUNGIBLE_ISSUER` gates remain gated.)
    - **Delegated issuance (Types 73, 74)** — complete interpreters and functional tests on `main`;
      already active on mainnet since block 702250 by an on-chain feature activation (September 2021).
 2. **Shipped without L1 consensus changes:**
