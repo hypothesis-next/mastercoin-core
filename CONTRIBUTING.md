@@ -61,7 +61,10 @@ it, and nobody needs permission to use it or to help build it.
 
 - **No tolls.** The protocol charges nothing and requires nothing — not
   its own token, not anyone's approval. Where a cost exists, it is
-  Bitcoin's fee, paid to miners.
+  Bitcoin's fee, paid to miners. One legacy exception is still live: the
+  2013 Send-To-Owners rule burns a willet of MSC per recipient, the one
+  place a sender must still hold MSC. It ends when the STOV1 change
+  ships and activates.
 - **Nothing promised.** We make no claims about price and no promises to
   holders. What we publish is what is true, including the parts that are
   unfinished or wrong — errata over spin, every time.
@@ -79,9 +82,8 @@ it, and nobody needs permission to use it or to help build it.
   not rule it. The exit is guaranteed, the record is public, and anyone
   may leave, fork, or disagree.
 
-The same statement lives in the companion repository
-[`why-mastercoin-matters`](https://github.com/mastercoin-MSC/why-mastercoin-matters)
-(`CULTURE.md`).
+The same statement lives in the companion repository as
+[`CULTURE.md`](https://github.com/mastercoin-MSC/why-mastercoin-matters/blob/main/CULTURE.md).
 
 Where to start & codebase layout
 --------------------------------
