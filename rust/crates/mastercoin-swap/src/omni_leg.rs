@@ -34,6 +34,7 @@ use crate::secp340::{
     bip340_adaptor_complete, bip340_adaptor_extract, bip340_adaptor_preverify, bip340_sign,
     bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar,
 };
+use crate::dest_rule::{validate_omni_dest_script, validate_omni_refund_dest};
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 use crate::taproot_leg::{taproot_sighash_default, TaprootLockDescriptor};
 
@@ -78,6 +79,16 @@ impl OmniPropertyLeg {
     /// - Output 1 (optional): Maker BTC change (`>= 546` sats)
     /// - Final output (highest non-`OP_RETURN` vout): Taker recipient (`546` sats)
     pub fn claim_tx_template(&self) -> Result<Transaction, SwapError> {
+        // The taker output has to receive the Omni tokens, so the mainnet
+        // P2PKH/P2SH rule applies to it (#353). The maker change output below
+        // reuses `refund_dest_script_pubkey` but carries only BTC, so it is
+        // deliberately not checked here: a witness change address must not
+        // block the taker's claim.
+        validate_omni_dest_script(
+            self.descriptor.network,
+            "taker claim",
+            &self.claim_dest_script_pubkey,
+        )?;
         let min_needed = OMNI_REFERENCE_DUST_SATS
             .checked_add(self.fee_sats)
             .ok_or_else(|| SwapError::InvalidProof("Omni fee_sats overflow".to_string()))?;
@@ -136,6 +147,14 @@ impl OmniPropertyLeg {
     /// Unsigned BIP-68 CSV script-path refund transaction template sending the Omni property
     /// back to `refund_dest_script_pubkey`.
     pub fn refund_tx_template(&self) -> Result<Transaction, SwapError> {
+        // #382: the refund output has to receive the Omni tokens, so it is
+        // held to the same mainnet P2PKH/P2SH rule as the claim destination.
+        // Without this check a mainnet witness/Taproot refund script left the
+        // tokens at the lock address while the BTC reached the maker.
+        validate_omni_refund_dest(
+            self.descriptor.network,
+            &self.refund_dest_script_pubkey,
+        )?;
         let min_needed = OMNI_REFERENCE_DUST_SATS
             .checked_add(self.fee_sats)
             .ok_or_else(|| SwapError::InvalidProof("Omni fee_sats overflow".to_string()))?;
@@ -435,6 +454,132 @@ mod tests {
             leg.extract_secret_from_claim(&claim).unwrap(),
             secret.to_be_bytes()
         );
+    }
+
+    fn spk_p2pkh() -> Vec<u8> {
+        let mut v = vec![0x76, 0xa9, 0x14];
+        v.extend_from_slice(&[0x11; 20]);
+        v.extend_from_slice(&[0x88, 0xac]);
+        v
+    }
+    fn spk_p2sh() -> Vec<u8> {
+        let mut v = vec![0xa9, 0x14];
+        v.extend_from_slice(&[0x22; 20]);
+        v.push(0x87);
+        v
+    }
+    fn spk_p2wpkh() -> Vec<u8> {
+        let mut v = vec![0x00, 0x14];
+        v.extend_from_slice(&[0x33; 20]);
+        v
+    }
+    fn spk_p2wsh() -> Vec<u8> {
+        let mut v = vec![0x00, 0x20];
+        v.extend_from_slice(&[0x44; 32]);
+        v
+    }
+    fn spk_p2tr() -> Vec<u8> {
+        let mut v = vec![0x51, 0x20];
+        v.extend_from_slice(&[0x55; 32]);
+        v
+    }
+
+    /// Build a leg on `network` with explicit destinations. The adaptor
+    /// pre-signature is a dummy (template tests never complete it), so
+    /// constructing a leg with a mainnet witness claim destination does not
+    /// fail before the template check under test can run.
+    fn build_leg_on_network(
+        network: TaprootNetwork,
+        claim_spk: Vec<u8>,
+        refund_spk: Vec<u8>,
+    ) -> OmniPropertyLeg {
+        let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"omni-dest-test-internal"));
+        let internal_x = mul_g_ct(internal_sk).x_only_bytes();
+        let maker_sk = Scalar::from_be_bytes_mod_n(&sha256(b"omni-dest-test-maker"));
+        let maker_x = mul_g_ct(maker_sk).x_only_bytes();
+        let descriptor = TaprootLockDescriptor::derive(network, internal_x, maker_x, 144).unwrap();
+        let (tweaked_sk, _) =
+            taproot_tweak_seckey(internal_sk, Some(&descriptor.merkle_root)).unwrap();
+        let secret = Scalar::from_be_bytes_mod_n(&sha256(b"omni-dest-test-secret"));
+        let adaptor_point = mul_g_ct(secret);
+        let presig = bip340_adaptor_presign(
+            tweaked_sk,
+            adaptor_point,
+            &[0u8; 32],
+            &sha256(b"omni-dest-dummy"),
+        )
+        .unwrap();
+        OmniPropertyLeg {
+            property_id: 1,
+            property_amount: 100_000_000,
+            descriptor,
+            funding_outpoint: OutPoint::from_display_hex(
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                0,
+            )
+            .unwrap(),
+            funding_btc_sats: 10_000,
+            funding_confirmations: 2,
+            min_confs: 1,
+            claim_dest_script_pubkey: claim_spk,
+            refund_dest_script_pubkey: refund_spk,
+            fee_sats: 500,
+            adaptor_point,
+            adaptor_presig: presig,
+            maker_refund_sk: Some(maker_sk),
+        }
+    }
+
+    #[test]
+    fn test_mainnet_refund_destination_rule() {
+        // Mainnet refunds carrying the tokens accept only P2PKH / P2SH (#382).
+        for spk in [spk_p2pkh(), spk_p2sh()] {
+            let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk_p2pkh(), spk);
+            let tx = leg.refund_tx_template().expect("mainnet P2PKH/P2SH refund");
+            assert_eq!(tx.outputs[1].script_pubkey, leg.refund_dest_script_pubkey);
+            leg.build_refund().expect("signed mainnet refund");
+        }
+        for spk in [spk_p2wpkh(), spk_p2wsh(), spk_p2tr()] {
+            let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk_p2pkh(), spk);
+            assert!(
+                leg.refund_tx_template().is_err(),
+                "mainnet witness refund template must be refused"
+            );
+            assert!(
+                leg.build_refund().is_err(),
+                "mainnet witness refund must be refused before signing"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mainnet_claim_destination_rule_and_witness_change() {
+        // The claim destination receives the tokens: same mainnet rule.
+        for spk in [spk_p2wpkh(), spk_p2wsh(), spk_p2tr()] {
+            let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk, spk_p2pkh());
+            assert!(leg.claim_tx_template().is_err());
+        }
+        // A witness maker change (BTC only) must not block the taker claim.
+        let leg = build_leg_on_network(TaprootNetwork::Mainnet, spk_p2pkh(), spk_p2tr());
+        let tx = leg
+            .claim_tx_template()
+            .expect("witness change must not block the claim");
+        assert_eq!(tx.outputs.last().unwrap().script_pubkey, spk_p2pkh());
+    }
+
+    #[test]
+    fn test_non_mainnet_refund_allows_witness_destinations() {
+        for network in [
+            TaprootNetwork::Testnet,
+            TaprootNetwork::Signet,
+            TaprootNetwork::Regtest,
+        ] {
+            for spk in [spk_p2pkh(), spk_p2sh(), spk_p2wpkh(), spk_p2wsh(), spk_p2tr()] {
+                let leg = build_leg_on_network(network, spk_p2pkh(), spk);
+                leg.refund_tx_template()
+                    .expect("non-mainnet refund destinations stay unrestricted");
+            }
+        }
     }
 
     #[test]

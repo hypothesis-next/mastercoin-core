@@ -13,6 +13,7 @@
 
 pub mod btc_rpc;
 pub mod daemon;
+pub mod dest_rule;
 pub mod dleq;
 pub mod journal;
 pub mod live;
