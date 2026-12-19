@@ -255,6 +255,19 @@ How the three part-d gaps are closed:
    registry's bound pair for that vault; evidence that does not match
    the bound pair is refused and spends nothing.
 
+   Rotation moves that bound pair, it does not add a second one
+   (verdict follow-on N1): `BindingRegistry::rotate` replaces the
+   note's live binding leaf in place — same leaf index, old vault
+   retired to audit-only history (`superseded_bindings`, never again
+   bindable or importable) — inside one check-then-mutate operation,
+   so no anchored root ever commits to two live bindings for one note
+   or to none. Rotation is authorized only by the old vault's holder
+   key (the same authority as the exit; no operator-only re-binding),
+   is refused for an exit-spent note, and `plan_note_rotation` mints
+   the fresh exit package against the new vault before the binding
+   moves, so the holder's pre-positioned exit survives rotation and
+   an exit minted against the old vault is refused thereafter.
+
 Fee adequacy (part-d A3): every exit transaction carries a dedicated
 holder-controlled anchor output for CPFP, is issued at a fee
 over-provisioned against a stated percentile (parameter, not chosen
