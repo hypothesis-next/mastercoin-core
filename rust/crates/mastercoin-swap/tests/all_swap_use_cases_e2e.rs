@@ -372,6 +372,7 @@ fn test_use_case_2_shielded_msc_usdt_and_smart_property_to_xmr_swap_session_e2e(
             claim_wallet_provision: None,
             claim_dest_address: dest_addr.clone(),
             refund_dest_address: dest_addr,
+            refund_provision: None,
             min_confs: 10,
             rpc: MoneroWalletRpcClient::new(xmr_rpc_addr.clone()),
         };

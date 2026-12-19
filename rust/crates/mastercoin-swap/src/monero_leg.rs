@@ -602,6 +602,42 @@ pub fn combine_monero_spend_keys(
     Ok(combined.to_le_bytes())
 }
 
+/// Combine two cross-curve share scalars — each a 32-byte big-endian secret valid on both
+/// secp256k1 and Ed25519 (e.g. the taker adaptor secret `t` and the maker's spend share
+/// `s_maker` extracted from a dual-key Bitcoin refund) — into the 2-of-2 Monero lock
+/// spend key `(share_a + share_b) mod ED_L` in canonical 32-byte little-endian encoding.
+///
+/// This is the taker-side mirror of the maker's claim derivation
+/// ([`combine_monero_spend_keys`] with the maker's local share): for the same pair of
+/// shares both produce the identical spend key, which is exactly the refund property —
+/// when settlement completes the maker claims with `s_maker + t`, and when the maker
+/// instead refunds on Bitcoin the revealed `s_maker` lets the taker recover with
+/// `t + s_maker`.
+pub fn combine_monero_spend_keys_from_shares_be(
+    share_a_be: &[u8; 32],
+    share_b_be: &[u8; 32],
+) -> Result<[u8; 32], SwapError> {
+    let a_ed = crate::dleq::map_secp_adaptor_secret_to_ed_scalar(share_a_be).ok_or_else(|| {
+        SwapError::Crypto(
+            "first Monero spend share is non-canonical or reduces to zero mod Ed25519 L"
+                .to_string(),
+        )
+    })?;
+    let b_ed = crate::dleq::map_secp_adaptor_secret_to_ed_scalar(share_b_be).ok_or_else(|| {
+        SwapError::Crypto(
+            "second Monero spend share is non-canonical or reduces to zero mod Ed25519 L"
+                .to_string(),
+        )
+    })?;
+    let combined = ed_add_mod_l(a_ed, b_ed);
+    if combined.is_zero() {
+        return Err(SwapError::Crypto(
+            "combined Monero spend key is zero mod Ed25519 L".to_string(),
+        ));
+    }
+    Ok(combined.to_le_bytes())
+}
+
 // ---------------------------------------------------------------------------
 // Pair-Agnostic `SwapLeg` Implementation for Monero (`MoneroAdapterLeg`)
 // ---------------------------------------------------------------------------
@@ -632,6 +668,34 @@ impl fmt::Debug for MoneroWalletProvision {
     }
 }
 
+/// Taker-side refund material for the 2-of-2 Monero lock, populated only once the
+/// deadline mechanism has released the maker's spend share: the maker reclaiming its
+/// BTC through the dual-key CSV refund leaf (Taproot script path) publishes a completed
+/// adaptor signature from which `s_maker` is extracted on-chain
+/// (`extract_maker_share_from_refund_sig`). Before that reveal no unilateral XMR
+/// refund exists, and [`MoneroAdapterLeg::build_refund`] fails closed.
+#[derive(Clone)]
+pub struct MoneroRefundProvision {
+    /// Wallet provisioning (shared view key + restore data) for importing the
+    /// reconstructed lock spend key via `generate_from_keys` before the refund sweep.
+    pub wallet: MoneroWalletProvision,
+    /// Taker's own adaptor secret `t` (32-byte big-endian cross-curve scalar).
+    pub taker_secret_be: [u8; 32],
+    /// Maker spend share `s_maker` (32-byte big-endian cross-curve scalar) extracted
+    /// from the confirmed Bitcoin dual-key refund witness.
+    pub extracted_maker_share_be: [u8; 32],
+}
+
+impl fmt::Debug for MoneroRefundProvision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoneroRefundProvision")
+            .field("wallet", &self.wallet)
+            .field("taker_secret_be", &"[redacted]")
+            .field("extracted_maker_share_be", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Stage C Monero `monero-wallet-rpc` adapter implementing [`SwapLeg`].
 #[derive(Clone, Debug)]
 pub struct MoneroAdapterLeg {
@@ -650,6 +714,9 @@ pub struct MoneroAdapterLeg {
     pub claim_dest_address: String,
     /// Destination address for refund sweep if the swap aborts.
     pub refund_dest_address: String,
+    /// Optional taker refund material; `build_refund` refuses while this is `None`
+    /// (i.e. until the maker's spend share has been revealed by its Bitcoin refund).
+    pub refund_provision: Option<MoneroRefundProvision>,
     pub min_confs: u64,
     pub rpc: MoneroWalletRpcClient,
 }
@@ -676,6 +743,69 @@ impl MoneroAdapterLeg {
             ));
         }
         Ok(combined_sk_le)
+    }
+
+    /// Derive the full Monero lock spend key on the refund path from the taker's own
+    /// adaptor secret `t` and the maker share `s_maker` extracted from the confirmed
+    /// Bitcoin dual-key refund witness, verifying it matches `lock_spend_pk`. A wrong
+    /// share is rejected here, before any wallet RPC is touched.
+    pub fn derive_refund_spend_key(
+        &self,
+        taker_secret_be: &[u8; 32],
+        extracted_maker_share_be: &[u8; 32],
+    ) -> Result<[u8; 32], SwapError> {
+        let mut combined_sk_le =
+            combine_monero_spend_keys_from_shares_be(taker_secret_be, extracted_maker_share_be)?;
+        let derived_pk = monero_public_from_secret_le(&combined_sk_le);
+        if derived_pk != self.lock_spend_pk {
+            zeroize_bytes(&mut combined_sk_le);
+            return Err(SwapError::InvalidProof(
+                "extracted maker share does not reconstruct lock_spend_pk".to_string(),
+            ));
+        }
+        Ok(combined_sk_le)
+    }
+
+    /// Import the lock wallet (`generate_from_keys`, falling back to `open_wallet`)
+    /// and refresh it, given a verified combined spend key. Shared by claim & refund.
+    fn provision_lock_wallet(
+        &self,
+        combined_sk_le: &[u8; 32],
+        prov: &MoneroWalletProvision,
+    ) -> Result<(), SwapError> {
+        if monero_public_from_secret_le(&prov.view_sk_le) != self.lock_view_pk {
+            return Err(SwapError::InvalidProof(
+                "Monero view_sk_le does not match lock_view_pk".to_string(),
+            ));
+        }
+        let lock_addr = self.lock_standard_address();
+        let mut spend_hex = hex::encode(combined_sk_le);
+        let mut view_hex = hex::encode(&prov.view_sk_le);
+        let gen_res = self.rpc.generate_from_keys(
+            &prov.wallet_filename,
+            &lock_addr,
+            &spend_hex,
+            &view_hex,
+            &prov.password,
+            prov.restore_height,
+        );
+        // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
+        unsafe {
+            zeroize_bytes(spend_hex.as_bytes_mut());
+            zeroize_bytes(view_hex.as_bytes_mut());
+        }
+        match gen_res {
+            Ok(()) => {}
+            Err(gen_err) => self
+                .rpc
+                .open_wallet(&prov.wallet_filename, &prov.password)
+                .map_err(|open_err| {
+                    SwapError::Rpc(format!(
+                        "generate_from_keys failed ({gen_err}) and open_wallet fallback failed ({open_err})"
+                    ))
+                })?,
+        }
+        self.rpc.refresh()
     }
 }
 
@@ -731,40 +861,7 @@ impl SwapLeg for MoneroAdapterLeg {
         // adaptor secret `t` revealed on the Bitcoin/Omni Taproot leg.
         let mut combined_sk_le = self.derive_claim_spend_key(secret)?;
         let provision_res = if let Some(prov) = &self.claim_wallet_provision {
-            if monero_public_from_secret_le(&prov.view_sk_le) != self.lock_view_pk {
-                Err(SwapError::InvalidProof(
-                    "Monero view_sk_le does not match lock_view_pk".to_string(),
-                ))
-            } else {
-                let lock_addr = self.lock_standard_address();
-                let mut spend_hex = hex::encode(&combined_sk_le);
-                let mut view_hex = hex::encode(&prov.view_sk_le);
-                let gen_res = self.rpc.generate_from_keys(
-                    &prov.wallet_filename,
-                    &lock_addr,
-                    &spend_hex,
-                    &view_hex,
-                    &prov.password,
-                    prov.restore_height,
-                );
-                // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
-                unsafe {
-                    zeroize_bytes(spend_hex.as_bytes_mut());
-                    zeroize_bytes(view_hex.as_bytes_mut());
-                }
-                let open_or_gen = match gen_res {
-                    Ok(()) => Ok(()),
-                    Err(gen_err) => self
-                        .rpc
-                        .open_wallet(&prov.wallet_filename, &prov.password)
-                        .map_err(|open_err| {
-                            SwapError::Rpc(format!(
-                                "generate_from_keys failed ({gen_err}) and open_wallet fallback failed ({open_err})"
-                            ))
-                        }),
-                };
-                open_or_gen.and_then(|()| self.rpc.refresh())
-            }
+            self.provision_lock_wallet(&combined_sk_le, prov)
         } else {
             Ok(())
         };
@@ -784,7 +881,33 @@ impl SwapLeg for MoneroAdapterLeg {
         ))
     }
 
+    /// Refund the 2-of-2 Monero lock to `refund_dest_address` (swap audit F1).
+    ///
+    /// Monero has no script or timelock opcode, so the deadline lives on the Bitcoin
+    /// leg: the lock spend key is `s_maker + t`, and the taker can reconstruct it only
+    /// after the maker's dual-key CSV refund reveals `s_maker` on-chain (the maker
+    /// cannot reclaim its BTC without that reveal, and forfeits the BTC if it never
+    /// refunds — the key path remains spendable only via the taker's claim). Until
+    /// `refund_provision` carries that extracted share this fails closed with
+    /// [`SwapError::InvalidState`] and never touches the wallet RPC; a share that
+    /// does not reconstruct `lock_spend_pk` fails with [`SwapError::InvalidProof`],
+    /// also before any RPC. There is deliberately no unconditional sweep of whatever
+    /// wallet happens to be open: that was the pre-audit dead path, usable only by a
+    /// party that already held the full spend key (i.e. could claim, not refund).
     fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
+        let Some(refund) = &self.refund_provision else {
+            return Err(SwapError::InvalidState(
+                "Monero refund unavailable: maker spend share not yet revealed by a confirmed Bitcoin dual-key CSV refund".to_string(),
+            ));
+        };
+        let mut combined_sk_le = self.derive_refund_spend_key(
+            &refund.taker_secret_be,
+            &refund.extracted_maker_share_be,
+        )?;
+        let provision_res = self.provision_lock_wallet(&combined_sk_le, &refund.wallet);
+        zeroize_bytes(&mut combined_sk_le);
+        provision_res?;
+
         let tx_hash = self.rpc.sweep_all(&self.refund_dest_address)?;
         Ok(RefundArtifact {
             txid_or_hex: tx_hash,
@@ -847,6 +970,7 @@ mod tests {
             claim_wallet_provision: None,
             claim_dest_address: "5dest".to_string(),
             refund_dest_address: "5refund".to_string(),
+            refund_provision: None,
             min_confs: 10,
             rpc: MoneroWalletRpcClient::new("127.0.0.1:1"),
         };

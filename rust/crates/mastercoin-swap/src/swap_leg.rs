@@ -214,6 +214,27 @@ impl<A: SwapLeg, B: SwapLeg> SwapSession<A, B> {
         self.state = SwapState::Refunded;
         Ok(ref_a)
     }
+
+    /// Execute timeout refund on Leg B after both legs locked but settlement aborted
+    /// (symmetric counterpart of [`Self::refund_leg_a`]; swap audit F1).
+    ///
+    /// Only callable from `BothLocked`: before Leg B is funded there is nothing on
+    /// Leg B to recover, so calls from any earlier state return
+    /// [`SwapError::InvalidState`] and move nothing. Whether the refund itself is
+    /// yet executable is leg-specific: the Monero leg additionally fails closed
+    /// until its refund deadline mechanism has released the counterparty's spend
+    /// share (see `MoneroAdapterLeg::build_refund`).
+    pub fn refund_leg_b(&mut self) -> Result<RefundArtifact, SwapError> {
+        if self.state != SwapState::BothLocked {
+            return Err(SwapError::InvalidState(format!(
+                "cannot refund leg B from state {:?}: only BothLocked is refundable",
+                self.state
+            )));
+        }
+        let ref_b = self.leg_b.build_refund()?;
+        self.state = SwapState::Refunded;
+        Ok(ref_b)
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +301,10 @@ mod tests {
         }
 
         fn build_refund(&self) -> Result<RefundArtifact, SwapError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:refund", self.name));
             Ok(RefundArtifact {
                 txid_or_hex: format!("refund-{}", self.name),
             })
@@ -365,5 +390,62 @@ mod tests {
         assert!(matches!(err, SwapError::InvalidProof(_)));
         assert_eq!(session.state, SwapState::BothLocked);
         assert_eq!(*log.lock().unwrap(), vec!["btc-taproot:claim".to_string()]);
+    }
+
+    fn recording_session(
+        log: Arc<Mutex<Vec<String>>>,
+    ) -> SwapSession<RecordingLeg, RecordingLeg> {
+        let secret = [0x42u8; 32];
+        let leg_a = RecordingLeg {
+            name: "btc-taproot",
+            can_extract: true,
+            log: log.clone(),
+            expected_secret: secret,
+        };
+        let leg_b = RecordingLeg {
+            name: "xmr-monero",
+            can_extract: false,
+            log,
+            expected_secret: secret,
+        };
+        let quote = SwapQuote {
+            swap_id: [0x33u8; 32],
+            leg_a_asset: "BTC".to_string(),
+            leg_a_amount: 100_000,
+            leg_b_asset: "XMR".to_string(),
+            leg_b_amount: 500_000_000_000,
+            leg_a_refund_blocks: 144,
+            leg_b_refund_blocks: 72,
+        };
+        SwapSession::new(quote, leg_a, leg_b)
+    }
+
+    #[test]
+    fn test_refund_leg_b_recovers_after_both_locked() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut session = recording_session(log.clone());
+        session.confirm_leg_a_lock().unwrap();
+        session.confirm_leg_b_lock().unwrap();
+        let refund = session.refund_leg_b().expect("refund leg B");
+        assert_eq!(refund.txid_or_hex, "refund-xmr-monero");
+        assert_eq!(session.state, SwapState::Refunded);
+        assert_eq!(*log.lock().unwrap(), vec!["xmr-monero:refund".to_string()]);
+    }
+
+    #[test]
+    fn test_refund_leg_b_before_leg_b_funded_moves_nothing() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut session = recording_session(log.clone());
+        assert!(matches!(
+            session.refund_leg_b(),
+            Err(SwapError::InvalidState(_))
+        ));
+        session.confirm_leg_a_lock().unwrap();
+        assert!(matches!(
+            session.refund_leg_b(),
+            Err(SwapError::InvalidState(_))
+        ));
+        assert_eq!(session.state, SwapState::LegALocked);
+        assert!(log.lock().unwrap().is_empty(), "no leg may be touched");
     }
 }
