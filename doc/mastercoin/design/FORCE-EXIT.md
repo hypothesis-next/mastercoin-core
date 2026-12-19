@@ -240,7 +240,20 @@ How the three part-d gaps are closed:
    pair verified as a pair (part-d A5's fix). Bare nullifier publications
    are ignored, so non-holders cannot burn notes. Whole-note exits only;
    per-note exits mean no completeness proof over a user's holdings is
-   needed or claimed (parts a–c Q2).
+   needed or claimed (parts a–c Q2). Uniqueness is per **note**, not per
+   pair: because the effective nullifier is pair-derived, one note has
+   a different nullifier at every vault, so the spent-nullifier set
+   alone cannot enforce one-note-one-exit (the A-PROOF assumption).
+   Enforcement lives in `ExitLedger` (`force_exit.rs`), which keeps a
+   spent-note set beside the spent-nullifier set and refuses a second
+   exit for the same note under any vault at both mining and
+   confirmed-exit import; `BindingRegistry::bind` (one binding per
+   note) is the issuance-time half. Import never trusts a
+   caller-supplied note or spend assertion: the sync layer presents
+   L1 evidence (spent vault + `MCEX` nullifier publication in the
+   confirming transaction) and the note is sourced from the binding
+   registry's bound pair for that vault; evidence that does not match
+   the bound pair is refused and spends nothing.
 
 Fee adequacy (part-d A3): every exit transaction carries a dedicated
 holder-controlled anchor output for CPFP, is issued at a fee

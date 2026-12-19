@@ -33,7 +33,7 @@ fn finding_f4_rotation_must_name_intended_recipient() {
     let good = old.rebind(recipient, recipient_hash).unwrap();
     assert!(verify_rotation_outputs(old, &good, &recipient, &recipient_hash).is_ok());
     // Sneaky rotation to the old holder with the old preimage hash.
-    let sneaky = old.rebind(old.holder_pubkey, old.exit_preimage_hash).unwrap();
+    let sneaky = old.rebind(*old.holder_pubkey(), *old.exit_preimage_hash()).unwrap();
     assert_eq!(
         verify_rotation_outputs(old, &sneaky, &recipient, &recipient_hash),
         Err(ForceExitError::ScriptMismatch)
@@ -130,15 +130,22 @@ fn blocking_q1_cross_vault_nullifier_burn_refused() {
     attacker.nullifier = victim.nullifier; // publish victim's nf from own vault
     let mut l1 = L1Harness::new(800_000);
     for (op, v) in &plan.vaults { l1.fund_vault(*op, v.clone()); }
-    l1.advance_to(plan.vaults[0].1.cltv_height);
+    l1.advance_to(plan.vaults[0].1.cltv_height());
     // The pair is verified as a pair: the forged exit is refused.
     assert_eq!(l1.mine_unilateral_exit(&attacker, 2), Err(ForceExitError::BindingMismatch));
     assert!(l1.is_unspent(&attacker.vault_outpoint), "refused exit must not consume backing");
     assert!(!l1.ledger.is_nullifier_spent(&victim.nullifier), "victim must not be burned");
-    // Direct pair-forged import is likewise refused.
+    // Direct pair-forged import is likewise refused: evidence naming
+    // the victim's vault but publishing the attacker's nullifier
+    // does not match the registry's bound pair for that vault.
     let mut ledger = ExitLedger::new();
+    let mut reg = BindingRegistry::new(0);
+    reg.bind(&victim.note_commitment, &victim.vault_outpoint, victim.vault.denomination_sats()).unwrap();
+    let mut payload = EXIT_MARKER.to_vec();
+    payload.extend_from_slice(&attacker_real_nf);
+    let forged_ev = ConfirmedExitEvidence::from_l1_observation(victim.vault_outpoint, payload).unwrap();
     assert_eq!(
-        ledger.import_confirmed_exit(Some(victim.vault_outpoint), attacker_real_nf, &victim.note_commitment),
+        ledger.import_confirmed_exit(&reg, Some(&forged_ev)),
         Err(ForceExitError::BindingMismatch)
     );
     assert!(!ledger.is_nullifier_spent(&attacker_real_nf));
@@ -170,7 +177,7 @@ fn minor_m2_zero_payout_exit_refused() {
     let seed = [8u8; 32];
     let plan = plan_direct_pegin(10_000, holder(), ops(), 800_000, &seed).unwrap();
     assert_eq!(
-        build_unilateral_exit(&plan.exit_packages[0], 50, plan.vaults[0].1.cltv_height),
+        build_unilateral_exit(&plan.exit_packages[0], 50, plan.vaults[0].1.cltv_height()),
         Err(ForceExitError::ZeroAmount)
     );
 }

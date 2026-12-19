@@ -53,6 +53,32 @@
 //! - Anchored binding roots are accepted only as quorum-signed
 //!   checkpoints (`QuorumCheckpoint`), never as a bare MSC1 anchor
 //!   (ss9.6/A7), and only at the wallet's expected current epoch.
+//!
+//! Round-2 hardening (delta re-QA N1/N3/N5/N2 on PR #416):
+//! - Confirmed-exit import (`ExitLedger::import_confirmed_exit`) never
+//!   trusts a caller-supplied note or spend assertion. The caller
+//!   presents L1 evidence (`ConfirmedExitEvidence`: the spent vault
+//!   outpoint plus the `MCEX` nullifier publication observed in the
+//!   confirming transaction); the note is sourced from the binding
+//!   registry's bound pair for that vault, and the evidence nullifier
+//!   must equal `derive_nullifier(bound_note, vault)`. Anything else
+//!   is refused and spends nothing. Production sync constructs
+//!   evidence only from scanned confirmed blocks.
+//! - One-note-one-exit (the A-PROOF assumption) is enforced per NOTE,
+//!   not per (note, vault) pair: `ExitLedger` keeps a spent-note set
+//!   alongside the spent-nullifier set, so a second exit package for
+//!   the same note is a `DoubleClaim` at import and at mining
+//!   regardless of which vault it names. `BindingRegistry::bind`
+//!   (one binding per note) is the issuance-time half of the same
+//!   enforcement; the ledger check is the spend-time half and does
+//!   not depend on any single registry.
+//! - `VaultDescriptor` fields are private. Every construction path
+//!   (`::new`, `rebind`, and through them `plan_direct_pegin` /
+//!   `plan_rotation`) runs the full validation (`validate`), so no
+//!   public path yields a degenerate-quorum vault `::new` would
+//!   refuse. Consumers (`wallet_verify_vault`, `verify_spend`,
+//!   `verify_rotation_outputs`, `ExitPackage::new`) re-validate as
+//!   defence in depth.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -218,23 +244,98 @@ fn push_script_num(script: &mut Vec<u8>, n: u32) {
 /// cooperative (holder-mandatory AND 2-of-3 operators) and unilateral
 /// exit (holder-only after CLTV + exit-preimage hashlock). There is NO
 /// operator-only path anywhere (ruling 5).
+///
+/// All fields are private (round-2 / N2): the only construction paths
+/// are `VaultDescriptor::new` and `rebind`, and both run the full
+/// `validate` checks. A struct literal previously built the exact
+/// degenerate-quorum vault M1 refused at `::new`; that path no longer
+/// exists, and consumers re-validate anyway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultDescriptor {
-    pub form: VaultOuterForm,
-    pub denomination_sats: u64,
-    pub holder_pubkey: [u8; 33],
-    pub operator_pubkeys: [[u8; 33]; 3],
-    pub cltv_height: u32,
+    form: VaultOuterForm,
+    denomination_sats: u64,
+    holder_pubkey: [u8; 33],
+    operator_pubkeys: [[u8; 33]; 3],
+    cltv_height: u32,
     /// SHA256(exit preimage): hash-only second factor on the exit path,
     /// so a leaked holder-signature template alone cannot force timing
     /// without the holder-mirrored 32-byte package preimage.
-    pub exit_preimage_hash: [u8; 32],
-    pub funding_height: u32,
+    exit_preimage_hash: [u8; 32],
+    funding_height: u32,
     /// Number of re-bindings applied (ladder position within an epoch).
-    pub rebind_count: u32,
+    rebind_count: u32,
+}
+
+/// M1 quorum check, shared by every construction path: the 2-of-3
+/// operator set must be three distinct keys and the holder must not
+/// be one of them, or the quorum silently degenerates (signer
+/// counting cannot rescue duplicate keys).
+fn validate_quorum(
+    holder_pubkey: &[u8; 33],
+    operator_pubkeys: &[[u8; 33]; 3],
+) -> FxResult<()> {
+    let distinct = operator_pubkeys[0] != operator_pubkeys[1]
+        && operator_pubkeys[0] != operator_pubkeys[2]
+        && operator_pubkeys[1] != operator_pubkeys[2];
+    if !distinct || operator_pubkeys.contains(holder_pubkey) {
+        return Err(ForceExitError::DegenerateQuorum);
+    }
+    Ok(())
 }
 
 impl VaultDescriptor {
+    pub fn form(&self) -> VaultOuterForm {
+        self.form
+    }
+    pub fn denomination_sats(&self) -> u64 {
+        self.denomination_sats
+    }
+    pub fn holder_pubkey(&self) -> &[u8; 33] {
+        &self.holder_pubkey
+    }
+    pub fn operator_pubkeys(&self) -> &[[u8; 33]; 3] {
+        &self.operator_pubkeys
+    }
+    pub fn cltv_height(&self) -> u32 {
+        self.cltv_height
+    }
+    /// SHA256(exit preimage) hash-only second factor (see field docs).
+    pub fn exit_preimage_hash(&self) -> &[u8; 32] {
+        &self.exit_preimage_hash
+    }
+    pub fn funding_height(&self) -> u32 {
+        self.funding_height
+    }
+    /// Number of re-bindings applied (ladder position within an epoch).
+    pub fn rebind_count(&self) -> u32 {
+        self.rebind_count
+    }
+    /// Full construction validation, run by `::new` and `rebind` and
+    /// re-run by consumers as defence in depth: usable outer form,
+    /// valid denomination, non-degenerate quorum (M1), and a CLTV
+    /// height exactly consistent with the re-binding ladder (initial
+    /// delay minus `rebind_count` decrement steps, above the floor
+    /// unless never re-bound). There is no construction path that
+    /// yields a vault this check refuses.
+    pub fn validate(&self) -> FxResult<()> {
+        self.form.ensure_usable()?;
+        if !DENOMINATIONS_SATS.contains(&self.denomination_sats) {
+            return Err(ForceExitError::InvalidDenomination);
+        }
+        validate_quorum(&self.holder_pubkey, &self.operator_pubkeys)?;
+        let ladder_drop = CLTV_DECREMENT_STEP
+            .checked_mul(self.rebind_count)
+            .ok_or(ForceExitError::Overflow)?;
+        let expected = self
+            .funding_height
+            .checked_add(CLTV_INITIAL_DELAY)
+            .and_then(|v| v.checked_sub(ladder_drop))
+            .ok_or(ForceExitError::Overflow)?;
+        if self.cltv_height != expected {
+            return Err(ForceExitError::ScriptMismatch);
+        }
+        Ok(())
+    }
     pub fn new(
         form: VaultOuterForm,
         denomination_sats: u64,
@@ -243,23 +344,10 @@ impl VaultDescriptor {
         funding_height: u32,
         exit_preimage_hash: [u8; 32],
     ) -> FxResult<Self> {
-        form.ensure_usable()?;
-        if !DENOMINATIONS_SATS.contains(&denomination_sats) {
-            return Err(ForceExitError::InvalidDenomination);
-        }
-        // M1: the 2-of-3 quorum must be three distinct operators, and
-        // the holder must not be one of them, or the quorum silently
-        // degenerates (signer counting cannot rescue duplicate keys).
-        let distinct = operator_pubkeys[0] != operator_pubkeys[1]
-            && operator_pubkeys[0] != operator_pubkeys[2]
-            && operator_pubkeys[1] != operator_pubkeys[2];
-        if !distinct || operator_pubkeys.contains(&holder_pubkey) {
-            return Err(ForceExitError::DegenerateQuorum);
-        }
         let cltv = funding_height
             .checked_add(CLTV_INITIAL_DELAY)
             .ok_or(ForceExitError::Overflow)?;
-        Ok(Self {
+        let v = Self {
             form,
             denomination_sats,
             holder_pubkey,
@@ -268,12 +356,21 @@ impl VaultDescriptor {
             exit_preimage_hash,
             funding_height,
             rebind_count: 0,
-        })
+        };
+        v.validate()?;
+        Ok(v)
     }
     /// Decrementing-CLTV re-binding (ss5/ss9.4 fallback between
     /// rotations). New holder matures strictly earlier. Fails closed at
     /// the floor: a fresh vault (peg-out + re-vault) is then required.
+    ///
+    /// Re-validates the full quorum (N2): the incoming holder must not
+    /// be an operator, and the source vault itself must still pass
+    /// `validate`, so rotation can never launder a degenerate vault
+    /// into a fresh one.
     pub fn rebind(&self, new_holder: [u8; 33], new_preimage_hash: [u8; 32]) -> FxResult<Self> {
+        self.validate()?;
+        validate_quorum(&new_holder, &self.operator_pubkeys)?;
         let floor = self
             .funding_height
             .checked_add(CLTV_FLOOR_DELAY)
@@ -285,13 +382,15 @@ impl VaultDescriptor {
         if next <= floor {
             return Err(ForceExitError::CltvScheduleExhausted);
         }
-        Ok(Self {
+        let v = Self {
             holder_pubkey: new_holder,
             exit_preimage_hash: new_preimage_hash,
             cltv_height: next,
             rebind_count: self.rebind_count + 1,
             ..self.clone()
-        })
+        };
+        v.validate()?;
+        Ok(v)
     }
     /// Canonical P2WSH witnessScript:
     /// OP_IF <holder> CHECKSIGVERIFY 2 <op1><op2><op3> 3 CHECKMULTISIG
@@ -342,7 +441,9 @@ pub fn wallet_verify_vault(
     presented_script_pubkey: &[u8],
     revealed_witness_script: &[u8],
 ) -> FxResult<()> {
-    expected.form.ensure_usable()?;
+    // N2 defence in depth: a degenerate-quorum descriptor is refused
+    // even when its script is canonical *for those parameters*.
+    expected.validate()?;
     if revealed_witness_script != expected.witness_script().as_slice() {
         return Err(ForceExitError::ScriptMismatch);
     }
@@ -376,6 +477,9 @@ pub enum SpendAttempt {
 }
 
 pub fn verify_spend(vault: &VaultDescriptor, tx_locktime: u32, attempt: &SpendAttempt) -> FxResult<()> {
+    // N2 defence in depth: signer counting over a degenerate quorum
+    // is meaningless, so no spend path evaluates against one.
+    vault.validate()?;
     match attempt {
         SpendAttempt::Cooperative { holder_signs, operator_signers } => {
             if !holder_signs {
@@ -438,6 +542,7 @@ impl ExitPackage {
         nullifier: [u8; 32],
         note_commitment: [u8; 33],
     ) -> FxResult<Self> {
+        vault.validate()?;
         if sha256(&preimage) != vault.exit_preimage_hash {
             return Err(ForceExitError::BadPreimage);
         }
@@ -699,6 +804,12 @@ pub fn verify_rotation_outputs(
     expected_holder: &[u8; 33],
     expected_preimage_hash: &[u8; 32],
 ) -> FxResult<()> {
+    // N2: both sides must be vaults `::new` would have accepted — in
+    // particular a rotation whose recipient IS an operator key names
+    // a degenerate `new_v` and is refused here even if the caller
+    // expected exactly that (degenerate) recipient.
+    old.validate()?;
+    new_v.validate()?;
     if old.denomination_sats != new_v.denomination_sats {
         return Err(ForceExitError::InvalidDenomination);
     }
@@ -761,6 +872,10 @@ pub struct BindingRegistry {
     /// assignment of the same note to ANY vault is refused, so one
     /// note can never be bound to two vaults — red-team finding F1).
     by_note: BTreeMap<[u8; 33], u64>,
+    /// Bound (note, vault, denomination) per leaf index, retained so
+    /// importers can source the vault's bound note from the registry
+    /// instead of trusting a caller-supplied note (round-2 / N1).
+    bindings: Vec<([u8; 33], Outpoint, u64)>,
     network_tag: u8,
 }
 
@@ -770,6 +885,7 @@ impl BindingRegistry {
             leaves: Vec::new(),
             by_vault: BTreeMap::new(),
             by_note: BTreeMap::new(),
+            bindings: Vec::new(),
             network_tag,
         }
     }
@@ -780,6 +896,18 @@ impl BindingRegistry {
     /// Leaf index of the vault's single binding, if it has one.
     pub fn binding_index_for_vault(&self, vault_outpoint: &Outpoint) -> Option<u64> {
         self.by_vault.get(&(vault_outpoint.tx_hash, vault_outpoint.vout)).copied()
+    }
+    /// The note bound to this vault, if any. This is the ONLY source
+    /// of the bound note for confirmed-exit import (N1): a caller
+    /// cannot substitute a different note for a spent vault.
+    pub fn bound_note_for_vault(&self, vault_outpoint: &Outpoint) -> Option<[u8; 33]> {
+        let idx = self.binding_index_for_vault(vault_outpoint)? as usize;
+        self.bindings.get(idx).map(|(note, _, _)| *note)
+    }
+    /// The vault bound to this note, if any.
+    pub fn bound_vault_for_note(&self, note_commitment: &[u8; 33]) -> Option<Outpoint> {
+        let idx = self.binding_index_for_note(note_commitment)? as usize;
+        self.bindings.get(idx).map(|(_, vault, _)| *vault)
     }
     /// Read-only view of the binding leaves, in leaf-index order.
     pub fn leaves(&self) -> &[[u8; 32]] {
@@ -797,8 +925,22 @@ impl BindingRegistry {
     /// cannot fail through the public API; it guards future
     /// deserialization or internal changes (F5).
     pub fn audit(&self) -> FxResult<()> {
-        if self.by_vault.len() != self.leaves.len() || self.by_note.len() != self.leaves.len() {
+        if self.by_vault.len() != self.leaves.len()
+            || self.by_note.len() != self.leaves.len()
+            || self.bindings.len() != self.leaves.len()
+        {
             return Err(ForceExitError::BindingMismatch);
+        }
+        // The retained bound pairs must agree with both indexes and
+        // with the committed leaves, or registry-sourced import (N1)
+        // could resolve a vault to the wrong note.
+        for (idx, (note, vault, denom)) in self.bindings.iter().enumerate() {
+            if self.by_note.get(note).copied() != Some(idx as u64)
+                || self.by_vault.get(&(vault.tx_hash, vault.vout)).copied() != Some(idx as u64)
+                || self.leaves[idx] != binding_leaf(note, vault, *denom, self.network_tag)
+            {
+                return Err(ForceExitError::BindingMismatch);
+            }
         }
         // Each map must be a permutation of 0..leaf_count.
         for map_len_ok in [
@@ -838,6 +980,7 @@ impl BindingRegistry {
         self.leaves.push(leaf);
         self.by_vault.insert(key, idx);
         self.by_note.insert(*note_commitment, idx);
+        self.bindings.push((*note_commitment, *vault_outpoint, denomination_sats));
         Ok(idx)
     }
     /// Root over the binding leaves padded with per-level zero hashes
@@ -1032,57 +1175,185 @@ pub fn accept_note(
     Ok(())
 }
 
-// --- Double-claim exclusion: GLOBAL nullifier set ---
+// --- Double-claim exclusion: GLOBAL per-note + per-nullifier sets ---
 //
-// A nullifier identifies the NOTE, so it may be spent at most once in
-// the whole pool, never once per vault. Keying this set by
-// (vault, nullifier) let the same nullifier be spent once against
-// every vault (red-team finding F2); the set below is therefore keyed
-// by the nullifier alone.
+// One note exits at most once in the whole pool (the A-PROOF
+// assumption the design rests on), never once per vault and never
+// once per (note, vault) pair. Enforcement lives HERE, in
+// `ExitLedger`: because nullifiers are pair-derived
+// (`derive_nullifier`), one note has a different nullifier at every
+// vault, so the spent-nullifier set alone only enforces
+// one-spend-per-pair (delta re-QA N3/N5). The ledger therefore ALSO
+// keys exclusion by the note commitment itself (`spent_notes`): a
+// second exit for the same note is a `DoubleClaim` regardless of
+// which vault or which pair-derived nullifier it presents. This is
+// the spend-time half of per-note uniqueness and is independent of
+// any single registry; `BindingRegistry::bind` (one binding per
+// note) is the issuance-time half (F1). Keying either set by
+// (vault, nullifier) would re-open F2.
 
+/// L1 evidence of a confirmed vault spend, as observed by the sync
+/// layer in a confirmed block: the vault outpoint consumed as an
+/// input, plus the `MCEX` nullifier publication (`EXIT_MARKER` ||
+/// nullifier) carried by the same transaction (§5 pair rule).
+///
+/// Production code constructs this ONLY from scanned confirmed L1
+/// transactions; `ExitLedger::import_confirmed_exit` re-verifies it
+/// against the binding registry's bound pair and never accepts a
+/// caller-supplied note or a bare spend assertion (round-2 / N1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedExitEvidence {
+    pub vault_outpoint: Outpoint,
+    pub nullifier: [u8; 32],
+    pub nullifier_opreturn: Vec<u8>,
+}
+
+impl ConfirmedExitEvidence {
+    /// Evidence from a confirmed holder-authored exit transaction.
+    pub fn from_confirmed_tx(tx: &ExitTx) -> Self {
+        Self {
+            vault_outpoint: tx.vault_outpoint,
+            nullifier: tx.nullifier,
+            nullifier_opreturn: tx.nullifier_opreturn.clone(),
+        }
+    }
+    /// Evidence from an L1 scan observation: a spent vault input and
+    /// the OP_RETURN published in the spending transaction. The
+    /// payload must be exactly `EXIT_MARKER` || 32-byte nullifier.
+    pub fn from_l1_observation(
+        vault_outpoint: Outpoint,
+        nullifier_opreturn: Vec<u8>,
+    ) -> FxResult<Self> {
+        if nullifier_opreturn.len() != EXIT_MARKER.len() + 32
+            || !nullifier_opreturn.starts_with(EXIT_MARKER)
+        {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let mut nullifier = [0u8; 32];
+        nullifier.copy_from_slice(&nullifier_opreturn[EXIT_MARKER.len()..]);
+        Ok(Self { vault_outpoint, nullifier, nullifier_opreturn })
+    }
+}
+
+/// Global exit-spent ledger. All state is private (round-2 / N1):
+/// the only writers are `import_confirmed_exit` (registry- and
+/// evidence-verified) and the L1 harness's mined-exit recording, so
+/// no holder of `&mut ExitLedger` can burn a note by inserting into
+/// the spent sets directly.
 #[derive(Clone, Debug, Default)]
 pub struct ExitLedger {
     /// Globally spent nullifiers, across all vaults.
-    pub spent_nullifiers: BTreeSet<[u8; 32]>,
+    spent_nullifiers: BTreeSet<[u8; 32]>,
+    /// Globally exit-spent NOTES, across all vaults. This set is what
+    /// makes uniqueness per-note rather than per-pair (N3/N5).
+    spent_notes: BTreeSet<[u8; 33]>,
     /// Audit record: nullifier -> the vault outpoint whose confirmed
     /// spend first spent it. Diagnostic only; exclusion never depends
     /// on the vault.
-    pub first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
+    first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
 }
 
 impl ExitLedger {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Import a confirmed exit. Bare nullifier publications (no vault
-    /// spend in the same tx) are IGNORED and return Ok(false) so a
-    /// non-holder cannot burn a victim's note (part-d A5). The
-    /// (vault, nullifier) pair is verified as a pair (Q1/F3): the
-    /// nullifier must be the one derived for the bound note of the
-    /// spent vault, or the import is refused and nothing is spent.
-    /// A nullifier already spent against ANY vault is a double claim.
-    pub fn import_confirmed_exit(
+    /// Read-only view of the globally spent nullifiers.
+    pub fn spent_nullifiers(&self) -> &BTreeSet<[u8; 32]> {
+        &self.spent_nullifiers
+    }
+    /// Read-only view of the globally exit-spent notes.
+    pub fn spent_notes(&self) -> &BTreeSet<[u8; 33]> {
+        &self.spent_notes
+    }
+    /// Read-only audit record (nullifier -> first spending vault).
+    pub fn first_spent_by(&self) -> &BTreeMap<[u8; 32], ([u8; 32], u32)> {
+        &self.first_spent_by
+    }
+    /// Mark one verified (note, nullifier, vault) exit spent. Shared
+    /// by import and by the L1 harness; per-note AND per-nullifier
+    /// exclusion are checked before anything is recorded, so a
+    /// refused claim consumes nothing.
+    fn mark_spent(
         &mut self,
-        vault_spent_outpoint: Option<Outpoint>,
-        nullifier: [u8; 32],
         note_commitment: &[u8; 33],
-    ) -> FxResult<bool> {
-        let Some(op) = vault_spent_outpoint else {
-            return Ok(false);
-        };
-        if nullifier != derive_nullifier(note_commitment, &op) {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        if self.spent_nullifiers.contains(&nullifier) {
+        nullifier: [u8; 32],
+        vault_outpoint: &Outpoint,
+    ) -> FxResult<()> {
+        if self.spent_notes.contains(note_commitment)
+            || self.spent_nullifiers.contains(&nullifier)
+        {
             return Err(ForceExitError::DoubleClaim);
         }
+        self.spent_notes.insert(*note_commitment);
         self.spent_nullifiers.insert(nullifier);
-        self.first_spent_by.insert(nullifier, (op.tx_hash, op.vout));
+        self.first_spent_by
+            .insert(nullifier, (vault_outpoint.tx_hash, vault_outpoint.vout));
+        Ok(())
+    }
+    /// Import a confirmed exit from L1 evidence, verified against
+    /// the binding registry — never against caller-supplied claims.
+    ///
+    /// - `None` evidence is a bare nullifier publication (no vault
+    ///   spend in the same tx): IGNORED, returns Ok(false), burns
+    ///   nothing (part-d A5).
+    /// - The note is sourced from the registry's bound pair for the
+    ///   spent vault (`BindingRegistry::bound_note_for_vault`); the
+    ///   API takes no caller-supplied note, so a lying caller cannot
+    ///   name a victim's note against any vault (N1). An evidence
+    ///   vault with no bound pair is refused (`BindingMismatch`).
+    /// - The evidence nullifier must be the pair-derived nullifier
+    ///   of that bound (note, vault) pair (Q1/F3), and the evidence
+    ///   OP_RETURN must be exactly `EXIT_MARKER` || nullifier.
+    /// - Per-note uniqueness (N3/N5): if the bound note already
+    ///   exit-spent — under any vault, via any registry view — the
+    ///   import is a `DoubleClaim`.
+    ///
+    /// Every refusal is checked before any mutation: a refused
+    /// import spends nothing.
+    pub fn import_confirmed_exit(
+        &mut self,
+        registry: &BindingRegistry,
+        evidence: Option<&ConfirmedExitEvidence>,
+    ) -> FxResult<bool> {
+        let Some(ev) = evidence else {
+            return Ok(false);
+        };
+        // Registry-sourced bound pair: the ONLY note this vault's
+        // confirmed spend may burn.
+        let bound_note = registry
+            .bound_note_for_vault(&ev.vault_outpoint)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if ev.nullifier != derive_nullifier(&bound_note, &ev.vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
+        expected_opreturn.extend_from_slice(EXIT_MARKER);
+        expected_opreturn.extend_from_slice(&ev.nullifier);
+        if ev.nullifier_opreturn != expected_opreturn {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        self.mark_spent(&bound_note, ev.nullifier, &ev.vault_outpoint)?;
         Ok(true)
+    }
+    /// Record a vault spend the L1 layer itself confirmed (the
+    /// harness removed the UTXO after verifying the on-chain vault,
+    /// the pair-derived nullifier and the holder preimage). Module-
+    /// private: external callers must go through the registry- and
+    /// evidence-verified `import_confirmed_exit`.
+    fn record_mined_exit(&mut self, pkg: &ExitPackage) -> FxResult<()> {
+        if pkg.nullifier != derive_nullifier(&pkg.note_commitment, &pkg.vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        self.mark_spent(&pkg.note_commitment, pkg.nullifier, &pkg.vault_outpoint)
     }
     /// Whether this nullifier has been spent anywhere in the pool.
     pub fn is_nullifier_spent(&self, nullifier: &[u8; 32]) -> bool {
         self.spent_nullifiers.contains(nullifier)
+    }
+    /// Whether this NOTE has exit-spent anywhere in the pool, under
+    /// any vault and any pair-derived nullifier (per-note uniqueness).
+    pub fn is_note_spent(&self, note_commitment: &[u8; 33]) -> bool {
+        self.spent_notes.contains(note_commitment)
     }
     /// Whether the note is exit-spent. The answer is GLOBAL: once its
     /// nullifier is spent, the note is spent no matter which vault the
@@ -1164,9 +1435,15 @@ impl L1Harness {
     /// Mine a holder-authored unilateral exit with NO operator
     /// involvement. Fails loudly if backing was swept/spent.
     pub fn mine_unilateral_exit(&mut self, pkg: &ExitPackage, fee_rate: u64) -> FxResult<ExitTx> {
-        // Globally-spent nullifier: refuse before touching the UTXO set,
-        // so a rejected double claim never consumes the second vault.
-        if self.ledger.is_nullifier_spent(&pkg.nullifier) {
+        // Globally-spent nullifier OR note (per-note uniqueness,
+        // N3): refuse before touching the UTXO set, so a rejected
+        // double claim never consumes the second vault. A second
+        // pair-consistent package for the same note carries a fresh
+        // pair-derived nullifier, so the note check is the one that
+        // refuses it.
+        if self.ledger.is_nullifier_spent(&pkg.nullifier)
+            || self.ledger.is_note_spent(&pkg.note_commitment)
+        {
             return Err(ForceExitError::DoubleClaim);
         }
         let key = (pkg.vault_outpoint.tx_hash, pkg.vault_outpoint.vout);
@@ -1175,10 +1452,13 @@ impl L1Harness {
             return Err(ForceExitError::ScriptMismatch);
         }
         let tx = build_unilateral_exit(pkg, fee_rate, self.height)?;
+        // The harness itself is the L1 evidence: it verified the
+        // on-chain vault above and `build_unilateral_exit` verified
+        // the (note, vault) pair and the holder preimage. Record
+        // before consuming the UTXO so a refused recording leaves
+        // the backing untouched.
+        self.ledger.record_mined_exit(pkg)?;
         self.utxos.remove(&key);
-        let imported =
-            self.ledger.import_confirmed_exit(Some(pkg.vault_outpoint), pkg.nullifier, &pkg.note_commitment)?;
-        debug_assert!(imported);
         Ok(tx)
     }
 }
@@ -1297,13 +1577,26 @@ mod tests {
         note_c[0] = 2;
         note_c[1] = 7;
         let nf = derive_nullifier(&note_c, &op);
-        assert_eq!(ledger.import_confirmed_exit(None, nf, &note_c), Ok(false));
+        // Import verifies L1 evidence against the registry's bound
+        // pair (N1): bind note_c -> op, then present scan evidence.
+        let mut import_reg = BindingRegistry::new(0);
+        import_reg.bind(&note_c, &op, 100_000).unwrap();
+        let ev = |vault: Outpoint, nullifier: [u8; 32]| {
+            let mut payload = EXIT_MARKER.to_vec();
+            payload.extend_from_slice(&nullifier);
+            ConfirmedExitEvidence::from_l1_observation(vault, payload).unwrap()
+        };
+        assert_eq!(ledger.import_confirmed_exit(&import_reg, None), Ok(false));
         assert!(!ledger.is_exit_spent(&op, &nf));
-        assert_eq!(ledger.import_confirmed_exit(Some(op), nf, &note_c), Ok(true));
-        assert_eq!(ledger.import_confirmed_exit(Some(op), nf, &note_c), Err(ForceExitError::DoubleClaim));
-        // Same nullifier against another vault fails the pair check
-        // (and, being already spent, would also be a double claim).
-        assert!(ledger.import_confirmed_exit(Some(other_vault), nf, &note_c).is_err());
+        assert_eq!(ledger.import_confirmed_exit(&import_reg, Some(&ev(op, nf))), Ok(true));
+        assert_eq!(
+            ledger.import_confirmed_exit(&import_reg, Some(&ev(op, nf))),
+            Err(ForceExitError::DoubleClaim)
+        );
+        // Same nullifier against another vault: that vault has no
+        // bound pair for this note (and the pair check would fail),
+        // so the import is refused and spends nothing further.
+        assert!(ledger.import_confirmed_exit(&import_reg, Some(&ev(other_vault, nf))).is_err());
         assert!(ledger.is_nullifier_spent(&nf));
         assert!(ledger.is_exit_spent(&other_vault, &nf));
 

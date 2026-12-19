@@ -79,6 +79,15 @@ fn f1_note_double_binding_to_two_vaults_refused() {
 
 // ---------------------------------------------------------------- F2
 
+/// L1 scan evidence for a confirmed spend of `vault` publishing
+/// `nullifier` (round-2 import API: evidence + registry, no
+/// caller-supplied note).
+fn evidence(vault: Outpoint, nullifier: [u8; 32]) -> ConfirmedExitEvidence {
+    let mut payload = EXIT_MARKER.to_vec();
+    payload.extend_from_slice(&nullifier);
+    ConfirmedExitEvidence::from_l1_observation(vault, payload).unwrap()
+}
+
 /// FINDING F2 (flipped): a nullifier is unique GLOBALLY across vaults.
 /// On the pinned head the same nullifier was accepted once per vault.
 #[test]
@@ -86,24 +95,29 @@ fn f2_nullifier_reuse_across_vaults_refused() {
     let mut ledger = ExitLedger::new();
     let vault_a = Outpoint { tx_hash: [0xA1; 32], vout: 0 };
     let vault_b = Outpoint { tx_hash: [0xB2; 32], vout: 1 };
+    // Registry is the source of bound pairs for import verification.
+    let mut reg = BindingRegistry::new(0);
+    reg.bind(&note(7), &vault_a, 100_000).unwrap();
+    reg.bind(&note(8), &vault_b, 100_000).unwrap();
     let nf = derive_nullifier(&note(7), &vault_a);
-    assert_eq!(ledger.import_confirmed_exit(Some(vault_a), nf, &note(7)), Ok(true));
+    assert_eq!(ledger.import_confirmed_exit(&reg, Some(&evidence(vault_a, nf))), Ok(true));
     // Same pair again is the global double claim.
     assert_eq!(
-        ledger.import_confirmed_exit(Some(vault_a), nf, &note(7)),
+        ledger.import_confirmed_exit(&reg, Some(&evidence(vault_a, nf))),
         Err(ForceExitError::DoubleClaim),
         "same (vault, nullifier) pair presented twice must be refused"
     );
-    // Same nullifier against a second vault fails pair verification.
+    // Same nullifier against a second vault fails pair verification
+    // (vault B's bound pair derives a different nullifier).
     assert!(
-        ledger.import_confirmed_exit(Some(vault_b), nf, &note(7)).is_err(),
+        ledger.import_confirmed_exit(&reg, Some(&evidence(vault_b, nf))).is_err(),
         "same nullifier presented against a second vault must be refused"
     );
     assert!(ledger.is_nullifier_spent(&nf));
     assert!(ledger.is_exit_spent(&vault_b, &nf), "note is exit-spent globally");
     // A different note's own pair against vault B is unaffected.
     let nf_b = derive_nullifier(&note(8), &vault_b);
-    assert_eq!(ledger.import_confirmed_exit(Some(vault_b), nf_b, &note(8)), Ok(true));
+    assert_eq!(ledger.import_confirmed_exit(&reg, Some(&evidence(vault_b, nf_b))), Ok(true));
 
     // End to end: the second vault's exit cannot be mined with the same
     // nullifier, and its backing is left unspent by the failed attempt.
@@ -116,7 +130,7 @@ fn f2_nullifier_reuse_across_vaults_refused() {
     for (op, v) in &plan.vaults {
         l1.fund_vault(*op, v.clone());
     }
-    l1.advance_to(plan.vaults[0].1.cltv_height);
+    l1.advance_to(plan.vaults[0].1.cltv_height());
     l1.mine_unilateral_exit(&plan.exit_packages[0], 2).unwrap();
     assert_eq!(
         l1.mine_unilateral_exit(&pkg_b, 2),
@@ -195,7 +209,7 @@ fn supersession_stale_exit_after_rotation_refused() {
     // Rotation confirmed: old UTXO spent, only the new vault is funded.
     let mut l1 = L1Harness::new(800_000);
     l1.fund_vault(new_op, rot.new_vault.clone());
-    l1.advance_to(plan.vaults[0].1.cltv_height + 10);
+    l1.advance_to(plan.vaults[0].1.cltv_height() + 10);
     assert_eq!(
         l1.mine_unilateral_exit(&old_pkg, 2),
         Err(ForceExitError::BackingSpent)
@@ -221,7 +235,7 @@ fn supersession_previous_holder_material_cannot_exit_rotated_vault() {
     assert_eq!(
         verify_spend(
             &rot.new_vault,
-            rot.new_vault.cltv_height,
+            rot.new_vault.cltv_height(),
             &SpendAttempt::UnilateralExit { holder_signs: true, preimage: Some(old_pkg.preimage) }
         ),
         Err(ForceExitError::BadPreimage)
@@ -255,13 +269,15 @@ fn bare_nullifier_publication_burns_nothing() {
     let mut ledger = ExitLedger::new();
     let op = Outpoint { tx_hash: [1u8; 32], vout: 0 };
     let nf = derive_nullifier(&note(2), &op);
-    assert_eq!(ledger.import_confirmed_exit(None, nf, &note(2)), Ok(false));
+    let mut reg = BindingRegistry::new(0);
+    reg.bind(&note(2), &op, 100_000).unwrap();
+    assert_eq!(ledger.import_confirmed_exit(&reg, None), Ok(false));
     assert!(!ledger.is_nullifier_spent(&nf));
     assert!(!ledger.is_exit_spent(&op, &nf));
     // The victim's real exit still counts afterwards, exactly once.
-    assert_eq!(ledger.import_confirmed_exit(Some(op), nf, &note(2)), Ok(true));
+    assert_eq!(ledger.import_confirmed_exit(&reg, Some(&evidence(op, nf))), Ok(true));
     assert_eq!(
-        ledger.import_confirmed_exit(Some(op), nf, &note(2)),
+        ledger.import_confirmed_exit(&reg, Some(&evidence(op, nf))),
         Err(ForceExitError::DoubleClaim)
     );
 }
@@ -275,7 +291,7 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
     let mut idxs = Vec::new();
     for pkg in &plan.exit_packages {
         idxs.push(
-            reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats)
+            reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats())
                 .unwrap(),
         );
     }
@@ -286,7 +302,7 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
     let proof0 = BindingProof {
         note_commitment: plan.exit_packages[0].note_commitment,
         vault_outpoint: *op0,
-        denomination_sats: v0.denomination_sats,
+        denomination_sats: v0.denomination_sats(),
         network_tag: 0,
         merkle: reg.prove(idxs[0]).unwrap(),
     };
@@ -309,7 +325,7 @@ fn accept_note_requires_proof_for_the_accepted_vault_and_note() {
     let proof1 = BindingProof {
         note_commitment: plan.exit_packages[1].note_commitment,
         vault_outpoint: *op1,
-        denomination_sats: v1.denomination_sats,
+        denomination_sats: v1.denomination_sats(),
         network_tag: 0,
         merkle: reg.prove(idxs[1]).unwrap(),
     };
@@ -363,7 +379,7 @@ fn exit_before_cltv_or_with_wrong_preimage_refused() {
     assert_eq!(
         verify_spend(
             &v,
-            v.cltv_height - 1,
+            v.cltv_height() - 1,
             &SpendAttempt::UnilateralExit { holder_signs: true, preimage: Some([9u8; 32]) }
         ),
         Err(ForceExitError::CltvNotMature)
@@ -371,7 +387,7 @@ fn exit_before_cltv_or_with_wrong_preimage_refused() {
     assert_eq!(
         verify_spend(
             &v,
-            v.cltv_height,
+            v.cltv_height(),
             &SpendAttempt::UnilateralExit { holder_signs: true, preimage: Some([1u8; 32]) }
         ),
         Err(ForceExitError::BadPreimage)
@@ -379,7 +395,7 @@ fn exit_before_cltv_or_with_wrong_preimage_refused() {
     assert_eq!(
         verify_spend(
             &v,
-            v.cltv_height,
+            v.cltv_height(),
             &SpendAttempt::UnilateralExit { holder_signs: true, preimage: None }
         ),
         Err(ForceExitError::MissingPreimage)
