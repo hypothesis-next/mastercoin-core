@@ -33,8 +33,12 @@
 //!    `ConfirmedExitEvidence::from_l1_observation` — for a tx that
 //!    spends a registry-bound vault AND publishes that pair's
 //!    `MCEX` nullifier. [`import_scanned_exit`] re-validates the
-//!    block against the current best chain at import time, so an
-//!    exit reorged out between scan and import is refused. The
+//!    evidence against the current best chain at import time —
+//!    the named transaction must be in the named block, must
+//!    spend the claimed vault, and must carry that pair's
+//!    derived nullifier — so a caller-built `ScannedExit` naming
+//!    no real on-chain exit (or an exit reorged out since the
+//!    scan) is refused before anything is spent. The
 //!    "construct evidence only from scanned confirmed blocks"
 //!    discipline is therefore enforced by this API rather than
 //!    stated in a comment (see the PR body for the residual
@@ -924,11 +928,29 @@ pub fn scan_block_at_height(
     scan_confirmed_block(chain, height, &raw, registry, min_confirmations)
 }
 
-/// Import one scanned exit, re-validating its block against the
-/// CURRENT best chain first. An exit confirmed at scan time but
-/// reorged out since is refused (`ReorgedOut`) and spends
-/// nothing; otherwise the #416 registry-verified
-/// `import_confirmed_exit` is the only writer.
+/// Import one scanned exit, verifying the evidence against the
+/// CURRENT best chain before anything is spent. The caller-built
+/// [`ScannedExit`] is never trusted: the importer re-fetches and
+/// re-parses the claimed block itself and refuses unless all of
+/// the following hold there, on-chain:
+///
+/// 1. a transaction with `scanned.txid` is present in the block
+///    whose hash is `scanned.block_hash`, and that block sits at
+///    `scanned.block_height` in the best chain (parent linkage
+///    included, exactly as [`scan_confirmed_block`] checks);
+/// 2. that transaction actually spends the vault outpoint the
+///    evidence claims (`scanned.evidence.vault_outpoint`);
+/// 3. the single `MCEX` nullifier that transaction publishes is
+///    both the evidence's nullifier and the nullifier the
+///    importer derives itself from the registry's bound
+///    (note, vault) pair — a caller-asserted nullifier is never
+///    accepted on its own.
+///
+/// An exit confirmed at scan time but reorged out since is
+/// refused (`ReorgedOut`, as before) and spends nothing; every
+/// other refusal likewise precedes any ledger write. Only after
+/// all three checks pass does the #416 registry-verified
+/// `import_confirmed_exit` write, exactly as before.
 pub fn import_scanned_exit(
     ledger: &mut ExitLedger,
     registry: &BindingRegistry,
@@ -956,6 +978,83 @@ pub fn import_scanned_exit(
             have: confs,
             need: min_confirmations,
         });
+    }
+    // (1) Re-fetch and re-parse the claimed block; its bytes must
+    // hash to the claimed hash and link to the best chain's
+    // parent at height - 1 (the chain view is never trusted to
+    // have returned the block it named).
+    let raw = chain
+        .raw_block(&scanned.block_hash)
+        .map_err(ExitL1Error::Chain)?
+        .ok_or(ExitL1Error::UnknownBlock)?;
+    let block = parse_block(&raw)?;
+    if block.block_hash != scanned.block_hash {
+        return Err(ExitL1Error::WrongBlock);
+    }
+    if scanned.block_height > 0 {
+        match chain
+            .block_hash_at_height(scanned.block_height - 1)
+            .map_err(ExitL1Error::Chain)?
+        {
+            Some(p) if p == block.header.prev_block_hash => {}
+            _ => return Err(ExitL1Error::WrongBlock),
+        }
+    }
+    let tx = block
+        .txs
+        .iter()
+        .find(|tx| tx.txid_bytes() == scanned.txid)
+        .ok_or(ExitL1Error::NotAnExitTx(
+            "scanned txid not present in claimed block",
+        ))?;
+    // (2) That transaction must spend the claimed vault UTXO.
+    let vault = scanned.evidence.vault_outpoint;
+    if !tx
+        .inputs
+        .iter()
+        .any(|inp| from_wire_outpoint(&inp.previous_output) == vault)
+    {
+        return Err(ExitL1Error::VaultOutpointMismatch);
+    }
+    // (3) Its single MCEX nullifier must be the pair-derived
+    // nullifier for the registry's bound note, derived here —
+    // and must match the evidence being imported.
+    let bound_note = registry
+        .bound_note_for_vault(&vault)
+        .ok_or(ForceExitError::BindingMismatch)?;
+    let derived = derive_nullifier(&bound_note, &vault);
+    let markers: Vec<[u8; 32]> = tx
+        .outputs
+        .iter()
+        .filter(|o| o.value == 0)
+        .filter_map(|o| parse_mcex_opreturn(&o.script_pubkey))
+        .collect();
+    let published = match markers.as_slice() {
+        [only] => *only,
+        [] => {
+            return Err(ExitL1Error::NotAnExitTx(
+                "vault-spending tx publishes no MCEX nullifier",
+            ))
+        }
+        _ => {
+            return Err(ExitL1Error::NotAnExitTx(
+                "vault-spending tx publishes multiple MCEX nullifiers",
+            ))
+        }
+    };
+    if published != derived || published != scanned.evidence.nullifier {
+        return Err(ExitL1Error::NullifierMismatch);
+    }
+    // The on-chain observation, rebuilt by the importer, must be
+    // exactly the evidence presented (vault, nullifier and the
+    // MCEX OP_RETURN payload bytes).
+    let mut payload = Vec::with_capacity(EXIT_MARKER.len() + 32);
+    payload.extend_from_slice(EXIT_MARKER);
+    payload.extend_from_slice(&published);
+    let observed =
+        ConfirmedExitEvidence::from_l1_observation(vault, payload).map_err(ExitL1Error::from)?;
+    if observed != scanned.evidence {
+        return Err(ExitL1Error::OpReturnMismatch);
     }
     Ok(ledger.import_confirmed_exit(registry, Some(&scanned.evidence))?)
 }
