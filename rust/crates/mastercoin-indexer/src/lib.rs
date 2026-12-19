@@ -12,7 +12,7 @@ pub mod server;
 pub mod state;
 pub mod voting;
 
-pub use parse::{decode_omni_address_bytes, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
+pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
 pub use pq_recovery::{
     mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
     VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
@@ -87,6 +87,7 @@ mod tests {
             ),
             issuer.encode(),
             Network::Regtest,
+        0,
         )
         .unwrap()
         .unwrap();
@@ -109,6 +110,7 @@ mod tests {
             ),
             issuer.encode(),
             Network::Regtest,
+        0,
         )
         .unwrap()
         .unwrap();
@@ -140,6 +142,7 @@ mod tests {
             ),
             issuer.encode(),
             Network::Regtest,
+        0,
         )
         .unwrap()
         .unwrap();
@@ -165,6 +168,7 @@ mod tests {
             ),
             delegate.encode(),
             Network::Regtest,
+        0,
         )
         .unwrap()
         .unwrap();
@@ -199,6 +203,7 @@ mod tests {
             ),
             taproot_user.encode(),
             Network::Regtest,
+        0,
         )
         .unwrap()
         .unwrap();
@@ -339,7 +344,7 @@ mod tests {
                 },
             ],
         );
-        let parsed = parse_class_c_tx(&tx, sender.encode(), Network::Regtest)
+        let parsed = parse_class_c_tx(&tx, sender.encode(), Network::Regtest, 0)
             .unwrap()
             .unwrap();
         assert_eq!(parsed.reference.as_deref(), Some(recip.encode().as_str()));
@@ -371,7 +376,7 @@ mod tests {
             spk_hex,
             hex::encode(&tx.serialize()),
         );
-        let parsed_txs = parse_getblock_v3_omni_txs(&block_json, Network::Regtest)
+        let parsed_txs = parse_getblock_v3_omni_txs(&block_json, Network::Regtest, 0)
             .expect("malformed omni OP_RETURN must not halt block sync");
         assert_eq!(parsed_txs.len(), 1);
         assert_eq!(parsed_txs[0].reference.as_deref(), Some(recip.encode().as_str()));

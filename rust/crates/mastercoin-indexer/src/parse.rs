@@ -28,6 +28,32 @@ pub fn is_exodus_address(addr: &Address) -> bool {
     }
 }
 
+/// Activation height for an address type on `network`, mirroring
+/// `src/omnicore/rules.cpp` consensus params (`None` = `NEVER_ACTIVATED_BLOCK`).
+/// Mainnet: PUBKEYHASH 0, SCRIPTHASH 322000, WITNESS_V0/V1 never; every other
+/// network in `Network` (testnet/signet, regtest): all 0.
+fn activation_block(kind: &AddressKind, network: Network) -> Option<u32> {
+    match kind {
+        AddressKind::P2pkh(_) => Some(0),
+        AddressKind::P2sh(_) => Some(if network == Network::Mainnet { 322_000 } else { 0 }),
+        AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_) => {
+            if network == Network::Mainnet { None } else { Some(0) }
+        }
+    }
+}
+
+/// Mirror of `IsAllowedOutputType` (`rules.cpp`) for the address-bearing
+/// output types [`script_pubkey_to_address`] can produce.
+pub fn is_allowed_output_type(kind: &AddressKind, network: Network, block_height: u32) -> bool {
+    activation_block(kind, network).map_or(false, |h| h <= block_height)
+}
+
+/// Mirror of `IsAllowedInputType` (`rules.cpp`) for the same types; the
+/// activation heights coincide with the output side for these types.
+pub fn is_allowed_input_type(kind: &AddressKind, network: Network, block_height: u32) -> bool {
+    activation_block(kind, network).map_or(false, |h| h <= block_height)
+}
+
 /// Convert a standard Bitcoin `scriptPubKey` (`P2PKH`, `P2SH`, `P2WPKH`, `P2WSH`, `P2TR`)
 /// into its canonical `Address` for `network`.
 pub fn script_pubkey_to_address(spk: &[u8], network: Network) -> Option<Address> {
@@ -160,23 +186,38 @@ pub struct ParsedOmniTx {
     pub raw_payload: Vec<u8>,
 }
 
-/// Extract an Omni Class C transaction from a decoded Bitcoin `Transaction`.
+/// Extract an Omni Class C transaction from a decoded Bitcoin `Transaction`
+/// at `block_height`, applying the same input/output allow-list gates as
+/// `omnicored` (`IsAllowedInputType` / `IsAllowedOutputType`, `rules.cpp`).
 ///
-/// Returns `Ok(None)` if the transaction does not carry an `"omni"` Class C `OP_RETURN`.
+/// Returns `Ok(None)` if the transaction does not carry an `"omni"` Class C
+/// `OP_RETURN`, or if the sender's input type is not allowed at this height
+/// (`omnicore.cpp` -109: not an Omni transaction).
 pub fn parse_class_c_tx(
     tx: &Transaction,
     sender: String,
     network: Network,
+    block_height: u32,
 ) -> Result<Option<ParsedOmniTx>, String> {
     let Some((_opret_vout, raw_payload)) = extract_tx_omni_class_c_payload(tx) else {
         return Ok(None);
     };
+    // F-3: sender input-type gate (vin[0] prevout type must be allowed).
+    if let Ok(sender_addr) = Address::parse(&sender) {
+        if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
+            return Ok(None);
+        }
+    }
     let payload = OmniPayload::decode(&raw_payload).map_err(|e| e.to_string())?;
 
     let mut non_exodus_outputs: Vec<String> = Vec::new();
     let mut stm_outputs = BTreeMap::new();
     for (vout_idx, txo) in tx.outputs.iter().enumerate() {
         if let Some(addr) = script_pubkey_to_address(&txo.script_pubkey, network) {
+            // F-1: output allow-list gate, as in omnicore.cpp's address_data loop.
+            if !is_allowed_output_type(&addr.kind, network, block_height) {
+                continue;
+            }
             if is_exodus_address(&addr) {
                 continue;
             }

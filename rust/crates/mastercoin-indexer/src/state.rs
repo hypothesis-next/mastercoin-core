@@ -789,7 +789,7 @@ impl OmniState {
                 let recip = tx
                     .reference
                     .as_deref()
-                    .ok_or("SimpleSend missing reference output")?;
+                    .unwrap_or(tx.sender.as_str());
                 self.debit(&tx.sender, *property_id, *amount)?;
                 self.credit(recip, *property_id, *amount)?;
                 // Passive crowdsale participation (`logicHelper_CrowdsaleParticipation` in tx.cpp):
@@ -810,7 +810,7 @@ impl OmniState {
                 let recip = tx
                     .reference
                     .as_deref()
-                    .ok_or("SendAll missing reference output")?;
+                    .unwrap_or(tx.sender.as_str());
                 let to_move: Vec<(u32, u64)> = self
                     .balances
                     .iter()

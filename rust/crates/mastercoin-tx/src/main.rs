@@ -1146,11 +1146,14 @@ fn cmd_payload_managed(sub: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Derive the sender address from the first sender UTXO carrying a key.
+/// Derive the sender address from the first sender UTXO, matching
+/// `omnicore.cpp` Class C sender selection (`vin[0]`, not the first keyed
+/// input). Returns `None` when that first input carries no key, because its
+/// address cannot be determined from the `--utxo` spec alone.
 /// Comparison is by scriptPubKey elsewhere, so the WIF network (testnet for
 /// regtest keys) does not affect the result.
 fn sender_address_from_inputs(inputs: &[UtxoInput]) -> Option<Address> {
-    let first = inputs.iter().find(|u| u.secret_key.is_some())?;
+    let first = inputs.first()?;
     let sk = first.secret_key.as_ref()?;
     let addr = match first.kind {
         SpendingKind::P2pkh => {
@@ -1239,14 +1242,18 @@ fn build_managed_tx(sub: &str, args: &[String]) -> Result<BuiltTransaction, Stri
         "freeze" | "unfreeze" => Some(parsed.target.clone().ok_or("--address is required")?),
         _ => None,
     };
-    // Intended recipient: --to for a grant, the sender for a self-grant
-    // (falling back to the reference recipient when the sender is unknown
-    // because no sender UTXO carries a key), the target for freeze/unfreeze.
+    // Intended recipient: --to for a grant, the sender for a self-grant,
+    // the target for freeze/unfreeze. A self-grant fails closed when the
+    // sender cannot be determined (the first sender UTXO carries no key):
+    // falling back to the change address would silently accept a grant
+    // that credits --change instead of the sender.
     // Revoke and close-crowdsale debit/act on the sender and imply no recipient.
     let intended: Option<Address> = match sub {
         "grant" => Some(match &parsed.to {
             Some(to) => to.clone(),
-            None => sender.clone().unwrap_or_else(|| recipient.clone().unwrap()),
+            None => sender.clone().ok_or_else(|| {
+                "refusing grant: cannot determine the sender address for a self-grant because the first --utxo carries no key (no :wif); add the sender key to the first --utxo or pass an explicit --to recipient".to_string()
+            })?,
         }),
         "freeze" | "unfreeze" => recipient.clone(),
         _ => None,
@@ -2675,7 +2682,7 @@ mod tests {
         let sender_utxo = format!("{}:0:200000:p2pkh:{}", "aa".repeat(32), issuer_sk.to_wif());
         let fee_utxo = format!("{}:0:200000:p2pkh:{}", "bb".repeat(32), sponsor_sk.to_wif());
         let receiver = |built: &BuiltTransaction| -> String {
-            parse_class_c_tx(&built.tx, issuer_s.clone(), Network::Regtest)
+            parse_class_c_tx(&built.tx, issuer_s.clone(), Network::Regtest, 0)
                 .unwrap().expect("class c tx").reference.expect("reference")
         };
         // Row: no --to, --change <issuer> -> credits issuer
@@ -2704,7 +2711,7 @@ mod tests {
             let a = s(&["--property", "3", "--amount", "10", "--to", &other_s, "--utxo", &sender_utxo, "--change", change, "--rate", "5"]);
             let built = build_managed_tx("grant", &a).unwrap();
             assert_eq!(receiver(&built), other_s, "change={change}");
-            let parsed = parse_class_c_tx(&built.tx, issuer_s.clone(), Network::Regtest).unwrap().unwrap();
+            let parsed = parse_class_c_tx(&built.tx, issuer_s.clone(), Network::Regtest, 0).unwrap().unwrap();
             assert!(matches!(parsed.payload, OmniPayload::Grant { property_id: 3, amount: 10, .. }));
         }
         // Mainnet witness rows: --to bc1q... must refuse explicitly
@@ -2736,6 +2743,46 @@ mod tests {
         assert!(build_managed_tx("revoke", &a).is_ok());
         let a = s(&["--property", "3", "--utxo", &sender_utxo, "--change", &other_s, "--rate", "5"]);
         assert!(build_managed_tx("close-crowdsale", &a).is_ok());
+    }
+
+    #[test]
+    fn test_managed_grant_unkeyed_and_mixed_sender_refusals() {
+        // 456-1 / 456-2 regression: sender is the first input (omnicore.cpp
+        // vin[0]), not the first keyed input, and an undeterminable sender
+        // must fail closed for a self-grant instead of crediting --change.
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        let issuer_sk = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
+        let other_sk = SecretKey::from_bytes([0x32; 32], Network::Regtest).unwrap();
+        let issuer = Address::p2pkh_from_pubkey(&issuer_sk.compressed_pubkey(), Network::Regtest);
+        let other = Address::p2pkh_from_pubkey(&other_sk.compressed_pubkey(), Network::Regtest);
+        let (issuer_s, other_s) = (issuer.encode(), other.encode());
+        let unkeyed = format!("{}:0:200000:p2pkh", "aa".repeat(32));
+        let keyed_other = format!("{}:0:200000:p2pkh:{}", "bb".repeat(32), other_sk.to_wif());
+
+        // Sender derivation follows the first input only.
+        let mixed = vec![parse_utxo_spec(&unkeyed).unwrap(), parse_utxo_spec(&keyed_other).unwrap()];
+        assert_eq!(sender_address_from_inputs(&mixed), None);
+        let first_keyed = vec![parse_utxo_spec(&keyed_other).unwrap(), parse_utxo_spec(&unkeyed).unwrap()];
+        assert_eq!(sender_address_from_inputs(&first_keyed).map(|a| a.encode()), Some(other_s.clone()));
+
+        // 456-1: unkeyed self-grant must refuse with a clear error, even
+        // when --change is some other address the old guard would credit.
+        let a = s(&["--property", "3", "--amount", "10", "--utxo", &unkeyed, "--change", &other_s, "--rate", "5"]);
+        let err = build_managed_tx("grant", &a).unwrap_err();
+        assert!(err.contains("sender"), "error must name the undeterminable sender: {err}");
+        // Same refusal when the change address happens to look benign.
+        let a = s(&["--property", "3", "--amount", "10", "--utxo", &unkeyed, "--change", &issuer_s, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_err());
+
+        // 456-2: first input unkeyed + later keyed input at another address
+        // must not let the later key pose as the sender for a self-grant.
+        let a = s(&["--property", "3", "--amount", "10", "--utxo", &unkeyed, "--utxo", &keyed_other, "--change", &other_s, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_err(), "mixed-address unkeyed-first self-grant must refuse");
+
+        // An explicit --to grant does not need the sender to name its
+        // recipient, so the unkeyed (unsigned) build still works there.
+        let a = s(&["--property", "3", "--amount", "10", "--to", &other_s, "--utxo", &unkeyed, "--change", &issuer_s, "--rate", "5"]);
+        assert!(build_managed_tx("grant", &a).is_ok(), "explicit-recipient unkeyed grant should still build");
     }
 
     #[test]
