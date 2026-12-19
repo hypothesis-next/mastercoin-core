@@ -401,4 +401,25 @@ BOOST_AUTO_TEST_CASE(sendtomany_zero_and_multi_entry_overflow_rejected)
     BOOST_CHECK_EQUAL(GetTokenBalance(receiverMax, OMNI_PROPERTY_MSC, BALANCE), std::numeric_limits<int64_t>::max());
 }
 
+BOOST_AUTO_TEST_CASE(sendtomany_multi_entry_exact_max_valid)
+{
+    const std::string sender = "1STMExactMaxSender111111111111111";
+    const std::string receiverA = "1STMExactMaxReceiverA111111111111";
+    const std::string receiverB = "1STMExactMaxReceiverB111111111111";
+    BOOST_REQUIRE(update_tally_map(sender, OMNI_PROPERTY_MSC, std::numeric_limits<int64_t>::max(), BALANCE));
+
+    // Boundary: two entries summing to exactly INT64_MAX stay valid end to end:
+    std::vector<std::tuple<uint8_t, uint64_t>> outputs{
+        std::make_tuple(uint8_t{2}, MAX_AMOUNT - 1),
+        std::make_tuple(uint8_t{3}, uint64_t{1}),
+    };
+    CMPTransaction tx = MakeTx(sender, CreatePayload_SendToMany(OMNI_PROPERTY_MSC, outputs), TEST_BLOCK);
+    tx.addValidStmAddress(2, receiverA);
+    tx.addValidStmAddress(3, receiverB);
+    BOOST_CHECK_EQUAL(tx.interpretPacket(), 0);
+    BOOST_CHECK_EQUAL(GetTokenBalance(sender, OMNI_PROPERTY_MSC, BALANCE), 0);
+    BOOST_CHECK_EQUAL(GetTokenBalance(receiverA, OMNI_PROPERTY_MSC, BALANCE), static_cast<int64_t>(MAX_AMOUNT - 1));
+    BOOST_CHECK_EQUAL(GetTokenBalance(receiverB, OMNI_PROPERTY_MSC, BALANCE), 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
