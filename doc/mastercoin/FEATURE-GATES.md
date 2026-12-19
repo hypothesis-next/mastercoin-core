@@ -6,7 +6,7 @@ regenerate with `--markdown`, and verify with `--check` (the drift-detection
 half of the operator-config inventory pattern adopted from Ductor PR #189 —
 see doc/mastercoin/DUCTOR-ADOPTION.md).
 
-Gate count: 33 (mainnet: 19 active, 12 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
+Gate count: 33 (mainnet: 20 active, 11 planned, 2 retired). `NEVER (INT_MAX)` means the gate is set to
 `NEVER_ACTIVATED_BLOCK` (`std::numeric_limits<int>::max()`) on that network:
 the feature cannot activate at any real block height there unless a feature-
 activation transaction (or a code change) sets a real height. A gate marked
@@ -31,7 +31,7 @@ transaction at block N: its constructor value is only the pre-activation default
 | MSC_MANUALSP_BLOCK | — | 323230 | 0 | 0 | ACTIVE (block 323230) | src/omnicore/rules.h:153 |
 | MSC_METADEX_BLOCK | FEATURE_METADEX (2) | 400000 | 0 | 0 | ACTIVE (block 400000) | src/omnicore/rules.h:157 |
 | MSC_NFT_BLOCK | FEATURE_NFTS (20) | NEVER (INT_MAX) | NEVER (INT_MAX) | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:173 |
-| MSC_NONFUNGIBLE_BLOCK | FEATURE_NONFUNGIBLE (16) | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:167 |
+| MSC_NONFUNGIBLE_BLOCK | FEATURE_NONFUNGIBLE (16) | NEVER (INT_MAX) default; active from 711500 (on-chain activation) | 0 | 0 | ACTIVE (block 711500, on-chain activation) | src/omnicore/rules.h:167 |
 | MSC_SEND_ALL_BLOCK | FEATURE_SENDALL (6) | 395000 | 0 | 0 | ACTIVE (block 395000) | src/omnicore/rules.h:159 |
 | MSC_SEND_BLOCK | — | 249498 | 0 | 0 | ACTIVE (block 249498) | src/omnicore/rules.h:147 |
 | MSC_SEND_TO_MANY_BLOCK | FEATURE_SEND_TO_MANY (19) | NEVER (INT_MAX) | 0 | 0 | PLANNED (Phase 3) | src/omnicore/rules.h:171 |
@@ -62,7 +62,7 @@ transaction at block N: its constructor value is only the pre-activation default
 | MSC_BET_BLOCK | RETIRED | Never (retired) | Abandoned 2014 betting stub (NEVER on all networks; unimplemented). |
 | MSC_DELEGATED_ISSUANCE_BLOCK | ACTIVE | block 702250, on-chain activation | Activated on mainnet by on-chain feature activation (September 2021); the NEVER default is only pre-activation. |
 | MSC_NFT_BLOCK | PLANNED | Phase 3 | NFT RPC gate bundled with Phase 3 NFT activation. |
-| MSC_NONFUNGIBLE_BLOCK | PLANNED | Phase 3 | Non-fungible tokens (Tx 5/201), approved 11 Dec 2026. |
+| MSC_NONFUNGIBLE_BLOCK | ACTIVE | block 711500, on-chain activation | Activated on mainnet by on-chain feature activation (November 2021; activation tx 8662a331ac3244d196efbcc5571cd9b508e0696296886b3e9b2caf56b2b27c12 in block 708460); the NEVER default is only pre-activation. |
 | MSC_SEND_TO_MANY_BLOCK | PLANNED | Phase 3 | Send-to-Many (Tx 7) batched transfers; public disclosure complete; gated on FEATURE_AMOUNTBOUNDS and authority rotation. |
 | MSC_STOV1_BLOCK | PLANNED | Phase 3/5 | Cross-property Send-to-Owners v1 distributions. |
 | NONFUNGIBLETOKEN_ISSUER_DATA | PLANNED | Phase 3 | Restrict NFT issuer-data updates to the property issuer (companion to FEATURE_NONFUNGIBLE). |

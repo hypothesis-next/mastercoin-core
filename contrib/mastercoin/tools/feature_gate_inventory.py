@@ -189,6 +189,9 @@ def parse_activation_map(cpp_text):
 # The constructor value is only the pre-activation default; the real mainnet
 # height is the one recorded here. FEATURE_FREEDEX (15): any property can be
 # offered for BTC on the legacy Type 20 DEx, live since block 627250 (April 2020).
+# FEATURE_NONFUNGIBLE (16): non-fungible token ranges, live since block 711500
+# (November 2021; activation tx 8662a331ac3244d196efbcc5571cd9b508e0696296886b3e9b2caf56b2b27c12
+# confirmed in block 708460 -- the type-65534 activation transaction itself).
 MAINNET_ONCHAIN_ACTIVATIONS = {
     "FREEDEX_FEATURE_BLOCK": {
         "block": 627250,
@@ -197,6 +200,10 @@ MAINNET_ONCHAIN_ACTIVATIONS = {
     "MSC_DELEGATED_ISSUANCE_BLOCK": {
         "block": 702250,
         "rationale": "Activated on mainnet by on-chain feature activation (September 2021); the NEVER default is only pre-activation.",
+    },
+    "MSC_NONFUNGIBLE_BLOCK": {
+        "block": 711500,
+        "rationale": "Activated on mainnet by on-chain feature activation (November 2021; activation tx 8662a331ac3244d196efbcc5571cd9b508e0696296886b3e9b2caf56b2b27c12 in block 708460); the NEVER default is only pre-activation.",
     },
 }
 
@@ -234,11 +241,6 @@ MAINNET_NEVER_DISPOSITIONS = {
         "status": "PLANNED",
         "target": "Phase 3",
         "rationale": "NFT RPC gate bundled with Phase 3 NFT activation.",
-    },
-    "MSC_NONFUNGIBLE_BLOCK": {
-        "status": "PLANNED",
-        "target": "Phase 3",
-        "rationale": "Non-fungible tokens (Tx 5/201), approved 11 Dec 2026.",
     },
     "MSC_SEND_TO_MANY_BLOCK": {
         "status": "PLANNED",
