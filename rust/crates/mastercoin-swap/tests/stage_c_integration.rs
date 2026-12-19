@@ -211,6 +211,7 @@ fn test_stage_c_full_btc_taproot_xmr_stagenet_atomic_swap() {
         }),
         claim_dest_address: lock_addr.clone(),
         refund_dest_address: lock_addr.clone(),
+        refund_provision: None,
         min_confs: 10,
         rpc,
     };
@@ -370,6 +371,7 @@ fn test_stage_c_settle_atomic_claims_taproot_before_monero_and_derives_spend_key
         }),
         claim_dest_address: lock_addr.clone(),
         refund_dest_address: lock_addr,
+        refund_provision: None,
         min_confs: 10,
         rpc: MoneroWalletRpcClient::new(mock.endpoint.clone()),
     };
@@ -436,6 +438,7 @@ fn test_stage_c_rejects_insufficient_xmr_confirmations() {
         claim_wallet_provision: None,
         claim_dest_address: lock_addr.clone(),
         refund_dest_address: lock_addr,
+        refund_provision: None,
         min_confs: 10,
         rpc: MoneroWalletRpcClient::new(mock.endpoint.clone()),
     };
@@ -488,6 +491,7 @@ fn test_stage_c_taproot_csv_script_path_refund() {
         claim_wallet_provision: None,
         claim_dest_address: lock_addr.clone(),
         refund_dest_address: lock_addr,
+        refund_provision: None,
         min_confs: 10,
         rpc: MoneroWalletRpcClient::new(mock.endpoint.clone()),
     };

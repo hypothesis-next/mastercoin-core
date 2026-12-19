@@ -323,6 +323,7 @@ fn test_omni_property_xmr_atomic_swap_and_refund() {
         claim_wallet_provision: None,
         claim_dest_address: xmr_lock_addr.clone(),
         refund_dest_address: xmr_lock_addr,
+        refund_provision: None,
         min_confs: 10,
         rpc: MoneroWalletRpcClient::new(mock_xmr.endpoint.clone()),
     };
