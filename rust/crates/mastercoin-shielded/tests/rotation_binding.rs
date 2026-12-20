@@ -111,7 +111,12 @@ fn rotation_moves_the_one_live_binding_and_mints_a_fresh_exit() {
     // The anchored root now proves the NEW binding; a proof for the
     // old pair at the same index no longer verifies against it.
     let pool_id = [42u8; 32];
-    let checkpoint = quorum_checkpoint(&pool_id, 7, &f.reg, vec![ops()[0], ops()[1]]);
+    let checkpoint = quorum_checkpoint(
+        &pool_id,
+        7,
+        &f.reg,
+        &[synthetic_secret(b"op1"), synthetic_secret(b"op2")],
+    );
     let proof_new = BindingProof {
         note_commitment: old_pkg.note_commitment,
         vault_outpoint: new_op,
@@ -437,4 +442,122 @@ fn rotate_twice_in_sequence_only_the_latest_binding_is_live() {
     assert_eq!(l1.mine_unilateral_exit(&old_pkg, 2), Err(ForceExitError::BackingSpent));
     assert_eq!(l1.mine_unilateral_exit(&pkg_b, 2), Err(ForceExitError::BackingSpent));
     assert!(l1.mine_unilateral_exit(&pkg_c, 2).is_ok());
+}
+
+/// Deterministic off-curve / invalid compressed keys (494-F3).
+fn off_curve_keys() -> Vec<(&'static str, [u8; 33])> {
+    // x = 0: y^2 = 7 is a quadratic non-residue mod p.
+    let mut x0 = [0u8; 33];
+    x0[0] = 0x02;
+    // x = 5: y^2 = 132 is a quadratic non-residue mod p.
+    let mut x5 = [0u8; 33];
+    x5[0] = 0x02;
+    x5[32] = 5;
+    // x >= p (out of field range).
+    let mut too_big = [0xffu8; 33];
+    too_big[0] = 0x02;
+    // Bad prefix on an otherwise valid x.
+    let mut bad_prefix = holder_a();
+    bad_prefix[0] = 0x04;
+    vec![
+        ("x=0 off-curve", x0),
+        ("x=5 off-curve", x5),
+        ("x >= p", too_big),
+        ("bad prefix 0x04", bad_prefix),
+        ("all-zero (infinity)", [0u8; 33]),
+    ]
+}
+
+/// Adversarial (494-F3): rotating to an off-curve `new_holder` must
+/// be refused with `InvalidPubkey` on every path — `rebind`,
+/// `plan_rotation`, and `plan_note_rotation` — and must move
+/// nothing, because a vault naming such a key could never be spent
+/// on its holder path and would burn the rotated BTC. Vault
+/// construction with an off-curve holder or operator key is
+/// refused the same way. Deleting the on-curve check in
+/// `validate_quorum` makes this test fail (each call would succeed).
+#[test]
+fn rotation_to_off_curve_new_holder_is_refused_and_moves_nothing() {
+    // Honest synthetic keys stay valid, so the happy paths above
+    // are not collateral damage of the curve gate.
+    for key in ops() {
+        assert!(is_valid_compressed_pubkey(&key), "operator key must be on-curve");
+    }
+    assert!(is_valid_compressed_pubkey(&holder_a()));
+    assert!(is_valid_compressed_pubkey(&holder_b()));
+    assert!(is_valid_compressed_pubkey(&holder_c()));
+
+    let mut f = fixture();
+    let old_pkg = f.plan.exit_packages[0].clone();
+    let (old_op, old_vault) = f.plan.vaults[0].clone();
+    let ledger = ExitLedger::new();
+    let root_before = f.reg.root();
+
+    for (label, bad) in off_curve_keys() {
+        assert!(!is_valid_compressed_pubkey(&bad), "{label} must be rejected");
+        // Construction: off-curve holder.
+        assert_eq!(
+            VaultDescriptor::new(
+                VaultOuterForm::P2wsh,
+                100_000,
+                bad,
+                ops(),
+                800_000,
+                sha256(&[9u8; 32]),
+            ),
+            Err(ForceExitError::InvalidPubkey),
+            "off-curve holder ({label}) must not construct a vault"
+        );
+        // Construction: off-curve operator in a distinct slot.
+        let mut bad_ops = ops();
+        bad_ops[2] = bad;
+        assert_eq!(
+            VaultDescriptor::new(
+                VaultOuterForm::P2wsh,
+                100_000,
+                holder_a(),
+                bad_ops,
+                800_000,
+                sha256(&[9u8; 32]),
+            ),
+            Err(ForceExitError::InvalidPubkey),
+            "off-curve operator ({label}) must not construct a vault"
+        );
+        // The L1 half itself refuses: no rotated vault descriptor.
+        assert_eq!(
+            old_vault.rebind(bad, sha256(&[71u8; 32])),
+            Err(ForceExitError::InvalidPubkey),
+            "rebind to {label} must refuse"
+        );
+        assert_eq!(
+            plan_rotation(
+                &(old_op, old_vault.clone()),
+                op(0x71, 0),
+                bad,
+                sha256(&[71u8; 32]),
+            ),
+            Err(ForceExitError::InvalidPubkey),
+            "plan_rotation to {label} must refuse"
+        );
+        // The full note rotation refuses before the registry is
+        // touched — no L1 output naming `bad` can exist.
+        assert_eq!(
+            plan_note_rotation(
+                &mut f.reg,
+                &ledger,
+                &old_pkg.note_commitment,
+                &(old_op, old_vault.clone()),
+                op(0x71, 0),
+                bad,
+                [71u8; 32],
+                &holder_a(),
+            ),
+            Err(ForceExitError::InvalidPubkey),
+            "plan_note_rotation to {label} must refuse"
+        );
+    }
+    assert_eq!(f.reg.root(), root_before);
+    assert_eq!(f.reg.bound_vault_for_note(&old_pkg.note_commitment), Some(old_op));
+    assert!(f.reg.superseded_bindings().is_empty());
+    assert!(f.reg.audit().is_ok());
 }

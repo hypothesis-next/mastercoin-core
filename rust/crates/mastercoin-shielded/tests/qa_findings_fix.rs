@@ -16,8 +16,12 @@ fn note(seed: u8) -> [u8; 33] {
     let mut n = [0u8; 33]; n[0] = 0x02;
     n[1..].copy_from_slice(&sha256(&[seed; 32])); n
 }
+fn op_secrets() -> [mastercoin_shielded::secp256k1::Scalar; 3] {
+    [synthetic_secret(b"op1"), synthetic_secret(b"op2"), synthetic_secret(b"op3")]
+}
 fn quorum(pool: &[u8; 32], epoch: u32, reg: &BindingRegistry) -> QuorumCheckpoint {
-    quorum_checkpoint(pool, epoch, reg, vec![ops()[0], ops()[1]])
+    let secrets = op_secrets();
+    quorum_checkpoint(pool, epoch, reg, &secrets[..2])
 }
 
 /// Finding 1 (F4 / probe Q4): rotation-output verification must bind
@@ -76,10 +80,13 @@ fn finding_f5_registry_offers_no_double_binding_path() {
     );
 }
 
-/// Finding 3a (F6 / probe Q6): a bare, publicly derivable anchor is
-/// not authentication. Fewer than 2 distinct expected operators
-/// attesting — including none and a duplicated single signer — is
-/// refused even over the correct root.
+/// Finding 3a (F6 / probe Q6, strengthened by N3 / PR #475): a
+/// bare, publicly derivable anchor is not authentication, and
+/// neither is a checkpoint that merely *lists* the public operator
+/// keys. Fewer than 2 distinct expected operators with signatures
+/// that verify — including none, key-listing only, one valid
+/// signer, a duplicated single signer, and properly signed
+/// non-operators — is refused even over the correct root.
 #[test]
 fn finding_f6_bare_anchor_is_not_authenticated() {
     let mut reg = BindingRegistry::new(0);
@@ -88,9 +95,24 @@ fn finding_f6_bare_anchor_is_not_authenticated() {
     let pool = [42u8; 32];
     let proof = BindingProof { note_commitment: note(5), vault_outpoint: op,
         denomination_sats: 100_000, network_tag: 0, merkle: reg.prove(idx).unwrap() };
-    for signers in [vec![], vec![ops()[0]], vec![ops()[0], ops()[0]],
-                    vec![synthetic_pubkey(b"mallory"), synthetic_pubkey(b"eve")]] {
-        let forged = quorum_checkpoint(&pool, 1, &reg, signers);
+    let secrets = op_secrets();
+    let payload = anchor_binding_root(&pool, 1, &reg).to_vec();
+    // N3 core case: both operator pubkeys listed, no valid signature.
+    let listing_only = QuorumCheckpoint {
+        payload,
+        attestations: vec![
+            CheckpointAttestation { pubkey: ops()[0], signature: Vec::new() },
+            CheckpointAttestation { pubkey: ops()[1], signature: vec![0xABu8; 65] },
+        ],
+    };
+    let outsiders = [synthetic_secret(b"mallory"), synthetic_secret(b"eve")];
+    for forged in [
+        unsigned_checkpoint(&pool, 1, &reg),
+        listing_only,
+        quorum_checkpoint(&pool, 1, &reg, &secrets[..1]),
+        quorum_checkpoint(&pool, 1, &reg, &[secrets[0], secrets[0]]),
+        quorum_checkpoint(&pool, 1, &reg, &outsiders),
+    ] {
         assert_eq!(
             wallet_verify_binding(&proof, &forged, &pool, &ops(), 1),
             Err(ForceExitError::CheckpointNotAuthenticated)
@@ -183,14 +205,19 @@ fn minor_m2_zero_payout_exit_refused() {
 }
 
 /// Minor M3 (probe Q9): different pools at the same epoch are not
-/// equivocation; the same pool at the same epoch still is.
+/// equivocation; the same pool at the same epoch still is — but
+/// only for quorum-signed checkpoints. An unsigned conflicting
+/// payload is attacker-chosen bytes, never equivocation.
 #[test]
 fn minor_m3_equivocation_is_per_pool() {
     let mut r1 = BindingRegistry::new(0);
     r1.bind(&note(1), &Outpoint { tx_hash: [1u8; 32], vout: 0 }, 100_000).unwrap();
-    let a = anchor_binding_root(&[1u8; 32], 7, &r1);
-    let b = anchor_binding_root(&[2u8; 32], 7, &BindingRegistry::new(0));
-    assert!(detect_equivocation(&a, &b).is_none());
-    let c = anchor_binding_root(&[1u8; 32], 7, &BindingRegistry::new(0));
-    assert!(detect_equivocation(&a, &c).is_some());
+    let a = quorum(&[1u8; 32], 7, &r1);
+    let b = quorum(&[2u8; 32], 7, &BindingRegistry::new(0));
+    assert!(detect_equivocation(&a, &b, &[1u8; 32], &ops()).is_none());
+    assert!(detect_equivocation(&a, &b, &[2u8; 32], &ops()).is_none());
+    let c = quorum(&[1u8; 32], 7, &BindingRegistry::new(0));
+    assert!(detect_equivocation(&a, &c, &[1u8; 32], &ops()).is_some());
+    let unsigned_c = unsigned_checkpoint(&[1u8; 32], 7, &BindingRegistry::new(0));
+    assert!(detect_equivocation(&a, &unsigned_c, &[1u8; 32], &ops()).is_none());
 }

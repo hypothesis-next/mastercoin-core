@@ -1940,6 +1940,18 @@ impl<'a> JsonScan<'a> {
 }
 
 /// Reorg-safe Rust `MSC1` L1 Checkpoint Anchor Verifier (mirrors `P4-F9` in pure Rust).
+///
+/// Two ingest paths. [`Self::ingest_quorum_checkpoint`] is the
+/// authenticated path: the checkpoint's operator signatures are
+/// verified first and an unsigned or invalidly signed checkpoint
+/// is refused without touching recorded state, so an attacker
+/// cannot poison an epoch slot or trigger equivocation handling
+/// with a forged payload. [`Self::ingest_opreturn_payload`] only
+/// observes raw confirmed L1 bytes, which carry no signatures;
+/// the pool tag is publicly derivable, so anything it records is
+/// unauthenticated L1 observation and must not be treated as a
+/// quorum checkpoint (P41) — callers that accept or compare
+/// checkpoints must use the authenticated path.
 #[derive(Default)]
 pub struct RustL1AnchorVerifier {
     /// `(pool_tag, epoch) -> (block_height, state_root)`
@@ -1947,12 +1959,13 @@ pub struct RustL1AnchorVerifier {
 }
 
 impl RustL1AnchorVerifier {
-    pub fn ingest_opreturn_payload(
+    fn record(
         &mut self,
         block_height: u64,
-        payload: &[u8],
+        tag: Option<[u8; 8]>,
+        epoch: u32,
+        root: [u8; 32],
     ) -> Result<(), String> {
-        let (tag, epoch, root) = decode_checkpoint_opreturn(payload)?;
         if let Some((_prev_h, prev_root)) = self.anchored.get(&(tag, epoch)) {
             if *prev_root != root {
                 return Err(format!("L1 equivocation detected at epoch {epoch}"));
@@ -1960,6 +1973,38 @@ impl RustL1AnchorVerifier {
         }
         self.anchored.insert((tag, epoch), (block_height, root));
         Ok(())
+    }
+
+    /// Observe a raw confirmed L1 `MSC1` payload. Unauthenticated:
+    /// see the struct docs.
+    pub fn ingest_opreturn_payload(
+        &mut self,
+        block_height: u64,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let (tag, epoch, root) = decode_checkpoint_opreturn(payload)?;
+        self.record(block_height, tag, epoch, root)
+    }
+
+    /// Record a quorum checkpoint only after its operator
+    /// signatures verify (`operator::QuorumCheckpoint::verify_quorum`).
+    /// An unsigned, below-quorum, or invalidly signed checkpoint is
+    /// refused and records nothing; a valid checkpoint conflicting
+    /// with a recorded root for the same pool and epoch is reported
+    /// as equivocation.
+    pub fn ingest_quorum_checkpoint(
+        &mut self,
+        block_height: u64,
+        checkpoint: &crate::operator::QuorumCheckpoint,
+        operator_pubkeys: &BTreeMap<String, [u8; 33]>,
+        quorum: usize,
+    ) -> Result<(), String> {
+        if !checkpoint.verify_quorum(operator_pubkeys, quorum) {
+            return Err("checkpoint not authenticated: quorum signature verification failed"
+                .to_string());
+        }
+        let tag = crate::wal::checkpoint_pool_tag(&checkpoint.pool_id);
+        self.record(block_height, Some(tag), checkpoint.epoch, checkpoint.state_root)
     }
 
     pub fn rollback_above(&mut self, height: u64) -> usize {

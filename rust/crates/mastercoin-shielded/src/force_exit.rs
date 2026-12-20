@@ -122,7 +122,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::merkle::{hash_node, verify_merkle_proof, MerkleProof, MERKLE_DEPTH};
+use crate::operator::checkpoint_signing_context;
+use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::sha256::{sha256, Sha256};
+use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
 use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
 
 /// Parked activation for any consensus/covenant surface (mirrors
@@ -179,6 +182,12 @@ pub enum ForceExitError {
     StaleCheckpoint,
     /// Operator keys are duplicated or the holder is also an operator.
     DegenerateQuorum,
+    /// A holder/operator pubkey is not a valid compressed secp256k1
+    /// point (bad prefix, x out of field range, off-curve, or the
+    /// point at infinity). A vault naming such a key can never be
+    /// spent on the path that needs its signature, so constructing
+    /// one would permanently burn the vault's BTC (494-F3).
+    InvalidPubkey,
 }
 
 impl std::fmt::Display for ForceExitError {
@@ -200,16 +209,35 @@ fn h(parts: &[&[u8]]) -> [u8; 32] {
     s.finalize()
 }
 
-/// Deterministic synthetic key material for tests/harnesses.
-/// Production wallets use secp256k1 keys; verification here is over
-/// 33-byte compressed pubkey identities so the script logic, binding
-/// proofs and UTXO state machine are exercised without external crates.
+/// Deterministic synthetic secret for tests/harnesses, derived the
+/// same way other crate tests derive operator keys
+/// (`Scalar::from_be_bytes_mod_n(SHA256(label))`). Test material
+/// only: anyone can recompute it from the label.
+pub fn synthetic_secret(label: &[u8]) -> Scalar {
+    Scalar::from_be_bytes_mod_n(&sha256(label))
+}
+
+/// Deterministic synthetic key material for tests/harnesses: the
+/// compressed pubkey for [`synthetic_secret`], i.e. a real
+/// secp256k1 point, so checkpoint attestations made with the
+/// matching secret verify under [`crate::shielded::verify_schnorr`]
+/// exactly as production operator keys do.
 pub fn synthetic_pubkey(label: &[u8]) -> [u8; 33] {
-    let d = sha256(label);
-    let mut k = [0u8; 33];
-    k[0] = 0x02;
-    k[1..].copy_from_slice(&d);
-    k
+    mul_g_ct(synthetic_secret(label)).to_bytes()
+}
+
+/// Whether a 33-byte compressed pubkey is a real secp256k1 point:
+/// prefix `0x02`/`0x03`, x in field range, x^3+7 a quadratic residue
+/// (on-curve), and not the point at infinity. This is the 494-F3
+/// gate: `OP_CHECKSIG`/`OP_CHECKMULTISIG` can never succeed for an
+/// off-curve key, so any vault naming one locks its BTC forever.
+/// Every vault construction path rejects such keys (see
+/// `validate_quorum`) before any L1 output can be built from them.
+pub fn is_valid_compressed_pubkey(pubkey: &[u8; 33]) -> bool {
+    match AffinePoint::from_bytes(pubkey) {
+        Ok(point) => !point.infinity && point.is_on_curve(),
+        Err(_) => false,
+    }
 }
 
 // --- Form abstraction (roadmap readiness) ---
@@ -309,6 +337,16 @@ pub struct VaultDescriptor {
 /// operator set must be three distinct keys and the holder must not
 /// be one of them, or the quorum silently degenerates (signer
 /// counting cannot rescue duplicate keys).
+///
+/// 494-F3: every key — holder and operators — must also be a valid
+/// on-curve compressed secp256k1 point. This runs inside
+/// `VaultDescriptor::validate`, hence inside `::new` and `rebind`
+/// (for both the source vault and the incoming `new_holder`), so an
+/// off-curve key is rejected before any vault descriptor, rotation
+/// plan, or L1 output naming it can exist. Without this check a
+/// rotation to an off-curve `new_holder` produced a well-formed
+/// P2WSH vault whose holder path no signature can ever satisfy —
+/// a permanent burn of the rotated BTC.
 fn validate_quorum(
     holder_pubkey: &[u8; 33],
     operator_pubkeys: &[[u8; 33]; 3],
@@ -318,6 +356,11 @@ fn validate_quorum(
         && operator_pubkeys[1] != operator_pubkeys[2];
     if !distinct || operator_pubkeys.contains(holder_pubkey) {
         return Err(ForceExitError::DegenerateQuorum);
+    }
+    if !is_valid_compressed_pubkey(holder_pubkey)
+        || operator_pubkeys.iter().any(|k| !is_valid_compressed_pubkey(k))
+    {
+        return Err(ForceExitError::InvalidPubkey);
     }
     Ok(())
 }
@@ -351,7 +394,8 @@ impl VaultDescriptor {
     }
     /// Full construction validation, run by `::new` and `rebind` and
     /// re-run by consumers as defence in depth: usable outer form,
-    /// valid denomination, non-degenerate quorum (M1), and a CLTV
+    /// valid denomination, non-degenerate on-curve quorum (M1,
+    /// 494-F3), and a CLTV
     /// height exactly consistent with the re-binding ladder (initial
     /// delay minus `rebind_count` decrement steps, above the floor
     /// unless never re-bound). There is no construction path that
@@ -1321,43 +1365,116 @@ pub struct BindingProof {
     pub merkle: MerkleProof,
 }
 
+/// One operator's attestation to a checkpoint: the operator pubkey
+/// plus a serialized Schnorr signature ([`SchnorrProof::serialize`],
+/// 65 bytes) over the crate's existing checkpoint signing context
+/// ([`checkpoint_signing_context`]: `Mastercoin:Checkpoint:v2` ||
+/// pool_id || epoch || anchored root) — the same scheme and domain
+/// `operator::OperatorSigner::sign_checkpoint` signs pool
+/// checkpoints with. Listing a pubkey without a signature that
+/// verifies under it attests to nothing (N3, PR #475 re-audit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointAttestation {
+    pub pubkey: [u8; 33],
+    pub signature: Vec<u8>,
+}
+
 /// A quorum-signed checkpoint (ss9.6/A7): the MSC1 anchor payload
-/// plus the operator keys attesting to it. Signature validity is
-/// modelled, as elsewhere in this module, as possession of the
-/// attesting keys; production replaces `signer_pubkeys` with real
-/// signature verification over the payload. The anchor alone — a
-/// publicly derivable pool tag over arbitrary root bytes — is never
-/// accepted as evidence (F6).
+/// plus the operator attestations to it. An attestation counts
+/// only if its signature verifies under an expected operator key
+/// over the payload's pool/epoch/root (see
+/// [`wallet_verify_binding`]); the anchor alone — a publicly
+/// derivable pool tag over arbitrary root bytes — is never
+/// accepted as evidence (F6), and neither is a checkpoint that
+/// merely *lists* the (public) operator keys (N3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuorumCheckpoint {
     pub payload: Vec<u8>,
-    pub signer_pubkeys: Vec<[u8; 33]>,
+    pub attestations: Vec<CheckpointAttestation>,
 }
 
+impl QuorumCheckpoint {
+    /// Pubkeys named by this checkpoint's attestations. Naming is
+    /// not authentication — see [`CheckpointAttestation`].
+    pub fn signer_pubkeys(&self) -> Vec<[u8; 33]> {
+        self.attestations.iter().map(|a| a.pubkey).collect()
+    }
+}
+
+/// Sign one checkpoint attestation with an operator secret, using
+/// the crate's existing Schnorr checkpoint scheme (the production
+/// path is `operator::OperatorSigner::sign_checkpoint`; this binds
+/// the same context to the force-exit binding root).
+pub fn checkpoint_attestation(
+    pool_id: &[u8; 32],
+    epoch: u32,
+    anchored_root: &[u8; 32],
+    signer_secret: Scalar,
+) -> CheckpointAttestation {
+    let ctx = checkpoint_signing_context(pool_id, epoch, anchored_root);
+    CheckpointAttestation {
+        pubkey: mul_g_ct(signer_secret).to_bytes(),
+        signature: prove_schnorr(signer_secret, &ctx).serialize(),
+    }
+}
+
+/// Build a checkpoint over `registry`'s current root, signed by
+/// each secret in `signer_secrets`. Acceptance still requires at
+/// least 2 distinct expected operators among the signatures that
+/// verify (see [`wallet_verify_binding`]); passing fewer secrets —
+/// or secrets whose pubkeys are not expected operators — builds a
+/// checkpoint wallets will refuse.
 pub fn quorum_checkpoint(
     pool_id: &[u8; 32],
     epoch: u32,
     registry: &BindingRegistry,
-    signer_pubkeys: Vec<[u8; 33]>,
+    signer_secrets: &[Scalar],
 ) -> QuorumCheckpoint {
+    let root = registry.root();
     QuorumCheckpoint {
         payload: anchor_binding_root(pool_id, epoch, registry).to_vec(),
-        signer_pubkeys,
+        attestations: signer_secrets
+            .iter()
+            .map(|s| checkpoint_attestation(pool_id, epoch, &root, *s))
+            .collect(),
     }
 }
 
-/// Wallet verification against the quorum-signed, MSC1-anchored root.
-/// Refuses unauthenticated anchors (fewer than 2 distinct expected
-/// operators attesting) and stale-epoch anchors (`expected_epoch` is
-/// the wallet's current epoch), then checks the proof against the
-/// anchored root (T4: no verified vault + binding proof, no acceptance).
-pub fn wallet_verify_binding(
-    proof: &BindingProof,
+/// A checkpoint carrying no attestations at all. Wallets always
+/// refuse it ([`ForceExitError::CheckpointNotAuthenticated`]); it
+/// exists so callers and tests can name the unauthenticated case
+/// explicitly instead of fabricating signer lists.
+pub fn unsigned_checkpoint(
+    pool_id: &[u8; 32],
+    epoch: u32,
+    registry: &BindingRegistry,
+) -> QuorumCheckpoint {
+    QuorumCheckpoint {
+        payload: anchor_binding_root(pool_id, epoch, registry).to_vec(),
+        attestations: Vec::new(),
+    }
+}
+
+/// Authenticate a checkpoint: decode its MSC1 payload, bind it to
+/// `expected_pool_id`, and require at least 2 distinct expected
+/// operators whose Schnorr signatures over the payload's
+/// pool/epoch/root verify (N3). Returns the authenticated
+/// `(epoch, anchored_root)`. Listing the (public) operator keys,
+/// an outsider's valid signature, or a genuine operator signature
+/// over a different root/epoch counts for nothing. One
+/// verification attempt per distinct expected pubkey (the first
+/// attestation naming it), so the count is over distinct
+/// operators and the work is bounded by the operator set size no
+/// matter how many attestations the checkpoint carries. Every
+/// path that accepts, records, or compares checkpoints must pass
+/// through here (or an equivalent quorum verification) first:
+/// an unsigned or invalidly signed payload is attacker-chosen
+/// bytes, never operator evidence.
+pub fn verify_checkpoint_quorum(
     checkpoint: &QuorumCheckpoint,
     expected_pool_id: &[u8; 32],
     expected_operators: &[[u8; 33]; 3],
-    expected_epoch: u32,
-) -> FxResult<()> {
+) -> FxResult<(u32, [u8; 32])> {
     let (tag, epoch, anchored_root) =
         decode_checkpoint_opreturn(&checkpoint.payload).map_err(|_| ForceExitError::BindingMismatch)?;
     let expected_tag = crate::wal::checkpoint_pool_tag(expected_pool_id);
@@ -1365,16 +1482,48 @@ pub fn wallet_verify_binding(
         Some(t) if t == expected_tag => {}
         _ => return Err(ForceExitError::BindingMismatch),
     }
-    if epoch != expected_epoch {
-        return Err(ForceExitError::StaleCheckpoint);
+    let ctx = checkpoint_signing_context(expected_pool_id, epoch, &anchored_root);
+    let mut attempted: BTreeSet<[u8; 33]> = BTreeSet::new();
+    let mut distinct_attesters: BTreeSet<[u8; 33]> = BTreeSet::new();
+    for att in &checkpoint.attestations {
+        if !expected_operators.contains(&att.pubkey) || !attempted.insert(att.pubkey) {
+            continue;
+        }
+        let Ok(pk) = AffinePoint::from_bytes(&att.pubkey) else {
+            continue;
+        };
+        if !pk.is_on_curve() {
+            continue;
+        }
+        let Ok(sig) = SchnorrProof::deserialize(&att.signature) else {
+            continue;
+        };
+        if verify_schnorr(pk, &sig, &ctx) {
+            distinct_attesters.insert(att.pubkey);
+        }
     }
-    let distinct_attesters: BTreeSet<&[u8; 33]> = checkpoint
-        .signer_pubkeys
-        .iter()
-        .filter(|k| expected_operators.contains(*k))
-        .collect();
     if distinct_attesters.len() < 2 {
         return Err(ForceExitError::CheckpointNotAuthenticated);
+    }
+    Ok((epoch, anchored_root))
+}
+
+/// Wallet verification against the quorum-signed, MSC1-anchored root.
+/// Refuses unauthenticated anchors (see [`verify_checkpoint_quorum`])
+/// and stale-epoch anchors (`expected_epoch` is the wallet's
+/// current epoch), then checks the proof against the anchored
+/// root (T4: no verified vault + binding proof, no acceptance).
+pub fn wallet_verify_binding(
+    proof: &BindingProof,
+    checkpoint: &QuorumCheckpoint,
+    expected_pool_id: &[u8; 32],
+    expected_operators: &[[u8; 33]; 3],
+    expected_epoch: u32,
+) -> FxResult<()> {
+    let (epoch, anchored_root) =
+        verify_checkpoint_quorum(checkpoint, expected_pool_id, expected_operators)?;
+    if epoch != expected_epoch {
+        return Err(ForceExitError::StaleCheckpoint);
     }
     let leaf = binding_leaf(
         &proof.note_commitment,
@@ -1392,27 +1541,48 @@ pub fn anchor_binding_root(pool_id: &[u8; 32], epoch: u32, registry: &BindingReg
     encode_checkpoint_opreturn(pool_id, epoch, &registry.root())
 }
 
-/// Equivocation evidence: two checkpoints for one epoch committing to
-/// different roots. Publishable, detectable by anyone (ss9.6).
+/// Equivocation evidence: two quorum-signed checkpoints for one
+/// pool and epoch committing to different roots. Publishable and
+/// re-verifiable by anyone holding the expected operator set
+/// (ss9.6): the full signed checkpoints are the evidence, so a
+/// third party can check both signature sets itself. Bare payloads
+/// would prove nothing — anyone can encode an MSC1 anchor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EquivocationEvidence {
     pub epoch: u32,
     pub root_a: [u8; 32],
     pub root_b: [u8; 32],
-    pub payload_a: Vec<u8>,
-    pub payload_b: Vec<u8>,
+    pub checkpoint_a: QuorumCheckpoint,
+    pub checkpoint_b: QuorumCheckpoint,
 }
 
-pub fn detect_equivocation(a: &[u8], b: &[u8]) -> Option<EquivocationEvidence> {
-    let (ta, ea, ra) = decode_checkpoint_opreturn(a).ok()?;
-    let (tb, eb, rb) = decode_checkpoint_opreturn(b).ok()?;
-    // M3: equivocation is per-pool — different pools at the same epoch
-    // with different roots are not equivocation.
-    if ta.is_none() || ta != tb {
-        return None;
-    }
+/// Detect operator equivocation between two checkpoints. Both
+/// checkpoints must first authenticate against the same expected
+/// pool and operator set ([`verify_checkpoint_quorum`]); a
+/// checkpoint that is unsigned, invalidly signed, signed below
+/// quorum, signed by non-operators, or bound to another pool is
+/// ignored (`None`), never treated as equivocation. Without this,
+/// anyone could fabricate a conflicting unsigned MSC1 payload —
+/// the pool tag is publicly derivable — and trigger equivocation
+/// handling against honest operators. M3: because both sides must
+/// authenticate for `expected_pool_id`, checkpoints of different
+/// pools at the same epoch are never equivocation.
+pub fn detect_equivocation(
+    a: &QuorumCheckpoint,
+    b: &QuorumCheckpoint,
+    expected_pool_id: &[u8; 32],
+    expected_operators: &[[u8; 33]; 3],
+) -> Option<EquivocationEvidence> {
+    let (ea, ra) = verify_checkpoint_quorum(a, expected_pool_id, expected_operators).ok()?;
+    let (eb, rb) = verify_checkpoint_quorum(b, expected_pool_id, expected_operators).ok()?;
     if ea == eb && ra != rb {
-        Some(EquivocationEvidence { epoch: ea, root_a: ra, root_b: rb, payload_a: a.to_vec(), payload_b: b.to_vec() })
+        Some(EquivocationEvidence {
+            epoch: ea,
+            root_a: ra,
+            root_b: rb,
+            checkpoint_a: a.clone(),
+            checkpoint_b: b.clone(),
+        })
     } else {
         None
     }
@@ -1748,6 +1918,9 @@ mod tests {
     fn ops() -> [[u8; 33]; 3] {
         [synthetic_pubkey(b"op1"), synthetic_pubkey(b"op2"), synthetic_pubkey(b"op3")]
     }
+    fn op_secrets() -> [Scalar; 3] {
+        [synthetic_secret(b"op1"), synthetic_secret(b"op2"), synthetic_secret(b"op3")]
+    }
     fn holder() -> [u8; 33] {
         synthetic_pubkey(b"holder-A")
     }
@@ -1928,7 +2101,9 @@ mod tests {
             idxs.push(reg.bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats).unwrap());
         }
         let anchor = anchor_binding_root(&pool_id, 7, &reg);
-        let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, vec![ops()[0], ops()[1]]);
+        let secrets = op_secrets();
+        let checkpoint = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..2]);
+        assert_eq!(checkpoint.payload, anchor.to_vec());
         let proof = BindingProof {
             note_commitment: plan.exit_packages[0].note_commitment,
             vault_outpoint: plan.exit_packages[0].vault_outpoint,
@@ -1960,10 +2135,15 @@ mod tests {
             Err(ForceExitError::BackingSpent)
         );
         assert!(accept_note(v, accepted_op, accepted_note, &spk, &ws, &proof, &checkpoint, &pool_id, &ops(), 7, true).is_ok());
-        // Equivocation: same pool, same epoch, different root.
-        let anchor2 = anchor_binding_root(&pool_id, 7, &BindingRegistry::new(0));
-        let ev = detect_equivocation(&anchor, &anchor2).expect("equivocation must be detected");
+        // Equivocation: same pool, same epoch, different root, both
+        // quorum-signed. An unsigned conflicting payload must NOT be
+        // treated as equivocation — anyone can encode an MSC1 anchor.
+        let conflicting = quorum_checkpoint(&pool_id, 7, &BindingRegistry::new(0), &secrets[..2]);
+        let ev = detect_equivocation(&checkpoint, &conflicting, &pool_id, &ops())
+            .expect("equivocation must be detected");
         assert_eq!(ev.epoch, 7);
+        let unsigned_conflicting = unsigned_checkpoint(&pool_id, 7, &BindingRegistry::new(0));
+        assert!(detect_equivocation(&checkpoint, &unsigned_conflicting, &pool_id, &ops()).is_none());
         // Single-leaf and multi-index proofs verify (root/prove consistency).
         for (i, pkg) in plan.exit_packages.iter().enumerate() {
             let p = BindingProof {
@@ -1975,6 +2155,83 @@ mod tests {
             };
             assert!(wallet_verify_binding(&p, &checkpoint, &pool_id, &ops(), 7).is_ok(), "index {i}");
         }
+    }
+
+    /// N3 (PR #475 re-audit): a checkpoint that merely lists the
+    /// public operator keys — no valid signatures — must be
+    /// refused, as must one signed below the 2-of-3 threshold; a
+    /// correctly signed checkpoint is accepted.
+    #[test]
+    fn attack_forged_checkpoint_listing_operator_keys_refused() {
+        let pool_id = [42u8; 32];
+        let mut reg = BindingRegistry::new(0);
+        let mut note = [0u8; 33];
+        note[0] = 2;
+        note[1] = 5;
+        let vault = Outpoint { tx_hash: [9u8; 32], vout: 0 };
+        let idx = reg.bind(&note, &vault, 100_000).unwrap();
+        let proof = BindingProof {
+            note_commitment: note,
+            vault_outpoint: vault,
+            denomination_sats: 100_000,
+            network_tag: 0,
+            merkle: reg.prove(idx).unwrap(),
+        };
+        let secrets = op_secrets();
+        // (c) Correctly signed by 2-of-3 (and by 3-of-3): accepted.
+        let good = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..2]);
+        assert!(wallet_verify_binding(&proof, &good, &pool_id, &ops(), 7).is_ok());
+        let good3 = quorum_checkpoint(&pool_id, 7, &reg, &secrets);
+        assert!(wallet_verify_binding(&proof, &good3, &pool_id, &ops(), 7).is_ok());
+        // (a) Lists both operator pubkeys over the correct payload
+        // but bears no valid signature (empty and garbage bytes):
+        // refused. The old key-listing acceptance passed this.
+        for signature in [Vec::new(), vec![0xABu8; 65]] {
+            let forged = QuorumCheckpoint {
+                payload: anchor_binding_root(&pool_id, 7, &reg).to_vec(),
+                attestations: vec![
+                    CheckpointAttestation { pubkey: ops()[0], signature: signature.clone() },
+                    CheckpointAttestation { pubkey: ops()[1], signature },
+                ],
+            };
+            assert_eq!(
+                wallet_verify_binding(&proof, &forged, &pool_id, &ops(), 7),
+                Err(ForceExitError::CheckpointNotAuthenticated)
+            );
+        }
+        // (a) No attestations at all: refused.
+        assert_eq!(
+            wallet_verify_binding(&proof, &unsigned_checkpoint(&pool_id, 7, &reg), &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // (b) One valid operator signature is below quorum: refused.
+        let one = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..1]);
+        assert_eq!(
+            wallet_verify_binding(&proof, &one, &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // (b) The same operator signing twice is still one distinct
+        // attester: refused.
+        let dup = quorum_checkpoint(&pool_id, 7, &reg, &[secrets[0], secrets[0]]);
+        assert_eq!(
+            wallet_verify_binding(&proof, &dup, &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // Valid signatures from non-operators count for nothing.
+        let outsiders = [synthetic_secret(b"mallory"), synthetic_secret(b"eve")];
+        let forged = quorum_checkpoint(&pool_id, 7, &reg, &outsiders);
+        assert_eq!(
+            wallet_verify_binding(&proof, &forged, &pool_id, &ops(), 7),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
+        // Genuine operator signatures over a different epoch do not
+        // authenticate this payload (the context binds pool/epoch/root).
+        let mut transplanted = quorum_checkpoint(&pool_id, 7, &reg, &secrets[..2]);
+        transplanted.payload = anchor_binding_root(&pool_id, 8, &reg).to_vec();
+        assert_eq!(
+            wallet_verify_binding(&proof, &transplanted, &pool_id, &ops(), 8),
+            Err(ForceExitError::CheckpointNotAuthenticated)
+        );
     }
 
     #[test]
