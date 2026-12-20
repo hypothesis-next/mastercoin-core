@@ -144,13 +144,16 @@ OKM = HMAC-SHA256(key = PRK, msg = "expand\x01")
 
 ### 4.2 Pinning `shielded v3` Strictly to Hash-Only Soundness
 
-> **Reference wire layer (Wave 5):** `rust/crates/mastercoin-wire/src/shielded_v3.rs` implements the hash-only primitives — HMAC-SHA256 nullifiers (`derive_nullifier_v3`, PRF seed domain-separated from WOTS+ keys), SHA-256 note-commitment Merkle frontier / sparse tree / 676-byte membership proofs, and `ShieldedV3Bundle` with network-bound sighash, `HashMerkle` (WOTS+) input authorization, conservation, and intra-bundle nullifier / WOTS+ leaf-reuse rejection. Scope: the public
-  verifier (`verify_public_authorization`) does not check nullifier derivation and must
-  never gate settlement alone — that check lives in `verify_with_openings` / the future
-  STARK relation — and cross-bundle WOTS+ leaf reuse is a settlement-layer tracking duty
-  (used `(owner_pq_root, leaf_index)` pairs), not a bundle-local guarantee. It is wire/reference only: no activation, no `mastercoin-shielded` or consensus changes; STARK value proofs remain future work.
-
-> **Settlement layer (issue #271, A§4.2 follow-up):** `rust/crates/mastercoin-wire/src/shielded_v3_settlement.rs` now discharges the settlement-layer duties the Wave 5 primitives left open, at wire/reference scope. `verify_for_settlement` / `settle_bundle` refuse to settle any spend bundle on `verify_public_authorization` alone: settlement requires the openings path (`verify_with_openings`), which verifies each nullifier's PRF-seed binding (the seed must match the `prf_seed_hash_v3` committed in the note) and PRF derivation against its note commitment under the `Mastercoin:Nullifier:v3` domain separation, plus value conservation. `SettlementRegistryV3` tracks the cross-bundle spent-nullifier set, used WOTS+ `(owner_pq_root, leaf_index)` pairs, consumed single-use L1 deposit ids, and accepted note-tree anchors — all scoped to one network, so spends must use a registry-produced anchor, deposits cannot replay, and foreign-network bundles are refused — with a deterministic journal-based snapshot format and explicit reorg semantics (rollback truncates the acceptance journal and rebuilds all state, so orphaned bundles' nullifiers, leaves, L1 ids, and anchors become usable again; wallets may only resubmit the identical bundle afterwards). What it does NOT do: no activation, no consensus changes, no `mastercoin-shielded` changes, and no STARK relation — in production the nullifier-derivation and conservation checks are discharged by the future STARK proof, with this module as the auditable pure-SHA-256 reference for the same relation.
+> **Removed for v2 (Decision 1A, 20 Dec 2026):** the Wave 5 reference wire layer
+> (`rust/crates/mastercoin-wire/src/shielded_v3.rs`) and its settlement layer
+> (`rust/crates/mastercoin-wire/src/shielded_v3_settlement.rs`, issue #271) were
+> deleted. Antony ruled Decision 1A in the Antigravity double-spend surface-area
+> audit 20261220-0110 (Section 4): zero production callers; not the approved
+> Phase 1 design (SHIELDED-CONSENSUS-POOL.md uses the M2 construction in
+> `rust/crates/mastercoin-shielded/src/shielded_m2.rs`); a third incompatible
+> nullifier derivation. What stays: `pq_hash.rs` and all WOTS+ / HashMerkle
+> primitives, and the hash-only design requirements below, which constrain any
+> future shielded upgrade but no longer describe shipped reference code.
 
 To eliminate the Tier-2/Tier-3 Pedersen discrete-log forgery vector (`log_G(H_asset)`), the reserved `shielded v3` upgrade target ([PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) §4.2) is pinned strictly to **hash-only assumptions** (dropping lattice `ML-DSA`):
 
