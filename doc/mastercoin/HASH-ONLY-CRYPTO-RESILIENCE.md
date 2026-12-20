@@ -48,6 +48,13 @@ Offline audit command for any raw transaction:
 mastercoin-tx audit-quantum --tx <raw_tx_hex>
 ```
 
+Wallet-level exposure scan and unsigned migration plan (job 20261215-0949, #271): `audit-wallet-quantum` scans an imported address/UTXO set (JSON array, CSV with header, or plain address list; fields `address,txid,vout,sats,spent_from,first_reveal_txid,mcqr_bound,script_hex`) and produces a severity-ranked report classifying every entry as exposed-key-at-rest (P2TR, or any address already spent from — a spend anywhere in the set flips every entry for that address to exposed), hashed-at-rest, or hash-only post-quantum (QSB), with MCQR binding status and a prescribed action per entry. The import is fail-closed and rejects any field that looks like secret material (WIF/seed/private key/xprv): the scanner accepts no keys, makes no network calls, and never signs or broadcasts. `plan-wallet-migration` then builds the UNSIGNED migration artifacts: sweep skeletons moving each exposed UTXO to a user-supplied fresh hashed-at-rest destination (an exposed or non-hashed destination is rejected fail-closed; exposed entries lacking outpoint data are listed as incomplete, never silently dropped), plus an MCQR bind plan for unbound hashed entries naming `build-pq-recovery-bind` — the holder supplies their own PQ recovery root in wallet tooling, the plan fabricates no binding material. Signing and broadcasting always happen in the holder's own wallet, never here.
+
+```sh
+mastercoin-tx audit-wallet-quantum --import <file> [--format json|text]
+mastercoin-tx plan-wallet-migration --import <file> --destination <address> [--format json|text]
+```
+
 ### 3.2 Pure-Hash `WOTS+-SHA256` & `HashMerkle` Signatures (`mastercoin-wire::pq_hash`)
 
 To ensure Mastercoin has an in-tree, zero-dependency (`std`-only) signature and commitment layer that relies **exclusively on `SHA-256` and `HMAC-SHA256`** (zero ECC, zero RSA, zero lattices), `mastercoin-wire::pq_hash` implements:

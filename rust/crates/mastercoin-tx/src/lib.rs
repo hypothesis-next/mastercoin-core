@@ -3,6 +3,7 @@
 pub mod builder;
 pub mod crypto;
 pub mod quantum_hygiene;
+pub mod wallet_quantum;
 pub mod sighash;
 
 pub use builder::{
@@ -18,6 +19,11 @@ pub use crypto::{
     secp_schnorr_attest_scalar, secp_schnorr_outcome_point, tagged_hash,
     validate_compressed_pubkey, verify_bip340_schnorr, verify_ecdsa_der, verify_ecdsa_der_sec1,
     EcdsaAdaptorSig, SecretKey, ECDSA_ADAPTOR_DLEQ_TAG,
+};
+pub use wallet_quantum::{
+    build_migration_plan, parse_wallet_import, plan_wallet_migration_import, scan_wallet_entries,
+    scan_wallet_import, McqrBindPlan, MigrationPlan, SweepSkeleton, WalletEntry,
+    WalletEntryReport, WalletQuantumReport,
 };
 pub use quantum_hygiene::{
     audit_tx_quantum_exposure, classify_address_quantum_posture, classify_script_quantum_posture,

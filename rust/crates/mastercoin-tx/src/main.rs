@@ -69,6 +69,8 @@ Usage:
   mastercoin-tx pq-verify-claim --root <64hex> --network <mainnet|testnet|signet|regtest> --sender <address> --cutoff-height <h> --destination <pq_address> --sig <hex>
   mastercoin-tx build-pq-recovery-bind --pq-root <64hex> [--scheme <wots-merkle|slh-dsa|qsb-sha256>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx audit-quantum --tx <raw_tx_hex>
+  mastercoin-tx audit-wallet-quantum --import <file> [--format json|text]
+  mastercoin-tx plan-wallet-migration --import <file> --destination <address> [--format json|text]  (UNSIGNED migration plan: sweep skeletons for exposed entries to the user-supplied hashed-at-rest destination + MCQR bind plan for unbound hashed entries; never signs, never broadcasts, no network)  (read-only wallet scan: no keys/WIF/seeds accepted, no network, never signs or broadcasts; import = JSON array / CSV with header / plain address list; fields: address,txid,vout,sats,spent_from,first_reveal_txid,mcqr_bound,script_hex)
   mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh> [--sats <n>] --wif <wif>
   mastercoin-tx decode-tx <raw_tx_hex>
 "
@@ -2510,6 +2512,72 @@ fn cmd_audit_quantum(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+
+fn cmd_audit_wallet_quantum(args: &[String]) -> Result<(), String> {
+    let mut import_path: Option<String> = None;
+    let mut format = "json".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--import" => {
+                i += 1;
+                import_path = Some(args.get(i).ok_or("missing --import value")?.clone());
+            }
+            "--format" => {
+                i += 1;
+                format = args.get(i).ok_or("missing --format value")?.clone();
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let path = import_path.ok_or("--import <file> is required")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
+    let rep = mastercoin_tx::scan_wallet_import(&text)?;
+    match format.as_str() {
+        "json" => println!("{}", rep.to_json()),
+        "text" => print!("{}", rep.to_text()),
+        other => return Err(format!("unknown --format '{}' (json|text)", other)),
+    }
+    Ok(())
+}
+
+
+fn cmd_plan_wallet_migration(args: &[String]) -> Result<(), String> {
+    let mut import_path: Option<String> = None;
+    let mut destination: Option<String> = None;
+    let mut format = "json".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--import" => {
+                i += 1;
+                import_path = Some(args.get(i).ok_or("missing --import value")?.clone());
+            }
+            "--destination" => {
+                i += 1;
+                destination = Some(args.get(i).ok_or("missing --destination value")?.clone());
+            }
+            "--format" => {
+                i += 1;
+                format = args.get(i).ok_or("missing --format value")?.clone();
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+    let path = import_path.ok_or("--import <file> is required")?;
+    let dest = destination.ok_or("--destination <address> is required (user-supplied, hashed-at-rest)")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
+    let plan = mastercoin_tx::plan_wallet_migration_import(&text, &dest)?;
+    match format.as_str() {
+        "json" => println!("{}", plan.to_json()),
+        "text" => print!("{}", plan.to_text()),
+        other => return Err(format!("unknown --format '{}' (json|text)", other)),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -2542,6 +2610,8 @@ fn main() -> ExitCode {
         "pq-verify-claim" => cmd_pq_verify_claim(&args[2..]),
         "build-pq-recovery-bind" => cmd_build_pq_recovery_bind(&args[2..]),
         "audit-quantum" => cmd_audit_quantum(&args[2..]),
+        "audit-wallet-quantum" => cmd_audit_wallet_quantum(&args[2..]),
+        "plan-wallet-migration" => cmd_plan_wallet_migration(&args[2..]),
         "sign-input" => cmd_sign_input(&args[2..]),
         "decode-tx" => cmd_decode_tx(&args[2..]),
         "-h" | "--help" | "help" => {
