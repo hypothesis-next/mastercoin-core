@@ -9,3 +9,4 @@ description = "Pair-agnostic atomic swap leg architecture, BIP-340/341 Taproot a
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-shielded = { path = "../mastercoin-shielded" }
+mastercoin-tx = { path = "../mastercoin-tx" }

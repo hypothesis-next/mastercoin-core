@@ -84,6 +84,7 @@ name = "mastercoin-swap"
 version = "0.1.0"
 dependencies = [
  "mastercoin-shielded",
+ "mastercoin-tx",
  "mastercoin-wire",
 ]
 
