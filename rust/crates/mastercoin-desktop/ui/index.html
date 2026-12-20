@@ -34,19 +34,20 @@
       </div>
 
       <nav class="nav" role="tablist">
-        <button class="nav-btn active" data-view="overview" type="button">Overview</button>
-        <button class="nav-btn" data-view="send" type="button">Send Studio</button>
-        <button class="nav-btn" data-view="quantum-wizard" type="button">Quantum Wizard</button>
+        <button class="nav-btn active" data-view="overview" type="button">Home</button>
+        <button class="nav-btn" data-view="send" type="button">Send</button>
+        <button class="nav-btn nav-advanced" data-view="quantum-wizard" type="button">Quantum Wizard</button>
         <button class="nav-btn" data-view="contacts" type="button">Contacts</button>
-        <div class="nav-section">Protocol Tools</div>
-        <button class="nav-btn" data-view="l1" type="button">L1 Mastercoin</button>
-        <button class="nav-btn" data-view="shielded" type="button">Shielded Layer</button>
-        <button class="nav-btn" data-view="commerce" type="button">Commerce &amp; Swap</button>
+        <div class="nav-section nav-advanced">Protocol Tools</div>
+        <button class="nav-btn nav-advanced" data-view="l1" type="button">L1 Mastercoin</button>
+        <button class="nav-btn nav-advanced" data-view="shielded" type="button">Shielded Layer</button>
+        <button class="nav-btn nav-advanced" data-view="commerce" type="button">Commerce &amp; Swap</button>
       </nav>
 
       <div class="sidebar-footer">
         <div class="pill" id="global-status">Checking daemons…</div>
         <button class="btn secondary full" id="btn-refresh-all" type="button">Refresh Health</button>
+        <button class="btn secondary full" id="btn-mode-toggle" type="button">Mode: Simple</button>
       </div>
     </aside>
 
@@ -54,9 +55,29 @@
       <!-- OVERVIEW -->
       <section class="view active" id="view-overview">
         <header class="view-header">
-          <h1>Mastercoin Control Plane</h1>
+          <h1>Home</h1>
           <p>Choose your exact privacy, fee, and quantum-safety rail on every send — all traffic stays strictly on loopback.</p>
         </header>
+
+        <article class="card portfolio-card">
+          <div class="card-kicker">Your Balance</div>
+          <div class="portfolio-grid">
+            <div class="portfolio-cell"><div class="portfolio-asset">MSC</div><div class="portfolio-amount" id="hero-bal-msc">&mdash;</div></div>
+            <div class="portfolio-cell"><div class="portfolio-asset">BTC / sBTC</div><div class="portfolio-amount" id="hero-bal-btc">&mdash;</div></div>
+            <div class="portfolio-cell"><div class="portfolio-asset">USDT</div><div class="portfolio-amount" id="hero-bal-usdt">&mdash;</div></div>
+          </div>
+          <div class="row">
+            <button class="btn" id="btn-hero-send" type="button">Send</button>
+            <button class="btn" id="btn-hero-receive" type="button">Receive</button>
+            <button class="btn secondary" id="btn-hero-backup" type="button">Backup</button>
+            <button class="btn secondary" id="btn-hero-refresh" type="button">Refresh Balances</button>
+          </div>
+          <div class="compliance-box warn" id="home-backup-banner" style="display:none;">
+            <span id="home-backup-text"></span>
+            <button class="btn secondary" id="btn-home-backup-go" type="button">Back Up Now</button>
+            <button class="btn secondary" id="btn-home-backup-dismiss" type="button">Dismiss</button>
+          </div>
+        </article>
 
         <article class="card hero-card">
           <div class="hero-top">
@@ -78,6 +99,8 @@
           </div>
         </article>
 
+        <details class="daemon-drawer">
+          <summary>Daemon status</summary>
         <div class="grid-3">
           <article class="card">
             <div class="card-kicker">Layer 1 · Consensus &amp; Proxy</div>
@@ -95,6 +118,7 @@
             <div class="mono muted" id="svc-sponsor-addr">127.0.0.1:8090</div>
           </article>
         </div>
+        </details>
       </section>
 
       <!-- UNIFIED SEND STUDIO -->
@@ -149,6 +173,7 @@
             <label class="field">
               <span>Destination Address (<code>msc1...</code> Shielded, <code>qsbt1...</code> QSB, or L1)</span>
               <textarea id="send-dest" rows="2" placeholder="Paste msc1... unified Shielded address, qsbt1... QSB payment code, or Bitcoin/Mastercoin L1 address..."></textarea>
+              <span class="badge cyan" id="send-rail-badge">Rail: —</span>
             </label>
             <div class="row">
               <label class="field grow">
@@ -156,8 +181,8 @@
                 <input id="send-asset" type="number" min="0" value="1" />
               </label>
               <label class="field grow">
-                <span>Amount (base units)</span>
-                <input id="send-amount" type="number" min="1" value="100000000" />
+                <span>Amount (human decimal, e.g. 1.25)</span>
+                <input id="send-amount" type="text" inputmode="decimal" value="1.00" />
               </label>
               <label class="field grow">
                 <span>L1 Fee Rate (sat/vB)</span>
@@ -813,6 +838,22 @@
           </div>
         </details>
       </section>
+    
+      <div class="modal-overlay" id="receive-modal" style="display:none;">
+        <div class="modal-card">
+          <h2>Receive</h2>
+          <p class="muted">Your private Mastercoin address &mdash; share it to get paid.</p>
+          <div id="receive-qr"></div>
+          <p><code id="receive-address"></code></p>
+          <div class="row">
+            <button class="btn" id="btn-receive-copy" type="button">Copy Address</button>
+            <button class="btn secondary" id="btn-receive-new-subaddr" type="button">New Private Subaddress</button>
+            <button class="btn secondary" id="btn-receive-close" type="button">Close</button>
+          </div>
+          <p class="muted" id="receive-status"></p>
+        </div>
+      </div>
+      <div id="toast-root"></div>
     </main>
   </div>
   <script src="/app.js"></script>

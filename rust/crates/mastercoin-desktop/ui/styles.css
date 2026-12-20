@@ -260,3 +260,22 @@ code { background: var(--panel-2); padding: 2px 5px; border-radius: 4px; font-si
   .shell { grid-template-columns: 1fr; }
   .studio-grid { grid-template-columns: 1fr; }
 }
+
+.portfolio-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; margin: 12px 0 16px; }
+.portfolio-asset { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted, #8b98a5); }
+.portfolio-amount { font-size: 28px; font-weight: 700; margin-top: 4px; }
+.daemon-drawer { margin-top: 16px; }
+.daemon-drawer > summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+#home-backup-banner { margin-top: 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+.modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.modal-card { background: var(--panel, #12181f); border: 1px solid var(--border); border-radius: 12px; padding: 20px; max-width: 340px; width: calc(100% - 32px); text-align: center; }
+.modal-card #receive-qr { display: flex; justify-content: center; margin: 12px 0; }
+.modal-card #receive-address { word-break: break-all; }
+#toast-root { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 60; align-items: center; }
+.toast { background: var(--panel-2, #1c2530); color: var(--text, #e6edf3); border: 1px solid var(--border); border-radius: 8px; padding: 9px 16px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,0.35); }
+
+/* Technical-details cards (job 1845 item 4): raw JSON tucked away by default. */
+.tech-details { margin: 8px 0 4px; }
+.tech-details summary { cursor: pointer; font-size: 12px; opacity: 0.75; }
+.tech-details .tech-out { margin-top: 6px; }

@@ -607,9 +607,100 @@ pub fn parse_and_validate_hors_indices(raw: &str, label: &str) -> Result<Vec<u32
     Ok(out)
 }
 
+/// Parses a human decimal amount (e.g. "1.25") into atomic base units
+/// (8 decimal places) using exact integer string math — no floats.
+/// Rejects negatives, more than 8 decimal places, empty/non-numeric
+/// input, and values that overflow `u64`.
+pub fn parse_decimal_to_atomic(raw: &str) -> Result<u64, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("amount is empty".to_string());
+    }
+    if t.starts_with('-') || t.starts_with('+') {
+        return Err("amount must not be signed".to_string());
+    }
+    let (whole, frac) = match t.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (t, ""),
+    };
+    if whole.is_empty() && frac.is_empty() {
+        return Err("amount has no digits".to_string());
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit()) || !frac.chars().all(|c| c.is_ascii_digit()) {
+        return Err("amount must contain digits only".to_string());
+    }
+    if frac.len() > 8 {
+        return Err("amount has more than 8 decimal places".to_string());
+    }
+    let whole_val: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole
+            .parse()
+            .map_err(|_| "amount whole part overflows u64".to_string())?
+    };
+    let mut frac_val: u64 = 0;
+    for c in frac.chars() {
+        frac_val = frac_val * 10 + (c as u64 - '0' as u64);
+    }
+    for _ in frac.len()..8 {
+        frac_val *= 10;
+    }
+    whole_val
+        .checked_mul(100_000_000)
+        .and_then(|w| w.checked_add(frac_val))
+        .ok_or_else(|| "amount overflows u64 atomic units".to_string())
+}
+
+/// Formats atomic base units as a clean human decimal (trailing
+/// fractional zeros trimmed), e.g. 125000000 -> "1.25", 1 -> "0.00000001".
+pub fn format_atomic_human(atomic: u64) -> String {
+    let whole = atomic / 100_000_000;
+    let frac = atomic % 100_000_000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{:08}", frac);
+    format!("{}.{}", whole, frac_str.trim_end_matches('0'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_to_atomic_exact_conversions() {
+        assert_eq!(parse_decimal_to_atomic("1.25").unwrap(), 125_000_000);
+        assert_eq!(parse_decimal_to_atomic("1").unwrap(), 100_000_000);
+        assert_eq!(parse_decimal_to_atomic("0.00000001").unwrap(), 1);
+        assert_eq!(parse_decimal_to_atomic("0.5").unwrap(), 50_000_000);
+        assert_eq!(parse_decimal_to_atomic(" 2.00000000 ").unwrap(), 200_000_000);
+        assert_eq!(parse_decimal_to_atomic(".5").unwrap(), 50_000_000);
+        assert_eq!(parse_decimal_to_atomic("0").unwrap(), 0);
+    }
+
+    #[test]
+    fn decimal_to_atomic_rejects_bad_input() {
+        assert!(parse_decimal_to_atomic("").is_err());
+        assert!(parse_decimal_to_atomic("-1").is_err());
+        assert!(parse_decimal_to_atomic("+1").is_err());
+        assert!(parse_decimal_to_atomic("abc").is_err());
+        assert!(parse_decimal_to_atomic("1.2.3").is_err());
+        assert!(parse_decimal_to_atomic("0.000000001").is_err()); // 9 dp
+        assert!(parse_decimal_to_atomic("18446744073709551615").is_err()); // u64 overflow in atomic
+        assert!(parse_decimal_to_atomic(".").is_err());
+    }
+
+    #[test]
+    fn atomic_human_format_roundtrip() {
+        assert_eq!(format_atomic_human(125_000_000), "1.25");
+        assert_eq!(format_atomic_human(100_000_000), "1");
+        assert_eq!(format_atomic_human(1), "0.00000001");
+        assert_eq!(format_atomic_human(0), "0");
+        for v in [0u64, 1, 50_000_000, 125_000_000, 123_456_789] {
+            assert_eq!(parse_decimal_to_atomic(&format_atomic_human(v)).unwrap(), v);
+        }
+    }
 
     #[test]
     fn contact_book_crud_and_json_roundtrip() {
