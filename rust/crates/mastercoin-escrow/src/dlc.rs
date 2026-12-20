@@ -26,6 +26,7 @@ use mastercoin_wire::hash::{hash160, sha256};
 use mastercoin_wire::hex;
 use mastercoin_wire::payload::OmniPayload;
 use mastercoin_wire::script::omni_class_c_script;
+use mastercoin_wire::single_use::{NoncePoint33, SingleUseStore};
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, MAX_MONEY_SATS};
 
 use crate::flow::LOCKTIME_ENABLED_SEQUENCE;
@@ -506,6 +507,28 @@ impl OracleAttestation {
         };
         att.verify(announcement)?;
         Ok(att)
+    }
+
+    /// Guarded sign: burn `R = nonce_scalar*G` in `store` before computing `s`, so one
+    /// nonce can never sign two outcomes (which would leak `oracle_sk`).
+    pub fn sign_guarded(
+        store: &SingleUseStore,
+        announcement: &OracleAnnouncement,
+        nonce_scalar: &[u8; 32],
+        oracle_sk: &SecretKey,
+        outcome: &str,
+    ) -> Result<Self, String> {
+        announcement.validate()?;
+        if oracle_sk.compressed_pubkey() != announcement.oracle_pubkey {
+            return Err("oracle_sk does not match announcement.oracle_pubkey".to_string());
+        }
+        let derived_r = secp_point_from_scalar(nonce_scalar)?;
+        if derived_r != announcement.nonce_pubkey {
+            return Err("nonce_sk_r does not match announcement.nonce_pubkey".to_string());
+        }
+        let r = NoncePoint33::from_array(derived_r).map_err(|e| e.to_string())?;
+        store.claim_burn_once(r).map_err(|e| e.to_string())?;
+        Self::sign(announcement, nonce_scalar, oracle_sk, outcome)
     }
 
     /// Independently verify `s_i * G == S_i = R_O + e_i * P_O`.

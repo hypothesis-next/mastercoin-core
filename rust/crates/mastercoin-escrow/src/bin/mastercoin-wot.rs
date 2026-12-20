@@ -616,6 +616,27 @@ fn cmd_blind_request(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn sibling_su_path(file_path: &str) -> PathBuf {
+    PathBuf::from(format!("{}.su", file_path))
+}
+
+fn burn_secret_file(path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("stat secret file '{}': {}", path.display(), e))?
+        .len() as usize;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open secret file '{}': {}", path.display(), e))?;
+    f.write_all(&vec![0u8; len])
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("overwrite secret file '{}': {}", path.display(), e))?;
+    drop(f);
+    std::fs::remove_file(path)
+        .map_err(|e| format!("remove secret file '{}': {}", path.display(), e))
+}
+
 fn cmd_blind_sign(args: &[String]) -> Result<(), String> {
     // `--create-nonce-registry` is a valueless explicit-create switch; strip it before
     // the value-taking flag parser runs.
@@ -653,6 +674,9 @@ fn cmd_blind_sign(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let blind_s =
         BlindReviewToken::issue_blind_signature_guarded(&store, &issuer_sk, nonce_sk, &blinded_c)?;
+    if let Some(p) = flags.get("--nonce-wif-file") {
+        burn_secret_file(Path::new(p))?;
+    }
     println!("{{\"blind_s\":\"{}\"}}", hex::encode(&blind_s));
     Ok(())
 }

@@ -19,6 +19,7 @@ use mastercoin_escrow::{
     OracleAnnouncement, OracleAttestation, OracleQuorum, MAX_DLC_JSON_BYTES,
 };
 use mastercoin_tx::crypto::{secp_point_from_scalar, SecretKey};
+use mastercoin_wire::single_use::{NoncePoint33, SingleUseStore};
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::{OutPoint, Transaction, MAX_MONEY_SATS};
@@ -126,9 +127,9 @@ fn print_usage() {
          \x20 keygen [--network mainnet|testnet|regtest]\n\
          \x20 oracle-announce (--wif <wif> | --wif-file <path>)\n\
          \x20                 (--nonce-hex <64hex> | --nonce-file <path> | --nonce-out <path>)\n\
-         \x20                 --event-id <str> --outcomes <o1,o2,...> --maturity-height <u32>\n\
+         \x20                 [--nonce-registry <path>] --event-id <str> --outcomes <o1,o2,...> --maturity-height <u32>\n\
          \x20 oracle-attest (--wif <wif> | --wif-file <path>)\n\
-         \x20               (--nonce-hex <64hex> | --nonce-file <path>)\n\
+         \x20               (--nonce-hex <64hex> | --nonce-file <path>) [--nonce-registry <path>]\n\
          \x20               --announcement-file <path> --outcome <str>\n\
          \x20 oracle-verify --announcement-file <path> --attestation-file <path>\n\
          \x20 oracle-quorum-point --threshold <t> --announcements <f1,f2,...>\n\
@@ -348,6 +349,42 @@ fn load_nonce_scalar(flags: &BTreeMap<String, String>) -> Result<Option<Zeroizin
     }
 }
 
+fn sibling_su_path(file_path: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.su", file_path))
+}
+
+fn burn_secret_file(path: &Path) -> Result<(), String> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("stat secret file '{}': {}", path.display(), e))?
+        .len() as usize;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open secret file '{}': {}", path.display(), e))?;
+    f.write_all(&vec![0u8; len])
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("overwrite secret file '{}': {}", path.display(), e))?;
+    drop(f);
+    std::fs::remove_file(path)
+        .map_err(|e| format!("remove secret file '{}': {}", path.display(), e))
+}
+
+fn nonce_registry_path(
+    flags: &BTreeMap<String, String>,
+    inline_required_msg: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if let Some(p) = flags.get("--nonce-registry") {
+        return Ok(Some(std::path::PathBuf::from(p)));
+    }
+    if let Some(p) = flags.get("--nonce-file") {
+        return Ok(Some(sibling_su_path(p)));
+    }
+    if flags.contains_key("--nonce-hex") {
+        return Err(inline_required_msg.to_string());
+    }
+    Ok(flags.get("--nonce-out").map(|p| sibling_su_path(p)))
+}
+
 fn generate_random_scalar() -> Result<ZeroizingScalar, String> {
     for _ in 0..32 {
         let mut buf = [0u8; 32];
@@ -476,6 +513,7 @@ fn cmd_oracle_announce(args: &[String]) -> Result<(), String> {
             "--nonce-hex",
             "--nonce-file",
             "--nonce-out",
+            "--nonce-registry",
             "--event-id",
             "--outcomes",
             "--maturity-height",
