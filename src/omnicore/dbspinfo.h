@@ -42,6 +42,11 @@
  *      uint32_t propertyId
  *  Value:
  *      CMPSPInfo::Entry info
+ *
+ *  Key:
+ *      char 'S'
+ *  Value:
+ *      int snapshot cutover height (only in snapshot-bootstrapped DBs)
  */
 class CMPSPInfo : public CDBBase
 {
@@ -252,6 +257,8 @@ public:
 
     uint32_t peekNextSPID(uint8_t ecosystem) const;
     bool updateSP(uint32_t propertyId, const Entry& info, int block);
+    /** Restores an entry under an explicit property ID (snapshot import). */
+    bool RestoreSP(uint32_t propertyId, const Entry& info, int block);
     uint32_t putSP(uint8_t ecosystem, const Entry& info, int block);
     bool getSP(uint32_t propertyId, Entry& info) const;
     bool hasSP(uint32_t propertyId) const;
@@ -261,6 +268,18 @@ public:
 
     void setWatermark(const uint256& watermark, int block);
     bool getWatermark(uint256& watermark, int& block) const;
+
+    /** Records that this database was bootstrapped from a verified
+     *  state snapshot at the given cutover height (Fast sync Phase 2).
+     *  The marker survives normal restarts so boot-time consistency
+     *  checks know pre-cutover history databases (MP_txlist) are
+     *  intentionally absent; Clear() removes it with the rest of the
+     *  database, so a wipe or full reparse drops the exemption. */
+    void setSnapshotCutover(int block);
+    /** Returns the snapshot cutover height recorded by
+     *  setSnapshotCutover(), or -1 when this database was not
+     *  bootstrapped from a snapshot. */
+    int getSnapshotCutover() const;
 
     void printAll() const;
 };

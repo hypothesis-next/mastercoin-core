@@ -45,6 +45,7 @@ OMNICORE_H = \
   omnicore/rules.h \
   omnicore/script.h \
   omnicore/seedblocks.h \
+  omnicore/snapshot.h \
   omnicore/sp.h \
   omnicore/sto.h \
   omnicore/tally.h \
@@ -107,6 +108,7 @@ OMNICORE_CPP = \
   omnicore/rules.cpp \
   omnicore/script.cpp \
   omnicore/seedblocks.cpp \
+  omnicore/snapshot.cpp \
   omnicore/sp.cpp \
   omnicore/sto.cpp \
   omnicore/tally.cpp \

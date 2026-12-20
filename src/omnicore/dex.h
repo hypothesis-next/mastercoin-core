@@ -45,6 +45,7 @@ private:
 
 public:
     uint256 getHash() const { return txid; }
+    int getOfferBlock() const { return offerBlock; }
     uint32_t getProperty() const { return property; }
     int64_t getMinFee() const { return min_fee ; }
     uint8_t getBlockTimeLimit() const { return blocktimelimit; }

@@ -300,6 +300,11 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
  * @param loadedBlock[in]  The index of the first block to scan
  * @return An exit code, indicating success or failure
  */
+void COmniValidationInterface::SetChainTip(const CBlockIndex* pindex)
+{
+    if (pindex) chain.SetTip(pindex);
+}
+
 void COmniValidationInterface::Init(const CBlockIndex* pindex, int loadedBlock)
 {
     chain.SetTip(pindex);

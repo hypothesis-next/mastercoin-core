@@ -66,6 +66,13 @@ public:
      */
     void Init(const CBlockIndex* pindex, int loadedBlock);
     /**
+     * Populate only the chain index (no block processing, no sync).
+     * Used during startup snapshot verification, which runs before the
+     * full Init() below knows the waterline, so the snapshot's claimed
+     * cutover block can be resolved against trusted chain data.
+     */
+    void SetChainTip(const CBlockIndex* pindex);
+    /**
      * Notifies listeners when the block chain tip advances.
      *
      * When multiple blocks are connected at once, UpdatedBlockTip will be called on the final tip

@@ -319,6 +319,15 @@ bool IsTransactionTypeAllowed(int txBlock, uint32_t txProperty, uint16_t txType,
 bool VerifyCheckpoint(int block, const uint256& blockHash);
 /** Checks, if a specific transaction exists in the database. */
 bool VerifyTransactionExistence(int block);
+/**
+ * As above, against an explicit checkpoint list, skipping transaction
+ * checkpoints at or below skipUpToBlock. A node bootstrapped from a
+ * verified state snapshot has no MP_txlist records at or below its
+ * cutover height by design, so its restarts pass the cutover here;
+ * checkpoints above the cutover are still verified in full.
+ */
+bool VerifyTransactionExistence(int block, int skipUpToBlock,
+        const std::vector<TransactionCheckpoint>& vTransactions);
 }
 
 #endif // BITCOIN_OMNICORE_RULES_H

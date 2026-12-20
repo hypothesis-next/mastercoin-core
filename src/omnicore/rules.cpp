@@ -999,13 +999,20 @@ bool VerifyCheckpoint(int block, const uint256& blockHash)
  */
 bool VerifyTransactionExistence(int block)
 {
+    return VerifyTransactionExistence(block, -1, ConsensusParams().GetTransactions());
+}
+
+bool VerifyTransactionExistence(int block, int skipUpToBlock,
+        const std::vector<TransactionCheckpoint>& vTransactions)
+{
     PrintToLog("%s: verifying existence of historical transactions up to block %d..\n", __func__, block);
 
-    const std::vector<TransactionCheckpoint>& vTransactionss = ConsensusParams().GetTransactions();
-
-    for (std::vector<TransactionCheckpoint>::const_iterator it = vTransactionss.begin(); it != vTransactionss.end(); ++it) {
+    for (std::vector<TransactionCheckpoint>::const_iterator it = vTransactions.begin(); it != vTransactions.end(); ++it) {
         const TransactionCheckpoint& checkpoint = *it;
         if (block < checkpoint.blockHeight) {
+            continue;
+        }
+        if (checkpoint.blockHeight <= skipUpToBlock) {
             continue;
         }
 

@@ -364,6 +364,7 @@ BASE_SCRIPTS = [
     'omni_delegation.py',
     'omni_nonfungibletokens.py',
     'omni_getcoin_txindex.py',
+    'omni_snapshot.py',
     'omni_addresstxhistory.py',
     'omni_exoduscrowdsale.py',
     'omni_safeaddress.py',

@@ -29,6 +29,7 @@
 #include <omnicore/rpcvalues.h>
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
+#include <omnicore/snapshot.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
 #include <omnicore/tally.h>
@@ -3256,6 +3257,86 @@ static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
     return response;
 }
 
+static UniValue omni_exportsnapshot(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_exportsnapshot",
+        "\nExports the current Omni state as a verified state snapshot (Fast sync Phase 2).\n",
+        {
+            {"directory", RPCArg::Type::STR, RPCArg::Optional::NO, "the directory to write the snapshot to"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::NUM, "cutover_height", "the block height the snapshot was taken at"},
+                {RPCResult::Type::STR_HEX, "blockhash", "the hash of the cutover block"},
+                {RPCResult::Type::STR_HEX, "consensushash", "the consensus hash of the exported state"},
+                {RPCResult::Type::STR_HEX, "statehash", "the snapshot state hash of the exported state (the replay-oracle hash that anchors an import)"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("omni_exportsnapshot", "\"/path/to/snapshot\"")
+            + HelpExampleRpc("omni_exportsnapshot", "\"/path/to/snapshot\"")
+        }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+    const std::string dir = request.params[0].get_str();
+    auto* pblockindex = GetActiveChain().Tip();
+    if (pblockindex == nullptr) throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    std::string error;
+    if (!ExportSnapshot(fs::u8path(dir), pblockindex, error)) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Snapshot export failed: " + error);
+    }
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("cutover_height", pblockindex->nHeight);
+    response.pushKV("blockhash", pblockindex->GetBlockHash().GetHex());
+    response.pushKV("consensushash", GetConsensusHash().GetHex());
+    response.pushKV("statehash", GetSnapshotStateHash().GetHex());
+    return response;
+}
+
+static UniValue omni_verifysnapshot(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_verifysnapshot",
+        "\nVerifies a state snapshot directory without loading it (Fast sync Phase 2). To bootstrap from a verified snapshot, restart with -omnisnapshot=<dir>.\n",
+        {
+            {"directory", RPCArg::Type::STR, RPCArg::Optional::NO, "the snapshot directory to verify"},
+            {"oracleconsensushash", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "replay-oracle snapshot state hash at the cutover height (the statehash omni_exportsnapshot reports on a fully replayed node)"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::NUM, "cutover_height", "the block height of the snapshot"},
+                {RPCResult::Type::STR_HEX, "blockhash", "the hash of the cutover block"},
+                {RPCResult::Type::STR_HEX, "consensushash", "the consensus hash committed to by the snapshot"},
+                {RPCResult::Type::STR_HEX, "statehash", "the snapshot state hash committed to by the snapshot"},
+                {RPCResult::Type::BOOL, "verified", "whether the snapshot passed verification"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("omni_verifysnapshot", "\"/path/to/snapshot\"")
+            + HelpExampleRpc("omni_verifysnapshot", "\"/path/to/snapshot\"")
+        }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+    const std::string dir = request.params[0].get_str();
+    const bool hasOracle = request.params.size() > 1;
+    const uint256 oracleHash = hasOracle ? ParseHashV(request.params[1], "oracleconsensushash") : uint256();
+    SnapshotManifest manifest;
+    std::string error;
+    if (!VerifySnapshotFiles(fs::u8path(dir), oracleHash, hasOracle, -1, manifest, error)) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, "Snapshot verification failed: " + error);
+    }
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("cutover_height", manifest.cutover_height);
+    response.pushKV("blockhash", manifest.block_hash.GetHex());
+    response.pushKV("consensushash", manifest.consensus_hash.GetHex());
+    response.pushKV("statehash", manifest.state_hash.GetHex());
+    response.pushKV("verified", true);
+    return response;
+}
+
 static UniValue omni_getpeginfo(const JSONRPCRequest& request)
 {
     RPCHelpMan{"omni_getpeginfo",
@@ -3478,6 +3559,8 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_gettradehistoryforaddress", &omni_gettradehistoryforaddress,  {"address", "count", "propertyid"} },
     { "omni layer (data retrieval)", "omni_gettradehistoryforpair",    &omni_gettradehistoryforpair,     {"propertyid", "propertyidsecond", "count"} },
     { "omni layer (data retrieval)", "omni_getcurrentconsensushash",   &omni_getcurrentconsensushash,    {} },
+    { "omni layer (data retrieval)", "omni_exportsnapshot",            &omni_exportsnapshot,             {"directory"} },
+    { "omni layer (data retrieval)", "omni_verifysnapshot",            &omni_verifysnapshot,             {"directory", "oracleconsensushash"} },
     { "omni layer (data retrieval)", "omni_getpayload",                &omni_getpayload,                 {"txid"} },
     { "omni layer (data retrieval)", "omni_getseedblocks",             &omni_getseedblocks,              {"startblock", "endblock"} },
     { "omni layer (data retrieval)", "omni_getmetadexhash",            &omni_getmetadexhash,             {"propertyid"} },

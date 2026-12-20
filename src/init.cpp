@@ -606,6 +606,10 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-server", "Accept command line and JSON-RPC commands", ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
 
     argsman.AddArg("-startclean", "Clear all persistence files on startup; triggers reparsing of Omni transactions (default: 0)", false, OptionsCategory::OMNI);
+    argsman.AddArg("-omnisnapshot=<dir>", "Import a verified Omni state snapshot from <dir> at startup instead of reparsing (rejected snapshots fall back to a full reparse)", false, OptionsCategory::OMNI);
+    argsman.AddArg("-omnisnapshotcutover=<n>", "Expected cutover height of the -omnisnapshot snapshot; a snapshot at any other height is rejected (default: -1, any height with a trust anchor)", false, OptionsCategory::OMNI);
+    argsman.AddArg("-omnisnapshotoraclehash=<hash>", "Replay-oracle snapshot state hash at the snapshot cutover height (the statehash omni_exportsnapshot reports on a fully replayed node); the snapshot is rejected unless its state hash matches", false, OptionsCategory::OMNI);
+    argsman.AddArg("-omniforcefullreplay", "Force a full replay of Omni transactions from genesis, ignoring -omnisnapshot and local persisted state (default: 0)", false, OptionsCategory::OMNI);
     argsman.AddArg("-omniprogressfrequency", "Time in seconds after which the initial scanning progress is reported (default: 30)", false, OptionsCategory::OMNI);
     argsman.AddArg("-omniseedblockfilter", "Set skipping of blocks without Omni transactions during initial scan (default: 1)", false, OptionsCategory::OMNI);
     argsman.AddArg("-omniskipstoringstate", "Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown)(default: 770000)", false, OptionsCategory::OMNI);

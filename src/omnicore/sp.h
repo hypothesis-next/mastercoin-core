@@ -49,6 +49,9 @@ public:
 
     int64_t getDeadline() const { return deadline; }
     uint32_t getCurrDes() const { return property_desired; }
+    int64_t getNValue() const { return nValue; }
+    uint8_t getEarlyBird() const { return early_bird; }
+    uint8_t getPercentage() const { return percentage; }
 
     void incTokensUserCreated(int64_t amount) { u_created += amount; }
     void incTokensIssuerCreated(int64_t amount) { i_created += amount; }
