@@ -595,6 +595,64 @@ impl SwapJournal {
     }
 
     /// Load a single swap record by `swap_id`.
+    /// Destination identifiers recorded for a swap, for address-reuse checks:
+    /// hex-encoded BTC claim/refund destination scriptPubKeys, the Monero
+    /// claim destination address, and the shielded taker `msc1...` address.
+    fn record_destinations(record: &SwapJournalRecord) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(spk) = &record.btc_claim_dest_spk {
+            out.push(format!("btc_claim:{}", hex::encode(spk)));
+        }
+        if let Some(spk) = &record.btc_refund_dest_spk {
+            out.push(format!("btc_refund:{}", hex::encode(spk)));
+        }
+        if let Some(addr) = &record.xmr_claim_dest_address {
+            out.push(format!("xmr_claim:{addr}"));
+        }
+        if let Some(sh) = &record.shielded_swap {
+            out.push(format!("shielded_taker:{}", sh.taker_msc1_address));
+        }
+        out
+    }
+
+    /// Reject when any destination in `record` was already recorded for a
+    /// DIFFERENT swap in this journal: reusing a destination/refund address
+    /// or an `msc1...` subaddress across swaps links the swaps on-chain.
+    /// The same swap re-saving its own record is not reuse.
+    pub fn check_address_reuse(&self, record: &SwapJournalRecord) -> Result<(), SwapError> {
+        let mine = Self::record_destinations(record);
+        if mine.is_empty() {
+            return Ok(());
+        }
+        for other in self.list()? {
+            if other.swap_id == record.swap_id {
+                continue;
+            }
+            for dest in Self::record_destinations(&other) {
+                if mine.contains(&dest) {
+                    return Err(SwapError::InvalidState(format!(
+                        "address reuse: destination {dest} already recorded for swap {}",
+                        hex::encode(&other.swap_id)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Save a record after the address-reuse check, unless `allow_reuse`
+    /// explicitly overrides it (e.g. a counterparty-mandated refund address).
+    pub fn save_guarded(
+        &self,
+        record: &SwapJournalRecord,
+        allow_reuse: bool,
+    ) -> Result<PathBuf, SwapError> {
+        if !allow_reuse {
+            self.check_address_reuse(record)?;
+        }
+        self.save(record)
+    }
+
     pub fn load(&self, swap_id: &[u8; 32]) -> Result<SwapJournalRecord, SwapError> {
         let path = self.record_path(swap_id);
         let mut raw = fs::read(&path)
@@ -864,6 +922,45 @@ mod tests {
                 xmr_spend_share_le: Some([0xdd; 32]),
             },
         }
+    }
+
+    #[test]
+    fn test_journal_address_reuse_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin-swap-journal-reuse-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let journal = SwapJournal::open(&dir).expect("open journal");
+        let rec = sample_record();
+        journal.save_guarded(&rec, false).expect("first save ok");
+
+        // Same swap re-saving its own record is not reuse.
+        journal
+            .save_guarded(&rec, false)
+            .expect("same-swap re-save ok");
+
+        // A different swap reusing the claim destination is rejected...
+        let mut other = sample_record();
+        other.swap_id = sha256(b"stage-e-journal-reuse-other");
+        let err = journal
+            .save_guarded(&other, false)
+            .expect_err("cross-swap destination reuse must be rejected");
+        assert!(format!("{err}").contains("address reuse"), "got: {err}");
+
+        // ...unless explicitly overridden.
+        journal
+            .save_guarded(&other, true)
+            .expect("override save ok");
+
+        // A different swap with fresh destinations passes.
+        let mut fresh = sample_record();
+        fresh.swap_id = sha256(b"stage-e-journal-reuse-fresh");
+        fresh.btc_claim_dest_spk = Some(vec![0x51, 0x20, 0xcc]);
+        fresh.btc_refund_dest_spk = Some(vec![0x51, 0x20, 0xdd]);
+        fresh.xmr_claim_dest_address = Some("5fresh".to_string());
+        journal.save_guarded(&fresh, false).expect("fresh save ok");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

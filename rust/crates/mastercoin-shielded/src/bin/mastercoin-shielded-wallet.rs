@@ -25,7 +25,7 @@ USAGE:\n\
   mastercoin-shielded-wallet --bind <127.0.0.1:port> --pool <host:port> --token-hex <64hex>\n\
                              [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                              [--wallet-file <path> [--passphrase <str> | env MASTERCOIN_SHIELDED_PASSPHRASE]]\n\
-                             [--socks5 <127.0.0.1:9050>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
+                             [--socks5 <127.0.0.1:9050>] [--isolation-token <str>] [--max-jitter-ms <MS>] [--min-exit-epochs <N>] [--recovery-code <mscseed1...> | --seed-hex <64hex>]\n\
                              [--response-pad-ms <MS>] [--sync-pad-ms <MS>] [--send-pad-ms <MS>] [--response-tick-ms <MS>]\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
@@ -197,6 +197,34 @@ fn cmd_subaddress(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_denom_plan(args: &[String]) -> Result<(), String> {
+    if !args.iter().any(|a| a == "--split-denominations") {
+        return Err("denom-plan requires --split-denominations".into());
+    }
+    let amount_raw = flag_val(args, "--amount")
+        .ok_or_else(|| "denom-plan requires --amount <u64>".to_string())?;
+    let amount: u64 = amount_raw
+        .parse()
+        .map_err(|_| format!("invalid --amount integer '{amount_raw}'"))?;
+    let max_outputs: usize = match flag_val(args, "--max-outputs") {
+        Some(v) => v
+            .parse()
+            .map_err(|_| format!("invalid --max-outputs integer '{v}'"))?,
+        None => 8,
+    };
+    let plan = mastercoin_shielded::denom::plan_denomination_split(amount, max_outputs);
+    let outputs = plan
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "{{\"amount\":{amount},\"max_outputs\":{max_outputs},\"count\":{},\"outputs\":[{outputs}]}}",
+        plan.len()
+    );
+    Ok(())
+}
+
 fn cmd_subaddress_verify(args: &[String]) -> Result<(), String> {
     let mut address: Option<String> = None;
     let mut expected_net: Option<ShieldedNetwork> = None;
@@ -255,6 +283,15 @@ fn main() -> ExitCode {
     match args.get(1).map(|s| s.as_str()) {
         Some("subaddress") => {
             return match cmd_subaddress(&args[2..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("denom-plan") => {
+            return match cmd_denom_plan(&args[2..]) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -370,6 +407,27 @@ fn main() -> ExitCode {
 
     if let Some(socks5) = flag_val(&args, "--socks5") {
         wallet = wallet.with_socks5_proxy(socks5);
+    }
+    if let Some(token) = flag_val(&args, "--isolation-token") {
+        wallet = wallet.with_isolation_token(token);
+    }
+    if let Some(s) = flag_val(&args, "--max-jitter-ms") {
+        match s.parse::<u64>() {
+            Ok(v) => wallet = wallet.with_max_jitter_ms(v),
+            Err(_) => {
+                eprintln!("error: invalid --max-jitter-ms integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(s) = flag_val(&args, "--min-exit-epochs") {
+        match s.parse::<u64>() {
+            Ok(v) => wallet = wallet.with_min_exit_epochs(v),
+            Err(_) => {
+                eprintln!("error: invalid --min-exit-epochs integer '{s}'");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let net_raw = flag_val(&args, "--network")

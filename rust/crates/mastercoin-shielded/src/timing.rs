@@ -1011,3 +1011,30 @@ mod tests {
         );
     }
 }
+
+/// Client-side submission timing jitter: returns a delay in `[0, max_jitter_ms]`
+/// derived from `seed`. `max_jitter_ms == 0` always yields 0 (the default, so
+/// existing tests stay fast and deterministic).
+pub fn jitter_delay_ms(max_jitter_ms: u64, seed: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    crate::denom::xorshift64star(&mut state) % (max_jitter_ms + 1)
+}
+
+/// Sleep for a time-seeded jitter delay bounded by `max_jitter_ms`.
+/// A bound of 0 is a no-op.
+pub fn apply_submission_jitter(max_jitter_ms: u64) {
+    if max_jitter_ms == 0 {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x2545_F491_4F6C_DD1D);
+    let delay = jitter_delay_ms(max_jitter_ms, nanos);
+    if delay > 0 {
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+}

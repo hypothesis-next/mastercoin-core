@@ -34,13 +34,42 @@ fn base64_encode(input: &[u8]) -> String {
 
 /// Connect to `target` (`host:port`) directly or through an RFC 1928 SOCKS5 proxy
 /// (such as a local Tor daemon at `127.0.0.1:9050` for `.onion` or privacy-preserving RPC).
-pub fn connect_tcp_or_socks5(
+/// Host part of a `host:port` target (handles bracketed IPv6 loosely by
+/// falling back to the whole string before the last colon).
+pub fn target_host(target: &str) -> &str {
+    match target.rsplit_once(':') {
+        Some((host, _)) => host,
+        None => target,
+    }
+}
+
+/// True when the target host is a Tor `.onion` name.
+pub fn is_onion_target(target: &str) -> bool {
+    target_host(target).to_ascii_lowercase().ends_with(".onion")
+}
+
+/// Connect directly or through a SOCKS5 proxy, with optional RFC 1929
+/// username/password authentication carrying a per-session isolation token.
+///
+/// When `isolation_token` is `Some`, the greeting offers both NO-AUTH (0x00)
+/// and USERNAME/PASSWORD (0x02); if the proxy selects 0x02, the token is sent
+/// as the RFC 1929 password (username `mastercoin`), so Tor's
+/// `IsolateSOCKSAuth` places this connection on a circuit distinct from any
+/// other token. A `.onion` target with no proxy configured is refused
+/// fail-closed: resolving it directly would leak the name to clearnet DNS.
+pub fn connect_tcp_or_socks5_isolated(
     target: &str,
     socks5_proxy: Option<&str>,
     timeout_ms: u64,
+    isolation_token: Option<&str>,
 ) -> Result<TcpStream, SwapError> {
     let timeout = Duration::from_millis(timeout_ms);
     let Some(proxy_addr) = socks5_proxy else {
+        if is_onion_target(target) {
+            return Err(SwapError::Rpc(format!(
+                "refusing .onion target '{target}' without a SOCKS5 proxy (clearnet DNS leak)"
+            )));
+        }
         let stream = TcpStream::connect(target)
             .map_err(|e| SwapError::Rpc(format!("connect {target}: {e}")))?;
         let _ = stream.set_read_timeout(Some(timeout));
@@ -60,19 +89,60 @@ pub fn connect_tcp_or_socks5(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    // Greeting: VER=5, NMETHODS=1, METHOD=0x00 (NO AUTH)
+    // Greeting: VER=5, methods offered depend on whether an isolation token
+    // is present: [0x00] alone, or [0x00, 0x02] (RFC 1929) with a token.
+    let greeting: &[u8] = if isolation_token.is_some() {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
     stream
-        .write_all(&[0x05, 0x01, 0x00])
+        .write_all(greeting)
         .map_err(|e| SwapError::Rpc(format!("SOCKS5 greeting write: {e}")))?;
     let mut greet_resp = [0u8; 2];
     stream
         .read_exact(&mut greet_resp)
         .map_err(|e| SwapError::Rpc(format!("SOCKS5 greeting read: {e}")))?;
-    if greet_resp != [0x05, 0x00] {
+    if greet_resp[0] != 0x05 {
         return Err(SwapError::Rpc(format!(
             "SOCKS5 auth negotiation failed: {:?}",
             greet_resp
         )));
+    }
+    match greet_resp[1] {
+        0x00 => {}
+        0x02 => {
+            let token = isolation_token.ok_or_else(|| {
+                SwapError::Rpc("SOCKS5 proxy requires RFC 1929 auth but no isolation token was supplied".to_string())
+            })?;
+            let uname: &[u8] = b"mastercoin";
+            let passwd = token.as_bytes();
+            if uname.len() > 255 || passwd.len() > 255 || passwd.is_empty() {
+                return Err(SwapError::Rpc("SOCKS5 RFC 1929 credential length invalid".to_string()));
+            }
+            let mut auth = vec![0x01, uname.len() as u8];
+            auth.extend_from_slice(uname);
+            auth.push(passwd.len() as u8);
+            auth.extend_from_slice(passwd);
+            stream
+                .write_all(&auth)
+                .map_err(|e| SwapError::Rpc(format!("SOCKS5 RFC1929 auth write: {e}")))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .map_err(|e| SwapError::Rpc(format!("SOCKS5 RFC1929 auth read: {e}")))?;
+            if auth_resp != [0x01, 0x00] {
+                return Err(SwapError::Rpc(format!(
+                    "SOCKS5 RFC 1929 authentication rejected: {:?}",
+                    auth_resp
+                )));
+            }
+        }
+        other => {
+            return Err(SwapError::Rpc(format!(
+                "SOCKS5 proxy selected unsupported auth method 0x{other:02x}"
+            )));
+        }
     }
 
     // CONNECT request: VER=5, CMD=1 (CONNECT), RSV=0, ATYP, DST.ADDR, DST.PORT
@@ -135,6 +205,81 @@ pub fn connect_tcp_or_socks5(
     Ok(stream)
 }
 
+/// Backwards-compatible wrapper: no isolation token (see
+/// [`connect_tcp_or_socks5_isolated`]). `.onion` targets without a proxy are
+/// refused fail-closed, exactly as in the isolated variant.
+pub fn connect_tcp_or_socks5(
+    target: &str,
+    socks5_proxy: Option<&str>,
+    timeout_ms: u64,
+) -> Result<TcpStream, SwapError> {
+    connect_tcp_or_socks5_isolated(target, socks5_proxy, timeout_ms, None)
+}
+
+/// Result of a SOCKS5 capability probe (used by the `privacy-check` CLI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Socks5Probe {
+    /// TCP connection to the proxy succeeded.
+    pub reachable: bool,
+    /// Proxy accepted the NO-AUTH method (0x00).
+    pub no_auth_supported: bool,
+    /// Proxy accepted the RFC 1929 USERNAME/PASSWORD method (0x02).
+    pub rfc1929_supported: bool,
+    /// Human-readable failure detail, if any stage failed.
+    pub error: Option<String>,
+}
+
+/// Probe a SOCKS5 proxy for NO-AUTH and RFC 1929 support without connecting
+/// onwards: sends two greetings on separate connections and records which
+/// method each selects. Never sends credentials.
+pub fn probe_socks5(proxy_addr: &str, timeout_ms: u64) -> Socks5Probe {
+    fn probe_one(proxy_addr: &str, timeout: Duration, methods: &[u8]) -> Result<u8, String> {
+        let mut stream =
+            TcpStream::connect(proxy_addr).map_err(|e| format!("connect SOCKS5 {proxy_addr}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let mut greet = vec![0x05, methods.len() as u8];
+        greet.extend_from_slice(methods);
+        stream
+            .write_all(&greet)
+            .map_err(|e| format!("SOCKS5 probe greeting write: {e}"))?;
+        let mut resp = [0u8; 2];
+        stream
+            .read_exact(&mut resp)
+            .map_err(|e| format!("SOCKS5 probe greeting read: {e}"))?;
+        if resp[0] != 0x05 {
+            return Err(format!("SOCKS5 probe: bad version in reply {resp:?}"));
+        }
+        Ok(resp[1])
+    }
+    let timeout = Duration::from_millis(timeout_ms);
+    let mut probe = Socks5Probe {
+        reachable: false,
+        no_auth_supported: false,
+        rfc1929_supported: false,
+        error: None,
+    };
+    match probe_one(proxy_addr, timeout, &[0x00]) {
+        Ok(method) => {
+            probe.reachable = true;
+            probe.no_auth_supported = method == 0x00;
+        }
+        Err(e) => {
+            probe.error = Some(e);
+            return probe;
+        }
+    }
+    match probe_one(proxy_addr, timeout, &[0x02]) {
+        Ok(method) => {
+            probe.rfc1929_supported = method == 0x02;
+        }
+        Err(e) => {
+            probe.error = Some(e);
+        }
+    }
+    probe
+}
+
 /// Summary of an unspent output returned by `bitcoind` `gettxout`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitcoinTxOutInfo {
@@ -150,6 +295,8 @@ pub struct BitcoinRpcClient {
     pub endpoint: String,
     pub basic_auth: Option<(String, String)>,
     pub socks5_proxy: Option<String>,
+    /// Per-session Tor stream-isolation token (RFC 1929 password), if any.
+    pub isolation_token: Option<String>,
     pub timeout_ms: u64,
 }
 
@@ -159,6 +306,7 @@ impl BitcoinRpcClient {
             endpoint: endpoint.into(),
             basic_auth: None,
             socks5_proxy: None,
+            isolation_token: None,
             timeout_ms: 10_000,
         }
     }
@@ -170,6 +318,12 @@ impl BitcoinRpcClient {
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.socks5_proxy = Some(proxy.into());
+        self
+    }
+
+    /// Set the per-session Tor stream-isolation token (e.g. `swap:<id>:btc`).
+    pub fn with_isolation_token(mut self, token: impl Into<String>) -> Self {
+        self.isolation_token = Some(token.into());
         self
     }
 
@@ -190,10 +344,11 @@ impl BitcoinRpcClient {
         req.push_str("\r\n");
         req.push_str(&body);
 
-        let mut stream = connect_tcp_or_socks5(
+        let mut stream = connect_tcp_or_socks5_isolated(
             &self.endpoint,
             self.socks5_proxy.as_deref(),
             self.timeout_ms,
+            self.isolation_token.as_deref(),
         )?;
         stream
             .write_all(req.as_bytes())
@@ -641,5 +796,132 @@ mod tests {
             escaped,
             r#"aa\",true],\"method\":\"sendtoaddress\"\n\t\\"#
         );
+    }
+}
+
+#[cfg(test)]
+mod socks5_isolation_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// Spawn a one-shot mock SOCKS5 server that selects `method`; when the
+    /// method is 0x02 it also performs the RFC 1929 sub-negotiation and
+    /// returns the received (username, password). Then it answers CONNECT
+    /// with a success reply bound to 127.0.0.1:0.
+    fn mock_socks5(method: u8) -> (String, thread::JoinHandle<Option<(String, String)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut greet = [0u8; 2];
+            stream.read_exact(&mut greet).expect("greet hdr");
+            assert_eq!(greet[0], 0x05);
+            let nmethods = greet[1] as usize;
+            let mut methods = vec![0u8; nmethods];
+            stream.read_exact(&mut methods).expect("greet methods");
+            assert!(methods.contains(&method), "client must offer selected method");
+            stream.write_all(&[0x05, method]).expect("greet resp");
+            let mut creds = None;
+            if method == 0x02 {
+                let mut hdr = [0u8; 2];
+                stream.read_exact(&mut hdr).expect("rfc1929 hdr");
+                assert_eq!(hdr[0], 0x01);
+                let mut uname = vec![0u8; hdr[1] as usize];
+                stream.read_exact(&mut uname).expect("rfc1929 uname");
+                let mut plen = [0u8; 1];
+                stream.read_exact(&mut plen).expect("rfc1929 plen");
+                let mut passwd = vec![0u8; plen[0] as usize];
+                stream.read_exact(&mut passwd).expect("rfc1929 passwd");
+                stream.write_all(&[0x01, 0x00]).expect("rfc1929 resp");
+                creds = Some((
+                    String::from_utf8(uname).expect("uname utf8"),
+                    String::from_utf8(passwd).expect("passwd utf8"),
+                ));
+            }
+            // CONNECT request
+            let mut hdr = [0u8; 4];
+            stream.read_exact(&mut hdr).expect("connect hdr");
+            assert_eq!(hdr[1], 0x01);
+            match hdr[3] {
+                0x01 => {
+                    let mut skip = [0u8; 6];
+                    stream.read_exact(&mut skip).expect("ipv4 tail");
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    stream.read_exact(&mut len).expect("domain len");
+                    let mut skip = vec![0u8; (len[0] as usize) + 2];
+                    stream.read_exact(&mut skip).expect("domain tail");
+                }
+                other => panic!("unexpected atyp {other}"),
+            }
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .expect("connect resp");
+            creds
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn socks5_no_auth_still_works() {
+        let (proxy, handle) = mock_socks5(0x00);
+        let stream = connect_tcp_or_socks5("127.0.0.1:8332", Some(&proxy), 5_000);
+        assert!(stream.is_ok(), "no-auth connect failed: {:?}", stream.err());
+        assert_eq!(handle.join().expect("join"), None);
+    }
+
+    #[test]
+    fn socks5_rfc1929_isolation_token_sent_as_password() {
+        let (proxy, handle) = mock_socks5(0x02);
+        let stream = connect_tcp_or_socks5_isolated(
+            "example.onion:8332",
+            Some(&proxy),
+            5_000,
+            Some("swap:abc123:btc"),
+        );
+        assert!(stream.is_ok(), "rfc1929 connect failed: {:?}", stream.err());
+        let creds = handle.join().expect("join").expect("creds recorded");
+        assert_eq!(creds.0, "mastercoin");
+        assert_eq!(creds.1, "swap:abc123:btc");
+    }
+
+    #[test]
+    fn onion_target_refused_without_proxy() {
+        let err = connect_tcp_or_socks5("abcdefghijklmnop.onion:8332", None, 500)
+            .expect_err("onion without proxy must be refused");
+        assert!(format!("{err}").contains(".onion"), "unexpected error: {err}");
+        let err2 = connect_tcp_or_socks5_isolated("abcdefghijklmnop.onion:8332", None, 500, Some("tok"))
+            .expect_err("isolated onion without proxy must be refused");
+        assert!(format!("{err2}").contains(".onion"));
+    }
+
+    #[test]
+    fn probe_reports_methods() {
+        let (proxy, handle) = mock_socks5(0x00);
+        // probe opens two connections; the one-shot mock serves the first.
+        // Use a dedicated listener pair instead: accept the no-auth probe only.
+        drop(handle);
+        drop(proxy);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe mock");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut greet = [0u8; 2];
+                stream.read_exact(&mut greet).expect("hdr");
+                let mut methods = vec![0u8; greet[1] as usize];
+                stream.read_exact(&mut methods).expect("methods");
+                let selected = methods[0];
+                stream.write_all(&[0x05, selected]).expect("resp");
+            }
+        });
+        let probe = probe_socks5(&addr, 5_000);
+        server.join().expect("server join");
+        assert!(probe.reachable);
+        assert!(probe.no_auth_supported);
+        assert!(probe.rfc1929_supported);
     }
 }

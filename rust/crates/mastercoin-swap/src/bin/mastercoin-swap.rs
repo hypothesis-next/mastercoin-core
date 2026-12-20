@@ -32,6 +32,9 @@ use mastercoin_wire::hex;
 fn usage() -> &'static str {
     "mastercoin-swap — Pair-agnostic Atomic Swap CLI (L1 BTC, L1 Omni/MSC, Shielded sBTC/sMSC/sUSDT <-> XMR & Shielded DEX)\n\n\
 USAGE:\n\
+  mastercoin-swap privacy-check --socks5 <host:port>\n\
+      Probe a SOCKS5 proxy for NO-AUTH + RFC 1929 (Tor stream isolation) support and verify\n\
+      .onion targets are refused fail-closed without a proxy. Prints a JSON summary.\n\n\
   mastercoin-swap keygen [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet] [--context <str>]\n\
       Generate a fresh 192-bit cross-curve adaptor secret (T_secp, T_ed), run and verify a\n\
       128-round Mastercoin:CrossCurveDLEQ:v2 proof, and print deterministic P2TR + Monero lock info.\n\n\
@@ -153,6 +156,25 @@ fn parse_hex32(s: &str, label: &str) -> Result<[u8; 32], String> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                out.push('\u{5c}');
+                out.push('"');
+            }
+            '\u{5c}' => {
+                out.push('\u{5c}');
+                out.push('\u{5c}');
+            }
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -706,6 +728,44 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             println!("]");
             Ok(())
+        }
+        "privacy-check" => {
+            let Some(proxy) = flag_value(rest, "--socks5") else {
+                return Err("privacy-check requires --socks5 <host:port>".to_string());
+            };
+            let probe = mastercoin_swap::btc_rpc::probe_socks5(&proxy, 5_000);
+            // Fail-closed check: an .onion target with no proxy must be
+            // refused locally, before any DNS resolution is attempted.
+            let onion_fail_closed = match mastercoin_swap::btc_rpc::connect_tcp_or_socks5(
+                "privacycheck.onion:8332",
+                None,
+                500,
+            ) {
+                Err(e) => format!("{e}").contains(".onion"),
+                Ok(_) => false,
+            };
+            let isolation_ready = probe.reachable && probe.rfc1929_supported;
+            println!(
+                "{{\"socks5_proxy\":\"{}\",\"reachable\":{},\"no_auth_supported\":{},\"rfc1929_supported\":{},\"stream_isolation_ready\":{},\"onion_fail_closed\":{},\"error\":{}}}",
+                proxy,
+                probe.reachable,
+                probe.no_auth_supported,
+                probe.rfc1929_supported,
+                isolation_ready,
+                onion_fail_closed,
+                match &probe.error {
+                    Some(e) => format!("\"{}\"", json_escape(e)),
+                    None => "null".to_string(),
+                }
+            );
+            if probe.reachable {
+                Ok(())
+            } else {
+                Err(format!(
+                    "SOCKS5 proxy {proxy} unreachable: {}",
+                    probe.error.unwrap_or_else(|| "unknown error".to_string())
+                ))
+            }
         }
         other => Err(format!("unknown subcommand '{other}'. Run with --help.")),
     }

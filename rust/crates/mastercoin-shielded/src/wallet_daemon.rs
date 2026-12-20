@@ -513,6 +513,14 @@ pub struct ShieldedWallet {
     persistent_path: Option<std::path::PathBuf>,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
+    /// Per-session Tor stream-isolation token (RFC 1929 password), if any.
+    pub isolation_token: Option<String>,
+    /// Maximum client-side submission jitter in milliseconds (0 = disabled,
+    /// the deterministic default used by tests).
+    pub max_jitter_ms: u64,
+    /// Fresh-note exit guard: warn/block exits of notes received fewer than
+    /// this many pool epochs ago (0 = disabled).
+    pub min_exit_epochs: u64,
     pub owned_notes: Vec<OwnedNote>,
     /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
     pub synced_note_count: usize,
@@ -552,6 +560,9 @@ impl ShieldedWallet {
             network: ShieldedNetwork::Mainnet,
             persistent_path: None,
             socks5_proxy: None,
+            isolation_token: None,
+            max_jitter_ms: 0,
+            min_exit_epochs: 0,
             owned_notes: Vec::new(),
             synced_note_count: 0,
             cached_ring_points: Vec::new(),
@@ -628,6 +639,24 @@ impl ShieldedWallet {
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
         self.socks5_proxy = Some(proxy.into());
+        self
+    }
+
+    /// Set the per-session Tor stream-isolation token (e.g. `wallet:<op>`).
+    pub fn with_isolation_token(mut self, token: impl Into<String>) -> Self {
+        self.isolation_token = Some(token.into());
+        self
+    }
+
+    /// Set the maximum client-side submission jitter in milliseconds.
+    pub fn with_max_jitter_ms(mut self, max_jitter_ms: u64) -> Self {
+        self.max_jitter_ms = max_jitter_ms;
+        self
+    }
+
+    /// Set the fresh-note exit guard threshold in pool epochs.
+    pub fn with_min_exit_epochs(mut self, min_exit_epochs: u64) -> Self {
+        self.min_exit_epochs = min_exit_epochs;
         self
     }
 
@@ -854,9 +883,10 @@ impl ShieldedWallet {
         } else {
             format!("/v2/notes?since={}", self.synced_note_count)
         };
-        let body = http_request_via(
+        let body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
+            self.isolation_token.as_deref(),
             "GET",
             &path,
             None,
@@ -1011,10 +1041,15 @@ impl ShieldedWallet {
         if amount == 0 {
             return Err("amount must be > 0".to_string());
         }
+        // Client-side submission timing jitter (default 0 = no delay, so
+        // tests stay fast and deterministic; operators opt in via
+        // --max-jitter-ms).
+        crate::timing::apply_submission_jitter(self.max_jitter_ms);
         // Fetch live pool status & incrementally sync any new notes (optionally via SOCKS5/Tor)
-        let status_body = http_request_via(
+        let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
+            self.isolation_token.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1123,9 +1158,10 @@ impl ShieldedWallet {
         let tx_hex = hex::encode(&tx.serialize());
 
         let submit_body = format!(r#"{{"tx_hex":"{tx_hex}"}}"#);
-        let resp = http_request_via(
+        let resp = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
+            self.isolation_token.as_deref(),
             "POST",
             submit_path,
             None,
@@ -1158,9 +1194,10 @@ impl ShieldedWallet {
             return Err("t_secp must be a valid non-infinity secp256k1 point".into());
         }
 
-        let status_body = http_request_via(
+        let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
+            self.isolation_token.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1341,9 +1378,10 @@ impl ShieldedWallet {
             )?;
             let lock_hex = hex::encode(&lock.serialize());
             let body = format!(r#"{{"lock_hex":"{lock_hex}"}}"#);
-            let resp = http_request_via(
+            let resp = http_request_via_isolated(
                 &self.pool_addr,
                 self.socks5_proxy.as_deref(),
+            self.isolation_token.as_deref(),
                 "POST",
                 "/v2/swap/lock",
                 None,
@@ -1486,9 +1524,10 @@ impl ShieldedWallet {
         ),
         String,
     > {
-        let status_body = http_request_via(
+        let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
+            self.isolation_token.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1547,9 +1586,10 @@ impl ShieldedWallet {
         if send_amount == 0 {
             return Err("send_amount must be > 0".into());
         }
-        let status_body = http_request_via(
+        let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
+            self.isolation_token.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -2845,13 +2885,38 @@ fn write_wallet_json(stream: &mut TcpStream, status: &str, body: &str) {
 }
 
 /// Connect directly or through an RFC 1928 SOCKS5 proxy (e.g. Tor `127.0.0.1:9050` for `.onion`).
-pub fn connect_tcp_or_socks5(
+/// Host part of a `host:port` target.
+pub fn target_host(target: &str) -> &str {
+    match target.rsplit_once(':') {
+        Some((host, _)) => host,
+        None => target,
+    }
+}
+
+/// True when the target host is a Tor `.onion` name.
+pub fn is_onion_target(target: &str) -> bool {
+    target_host(target).to_ascii_lowercase().ends_with(".onion")
+}
+
+/// Connect directly or through a SOCKS5 proxy, with optional RFC 1929
+/// username/password authentication carrying a per-session isolation token
+/// (Tor `IsolateSOCKSAuth`: the token is the RFC 1929 password, username
+/// `mastercoin`, so each token gets a distinct Tor circuit). A `.onion`
+/// target with no proxy configured is refused fail-closed against clearnet
+/// DNS leaks.
+pub fn connect_tcp_or_socks5_isolated(
     target: &str,
     socks5_proxy: Option<&str>,
     timeout_secs: u64,
+    isolation_token: Option<&str>,
 ) -> Result<TcpStream, String> {
     let timeout = Duration::from_secs(timeout_secs);
     let Some(proxy_addr) = socks5_proxy else {
+        if is_onion_target(target) {
+            return Err(format!(
+                "refusing .onion target '{target}' without a SOCKS5 proxy (clearnet DNS leak)"
+            ));
+        }
         let stream = TcpStream::connect(target).map_err(|e| format!("connect {target}: {e}"))?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
@@ -2870,15 +2935,54 @@ pub fn connect_tcp_or_socks5(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    let greeting: &[u8] = if isolation_token.is_some() {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
     stream
-        .write_all(&[0x05, 0x01, 0x00])
+        .write_all(greeting)
         .map_err(|e| format!("SOCKS5 greeting write: {e}"))?;
     let mut greet = [0u8; 2];
     stream
         .read_exact(&mut greet)
         .map_err(|e| format!("SOCKS5 greeting read: {e}"))?;
-    if greet != [0x05, 0x00] {
+    if greet[0] != 0x05 {
         return Err(format!("SOCKS5 auth failed: {greet:?}"));
+    }
+    match greet[1] {
+        0x00 => {}
+        0x02 => {
+            let token = isolation_token.ok_or(
+                "SOCKS5 proxy requires RFC 1929 auth but no isolation token was supplied",
+            )?;
+            let uname: &[u8] = b"mastercoin";
+            let passwd = token.as_bytes();
+            if passwd.is_empty() || passwd.len() > 255 {
+                return Err("SOCKS5 RFC 1929 credential length invalid".to_string());
+            }
+            let mut auth = vec![0x01, uname.len() as u8];
+            auth.extend_from_slice(uname);
+            auth.push(passwd.len() as u8);
+            auth.extend_from_slice(passwd);
+            stream
+                .write_all(&auth)
+                .map_err(|e| format!("SOCKS5 RFC1929 auth write: {e}"))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .map_err(|e| format!("SOCKS5 RFC1929 auth read: {e}"))?;
+            if auth_resp != [0x01, 0x00] {
+                return Err(format!(
+                    "SOCKS5 RFC 1929 authentication rejected: {auth_resp:?}"
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "SOCKS5 proxy selected unsupported auth method 0x{other:02x}"
+            ));
+        }
     }
 
     let mut req = vec![0x05, 0x01, 0x00];
@@ -2934,6 +3038,17 @@ pub fn connect_tcp_or_socks5(
     Ok(stream)
 }
 
+/// Backwards-compatible wrapper: no isolation token (see
+/// [`connect_tcp_or_socks5_isolated`]). `.onion` targets without a proxy are
+/// refused fail-closed, exactly as in the isolated variant.
+pub fn connect_tcp_or_socks5(
+    target: &str,
+    socks5_proxy: Option<&str>,
+    timeout_secs: u64,
+) -> Result<TcpStream, String> {
+    connect_tcp_or_socks5_isolated(target, socks5_proxy, timeout_secs, None)
+}
+
 /// Minimal zero-dependency HTTP/1.1 client (optionally routed through a SOCKS5/Tor proxy).
 pub fn http_request_via(
     addr: &str,
@@ -2943,7 +3058,20 @@ pub fn http_request_via(
     bearer_hex: Option<&str>,
     body: Option<&str>,
 ) -> Result<String, String> {
-    let mut stream = connect_tcp_or_socks5(addr, socks5_proxy, 60)?;
+    http_request_via_isolated(addr, socks5_proxy, None, method, path, bearer_hex, body)
+}
+
+/// HTTP client variant carrying a per-session Tor stream-isolation token.
+pub fn http_request_via_isolated(
+    addr: &str,
+    socks5_proxy: Option<&str>,
+    isolation_token: Option<&str>,
+    method: &str,
+    path: &str,
+    bearer_hex: Option<&str>,
+    body: Option<&str>,
+) -> Result<String, String> {
+    let mut stream = connect_tcp_or_socks5_isolated(addr, socks5_proxy, 60, isolation_token)?;
     let payload = body.unwrap_or("");
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -3529,5 +3657,125 @@ mod unified_addr_tests {
         assert!(err.contains("network mismatch"), "expected network mismatch, got: {err}");
 
         srv.stop();
+    }
+}
+
+/// Fresh-note exit guard: returns `Err` when a note received at pool index
+/// `received_pool_index` would be exited at `current_pool_index` fewer than
+/// `min_exit_epochs` epochs later. Pool indices advance monotonically with
+/// epochs in the pool's accounting, so the index delta is the epoch delta
+/// the wallet can observe locally. `min_exit_epochs == 0` disables the guard.
+pub fn fresh_note_exit_guard(
+    received_pool_index: usize,
+    current_pool_index: usize,
+    min_exit_epochs: u64,
+) -> Result<(), String> {
+    if min_exit_epochs == 0 {
+        return Ok(());
+    }
+    let age = current_pool_index.saturating_sub(received_pool_index) as u64;
+    if age < min_exit_epochs {
+        return Err(format!(
+            "fresh-note exit guard: note received {age} epochs ago (< --min-exit-epochs {min_exit_epochs}); immediate peg-in -> peg-out exits are linkable"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod socks5_isolation_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn mock_socks5(method: u8) -> (String, thread::JoinHandle<Option<(String, String)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut greet = [0u8; 2];
+            stream.read_exact(&mut greet).expect("greet hdr");
+            assert_eq!(greet[0], 0x05);
+            let mut methods = vec![0u8; greet[1] as usize];
+            stream.read_exact(&mut methods).expect("greet methods");
+            assert!(methods.contains(&method));
+            stream.write_all(&[0x05, method]).expect("greet resp");
+            let mut creds = None;
+            if method == 0x02 {
+                let mut hdr = [0u8; 2];
+                stream.read_exact(&mut hdr).expect("rfc1929 hdr");
+                assert_eq!(hdr[0], 0x01);
+                let mut uname = vec![0u8; hdr[1] as usize];
+                stream.read_exact(&mut uname).expect("uname");
+                let mut plen = [0u8; 1];
+                stream.read_exact(&mut plen).expect("plen");
+                let mut passwd = vec![0u8; plen[0] as usize];
+                stream.read_exact(&mut passwd).expect("passwd");
+                stream.write_all(&[0x01, 0x00]).expect("rfc1929 resp");
+                creds = Some((
+                    String::from_utf8(uname).expect("uname utf8"),
+                    String::from_utf8(passwd).expect("passwd utf8"),
+                ));
+            }
+            let mut hdr = [0u8; 4];
+            stream.read_exact(&mut hdr).expect("connect hdr");
+            match hdr[3] {
+                0x01 => {
+                    let mut skip = [0u8; 6];
+                    stream.read_exact(&mut skip).expect("ipv4 tail");
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    stream.read_exact(&mut len).expect("domain len");
+                    let mut skip = vec![0u8; (len[0] as usize) + 2];
+                    stream.read_exact(&mut skip).expect("domain tail");
+                }
+                other => panic!("unexpected atyp {other}"),
+            }
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .expect("connect resp");
+            creds
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn socks5_no_auth_still_works() {
+        let (proxy, handle) = mock_socks5(0x00);
+        let stream = connect_tcp_or_socks5("127.0.0.1:18700", Some(&proxy), 5);
+        assert!(stream.is_ok(), "no-auth connect failed: {:?}", stream.err());
+        assert_eq!(handle.join().expect("join"), None);
+    }
+
+    #[test]
+    fn socks5_rfc1929_isolation_token_sent_as_password() {
+        let (proxy, handle) = mock_socks5(0x02);
+        let stream = connect_tcp_or_socks5_isolated(
+            "poolnode.onion:18700",
+            Some(&proxy),
+            5,
+            Some("wallet:send-1"),
+        );
+        assert!(stream.is_ok(), "rfc1929 connect failed: {:?}", stream.err());
+        let creds = handle.join().expect("join").expect("creds recorded");
+        assert_eq!(creds.0, "mastercoin");
+        assert_eq!(creds.1, "wallet:send-1");
+    }
+
+    #[test]
+    fn onion_target_refused_without_proxy() {
+        let err = connect_tcp_or_socks5("abcdefghijklmnop.onion:18700", None, 1)
+            .expect_err("onion without proxy must be refused");
+        assert!(err.contains(".onion"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn fresh_note_guard_blocks_young_notes_only() {
+        assert!(fresh_note_exit_guard(100, 100, 0).is_ok());
+        assert!(fresh_note_exit_guard(100, 102, 3).is_err());
+        assert!(fresh_note_exit_guard(100, 103, 3).is_ok());
+        assert!(fresh_note_exit_guard(100, 250, 3).is_ok());
     }
 }

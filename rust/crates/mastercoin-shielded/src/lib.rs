@@ -26,6 +26,7 @@
 //!   documented payout floor the fee can never eat below, and finalize/audit.
 
 pub mod bulletproofs;
+pub mod denom;
 pub mod exit_l1;
 pub mod exit_wallet;
 pub mod keccak;
