@@ -558,13 +558,23 @@ fn dlc_cli_full_quorum_split_refund_and_equivocation_flow() {
     ]);
     assert!(ref_final.contains("\"verified\":true"));
 
-    // 10. Oracle equivocation slashing: o0 signs a conflicting outcome "BOB" -> extracts o0_secret!
+    // 10. Guarded oracle-attest (SR-2 case 4): the same nonce registry refuses a
+    // second outcome, so this CLI can no longer equivocate against itself.
+    let _err_second = run_err(&[
+        "oracle-attest", "--wif", o0_wif, "--nonce-file", o0_nonce_file.to_str().unwrap(),
+        "--announcement-file", ann0_path.to_str().unwrap(), "--outcome", "BOB",
+    ]);
+    // A rogue oracle with fresh local state (fresh --nonce-registry) can still
+    // equivocate; extraction must keep slashing such externally-produced pairs.
+    let rogue_registry = dir.join("rogue.su");
     let att0_bad = run_ok(&[
         "oracle-attest",
         "--wif",
         o0_wif,
         "--nonce-file",
         o0_nonce_file.to_str().unwrap(),
+        "--nonce-registry",
+        rogue_registry.to_str().unwrap(),
         "--announcement-file",
         ann0_path.to_str().unwrap(),
         "--outcome",

@@ -19,7 +19,7 @@ use mastercoin_escrow::{
     OracleAnnouncement, OracleAttestation, OracleQuorum, MAX_DLC_JSON_BYTES,
 };
 use mastercoin_tx::crypto::{secp_point_from_scalar, SecretKey};
-use mastercoin_wire::single_use::{NoncePoint33, SingleUseStore};
+use mastercoin_wire::single_use::SingleUseStore;
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::{OutPoint, Transaction, MAX_MONEY_SATS};
@@ -589,19 +589,29 @@ fn cmd_oracle_attest(args: &[String]) -> Result<(), String> {
             "--wif-file",
             "--nonce-hex",
             "--nonce-file",
+            "--nonce-registry",
             "--announcement-file",
             "--outcome",
         ],
     )?;
     let sk = load_wif(&flags)?;
     let nonce_sk = load_nonce_scalar(&flags)?.ok_or("missing --nonce-hex or --nonce-file")?;
+    // Persistent burn registry: explicit --nonce-registry, else sibling of the nonce
+    // file. Inline --nonce-hex has no file to sibling, so it requires the explicit
+    // registry; the burn must survive this process or a second outcome leaks the key.
+    let registry_path = nonce_registry_path(
+        &flags,
+        "--nonce-registry <path> is required when --nonce-hex is inline (oracle nonce burn must persist across restarts)",
+    )?
+    .ok_or("missing --nonce-hex or --nonce-file")?;
     let ann_txt = read_bounded_utf8(
         Path::new(req(&flags, "--announcement-file")?),
         MAX_DLC_JSON_BYTES,
     )?;
     let ann = OracleAnnouncement::from_json(&ann_txt)?;
     let outcome = req(&flags, "--outcome")?;
-    let att = OracleAttestation::sign(&ann, nonce_sk.as_bytes(), &sk, outcome)?;
+    let store = SingleUseStore::open(&registry_path).map_err(|e| e.to_string())?;
+    let att = OracleAttestation::sign_guarded(&store, &ann, nonce_sk.as_bytes(), &sk, outcome)?;
     println!("{}", att.to_json());
     Ok(())
 }

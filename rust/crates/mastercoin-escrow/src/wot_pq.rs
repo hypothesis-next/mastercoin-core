@@ -33,6 +33,7 @@ use mastercoin_wire::pq_hash::{
 use mastercoin_wire::script::{
     p2pkh_script_pubkey, p2sh_p2wpkh_redeem_script, p2sh_script_pubkey, p2wpkh_script_pubkey,
 };
+use mastercoin_wire::single_use::{SingleUseStore, WotsLeafKey};
 use mastercoin_wire::{Address, AddressKind, Network};
 
 use crate::wot::{AttestationKind, WotRole, MAX_BOND_ADDRESS_BYTES};
@@ -1843,7 +1844,88 @@ pub fn parse_pq_wot_artifact_json(raw: &str) -> Result<PqWotArtifact, String> {
     }
 }
 
+/// Pin `(kp.root(), leaf)` to `digest` in the persistent store before signing, so a
+/// leaf can never sign a second digest across processes or crashes. The store is
+/// monotonic: there is deliberately no unwind path.
+fn pin_leaf_before_sign(
+    store: &SingleUseStore,
+    kp: &HashMerkleKeypair,
+    leaf: u32,
+    digest: &[u8; 32],
+) -> Result<(), String> {
+    if leaf >= kp.max_signatures() {
+        return Err(format!(
+            "pq_leaf {} >= tree capacity {}",
+            leaf,
+            kp.max_signatures()
+        ));
+    }
+    store
+        .claim_pin_digest(WotsLeafKey::new(kp.root(), leaf), *digest)
+        .map_err(|e| e.to_string())
+}
+
 impl PqIdentityBinding {
+    /// Guarded variant of [`Self::create_initial_at_leaf`]: pin the leaf in `store`
+    /// (synced before signing). Same-digest retry is idempotent; a second digest
+    /// at the leaf is refused by the store, across separate process runs.
+    pub fn create_initial_at_leaf_guarded(
+        store: &SingleUseStore,
+        identity_sk: &SecretKey,
+        pq_kp: &HashMerkleKeypair,
+        pq_leaf: u32,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
+        let digest = compute_pq_identity_bind_digest(
+            1,
+            &identity_sk.compressed_pubkey(),
+            role,
+            McqrScheme::HashMerkleWotsSha256,
+            &pq_kp.root(),
+            None,
+            bound_at,
+        );
+        pin_leaf_before_sign(store, pq_kp, pq_leaf, &digest)?;
+        Self::create_initial_at_leaf(identity_sk, pq_kp, pq_leaf, role, bound_at)
+    }
+
+    /// Guarded variant of [`Self::create_rotation_at_leaves`]: pin both leaves first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_rotation_at_leaves_guarded(
+        store: &SingleUseStore,
+        identity_pubkey: [u8; 33],
+        identity_sk: Option<&SecretKey>,
+        prev_pq_kp: &HashMerkleKeypair,
+        prev_leaf: u32,
+        new_pq_kp: &HashMerkleKeypair,
+        new_leaf: u32,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
+        let digest = compute_pq_identity_bind_digest(
+            1,
+            &identity_pubkey,
+            role,
+            McqrScheme::HashMerkleWotsSha256,
+            &new_pq_kp.root(),
+            Some(&prev_pq_kp.root()),
+            bound_at,
+        );
+        pin_leaf_before_sign(store, prev_pq_kp, prev_leaf, &digest)?;
+        pin_leaf_before_sign(store, new_pq_kp, new_leaf, &digest)?;
+        Self::create_rotation_at_leaves(
+            identity_pubkey,
+            identity_sk,
+            prev_pq_kp,
+            prev_leaf,
+            new_pq_kp,
+            new_leaf,
+            role,
+            bound_at,
+        )
+    }
+
     /// Stateless CLI variant of [`Self::create_initial`] signing at an explicit `leaf_index`.
     pub fn create_initial_at_leaf(
         identity_sk: &SecretKey,
@@ -2070,6 +2152,47 @@ impl PqIdentityBinding {
 }
 
 impl PqWotAttestation {
+    /// Guarded variant of [`Self::create_signed_at_leaf`]: pin the leaf in `store` first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf_guarded(
+        store: &SingleUseStore,
+        issuer_pubkey: [u8; 33],
+        issuer_sk: Option<&SecretKey>,
+        issuer_pq_kp: &HashMerkleKeypair,
+        pq_leaf: u32,
+        subject_pubkey: [u8; 33],
+        subject_pq_root: Option<[u8; 32]>,
+        role: WotRole,
+        kind: AttestationKind,
+        issued_at: u64,
+        note_hash: [u8; 32],
+    ) -> Result<Self, String> {
+        let digest = compute_pq_attestation_digest(
+            1,
+            &issuer_pubkey,
+            &issuer_pq_kp.root(),
+            &subject_pubkey,
+            subject_pq_root.as_ref(),
+            role,
+            kind,
+            issued_at,
+            &note_hash,
+        );
+        pin_leaf_before_sign(store, issuer_pq_kp, pq_leaf, &digest)?;
+        Self::create_signed_at_leaf(
+            issuer_pubkey,
+            issuer_sk,
+            issuer_pq_kp,
+            pq_leaf,
+            subject_pubkey,
+            subject_pq_root,
+            role,
+            kind,
+            issued_at,
+            note_hash,
+        )
+    }
+
     /// Stateless CLI variant of [`Self::create_signed`] signing at an explicit `pq_leaf`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_signed_at_leaf(
@@ -2280,6 +2403,52 @@ impl PqWotAttestation {
 }
 
 impl BondDelegationProof {
+    /// Guarded variant of [`Self::create_signed_at_leaf`]: pin the leaf in `store` first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf_guarded(
+        store: &SingleUseStore,
+        network: &str,
+        bond_address: String,
+        bond_sk: &SecretKey,
+        bond_pq: Option<(&HashMerkleKeypair, u32)>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        share_bps: u16,
+        issued_at: u64,
+        expires_at: Option<u64>,
+    ) -> Result<Self, String> {
+        if let Some((kp, leaf)) = bond_pq {
+            let (canonical_net, _) = canonical_network_tag(network)?;
+            let bond_pubkey = bond_sk.compressed_pubkey();
+            let canonical_addr =
+                verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+            let digest = compute_bond_delegation_digest(
+                1,
+                canonical_net,
+                &canonical_addr,
+                &bond_pubkey,
+                Some(&kp.root()),
+                &operator_pubkey,
+                role,
+                share_bps,
+                issued_at,
+                expires_at,
+            );
+            pin_leaf_before_sign(store, kp, leaf, &digest)?;
+        }
+        Self::create_signed_at_leaf(
+            network,
+            bond_address,
+            bond_sk,
+            bond_pq,
+            operator_pubkey,
+            role,
+            share_bps,
+            issued_at,
+            expires_at,
+        )
+    }
+
     /// Stateless CLI variant of [`Self::create_signed`] signing at an explicit `(kp, pq_leaf)`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_signed_at_leaf(
@@ -2467,6 +2636,47 @@ impl BondDelegationProof {
 }
 
 impl BondRevocationProof {
+    /// Guarded variant of [`Self::create_signed_at_leaf`]: pin the leaf in `store` first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_at_leaf_guarded(
+        store: &SingleUseStore,
+        network: &str,
+        bond_address: String,
+        bond_sk: Option<&SecretKey>,
+        bond_pubkey: [u8; 33],
+        bond_pq: Option<(&HashMerkleKeypair, u32)>,
+        operator_pubkey: [u8; 33],
+        role: WotRole,
+        revoked_at: u64,
+    ) -> Result<Self, String> {
+        if let Some((kp, leaf)) = bond_pq {
+            let (canonical_net, _) = canonical_network_tag(network)?;
+            let canonical_addr =
+                verify_pubkey_controls_bond_address(&bond_pubkey, canonical_net, &bond_address)?;
+            let digest = compute_bond_revocation_digest(
+                1,
+                canonical_net,
+                &canonical_addr,
+                &bond_pubkey,
+                Some(&kp.root()),
+                &operator_pubkey,
+                role,
+                revoked_at,
+            );
+            pin_leaf_before_sign(store, kp, leaf, &digest)?;
+        }
+        Self::create_signed_at_leaf(
+            network,
+            bond_address,
+            bond_sk,
+            bond_pubkey,
+            bond_pq,
+            operator_pubkey,
+            role,
+            revoked_at,
+        )
+    }
+
     /// Stateless CLI variant of [`Self::create_signed`] signing at an explicit `(kp, pq_leaf)`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_signed_at_leaf(
