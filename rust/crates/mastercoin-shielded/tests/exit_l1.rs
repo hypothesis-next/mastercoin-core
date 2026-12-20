@@ -526,8 +526,12 @@ fn producer_reorged_out_exit_not_importable() {
     assert!(scan.exits.is_empty());
 }
 
+/// 529-F1 update: (a), (b) and (d) below are all OP_ELSE
+/// unilateral spends of the bound vault, so each MUST produce
+/// derived exit evidence — the uncovenanted marker cannot gate
+/// retirement. Only (c), which spends no bound vault, is ignored.
 #[test]
-fn producer_ignores_non_exit_and_mismatched_spends() {
+fn producer_unilateral_marker_variants_all_retire() {
     let pkg = make_pkg(b"vault-ignored", 100_000);
     let other = make_pkg(b"vault-other", 100_000);
     let mut registry = registry_with(&pkg);
@@ -539,10 +543,10 @@ fn producer_ignores_non_exit_and_mismatched_spends() {
         )
         .unwrap();
 
-    // (a) Vault spent with NO MCEX marker (cooperative-style spend).
+    // (a) Unilateral vault spend with NO MCEX marker.
     let mut no_marker = signed_exit_tx(&pkg);
     no_marker.outputs[1].script_pubkey = vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef];
-    // (b) Vault spent publishing ANOTHER vault's nullifier.
+    // (b) Unilateral vault spend publishing ANOTHER vault's nullifier.
     let mut wrong_nullifier = signed_exit_tx(&pkg);
     wrong_nullifier.outputs[1].script_pubkey = nullifier_opreturn_script(&other.nullifier);
     // (c) MCEX with the right nullifier, but no bound-vault input at all.
@@ -551,7 +555,7 @@ fn producer_ignores_non_exit_and_mismatched_spends() {
         txid: sha256(b"unbound"),
         vout: 0,
     };
-    // (d) Two MCEX markers in one tx spending the bound vault.
+    // (d) Two MCEX markers in one unilateral tx spending the bound vault.
     let mut two_markers = signed_exit_tx(&pkg);
     two_markers.outputs.push(TxOut {
         value: 0,
@@ -565,24 +569,30 @@ fn producer_ignores_non_exit_and_mismatched_spends() {
         chain.append(&[], n);
     }
     let scan = scan_block_at_height(&chain, 1, &registry, 6).unwrap();
-    assert!(
-        scan.exits.is_empty(),
-        "no importable evidence may be produced: {:?}",
+    assert_eq!(
+        scan.exits.len(),
+        3,
+        "every unilateral marker variant retires the note: {:?}",
         scan.exits
     );
-    let reasons: Vec<IgnoredReason> = scan.ignored.iter().map(|i| i.reason).collect();
+    assert!(scan.ignored.is_empty(), "{:?}", scan.ignored);
+    for s in &scan.exits {
+        assert_eq!(s.evidence.vault_outpoint, pkg.vault_outpoint);
+        assert_eq!(s.evidence.nullifier, pkg.nullifier);
+    }
+    // The first import retires the note; the rest are double claims.
+    let mut ledger = ExitLedger::new();
     assert_eq!(
-        reasons,
-        vec![
-            IgnoredReason::VaultSpendWithoutMarker,
-            IgnoredReason::NullifierMismatch,
-            IgnoredReason::MultipleMarkers,
-        ]
+        import_scanned_exit(&mut ledger, &registry, &chain, &scan.exits[0], 6),
+        Ok(true)
     );
-    // Nothing was burned by scanning alone.
-    let ledger = ExitLedger::new();
-    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &scan.exits[1], 6),
+        Err(ExitL1Error::ForceExit(ForceExitError::DoubleClaim))
+    );
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
     assert!(!ledger.is_note_spent(&other.note_commitment));
+    assert!(!ledger.is_nullifier_spent(&other.nullifier));
 }
 
 #[test]
@@ -765,12 +775,13 @@ fn importer_refuses_forged_scanned_evidence() {
     assert!(ledger.is_note_spent(&pkg.note_commitment));
 }
 
-/// A real on-chain vault spend whose MCEX marker carries a
-/// DIFFERENT note's nullifier must refuse at import, whether the
-/// presented evidence repeats the wrong on-chain nullifier or
-/// asserts the correct pair-derived one the tx never published.
+/// 529-F1 update: a real OP_ELSE unilateral spend retires the
+/// note under the importer-derived nullifier even when its
+/// (uncovenanted) marker carries a different note's nullifier
+/// or no marker at all — but evidence asserting any nullifier
+/// other than the derived one is still refused.
 #[test]
-fn importer_refuses_real_tx_with_wrong_nullifier() {
+fn importer_unilateral_wrong_or_missing_marker_uses_derived() {
     let pkg = make_pkg(b"vault-wrongnull", 100_000);
     let other = make_pkg(b"vault-wrongnull-other", 100_000);
     let registry = registry_with(&pkg);
@@ -797,20 +808,8 @@ fn importer_refuses_real_tx_with_wrong_nullifier() {
         txid,
         confirmations_at_scan: 6,
     };
-    // Evidence asserts the correct pair nullifier; the tx
-    // published a different note's.
-    assert_eq!(
-        import_scanned_exit(
-            &mut ledger,
-            &registry,
-            &chain,
-            &claim(bad_txid, pkg.nullifier),
-            6
-        ),
-        Err(ExitL1Error::NullifierMismatch)
-    );
     // Evidence repeats the tx's wrong nullifier; the importer's
-    // own pair derivation still refuses it.
+    // own pair derivation still refuses it and spends nothing.
     assert_eq!(
         import_scanned_exit(
             &mut ledger,
@@ -821,18 +820,316 @@ fn importer_refuses_real_tx_with_wrong_nullifier() {
         ),
         Err(ExitL1Error::NullifierMismatch)
     );
-    // A real vault spend publishing no MCEX marker at all.
-    assert!(matches!(
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    // Evidence asserts the derived pair nullifier: imports,
+    // even though the tx published a different note's marker.
+    // The wrong marker's nullifier is never spent.
+    assert_eq!(
         import_scanned_exit(
             &mut ledger,
+            &registry,
+            &chain,
+            &claim(bad_txid, pkg.nullifier),
+            6
+        ),
+        Ok(true)
+    );
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+    assert!(ledger.is_nullifier_spent(&pkg.nullifier));
+    assert!(!ledger.is_nullifier_spent(&other.nullifier));
+    // A unilateral spend publishing no MCEX marker at all also
+    // imports under the derived nullifier (fresh ledger).
+    let mut ledger2 = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit(
+            &mut ledger2,
             &registry,
             &chain,
             &claim(no_marker_txid, pkg.nullifier),
             6
         ),
+        Ok(true)
+    );
+    assert!(ledger2.is_note_spent(&pkg.note_commitment));
+}
+
+// --- #529 follow-up: witness-branch blindness (529-F1 / 529-F2) ---
+
+fn fake_sig() -> Vec<u8> {
+    let mut s = vec![0x30u8; 71];
+    *s.last_mut().unwrap() = 0x01; // SIGHASH_ALL suffix (shape only)
+    s
+}
+
+/// A cooperative (OP_IF) spend of the vault carrying the correct,
+/// publicly derivable MCEX marker: holder sig + 2-of-3 operators,
+/// selector `[0x01]`, canonical witnessScript last.
+fn cooperative_tx_with_mcex(pkg: &ExitPackage) -> Transaction {
+    let mut tx = signed_exit_tx(pkg);
+    tx.inputs[0].witness = vec![
+        Vec::new(), // CHECKMULTISIG dummy
+        fake_sig(),
+        fake_sig(),
+        fake_sig(),
+        vec![0x01], // OP_IF selector: true (cooperative branch)
+        pkg.vault.witness_script(),
+    ];
+    tx
+}
+
+/// 529-F1: the holder spends the vault through the OP_ELSE
+/// unilateral branch but OMITS the (uncovenanted) MCEX output.
+/// The scan must still retire the note, or the holder exits twice:
+/// once on L1 without a marker, once in the pool.
+#[test]
+fn attack_uncovenanted_exit_without_mcex_still_retires_note() {
+    let pkg = make_pkg(b"vault-uncovenanted", 100_000);
+    let registry = registry_with(&pkg);
+    let mut no_mcex = signed_exit_tx(&pkg);
+    no_mcex.outputs.remove(1); // drop the MCEX OP_RETURN entirely
+    let mut chain = FakeChain::default();
+    chain.append(&[], 1);
+    chain.append(&[no_mcex], 2); // height 1
+    for n in 3..=7 {
+        chain.append(&[], n);
+    }
+    let scan = scan_block_at_height(&chain, 1, &registry, 6).unwrap();
+    assert_eq!(
+        scan.exits.len(),
+        1,
+        "unilateral vault spend without MCEX must produce exit evidence"
+    );
+    assert_eq!(scan.exits[0].evidence.nullifier, pkg.nullifier);
+    let mut ledger = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &scan.exits[0], 6),
+        Ok(true)
+    );
+    assert!(ledger.is_note_spent(&pkg.note_commitment));
+    assert!(ledger.is_nullifier_spent(&pkg.nullifier));
+}
+
+/// 529-F2: a cooperative (OP_IF) spend publishing the correct
+/// public MCEX must NOT burn the recipient note: the marker alone
+/// never proves a unilateral exit happened.
+#[test]
+fn attack_cooperative_spend_with_public_mcex_does_not_burn_note() {
+    let pkg = make_pkg(b"vault-coop-burn", 100_000);
+    let registry = registry_with(&pkg);
+    let coop = cooperative_tx_with_mcex(&pkg);
+    let coop_txid = coop.txid_bytes();
+    let mut chain = FakeChain::default();
+    chain.append(&[], 1);
+    chain.append(&[coop], 2); // height 1
+    for n in 3..=7 {
+        chain.append(&[], n);
+    }
+    let scan = scan_block_at_height(&chain, 1, &registry, 6).unwrap();
+    assert!(
+        scan.exits.is_empty(),
+        "cooperative spend + public MCEX must produce no exit evidence: {:?}",
+        scan.exits
+    );
+    // Even a hand-built ScannedExit naming that real cooperative
+    // tx must be refused at import and spend nothing.
+    let forged = ScannedExit {
+        evidence: evidence_for(pkg.vault_outpoint, pkg.nullifier),
+        block_hash: chain.blocks[&1].0,
+        block_height: 1,
+        txid: coop_txid,
+        confirmations_at_scan: 6,
+    };
+    let mut ledger = ExitLedger::new();
+    assert!(matches!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &forged, 6),
         Err(ExitL1Error::NotAnExitTx(_))
     ));
     assert!(!ledger.is_note_spent(&pkg.note_commitment));
     assert!(!ledger.is_nullifier_spent(&pkg.nullifier));
-    assert!(!ledger.is_nullifier_spent(&other.nullifier));
+}
+
+#[test]
+fn classifier_distinguishes_branches_and_ambiguity() {
+    let pkg = make_pkg(b"vault-classify", 100_000);
+    let uni = signed_exit_tx(&pkg);
+    assert_eq!(
+        classify_vault_spend(&uni.inputs[0]),
+        VaultSpendBranch::UnilateralExit
+    );
+    let coop = cooperative_tx_with_mcex(&pkg);
+    assert_eq!(
+        classify_vault_spend(&coop.inputs[0]),
+        VaultSpendBranch::Cooperative
+    );
+    // Minable but nonstandard false selector [0x00] is still ELSE.
+    let mut drill = signed_exit_tx(&pkg);
+    drill.inputs[0].witness[2] = vec![0x00];
+    assert_eq!(
+        classify_vault_spend(&drill.inputs[0]),
+        VaultSpendBranch::UnilateralExit
+    );
+    // Wrong preimage: ELSE shape without the hashlock opening.
+    let mut bad_pre = signed_exit_tx(&pkg);
+    bad_pre.inputs[0].witness[1] = vec![7u8; 32];
+    assert_eq!(
+        classify_vault_spend(&bad_pre.inputs[0]),
+        VaultSpendBranch::Ambiguous
+    );
+    // Truncated witness (no witnessScript item).
+    let mut trunc = signed_exit_tx(&pkg);
+    trunc.inputs[0].witness.truncate(3);
+    assert_eq!(
+        classify_vault_spend(&trunc.inputs[0]),
+        VaultSpendBranch::Ambiguous
+    );
+    // Non-canonical witnessScript (first opcode not OP_IF).
+    let mut bad_script = signed_exit_tx(&pkg);
+    bad_script.inputs[0].witness[3][0] = 0x64;
+    assert_eq!(
+        classify_vault_spend(&bad_script.inputs[0]),
+        VaultSpendBranch::Ambiguous
+    );
+    // Cooperative selector with unilateral item count.
+    let mut mixed = signed_exit_tx(&pkg);
+    mixed.inputs[0].witness[2] = vec![0x01];
+    assert_eq!(
+        classify_vault_spend(&mixed.inputs[0]),
+        VaultSpendBranch::Ambiguous
+    );
+    // No witness at all.
+    let mut bare = signed_exit_tx(&pkg);
+    bare.inputs[0].witness.clear();
+    assert_eq!(
+        classify_vault_spend(&bare.inputs[0]),
+        VaultSpendBranch::Ambiguous
+    );
+}
+
+/// An ambiguous-witness vault spend carrying the correct public
+/// MCEX must be refused by both scan and import, burning nothing,
+/// and the scan must say why (coop vs ambiguous).
+#[test]
+fn attack_ambiguous_witness_with_mcex_refused() {
+    let pkg = make_pkg(b"vault-ambiguous", 100_000);
+    let registry = registry_with(&pkg);
+    let mut amb = signed_exit_tx(&pkg);
+    amb.inputs[0].witness[1] = vec![7u8; 32]; // preimage no longer opens
+    let amb_txid = amb.txid_bytes();
+    let mut chain = FakeChain::default();
+    chain.append(&[], 1);
+    chain.append(&[amb, cooperative_tx_with_mcex(&pkg)], 2); // height 1
+    for n in 3..=7 {
+        chain.append(&[], n);
+    }
+    let scan = scan_block_at_height(&chain, 1, &registry, 6).unwrap();
+    assert!(scan.exits.is_empty(), "{:?}", scan.exits);
+    let reasons: Vec<IgnoredReason> = scan.ignored.iter().map(|i| i.reason).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            IgnoredReason::AmbiguousWitness,
+            IgnoredReason::CooperativeSpend
+        ]
+    );
+    let forged = ScannedExit {
+        evidence: evidence_for(pkg.vault_outpoint, pkg.nullifier),
+        block_hash: chain.blocks[&1].0,
+        block_height: 1,
+        txid: amb_txid,
+        confirmations_at_scan: 6,
+    };
+    let mut ledger = ExitLedger::new();
+    assert!(matches!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &forged, 6),
+        Err(ExitL1Error::NotAnExitTx(_))
+    ));
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+}
+
+/// A chain view that lies about raw block bytes, to cover the
+/// importer's UnknownBlock / WrongBlock refusal branches.
+struct RawOverride<'a> {
+    inner: &'a FakeChain,
+    raw: Option<Vec<u8>>,
+    serve_raw: bool,
+}
+
+impl ConfirmedChainView for RawOverride<'_> {
+    fn tip_height(&self) -> Result<u32, String> {
+        self.inner.tip_height()
+    }
+    fn block_hash_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, String> {
+        self.inner.block_hash_at_height(height)
+    }
+    fn raw_block(&self, _block_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+        Ok(if self.serve_raw {
+            self.raw.clone()
+        } else {
+            None
+        })
+    }
+}
+
+/// Refusal branches of `import_scanned_exit` not exercised by the
+/// happy-path tests: unstated/shallow confirmations, tampered
+/// evidence payload, unbound vault, missing raw block, and raw
+/// bytes that hash to a different block. None may spend.
+#[test]
+fn importer_refusal_branches() {
+    let pkg = make_pkg(b"vault-refusals", 100_000);
+    let registry = registry_with(&pkg);
+    let (chain, exit_height) = chain_with_exit(&pkg);
+    let genuine = scan_block_at_height(&chain, exit_height, &registry, 6)
+        .unwrap()
+        .exits[0]
+        .clone();
+    let mut ledger = ExitLedger::new();
+
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &genuine, 0),
+        Err(ExitL1Error::InvalidMinConfirmations)
+    );
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &genuine, 7),
+        Err(ExitL1Error::InsufficientConfirmations { have: 6, need: 7 })
+    );
+    // Tampered OP_RETURN payload bytes in the presented evidence.
+    let mut tampered = genuine.clone();
+    tampered.evidence.nullifier_opreturn.truncate(10);
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &tampered, 6),
+        Err(ExitL1Error::OpReturnMismatch)
+    );
+    // Registry that never bound this vault.
+    let empty_registry = BindingRegistry::new(0);
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &empty_registry, &chain, &genuine, 6),
+        Err(ExitL1Error::ForceExit(ForceExitError::BindingMismatch))
+    );
+    // Claimed block hash has no raw bytes behind it.
+    let no_raw = RawOverride {
+        inner: &chain,
+        raw: None,
+        serve_raw: false,
+    };
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &no_raw, &genuine, 6),
+        Err(ExitL1Error::UnknownBlock)
+    );
+    // Raw bytes served are a different (real) block.
+    let wrong_raw = RawOverride {
+        inner: &chain,
+        raw: Some(chain.raw_at(exit_height - 1)),
+        serve_raw: true,
+    };
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &wrong_raw, &genuine, 6),
+        Err(ExitL1Error::WrongBlock)
+    );
+    // Every refusal above spent nothing; the genuine import works.
+    assert!(!ledger.is_note_spent(&pkg.note_commitment));
+    assert_eq!(
+        import_scanned_exit(&mut ledger, &registry, &chain, &genuine, 6),
+        Ok(true)
+    );
 }

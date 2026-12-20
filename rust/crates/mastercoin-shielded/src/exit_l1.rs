@@ -31,12 +31,18 @@
 //!    root), require a caller-stated confirmation depth, and only
 //!    then construct `ConfirmedExitEvidence` — via #416's own
 //!    `ConfirmedExitEvidence::from_l1_observation` — for a tx that
-//!    spends a registry-bound vault AND publishes that pair's
-//!    `MCEX` nullifier. [`import_scanned_exit`] re-validates the
-//!    evidence against the current best chain at import time —
-//!    the named transaction must be in the named block, must
-//!    spend the claimed vault, and must carry that pair's
-//!    derived nullifier — so a caller-built `ScannedExit` naming
+//!    spends a registry-bound vault through the `OP_ELSE`
+//!    unilateral branch (see [`classify_vault_spend`]). The
+//!    `MCEX` OP_RETURN is uncovenanted — omissible and publicly
+//!    derivable — so it is neither required nor trusted: a
+//!    marker-less unilateral spend still retires the note, and
+//!    a cooperative `OP_IF` spend carrying the marker never
+//!    burns it (529-F1/F2). [`import_scanned_exit`] re-validates
+//!    the evidence against the current best chain at import
+//!    time — the named transaction must be in the named block,
+//!    must spend the claimed vault via that same branch, and
+//!    the evidence must carry that pair's derived nullifier —
+//!    so a caller-built `ScannedExit` naming
 //!    no real on-chain exit (or an exit reorged out since the
 //!    scan) is refused before anything is spent. The
 //!    "construct evidence only from scanned confirmed blocks"
@@ -737,6 +743,8 @@ pub fn parse_block(raw: &[u8]) -> ExitL1Result<ParsedBlock> {
 pub enum IgnoredReason {
     /// Bound vault spent without any MCEX publication (e.g. a
     /// cooperative or rotation spend — not an exit import).
+    /// Retained for API compatibility; the branch-aware scanner
+    /// reports the precise reasons below instead.
     VaultSpendWithoutMarker,
     /// MCEX published but its nullifier is not this vault's
     /// pair-derived nullifier for its bound note.
@@ -744,6 +752,17 @@ pub enum IgnoredReason {
     /// More than one MCEX publication in the spending tx:
     /// ambiguous, refused rather than guessed.
     MultipleMarkers,
+    /// The vault was spent through the cooperative `OP_IF`
+    /// branch (holder + 2-of-3 operators), e.g. a rotation. A
+    /// cooperative spend is never a unilateral exit, so no note
+    /// is burned — even when the tx also publishes the pair's
+    /// (publicly derivable) `MCEX` marker (529-F2).
+    CooperativeSpend,
+    /// The spending input's witness does not provably take
+    /// either canonical vault branch (wrong shape, truncated,
+    /// non-canonical witnessScript, bad preimage). Refused
+    /// rather than guessed: nothing is burned.
+    AmbiguousWitness,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -787,12 +806,173 @@ fn confirmations(tip: u32, height: u32) -> u32 {
     tip - height + 1
 }
 
+/// Which branch of the canonical two-path vault script a spend
+/// of a bound vault provably took (529-F1/F2: the scanner must
+/// not be blind to the witness branch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultSpendBranch {
+    /// `OP_ELSE` branch: holder-only after CLTV with the exit
+    /// preimage. This is a unilateral force-exit: the vault's
+    /// BTC left the pool, so the bound note must be retired
+    /// whether or not the (uncovenanted, omissible) `MCEX`
+    /// OP_RETURN is present.
+    UnilateralExit,
+    /// `OP_IF` branch: holder + 2-of-3 operators. A cooperative
+    /// spend (e.g. rotation to a fresh vault) — never by itself
+    /// an exit import, and never a reason to burn the note.
+    Cooperative,
+    /// The witness proves neither branch. Always refused.
+    Ambiguous,
+}
+
+/// Bitcoin `CastToBool`: false iff every byte is zero, ignoring
+/// a final `0x80` (negative zero).
+fn script_bool(v: &[u8]) -> bool {
+    for (i, b) in v.iter().enumerate() {
+        if *b != 0 {
+            return !(i + 1 == v.len() && *b == 0x80);
+        }
+    }
+    false
+}
+
+fn is_sig_like(item: &[u8]) -> bool {
+    matches!(
+        item.last().copied(),
+        Some(0x01 | 0x02 | 0x03 | 0x81 | 0x82 | 0x83)
+    ) && item.len() >= 9
+}
+
+/// Parse the canonical v2 vault witnessScript shape
+/// (`VaultDescriptor::witness_script`) generically, returning
+/// the `OP_ELSE` exit-preimage hash. Any structural deviation
+/// returns `None`; this is what makes the top witness item
+/// provably the `OP_IF` selector rather than arbitrary data.
+fn canonical_vault_preimage_hash(script: &[u8]) -> Option<[u8; 32]> {
+    fn byte(script: &[u8], pos: &mut usize, want: u8) -> Option<()> {
+        if script.get(*pos) == Some(&want) {
+            *pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+    fn push<'a>(script: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+        if script.get(*pos).copied()? as usize != len {
+            return None;
+        }
+        let start = *pos + 1;
+        let out = script.get(start..start + len)?;
+        *pos = start + len;
+        Some(out)
+    }
+    let mut pos = 0usize;
+    byte(script, &mut pos, 0x63)?; // OP_IF
+    let holder = push(script, &mut pos, 33)?;
+    if holder[0] != 0x02 && holder[0] != 0x03 {
+        return None;
+    }
+    byte(script, &mut pos, 0xad)?; // OP_CHECKSIGVERIFY
+    byte(script, &mut pos, 0x52)?; // OP_2
+    for _ in 0..3 {
+        let op = push(script, &mut pos, 33)?;
+        if op[0] != 0x02 && op[0] != 0x03 {
+            return None;
+        }
+    }
+    byte(script, &mut pos, 0x53)?; // OP_3
+    byte(script, &mut pos, 0xae)?; // OP_CHECKMULTISIG
+    byte(script, &mut pos, 0x67)?; // OP_ELSE
+    let cltv_len = script.get(pos).copied()? as usize;
+    if !(1..=5).contains(&cltv_len) {
+        return None;
+    }
+    let _ = push(script, &mut pos, cltv_len)?;
+    byte(script, &mut pos, 0xb1)?; // OP_CHECKLOCKTIMEVERIFY
+    byte(script, &mut pos, 0x75)?; // OP_DROP
+    byte(script, &mut pos, 0xa8)?; // OP_SHA256
+    let hash = push(script, &mut pos, 32)?;
+    let mut preimage_hash = [0u8; 32];
+    preimage_hash.copy_from_slice(hash);
+    byte(script, &mut pos, 0x88)?; // OP_EQUALVERIFY
+    if push(script, &mut pos, 33)? != holder {
+        return None;
+    }
+    byte(script, &mut pos, 0xac)?; // OP_CHECKSIG
+    byte(script, &mut pos, 0x68)?; // OP_ENDIF
+    if pos != script.len() {
+        return None;
+    }
+    Some(preimage_hash)
+}
+
+/// Classify one P2WSH vault-spending input by the branch its
+/// witness takes. The in-block validity of the spend (sig and
+/// script execution) is the confirmed block's own guarantee, as
+/// before; this checks the witness SHAPE strictly enough that
+/// the branch is proved, not guessed:
+///
+/// - unilateral: `[sig, preimage, <false selector>, script]`
+///   with `SHA256(preimage)` equal to the hash the canonical
+///   witnessScript itself commits to;
+/// - cooperative: `["", sig, sig, sig, <true selector>, script]`
+///   (CHECKMULTISIG dummy, 2 operator sigs, holder sig);
+/// - anything else (non-empty scriptSig, fewer than 2 witness
+///   items, non-canonical witnessScript, wrong item counts or
+///   signature shapes): [`VaultSpendBranch::Ambiguous`].
+pub fn classify_vault_spend(inp: &TxIn) -> VaultSpendBranch {
+    if !inp.script_sig.is_empty() || inp.witness.len() < 2 {
+        return VaultSpendBranch::Ambiguous;
+    }
+    let (script, rest) = inp.witness.split_last().unwrap();
+    let Some(preimage_hash) = canonical_vault_preimage_hash(script) else {
+        return VaultSpendBranch::Ambiguous;
+    };
+    let selector = &rest[rest.len() - 1];
+    if script_bool(selector) {
+        // OP_IF (cooperative) branch.
+        if inp.witness.len() == 6
+            && inp.witness[0].is_empty()
+            && is_sig_like(&inp.witness[1])
+            && is_sig_like(&inp.witness[2])
+            && is_sig_like(&inp.witness[3])
+        {
+            VaultSpendBranch::Cooperative
+        } else {
+            VaultSpendBranch::Ambiguous
+        }
+    } else {
+        // OP_ELSE (unilateral exit) branch.
+        if inp.witness.len() == 4
+            && is_sig_like(&inp.witness[0])
+            && sha256(&inp.witness[1]) == preimage_hash
+        {
+            VaultSpendBranch::UnilateralExit
+        } else {
+            VaultSpendBranch::Ambiguous
+        }
+    }
+}
+
 /// Extract exit evidence from covered vault spends in a parsed,
-/// merkle-checked block. Evidence is built exclusively through
-/// #416's `ConfirmedExitEvidence::from_l1_observation`, and only
-/// for spends whose MCEX nullifier re-derives from the registry's
-/// bound note for that vault (the same pair rule import enforces,
-/// so everything emitted here is importable).
+/// merkle-checked block. The branch the witness took — not the
+/// `MCEX` marker — decides (529-F1/F2):
+///
+/// - a proven `OP_ELSE` unilateral spend produces evidence
+///   carrying the nullifier derived HERE from the registry's
+///   bound (note, vault) pair, whether the tx publishes the
+///   marker, a wrong/duplicate marker, or no marker at all
+///   (the marker is uncovenanted: omitting or corrupting it
+///   must not leave the note live for a second exit);
+/// - a proven `OP_IF` cooperative spend produces NO evidence,
+///   even with the correct public marker, so a rotation can
+///   never be turned into a note burn by appending `MCEX`;
+/// - an ambiguous witness produces no evidence either.
+///
+/// Evidence is built exclusively through #416's
+/// `ConfirmedExitEvidence::from_l1_observation` from the derived
+/// nullifier's canonical payload (the same pair rule import
+/// enforces, so everything emitted here is importable).
 fn extract_exits(
     block: &ParsedBlock,
     height: u32,
@@ -801,12 +981,6 @@ fn extract_exits(
 ) -> BlockScan {
     let mut scan = BlockScan::default();
     for tx in &block.txs {
-        let markers: Vec<[u8; 32]> = tx
-            .outputs
-            .iter()
-            .filter(|o| o.value == 0)
-            .filter_map(|o| parse_mcex_opreturn(&o.script_pubkey))
-            .collect();
         let txid = tx.txid_bytes();
         for inp in &tx.inputs {
             let vault = from_wire_outpoint(&inp.previous_output);
@@ -818,18 +992,12 @@ fn extract_exits(
                 spending_txid: txid,
                 reason,
             };
-            match markers.as_slice() {
-                [] => scan
-                    .ignored
-                    .push(ignored(IgnoredReason::VaultSpendWithoutMarker)),
-                [only] => {
-                    if *only != derive_nullifier(&bound_note, &vault) {
-                        scan.ignored.push(ignored(IgnoredReason::NullifierMismatch));
-                        continue;
-                    }
+            match classify_vault_spend(inp) {
+                VaultSpendBranch::UnilateralExit => {
+                    let derived = derive_nullifier(&bound_note, &vault);
                     let mut payload = Vec::with_capacity(36);
                     payload.extend_from_slice(EXIT_MARKER);
-                    payload.extend_from_slice(only);
+                    payload.extend_from_slice(&derived);
                     match ConfirmedExitEvidence::from_l1_observation(vault, payload) {
                         Ok(evidence) => scan.exits.push(ScannedExit {
                             evidence,
@@ -838,10 +1006,15 @@ fn extract_exits(
                             txid,
                             confirmations_at_scan: confs,
                         }),
-                        Err(_) => scan.ignored.push(ignored(IgnoredReason::NullifierMismatch)),
+                        Err(_) => scan.ignored.push(ignored(IgnoredReason::AmbiguousWitness)),
                     }
                 }
-                _ => scan.ignored.push(ignored(IgnoredReason::MultipleMarkers)),
+                VaultSpendBranch::Cooperative => {
+                    scan.ignored.push(ignored(IgnoredReason::CooperativeSpend))
+                }
+                VaultSpendBranch::Ambiguous => {
+                    scan.ignored.push(ignored(IgnoredReason::AmbiguousWitness))
+                }
             }
         }
     }
@@ -939,12 +1112,15 @@ pub fn scan_block_at_height(
 ///    `scanned.block_height` in the best chain (parent linkage
 ///    included, exactly as [`scan_confirmed_block`] checks);
 /// 2. that transaction actually spends the vault outpoint the
-///    evidence claims (`scanned.evidence.vault_outpoint`);
-/// 3. the single `MCEX` nullifier that transaction publishes is
-///    both the evidence's nullifier and the nullifier the
-///    importer derives itself from the registry's bound
-///    (note, vault) pair — a caller-asserted nullifier is never
-///    accepted on its own.
+///    evidence claims (`scanned.evidence.vault_outpoint`),
+///    exactly once, through the `OP_ELSE` unilateral branch —
+///    a cooperative `OP_IF` spend (with or without a public
+///    `MCEX` marker) and an ambiguous witness are both refused;
+/// 3. the evidence's nullifier is the nullifier the importer
+///    derives itself from the registry's bound (note, vault)
+///    pair — a caller-asserted nullifier is never accepted on
+///    its own, and the tx's uncovenanted `MCEX` marker is
+///    neither required nor trusted (529-F1/F2).
 ///
 /// An exit confirmed at scan time but reorged out since is
 /// refused (`ReorgedOut`, as before) and spends nothing; every
@@ -1007,42 +1183,48 @@ pub fn import_scanned_exit(
         .ok_or(ExitL1Error::NotAnExitTx(
             "scanned txid not present in claimed block",
         ))?;
-    // (2) That transaction must spend the claimed vault UTXO.
+    // (2) That transaction must spend the claimed vault UTXO
+    // exactly once, and the spending input must provably take
+    // the OP_ELSE unilateral branch (529-F1/F2): a cooperative
+    // OP_IF spend is refused even when it publishes the pair's
+    // public MCEX marker, and an ambiguous witness is refused
+    // rather than guessed.
     let vault = scanned.evidence.vault_outpoint;
-    if !tx
+    let mut spends = tx
         .inputs
         .iter()
-        .any(|inp| from_wire_outpoint(&inp.previous_output) == vault)
-    {
-        return Err(ExitL1Error::VaultOutpointMismatch);
+        .filter(|inp| from_wire_outpoint(&inp.previous_output) == vault);
+    let spend = spends.next().ok_or(ExitL1Error::VaultOutpointMismatch)?;
+    if spends.next().is_some() {
+        return Err(ExitL1Error::NotAnExitTx(
+            "vault outpoint spent more than once in one tx",
+        ));
     }
-    // (3) Its single MCEX nullifier must be the pair-derived
-    // nullifier for the registry's bound note, derived here —
-    // and must match the evidence being imported.
+    match classify_vault_spend(spend) {
+        VaultSpendBranch::UnilateralExit => {}
+        VaultSpendBranch::Cooperative => {
+            return Err(ExitL1Error::NotAnExitTx(
+                "cooperative OP_IF vault spend is not a unilateral exit",
+            ))
+        }
+        VaultSpendBranch::Ambiguous => {
+            return Err(ExitL1Error::NotAnExitTx(
+                "ambiguous vault-spend witness branch",
+            ))
+        }
+    }
+    // (3) The evidence nullifier must be the pair-derived
+    // nullifier for the registry's bound note, derived here.
+    // The tx's own MCEX marker is deliberately NOT consulted:
+    // it is uncovenanted (omissible and malleable), so requiring
+    // it would let a marker-less unilateral exit leave the note
+    // live for a second exit, and trusting it would let a
+    // cooperative spend burn the note (529-F1/F2).
     let bound_note = registry
         .bound_note_for_vault(&vault)
         .ok_or(ForceExitError::BindingMismatch)?;
     let derived = derive_nullifier(&bound_note, &vault);
-    let markers: Vec<[u8; 32]> = tx
-        .outputs
-        .iter()
-        .filter(|o| o.value == 0)
-        .filter_map(|o| parse_mcex_opreturn(&o.script_pubkey))
-        .collect();
-    let published = match markers.as_slice() {
-        [only] => *only,
-        [] => {
-            return Err(ExitL1Error::NotAnExitTx(
-                "vault-spending tx publishes no MCEX nullifier",
-            ))
-        }
-        _ => {
-            return Err(ExitL1Error::NotAnExitTx(
-                "vault-spending tx publishes multiple MCEX nullifiers",
-            ))
-        }
-    };
-    if published != derived || published != scanned.evidence.nullifier {
+    if derived != scanned.evidence.nullifier {
         return Err(ExitL1Error::NullifierMismatch);
     }
     // The on-chain observation, rebuilt by the importer, must be
@@ -1050,7 +1232,7 @@ pub fn import_scanned_exit(
     // MCEX OP_RETURN payload bytes).
     let mut payload = Vec::with_capacity(EXIT_MARKER.len() + 32);
     payload.extend_from_slice(EXIT_MARKER);
-    payload.extend_from_slice(&published);
+    payload.extend_from_slice(&derived);
     let observed =
         ConfirmedExitEvidence::from_l1_observation(vault, payload).map_err(ExitL1Error::from)?;
     if observed != scanned.evidence {
