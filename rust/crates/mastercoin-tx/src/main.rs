@@ -1971,7 +1971,14 @@ fn pin_pq_leaf_before_sign(
     leaf: u32,
     digest: &[u8; 32],
 ) -> Result<(), String> {
-    let store = SingleUseStore::open(registry).map_err(|e| e.to_string())?;
+    // SR-1's `open` refuses a missing registry; SR-2's leaf registry is
+    // created on first use, then opened on later runs.
+    let store = if registry.exists() {
+        SingleUseStore::open(registry)
+    } else {
+        SingleUseStore::create(registry).or_else(|_| SingleUseStore::open(registry))
+    }
+    .map_err(|e| e.to_string())?;
     store
         .claim_pin_digest(WotsLeafKey::new(kp.root(), leaf), *digest)
         .map_err(|e| e.to_string())

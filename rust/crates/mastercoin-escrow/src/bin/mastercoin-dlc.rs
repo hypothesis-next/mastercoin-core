@@ -353,6 +353,18 @@ fn sibling_su_path(file_path: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}.su", file_path))
 }
 
+/// SR-1 made `SingleUseStore::open` refuse a missing registry (explicit create
+/// only). SR-2's oracle registry is created on first use, so create it when it
+/// is absent and open the existing store otherwise.
+fn open_or_create_store(path: &Path) -> Result<SingleUseStore, String> {
+    if path.exists() {
+        SingleUseStore::open(path)
+    } else {
+        SingleUseStore::create(path).or_else(|_| SingleUseStore::open(path))
+    }
+    .map_err(|e| e.to_string())
+}
+
 fn burn_secret_file(path: &Path) -> Result<(), String> {
     let len = std::fs::metadata(path)
         .map_err(|e| format!("stat secret file '{}': {}", path.display(), e))?
@@ -610,7 +622,7 @@ fn cmd_oracle_attest(args: &[String]) -> Result<(), String> {
     )?;
     let ann = OracleAnnouncement::from_json(&ann_txt)?;
     let outcome = req(&flags, "--outcome")?;
-    let store = SingleUseStore::open(&registry_path).map_err(|e| e.to_string())?;
+    let store = open_or_create_store(&registry_path)?;
     let att = OracleAttestation::sign_guarded(&store, &ann, nonce_sk.as_bytes(), &sk, outcome)?;
     println!("{}", att.to_json());
     Ok(())

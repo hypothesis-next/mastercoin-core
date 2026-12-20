@@ -620,6 +620,19 @@ fn sibling_su_path(file_path: &str) -> PathBuf {
     PathBuf::from(format!("{}.su", file_path))
 }
 
+/// SR-1 made `SingleUseStore::open` refuse a missing registry (explicit create
+/// only). SR-2's WOTS+ leaf registry is created on first use, so create it when
+/// it is absent and open the existing store otherwise. The blind-sign issuer
+/// registry below keeps SR-1's explicit `--create-nonce-registry` instead.
+fn open_or_create_store(path: &Path) -> Result<SingleUseStore, String> {
+    if path.exists() {
+        SingleUseStore::open(path)
+    } else {
+        SingleUseStore::create(path).or_else(|_| SingleUseStore::open(path))
+    }
+    .map_err(|e| e.to_string())
+}
+
 /// Open the persistent WOTS+ leaf registry: explicit `--pq-registry`, else the sibling
 /// `<seed-file>.su` of the first seed-file flag present. Inline seed hex has no file to
 /// sibling, so it requires the explicit registry — an in-memory pin cannot stop leaf
@@ -629,11 +642,11 @@ fn pq_registry_store(
     seed_file_flags: &[&str],
 ) -> Result<SingleUseStore, String> {
     if let Some(p) = flags.get("--pq-registry") {
-        return SingleUseStore::open(p).map_err(|e| e.to_string());
+        return open_or_create_store(Path::new(p));
     }
     for f in seed_file_flags {
         if let Some(p) = flags.get(*f) {
-            return SingleUseStore::open(sibling_su_path(p)).map_err(|e| e.to_string());
+            return open_or_create_store(&sibling_su_path(p));
         }
     }
     Err("--pq-registry <path> is required when the PQ seed is inline hex (WOTS+ leaf pin must persist across restarts)".to_string())

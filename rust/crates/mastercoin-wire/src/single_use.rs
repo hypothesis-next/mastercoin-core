@@ -795,8 +795,8 @@ impl SingleUseStore {
 
     /// Read-only check whether `nonce` was already burned. Never burns anything.
     pub fn is_nonce_burned(&self, nonce: NoncePoint33) -> Result<bool, WireError> {
-        let _lock = self.acquire_lock()?;
-        let records = self.ensure_initialized_and_verified()?;
+        let mut f = self.lock_store_file()?;
+        let (records, _bytes) = self.read_and_verify_locked(&mut f)?;
         Ok(records
             .iter()
             .any(|r| matches!(r, Record::BurnNonce(n) if *n == nonce)))
