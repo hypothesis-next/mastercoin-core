@@ -1,0 +1,10 @@
+[package]
+name = "mastercoin-pqsb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room MIT skeleton for PQSB-SegWit (Distance Puzzle in P2SH-P2WSH) hash-based one-time authorization for Mastercoin/Omni Class C spends; prover/verifier/grinder are fail-closed stubs pending sub-job 2 (issue #65)"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
