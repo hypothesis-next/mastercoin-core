@@ -28,9 +28,9 @@ fn holder_pubkey() -> [u8; 33] {
 }
 fn ops() -> [[u8; 33]; 3] {
     [
-        synthetic_pubkey(b"op1"),
-        synthetic_pubkey(b"op2"),
-        synthetic_pubkey(b"op3"),
+        pubkey_of(&sha256(b"op1")),
+        pubkey_of(&sha256(b"op2")),
+        pubkey_of(&sha256(b"op3")),
     ]
 }
 /// The holder's fresh L1 payout address: deliberately a *different*
@@ -75,7 +75,7 @@ fn make_pkg(label: &[u8], denomination: u64) -> ExitPackage {
 }
 
 fn position(pkg: ExitPackage) -> ExitPosition {
-    ExitPosition::new(pkg, payout_address(), anchor_address()).unwrap()
+    ExitPosition::new(pkg, payout_address(), anchor_address(), Network::Regtest).unwrap()
 }
 
 fn live_state(pos: &ExitPosition) -> VaultUtxoState {
@@ -105,7 +105,7 @@ fn unsigned_build_is_deterministic_and_round_trips() {
 
     // Exact accounting against the pegged amount.
     assert_eq!(pos.pegged_amount_sats(), 100_000);
-    assert_eq!(a.fee_sats, 180 * 2); // force_exit: 180 vB estimate
+    assert_eq!(a.fee_sats, EXIT_TX_MAX_VSIZE_VB * 2); // force_exit: true-vsize bound (540-F4)
     assert_eq!(a.anchor_sats, CPFP_ANCHOR_SATS);
     assert_eq!(a.payout_sats, 100_000 - a.fee_sats - a.anchor_sats);
     assert_eq!(a.payout_sats + a.anchor_sats + a.fee_sats, a.pegged_sats);
@@ -261,16 +261,16 @@ fn fee_cannot_eat_payout_below_floor() {
     let pos = position(make_pkg(b"wallet-vault-fee", 100_000));
     let state = live_state(&pos);
     let at = mature_height(&pos);
-    // fee = 180 * rate. rate 519 -> fee 93_420, payout 5_580 (>= floor).
-    let ok = build_unsigned_exit(&pos, &state, 519, at).unwrap();
-    assert_eq!(ok.payout_sats, 5_580);
+    // fee = 267 * rate. rate 350 -> fee 93_450, payout 5_550 (>= floor).
+    let ok = build_unsigned_exit(&pos, &state, 350, at).unwrap();
+    assert_eq!(ok.payout_sats, 5_550);
     assert!(ok.payout_sats >= MIN_PAYOUT_SATS);
-    // rate 520 -> fee 93_600, payout 5_400 (< floor): refused, with
+    // rate 351 -> fee 93_717, payout 5_283 (< floor): refused, with
     // the exact remaining fee budget stated — never clamped.
     assert_eq!(
-        build_unsigned_exit(&pos, &state, 520, at),
+        build_unsigned_exit(&pos, &state, 351, at),
         Err(ExitWalletError::FeeEatsPayoutFloor {
-            payout_sats: 5_400,
+            payout_sats: 5_283,
             floor_sats: MIN_PAYOUT_SATS,
             max_fee_sats: 93_540,
         })
@@ -286,26 +286,26 @@ fn fee_cannot_eat_payout_below_floor() {
     );
 
     // The smallest denomination obeys the same floor:
-    // peg 10_000 -> max fee 3_540; rate 19 ok (payout 5_580), 20 refused.
+    // peg 10_000 -> max fee 3_540; rate 13 ok (payout 5_529), 14 refused.
     let small = position(make_pkg(b"wallet-vault-fee-small", 10_000));
     let sstate = live_state(&small);
     let sat_h = mature_height(&small);
     assert_eq!(max_fee_sats(10_000), Some(3_540));
-    assert!(build_unsigned_exit(&small, &sstate, 19, sat_h).is_ok());
+    assert!(build_unsigned_exit(&small, &sstate, 13, sat_h).is_ok());
     assert!(matches!(
-        build_unsigned_exit(&small, &sstate, 20, sat_h),
+        build_unsigned_exit(&small, &sstate, 14, sat_h),
         Err(ExitWalletError::FeeEatsPayoutFloor { .. })
     ));
 
     // A signed exit that pays out below the floor (built through the
     // lower-level serializer, bypassing the wallet) fails audit.
     let greedy = {
-        // rate 520 through exit_l1: payout 5_400 (above 546 dust, so
+        // rate 351 through exit_l1: payout 5_283 (above 546 dust, so
         // the bare serializer accepts; the wallet floor must not).
         build_and_serialize_exit(
             &pos.package,
             &holder_secret(),
-            520,
+            351,
             at,
             &payout_address().script_pubkey(),
             &anchor_address().script_pubkey(),
@@ -365,6 +365,7 @@ fn builder_refuses_stale_or_mismatched_vault_state() {
         package: bad_pkg,
         payout_address: payout_address(),
         anchor_address: anchor_address(),
+        expected_network: Network::Regtest,
     };
     assert_eq!(
         build_unsigned_exit(&bad_pos, &good, 2, at),
@@ -402,6 +403,7 @@ fn finalize_and_audit_refuse_tampering() {
         pos.package.clone(),
         Address::p2wpkh_from_pubkey(&holder_pubkey(), Network::Regtest),
         anchor_address(),
+        Network::Regtest,
     )
     .unwrap();
     assert!(matches!(

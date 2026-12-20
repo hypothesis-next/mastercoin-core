@@ -599,6 +599,17 @@ impl ExitPackage {
 /// serialization layer must write this value verbatim (M5).
 pub const EXIT_SEQUENCE: u32 = 0xFFFF_FFFE;
 
+/// Upper bound on the signed exit transaction's true vsize, in
+/// vbytes (540-F4). Worst case over every standard payout/anchor
+/// script: 184 base bytes (two 34-byte output scripts) and a
+/// 332-byte witness (72-byte DER + sighash byte, 220-byte vault
+/// witness script) give weight 184*3 + 516 = 1068, i.e. 267 vB.
+/// Typical P2WPKH destinations measure ~226-243 vB. Fees are sized
+/// on this bound so `fee_sats >= true_vsize * fee_rate` always
+/// holds for the transaction that is actually signed; the old
+/// 180 vB estimate underpaid every exit.
+pub const EXIT_TX_MAX_VSIZE_VB: u64 = 267;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitTx {
     pub vault_outpoint: Outpoint,
@@ -635,14 +646,20 @@ pub fn build_unilateral_exit(
         pkg.vault.cltv_height,
         &SpendAttempt::UnilateralExit { holder_signs: true, preimage: Some(pkg.preimage) },
     )?;
-    // ~180 vB for 1-in (P2WSH vault) / 3-out (payout, OP_RETURN, anchor).
-    let fee = 180u64.checked_mul(fee_rate_sat_per_vb.max(1)).ok_or(ForceExitError::Overflow)?;
+    // Size the fee on the signed transaction's true-vsize bound
+    // (540-F4), not the old 180 vB estimate: the fee must cover
+    // `true_vsize * fee_rate` for the bytes that will relay.
+    let fee = EXIT_TX_MAX_VSIZE_VB
+        .checked_mul(fee_rate_sat_per_vb.max(1))
+        .ok_or(ForceExitError::Overflow)?;
+    // A fee+anchor that consumes the whole denomination leaves no
+    // positive payout: refuse as ZeroAmount (M2), never wrap.
     let payout = pkg
         .vault
         .denomination_sats
         .checked_sub(fee)
         .and_then(|v| v.checked_sub(CPFP_ANCHOR_SATS))
-        .ok_or(ForceExitError::Overflow)?;
+        .ok_or(ForceExitError::ZeroAmount)?;
     // M2: a zero-payout exit pays nothing and must never build.
     if payout == 0 {
         return Err(ForceExitError::ZeroAmount);

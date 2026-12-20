@@ -43,10 +43,13 @@
 //! a zero-value `OP_RETURN "MCEX" || nullifier`, and the
 //! holder-controlled CPFP anchor of `CPFP_ANCHOR_SATS`. The fee is
 //! paid from the vault itself: `payout + anchor + fee == pegged
-//! amount` exactly, with `fee = 180 vB * fee_rate` as computed by
-//! `force_exit::build_unilateral_exit` (the single source of fee
-//! accounting; the signed transaction's true vsize is reported by
-//! the serializer and the anchor is the CPFP remedy if it drifts).
+//! amount` exactly, with `fee = EXIT_TX_MAX_VSIZE_VB * fee_rate` as
+//! computed by `force_exit::build_unilateral_exit` (the single
+//! source of fee accounting). The bound covers the signed
+//! transaction's true vsize for every standard destination, so
+//! `fee_sats >= true_vsize * fee_rate` holds for the bytes that
+//! relay (540-F4); [`audit_signed_exit`] re-checks it against the
+//! parsed transaction's measured vsize.
 //!
 //! **Payout floor (wallet policy, documented here):** the payout
 //! output may never fall below [`MIN_PAYOUT_SATS`] = 5_460 sats
@@ -60,19 +63,21 @@
 //! funds via the anchor after broadcast. [`max_fee_sats`] exposes
 //! the exact fee budget the floor leaves for a given pegged amount.
 
-use mastercoin_tx::bip143_p2wsh_sighash;
+use mastercoin_tx::{bip143_p2wsh_sighash, validate_compressed_pubkey, verify_ecdsa_der};
 use mastercoin_wire::address::Address;
 use mastercoin_wire::tx::{OutPoint as WireOutPoint, Transaction, TxIn, TxOut};
+use mastercoin_wire::Network;
 
 use crate::exit_l1::{
     is_standard_spendable_script, nullifier_opreturn_script, parse_exit_transaction,
     parse_mcex_opreturn, serialize_exit_tx, validate_exit_tx, ExitL1Error, ParsedExit,
-    SerializedExit, DUST_LIMIT_SATS,
+    SerializedExit, DUST_LIMIT_SATS, SIGHASH_ALL,
 };
 use crate::force_exit::{
     build_unilateral_exit, derive_nullifier, ExitPackage, ExitTx, ForceExitError, Outpoint,
     CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
 };
+use crate::secp256k1::AffinePoint;
 use crate::sha256::sha256;
 
 /// Payout floor: no wallet-built (or wallet-audited) exit may pay the
@@ -114,6 +119,26 @@ pub enum ExitWalletError {
     NotAnExitTx(&'static str),
     /// A field disagrees with the position it was audited against.
     PositionMismatch(&'static str),
+    /// A payout/anchor address is not on the position's expected
+    /// network (540-F2). P2WPKH scriptPubKeys are byte-identical
+    /// across networks, so this is checked on the `Address`, never
+    /// inferred from the script.
+    NetworkMismatch(&'static str),
+    /// A holder/operator pubkey is not a valid compressed
+    /// secp256k1 point (540-F3).
+    InvalidPubkey(&'static str),
+    /// The witness signature does not verify as strict DER, low-S
+    /// ECDSA by the holder over the BIP-143 SIGHASH_ALL digest of
+    /// exactly these bytes (540-F1).
+    InvalidSignature,
+    /// `fee_sats` does not cover the signed transaction's true
+    /// vsize at the audited fee rate (540-F4).
+    FeeBelowTrueVsize {
+        fee_sats: u64,
+        vsize: u64,
+        fee_rate_sat_per_vb: u64,
+        required_sats: u64,
+    },
 }
 
 impl std::fmt::Display for ExitWalletError {
@@ -157,6 +182,32 @@ pub fn max_fee_sats(pegged_sats: u64) -> Option<u64> {
         .checked_sub(MIN_PAYOUT_SATS)
 }
 
+/// 540-F3 curve-membership gate for one vault pubkey slot.
+///
+/// The key must decode as a compressed secp256k1 point and that
+/// point must satisfy `is_on_curve()` (`y^2 == x^3 + 7 (mod p)`,
+/// not the point at infinity). `validate_compressed_pubkey`
+/// (the signing crate's decoder) and `AffinePoint::from_bytes`
+/// (this crate's decoder) must agree: a `0x04` prefix in a
+/// 33-byte slot, an `x >= p`, the all-zero/infinity encoding, or
+/// an `x` whose `x^3 + 7` is a quadratic non-residue is refused
+/// with [`ExitWalletError::InvalidPubkey`]. Removing this check
+/// lets a mirrored package carrying such a key build an
+/// `UnsignedExit` that SegWit `STRICTENC` can never accept.
+fn require_on_curve_pubkey(
+    pubkey: &[u8; 33],
+    label: &'static str,
+) -> ExitWalletResult<()> {
+    validate_compressed_pubkey(pubkey)
+        .map_err(|_| ExitWalletError::InvalidPubkey(label))?;
+    let point = AffinePoint::from_bytes(pubkey)
+        .map_err(|_| ExitWalletError::InvalidPubkey(label))?;
+    if point.infinity || !point.is_on_curve() {
+        return Err(ExitWalletError::InvalidPubkey(label));
+    }
+    Ok(())
+}
+
 /// The vault UTXO as currently observed on L1 (node / indexer view).
 /// Deliberately a plain observation: the builder, not the caller,
 /// decides whether it matches the position.
@@ -177,6 +228,12 @@ pub struct ExitPosition {
     pub package: ExitPackage,
     pub payout_address: Address,
     pub anchor_address: Address,
+    /// The network this position exits on, bound independently of
+    /// the addresses (540-F2): both destinations must be addresses
+    /// on exactly this network. It is never derived from a
+    /// destination, or swapping both destinations to another
+    /// network would move the expectation with them.
+    pub expected_network: Network,
 }
 
 impl ExitPosition {
@@ -184,11 +241,13 @@ impl ExitPosition {
         package: ExitPackage,
         payout_address: Address,
         anchor_address: Address,
+        expected_network: Network,
     ) -> ExitWalletResult<Self> {
         let pos = Self {
             package,
             payout_address,
             anchor_address,
+            expected_network,
         };
         pos.validate()?;
         Ok(pos)
@@ -206,18 +265,40 @@ impl ExitPosition {
     }
 
     /// Re-verify the mirrored package end to end (vault descriptor,
-    /// preimage hash, (note, vault) nullifier pair) and that both
-    /// destinations are standard spendable scripts. Package fields
-    /// are holder-mirrored *data*; a package corrupted in storage is
+    /// preimage hash, (note, vault) nullifier pair), that the
+    /// holder and operator pubkeys are valid compressed secp256k1
+    /// points (540-F3), that both destinations sit on the bound
+    /// `expected_network` (540-F2), and that both destinations are
+    /// standard spendable scripts. Package fields are
+    /// holder-mirrored *data*; a package corrupted in storage is
     /// refused here, before any transaction is built.
     pub fn validate(&self) -> ExitWalletResult<()> {
         let pkg = &self.package;
         pkg.vault.validate()?;
+        // 540-F3: a 33-byte slot with a 0x04 prefix, an x >= p, or
+        // an x with no curve point can never be spent from; refuse
+        // it here instead of building an exit no signature can
+        // ever satisfy. `require_on_curve_pubkey` checks curve
+        // membership directly (`is_on_curve`) on the holder key
+        // and on every operator key, so an off-curve key in any
+        // slot refuses before any `UnsignedExit` is emitted.
+        require_on_curve_pubkey(pkg.vault.holder_pubkey(), "holder pubkey")?;
+        for op in pkg.vault.operator_pubkeys() {
+            require_on_curve_pubkey(op, "operator pubkey")?;
+        }
         if sha256(&pkg.preimage) != *pkg.vault.exit_preimage_hash() {
             return Err(ForceExitError::BadPreimage.into());
         }
         if pkg.nullifier != derive_nullifier(&pkg.note_commitment, &pkg.vault_outpoint) {
             return Err(ForceExitError::BindingMismatch.into());
+        }
+        // 540-F2: network is compared on the Address values. The
+        // scriptPubKeys alone cannot distinguish networks.
+        if self.payout_address.network != self.expected_network {
+            return Err(ExitWalletError::NetworkMismatch("payout address network"));
+        }
+        if self.anchor_address.network != self.expected_network {
+            return Err(ExitWalletError::NetworkMismatch("anchor address network"));
         }
         if !is_standard_spendable_script(&self.payout_script_pubkey()) {
             return Err(ExitL1Error::NonStandardScript("payout address").into());
@@ -289,8 +370,9 @@ pub fn build_unsigned_exit(
     let max_fee = max_fee_sats(pegged)
         .ok_or(ExitWalletError::PegTooSmallForFloor { pegged_sats: pegged })?;
     // Single source of accounting: force_exit's descriptor builder
-    // (CLTV maturity, pair re-verification, fee = 180 vB * rate,
-    // payout = peg - fee - anchor). The wallet adds only the floor.
+    // (CLTV maturity, pair re-verification, fee sized on the
+    // true-vsize bound `EXIT_TX_MAX_VSIZE_VB * rate`, payout = peg
+    // - fee - anchor). The wallet adds only the floor.
     let exit = build_unilateral_exit(&position.package, fee_rate_sat_per_vb, at_height)?;
     validate_exit_tx(&exit, &position.package)?;
     if exit.payout_sats < MIN_PAYOUT_SATS {
@@ -585,15 +667,26 @@ pub fn build_signed_exit(
 
 /// Pre-broadcast audit: strict-parse signed raw bytes and pin every
 /// field against the position — including that the witness reveals
-/// this vault's script and this package's preimage, and that the
-/// payout respects the floor. A signed exit paying anyone else, or
-/// burning the peg in fees, is refused here even if it would relay.
-pub fn audit_signed_exit(
+/// this vault's script and this package's preimage, that the
+/// payout respects the floor, that the fee covers the signed
+/// transaction's true vsize at `fee_rate_sat_per_vb` (540-F4), and
+/// that the witness signature verifies as strict DER, low-S ECDSA
+/// by the holder over the BIP-143 SIGHASH_ALL digest of exactly
+/// these bytes (540-F1). A signed exit paying anyone else, burning
+/// the peg in fees, underpaying its own vsize, or carrying a
+/// garbage, high-S, wrong-key or wrong-digest signature is refused
+/// here even if it would relay.
+pub fn audit_signed_exit_with_fee_rate(
     position: &ExitPosition,
     raw: &[u8],
+    fee_rate_sat_per_vb: u64,
 ) -> ExitWalletResult<ParsedExit> {
+    if fee_rate_sat_per_vb == 0 {
+        return Err(ExitWalletError::ZeroFeeRate);
+    }
     position.validate()?;
-    let parsed = parse_signed_exit_raw(raw)?;
+    let tx = deserialize_canonical(raw)?;
+    let parsed = parse_exit_transaction(&tx)?;
     verify_parsed_against_position(
         position,
         &parsed.vault_outpoint,
@@ -614,5 +707,56 @@ pub fn audit_signed_exit(
     if parsed.preimage != position.package.preimage {
         return Err(ExitWalletError::PositionMismatch("witness preimage"));
     }
+    // 540-F4: the fee left in the peg must cover the *measured*
+    // vsize of these signed bytes at the audited rate. Checked on
+    // the parsed transaction, so a hand-built descriptor that
+    // underpays (e.g. sized on the old 180 vB estimate) is refused
+    // even though its accounting sums to the peg.
+    let vsize = tx.vsize() as u64;
+    let required_sats = vsize
+        .checked_mul(fee_rate_sat_per_vb)
+        .ok_or(ExitWalletError::PositionMismatch("fee requirement overflow"))?;
+    if exit.fee_sats < required_sats {
+        return Err(ExitWalletError::FeeBelowTrueVsize {
+            fee_sats: exit.fee_sats,
+            vsize,
+            fee_rate_sat_per_vb,
+            required_sats,
+        });
+    }
+    // 540-F1: verify the signature itself. The digest is the
+    // BIP-143 SIGHASH_ALL sighash of exactly the audited bytes,
+    // spending the pegged amount under this vault's witness
+    // script; the signature must be strict DER + low-S under the
+    // holder pubkey. Any decode failure or `false` verdict is a
+    // refusal — never a pass.
+    let sighash = bip143_p2wsh_sighash(
+        &tx,
+        0,
+        &position.package.vault.witness_script(),
+        position.pegged_amount_sats(),
+    )
+    .map_err(|e| ExitWalletError::L1(ExitL1Error::Wire(e.to_string())))?;
+    let sig = &parsed.signature;
+    if sig.len() < 9 || sig.last() != Some(&SIGHASH_ALL) {
+        return Err(ExitWalletError::InvalidSignature);
+    }
+    let der = &sig[..sig.len() - 1];
+    match verify_ecdsa_der(position.package.vault.holder_pubkey(), &sighash, der) {
+        Ok(true) => {}
+        _ => return Err(ExitWalletError::InvalidSignature),
+    }
     Ok(parsed)
+}
+
+/// Pre-broadcast audit at the minimum relay rate of 1 sat/vB: the
+/// fee must at least cover the signed transaction's true vsize.
+/// Callers who built the exit at a higher target rate should use
+/// [`audit_signed_exit_with_fee_rate`] so an exit that underpays
+/// *that* rate is refused too.
+pub fn audit_signed_exit(
+    position: &ExitPosition,
+    raw: &[u8],
+) -> ExitWalletResult<ParsedExit> {
+    audit_signed_exit_with_fee_rate(position, raw, 1)
 }

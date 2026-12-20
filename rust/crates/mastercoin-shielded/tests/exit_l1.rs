@@ -80,8 +80,8 @@ fn serializer_round_trip_and_accounting() {
         serialize_exit_tx(&exit, &pkg, &holder_secret(), &payout_spk(), &payout_spk()).unwrap();
     // Exact accounting: fee is paid from the vault.
     assert_eq!(ser.payout_sats + ser.anchor_sats + ser.fee_sats, 100_000);
-    assert_eq!(ser.fee_sats, 360); // build_unilateral_exit: 180 vB * 2 sat/vB
-    assert_eq!(ser.payout_sats, 100_000 - 360 - CPFP_ANCHOR_SATS);
+    assert_eq!(ser.fee_sats, EXIT_TX_MAX_VSIZE_VB * 2); // true-vsize bound * 2 (540-F4)
+    assert_eq!(ser.payout_sats, 100_000 - EXIT_TX_MAX_VSIZE_VB * 2 - CPFP_ANCHOR_SATS);
     // Parse the raw bytes back: identical descriptor + witness.
     let tx = Transaction::deserialize(&ser.raw).unwrap();
     assert_eq!(tx, ser.tx);
