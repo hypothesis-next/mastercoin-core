@@ -1,0 +1,244 @@
+# Nightly scheduled runs for Mastercoin Core: full suite, flake hunt, hygiene.
+#
+# No other workflow in this repo has a schedule trigger, so flakes and
+# repo-hygiene drift only surfaced when a reactive CI run happened to hit
+# them (for example issue #476, the intermittent holderdata assertion in
+# omni_nonfungibletokens.py).  This workflow runs those checks for free
+# every night instead of on agent time:
+#
+#   full-suite  - linux-ci.yml's build, then `make check` and the full
+#                 Python omni_*.py functional suite (daily main baseline).
+#   flake-hunt  - repeats the known-flaky Omni functional tests (see the
+#                 FLAKE_TESTS list in that job; one line per test) and
+#                 fails if any single repetition fails.
+#   hygiene     - contrib tools unit tests and a relative-link scan of
+#                 doc/mastercoin (no node build needed).
+#
+# Scheduled runs only ever execute from the default branch.  Use
+# workflow_dispatch (optionally with the "ref" input) to exercise this
+# workflow from a PR branch before it merges.
+name: Nightly
+run-name: "Nightly: ${{ inputs.ref || github.ref_name }}"
+
+on:
+  schedule:
+    # 06:17 UTC daily.
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to test (default: the branch the workflow runs from)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  full-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Show the commit under test
+        run: git log -1 --format='%H %s'
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
+            bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev ccache
+
+      # develop 9352212 does not compile with GCC 13 or newer without this include
+      # (OmniLayer/omnicore#1325). Add it only when the tree does not have it yet.
+      - name: Add <cstdint> to omnicore/parsing.h if missing
+        run: |
+          if grep -q '#include <cstdint>' src/omnicore/parsing.h; then
+            echo "parsing.h already includes <cstdint>"
+          else
+            sed -i 's|^#include <string>|#include <cstdint>\n#include <string>|' src/omnicore/parsing.h
+            echo "Added #include <cstdint> to parsing.h for this build"
+            git diff src/omnicore/parsing.h
+          fi
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-
+
+      - name: Configure
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb \
+            CC="ccache gcc" CXX="ccache g++"
+
+      - name: Build
+        run: |
+          mkdir -p nightly-logs
+          make -j"$(nproc)" 2>&1 | tee nightly-logs/build.log
+
+      - name: make check
+        run: |
+          mkdir -p nightly-logs
+          make -j"$(nproc)" check 2>&1 | tee nightly-logs/make-check.log
+
+      - name: Omni functional tests (full suite)
+        run: |
+          mkdir -p nightly-logs
+          mapfile -t OMNI_TESTS < <(cd test/functional && ls omni_*.py | sort)
+          echo "Running ${#OMNI_TESTS[@]} Omni functional tests: ${OMNI_TESTS[*]}"
+          python3 test/functional/test_runner.py -j"$(nproc)" --combinedlogslen=200 "${OMNI_TESTS[@]}" \
+            2>&1 | tee nightly-logs/omni-functional.log
+
+      - name: Upload full-suite logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-full-suite-logs
+          retention-days: 14
+          path: |
+            nightly-logs/
+
+  flake-hunt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Show the commit under test
+        run: git log -1 --format='%H %s'
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
+            bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev ccache
+
+      # develop 9352212 does not compile with GCC 13 or newer without this include
+      # (OmniLayer/omnicore#1325). Add it only when the tree does not have it yet.
+      - name: Add <cstdint> to omnicore/parsing.h if missing
+        run: |
+          if grep -q '#include <cstdint>' src/omnicore/parsing.h; then
+            echo "parsing.h already includes <cstdint>"
+          else
+            sed -i 's|^#include <string>|#include <cstdint>\n#include <string>|' src/omnicore/parsing.h
+            echo "Added #include <cstdint> to parsing.h for this build"
+            git diff src/omnicore/parsing.h
+          fi
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-
+
+      - name: Configure
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb \
+            CC="ccache gcc" CXX="ccache g++"
+
+      - name: Build
+        run: |
+          mkdir -p nightly-logs
+          make -j"$(nproc)" 2>&1 | tee nightly-logs/build.log
+
+      - name: Flake hunt (5 repetitions per test)
+        run: |
+          # Known-flaky Omni functional tests. Add one line per test here
+          # to hunt another flake; each test runs FLAKE_REPETITIONS times
+          # in sequence and any single failure fails this job.
+          FLAKE_TESTS=(
+            omni_nonfungibletokens.py
+          )
+          FLAKE_REPETITIONS=5
+          mkdir -p nightly-logs
+          overall=0
+          for test in "${FLAKE_TESTS[@]}"; do
+            for i in $(seq 1 "$FLAKE_REPETITIONS"); do
+              log="nightly-logs/flake-${test%.py}-rep${i}.log"
+              echo "::group::Flake hunt: ${test} repetition ${i}/${FLAKE_REPETITIONS}"
+              if python3 test/functional/test_runner.py --combinedlogslen=200 "${test}" 2>&1 | tee "${log}"; then
+                echo "Flake hunt PASS: ${test} repetition ${i}/${FLAKE_REPETITIONS}"
+              else
+                echo "::error::Flake hunt FAILED: ${test} repetition ${i}/${FLAKE_REPETITIONS} (see ${log})"
+                overall=1
+              fi
+              echo "::endgroup::"
+            done
+          done
+          if [ "${overall}" -ne 0 ]; then
+            echo "::error::Flake hunt FAILED: at least one repetition failed (see per-repetition logs above)"
+          else
+            echo "Flake hunt PASS: all repetitions passed"
+          fi
+          exit "${overall}"
+
+      - name: Upload flake-hunt logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-flake-hunt-logs
+          retention-days: 14
+          path: |
+            nightly-logs/
+
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Show the commit under test
+        run: git log -1 --format='%H %s'
+
+      - name: Install Python cryptography
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y python3-cryptography
+
+      - name: Contrib tools unit tests
+        run: |
+          mkdir -p nightly-logs
+          python3 -m unittest discover -s contrib/mastercoin/tools/tests -t . -p 'test_*.py' -v \
+            2>&1 | tee nightly-logs/contrib-tools-tests.log
+
+      - name: Relative-link check (doc/mastercoin)
+        run: |
+          mkdir -p nightly-logs
+          python3 contrib/mastercoin/tools/check_doc_links.py doc/mastercoin \
+            2>&1 | tee nightly-logs/doc-links.log
+
+      - name: Upload hygiene logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-hygiene-logs
+          retention-days: 14
+          path: nightly-logs/
