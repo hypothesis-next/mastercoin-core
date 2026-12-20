@@ -27,6 +27,7 @@ use mastercoin_wire::address::Network;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::pq_hash::{HashMerkleKeypair, ZeroizingSeed};
+use mastercoin_wire::single_use::SingleUseStore;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,6 +91,7 @@ fn print_usage() {
          \x20               [--token-id <64hex>] [--network mainnet|testnet|regtest]\n\
          \x20 blind-sign (--wif <wif> | --wif-file <path>)\n\
          \x20            (--nonce-wif <wif> | --nonce-wif-file <path>) --blinded-challenge <64hex>\n\
+         \x20            --nonce-registry <path> [--create-nonce-registry]\n\
          \x20 blind-review --issuer <66hex> --subject <66hex> --role <role> --token-id <64hex>\n\
          \x20              (--reviewer-wif <wif> | --reviewer-wif-file <path>)\n\
          \x20              --blind-r <66hex> --blind-s <64hex> (--alpha <64hex> | --alpha-file <path>)\n\
@@ -615,20 +617,42 @@ fn cmd_blind_request(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_blind_sign(args: &[String]) -> Result<(), String> {
+    // `--create-nonce-registry` is a valueless explicit-create switch; strip it before
+    // the value-taking flag parser runs.
+    let create_registry = args.iter().any(|a| a == "--create-nonce-registry");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--create-nonce-registry")
+        .cloned()
+        .collect();
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
             "--nonce-wif",
             "--nonce-wif-file",
+            "--nonce-registry",
             "--blinded-challenge",
         ],
     )?;
+    // One registry per issuer key, named by the operator via --nonce-registry and bound
+    // to the issuer pubkey inside the store. It is never derived from the nonce file's
+    // path, so a copied nonce file cannot reach a fresh empty registry, and a missing
+    // registry is an error unless --create-nonce-registry was given explicitly.
+    let registry_path = PathBuf::from(req_flag(&flags, "--nonce-registry")?);
     let issuer_sk = load_secret_key_from_flags(&flags, "--wif", "--wif-file")?;
     let nonce_sk = load_secret_key_from_flags(&flags, "--nonce-wif", "--nonce-wif-file")?;
     let blinded_c = parse_bytes_32(req_flag(&flags, "--blinded-challenge")?, "--blinded-challenge")?;
-    let blind_s = BlindReviewToken::issue_blind_signature(&issuer_sk, nonce_sk, &blinded_c)?;
+    let issuer_pk = issuer_sk.compressed_pubkey();
+    let store = if create_registry && !registry_path.exists() {
+        SingleUseStore::create_for_issuer(&registry_path, issuer_pk)
+    } else {
+        SingleUseStore::open_for_issuer(&registry_path, issuer_pk)
+    }
+    .map_err(|e| e.to_string())?;
+    let blind_s =
+        BlindReviewToken::issue_blind_signature_guarded(&store, &issuer_sk, nonce_sk, &blinded_c)?;
     println!("{{\"blind_s\":\"{}\"}}", hex::encode(&blind_s));
     Ok(())
 }

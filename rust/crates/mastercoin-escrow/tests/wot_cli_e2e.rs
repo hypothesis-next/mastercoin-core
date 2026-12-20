@@ -179,6 +179,7 @@ fn wot_cli_full_lifecycle_bundle_blind_review_and_mirror_revocation() {
     let blind_r = json_str_field(&req_json, "blind_r");
     let alpha = json_str_field(&req_json, "alpha");
 
+    let nonce_registry = dir.0.join("arbiter_nonce_registry.wal");
     let sign_json = run_ok(&[
         "blind-sign",
         "--wif",
@@ -187,8 +188,43 @@ fn wot_cli_full_lifecycle_bundle_blind_review_and_mirror_revocation() {
         &nonce_wif,
         "--blinded-challenge",
         &blinded_c,
+        "--nonce-registry",
+        nonce_registry.to_str().unwrap(),
+        "--create-nonce-registry",
     ]);
     let blind_s = json_str_field(&sign_json, "blind_s");
+
+    // Alexis 1/2: the same nonce under a second challenge must not sign again (that
+    // pair would leak the arbiter key), and blind-sign with no registry must refuse.
+    let other_c = "22".repeat(32);
+    let replay = Command::new(bin())
+        .args([
+            "blind-sign",
+            "--wif",
+            &arb_wif,
+            "--nonce-wif",
+            &nonce_wif,
+            "--blinded-challenge",
+            &other_c,
+            "--nonce-registry",
+            nonce_registry.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!replay.status.success(), "nonce replay must be refused");
+    let no_registry = Command::new(bin())
+        .args([
+            "blind-sign",
+            "--wif",
+            &arb_wif,
+            "--nonce-wif",
+            &nonce_wif,
+            "--blinded-challenge",
+            &blinded_c,
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_registry.status.success(), "missing registry flag must be refused");
 
     let review_json = run_ok(&[
         "blind-review",

@@ -28,6 +28,7 @@ use mastercoin_tx::crypto::{
 };
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
+use mastercoin_wire::single_use::{NoncePoint33, SingleUseStore};
 
 use crate::reputation::ReceiptOutcome;
 
@@ -641,6 +642,22 @@ impl BlindReviewToken {
         blinded_c: &[u8; 32],
     ) -> Result<[u8; 32], String> {
         issuer_sk.blind_schnorr_sign(nonce_sk, blinded_c)
+    }
+
+    /// Guarded issuer step: burn the nonce point `R = k*G` (x-coordinate identity, so
+    /// `k` and `n-k` collide) in the issuer's `store` before computing `s`. Reusing one
+    /// nonce under two challenges would leak the issuer key, so a refused burn means
+    /// no signature is produced.
+    pub fn issue_blind_signature_guarded(
+        store: &SingleUseStore,
+        issuer_sk: &SecretKey,
+        nonce_sk: SecretKey,
+        blinded_c: &[u8; 32],
+    ) -> Result<[u8; 32], String> {
+        let r = NoncePoint33::from_array(nonce_sk.compressed_pubkey())
+            .map_err(|e| e.to_string())?;
+        store.claim_burn_once(r).map_err(|e| e.to_string())?;
+        Self::issue_blind_signature(issuer_sk, nonce_sk, blinded_c)
     }
 
     /// Requester step 3: unblinds the issuer's signature and self-verifies the resulting token.

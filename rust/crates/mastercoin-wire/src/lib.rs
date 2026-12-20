@@ -14,6 +14,7 @@ pub mod peg;
 pub mod pq_hash;
 pub mod qsb;
 pub mod script;
+pub mod single_use;
 pub mod tx;
 pub mod vote;
 pub mod vsize;
@@ -38,6 +39,11 @@ pub use script::{
     extract_tx_omni_class_c_payload, msc1_checkpoint_script, omni_class_c_script,
     parse_msc1_checkpoint_script, parse_omni_class_c_script, parse_op_return_pushes,
     MAX_OMNI_CLASS_C_PAYLOAD, MAX_OP_RETURN_RELAY, MSC1_CHECKPOINT_MARKER, OMNI_MARKER,
+};
+pub use single_use::{
+    parse_txid_hex_lowercase, parse_vout_canonical, CanonicalDepositKey, CanonicalOutpoint,
+    NoncePoint33, SingleUseStore, WotsLeafKey, WotsLeafPinSet, MAX_SINGLE_USE_STORE_BYTES,
+    MAX_WOTS_LEAF_PINS,
 };
 pub use tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS, MAX_SERIALIZED_SIZE};
 pub use vote::{
