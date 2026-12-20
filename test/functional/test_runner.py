@@ -83,6 +83,7 @@ EXTENDED_SCRIPTS = [
     # 'feature_pruning.py', # pruning not compatible with Omni due to txindex requirement
     'feature_dbcrash.py',
     'feature_index_prune.py',
+    'omni_forceexit_signet.py', # opt-in #306 signet e2e (skips without REQUIRE_EXIT_L1_SIGNET=1)
 ]
 
 BASE_SCRIPTS = [
