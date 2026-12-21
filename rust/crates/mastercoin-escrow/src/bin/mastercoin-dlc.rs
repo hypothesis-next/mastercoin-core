@@ -19,7 +19,7 @@ use mastercoin_escrow::{
     OracleAnnouncement, OracleAttestation, OracleQuorum, MAX_DLC_JSON_BYTES,
 };
 use mastercoin_tx::crypto::{secp_point_from_scalar, SecretKey};
-use mastercoin_wire::single_use::SingleUseStore;
+use mastercoin_wire::single_use::{NoncePoint33, SingleUseStore};
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::{OutPoint, Transaction, MAX_MONEY_SATS};
@@ -127,9 +127,9 @@ fn print_usage() {
          \x20 keygen [--network mainnet|testnet|regtest]\n\
          \x20 oracle-announce (--wif <wif> | --wif-file <path>)\n\
          \x20                 (--nonce-hex <64hex> | --nonce-file <path> | --nonce-out <path>)\n\
-         \x20                 [--nonce-registry <path>] --event-id <str> --outcomes <o1,o2,...> --maturity-height <u32>\n\
+         \x20                 [--nonce-registry <path>] [--create-nonce-registry] --event-id <str> --outcomes <o1,o2,...> --maturity-height <u32>\n\
          \x20 oracle-attest (--wif <wif> | --wif-file <path>)\n\
-         \x20               (--nonce-hex <64hex> | --nonce-file <path>) [--nonce-registry <path>]\n\
+         \x20               (--nonce-hex <64hex> | --nonce-file <path>) [--nonce-registry <path>] [--create-nonce-registry]\n\
          \x20               --announcement-file <path> --outcome <str>\n\
          \x20 oracle-verify --announcement-file <path> --attestation-file <path>\n\
          \x20 oracle-quorum-point --threshold <t> --announcements <f1,f2,...>\n\
@@ -353,32 +353,35 @@ fn sibling_su_path(file_path: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}.su", file_path))
 }
 
-/// SR-1 made `SingleUseStore::open` refuse a missing registry (explicit create
-/// only). SR-2's oracle registry is created on first use, so create it when it
-/// is absent and open the existing store otherwise.
-fn open_or_create_store(path: &Path) -> Result<SingleUseStore, String> {
-    if path.exists() {
-        SingleUseStore::open(path)
-    } else {
-        SingleUseStore::create(path).or_else(|_| SingleUseStore::open(path))
-    }
-    .map_err(|e| e.to_string())
+/// `--create-nonce-registry` is a valueless explicit-create switch; strip it before
+/// the value-taking flag parser runs (same pattern as `mastercoin-wot blind-sign`).
+fn strip_create_registry(args: &[String]) -> (bool, Vec<String>) {
+    let create = args.iter().any(|a| a == "--create-nonce-registry");
+    let filtered = args
+        .iter()
+        .filter(|a| a.as_str() != "--create-nonce-registry")
+        .cloned()
+        .collect();
+    (create, filtered)
 }
 
-fn burn_secret_file(path: &Path) -> Result<(), String> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| format!("stat secret file '{}': {}", path.display(), e))?
-        .len() as usize;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| format!("open secret file '{}': {}", path.display(), e))?;
-    f.write_all(&vec![0u8; len])
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("overwrite secret file '{}': {}", path.display(), e))?;
-    drop(f);
-    std::fs::remove_file(path)
-        .map_err(|e| format!("remove secret file '{}': {}", path.display(), e))
+/// Open the oracle nonce-burn registry bound to `oracle_pk`. The store is never
+/// auto-created empty here: a missing, corrupt, unbound, or foreign-bound registry
+/// refuses, because an empty registry resurrects a burned nonce and a second
+/// signature under one nonce leaks the oracle key (703-F1). Creation happens only
+/// at `oracle-announce` time for a freshly generated nonce, or when the operator
+/// passes the explicit `--create-nonce-registry` switch.
+fn open_bound_store(
+    path: &Path,
+    oracle_pk: [u8; 33],
+    create_registry: bool,
+) -> Result<SingleUseStore, String> {
+    if create_registry && !path.exists() {
+        SingleUseStore::create_for_issuer(path, oracle_pk)
+    } else {
+        SingleUseStore::open_for_issuer(path, oracle_pk)
+    }
+    .map_err(|e| e.to_string())
 }
 
 fn nonce_registry_path(
@@ -517,8 +520,9 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_oracle_announce(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -536,6 +540,7 @@ fn cmd_oracle_announce(args: &[String]) -> Result<(), String> {
     let outcomes = split_nonempty_csv(req(&flags, "--outcomes")?, "--outcomes")?;
     let maturity_height = parse_u32_flag(&flags, "--maturity-height")?;
 
+    let mut fresh_nonce = false;
     let nonce_sk = match load_nonce_scalar(&flags)? {
         Some(s) => {
             if flags.contains_key("--nonce-out") {
@@ -552,6 +557,7 @@ fn cmd_oracle_announce(args: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
+            fresh_nonce = true;
             generate_random_scalar()?
         }
     };
@@ -564,6 +570,34 @@ fn cmd_oracle_announce(args: &[String]) -> Result<(), String> {
         maturity_height,
     };
     ann.validate()?;
+
+    // Honour --nonce-registry (703-F1: it was parsed and ignored). The burn
+    // registry is bound to the oracle pubkey; announcing a nonce that is already
+    // burned is refused. The registry is created (bound) only for a freshly
+    // generated nonce or with explicit --create-nonce-registry; announcing a
+    // pre-existing nonce whose registry is missing refuses rather than silently
+    // starting an empty burn history for it.
+    let registry_path = nonce_registry_path(
+        &flags,
+        "--nonce-registry <path> is required when --nonce-hex is inline (oracle nonce burn must persist across restarts)",
+    )?;
+    if let Some(registry_path) = registry_path {
+        let store = open_bound_store(
+            &registry_path,
+            sk.compressed_pubkey(),
+            create_registry || (fresh_nonce && !registry_path.exists()),
+        )?;
+        let nonce_point = NoncePoint33::from_array(nonce_pubkey).map_err(|e| e.to_string())?;
+        if store
+            .is_nonce_burned(nonce_point)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(
+                "oracle nonce is already burned in the nonce registry; refusing to announce it"
+                    .to_string(),
+            );
+        }
+    }
 
     let mut pts_json = Vec::with_capacity(ann.outcomes.len());
     for o in &ann.outcomes {
@@ -594,8 +628,9 @@ fn cmd_oracle_announce(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_oracle_attest(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -622,7 +657,12 @@ fn cmd_oracle_attest(args: &[String]) -> Result<(), String> {
     )?;
     let ann = OracleAnnouncement::from_json(&ann_txt)?;
     let outcome = req(&flags, "--outcome")?;
-    let store = open_or_create_store(&registry_path)?;
+    // 703-F1: the registry must already exist and be bound to this oracle key
+    // (created bound at oracle-announce time, or explicitly via
+    // --create-nonce-registry). A copied nonce file whose sibling registry is
+    // absent, a deleted registry, or a substituted unbound/foreign store all
+    // refuse here instead of signing a second outcome under one nonce.
+    let store = open_bound_store(&registry_path, sk.compressed_pubkey(), create_registry)?;
     let att = OracleAttestation::sign_guarded(&store, &ann, nonce_sk.as_bytes(), &sk, outcome)?;
     println!("{}", att.to_json());
     Ok(())

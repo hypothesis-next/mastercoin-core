@@ -1903,6 +1903,38 @@ impl PqIdentityBinding {
         role: WotRole,
         bound_at: u64,
     ) -> Result<Self, String> {
+        Self::create_rotation_at_leaves_guarded_two_stores(
+            store,
+            store,
+            identity_pubkey,
+            identity_sk,
+            prev_pq_kp,
+            prev_leaf,
+            new_pq_kp,
+            new_leaf,
+            role,
+            bound_at,
+        )
+    }
+
+    /// Two-store guarded rotation (703-F2/709-F4): pin the previous leaf in the
+    /// previous seed's store AND the new leaf in the **new seed's own store**,
+    /// both synced before any signing. Pinning only in the previous store left
+    /// the rotated leaf free to sign a second message through the new seed's
+    /// (then still empty) registry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_rotation_at_leaves_guarded_two_stores(
+        prev_store: &SingleUseStore,
+        new_store: &SingleUseStore,
+        identity_pubkey: [u8; 33],
+        identity_sk: Option<&SecretKey>,
+        prev_pq_kp: &HashMerkleKeypair,
+        prev_leaf: u32,
+        new_pq_kp: &HashMerkleKeypair,
+        new_leaf: u32,
+        role: WotRole,
+        bound_at: u64,
+    ) -> Result<Self, String> {
         let digest = compute_pq_identity_bind_digest(
             1,
             &identity_pubkey,
@@ -1912,8 +1944,8 @@ impl PqIdentityBinding {
             Some(&prev_pq_kp.root()),
             bound_at,
         );
-        pin_leaf_before_sign(store, prev_pq_kp, prev_leaf, &digest)?;
-        pin_leaf_before_sign(store, new_pq_kp, new_leaf, &digest)?;
+        pin_leaf_before_sign(prev_store, prev_pq_kp, prev_leaf, &digest)?;
+        pin_leaf_before_sign(new_store, new_pq_kp, new_leaf, &digest)?;
         Self::create_rotation_at_leaves(
             identity_pubkey,
             identity_sk,

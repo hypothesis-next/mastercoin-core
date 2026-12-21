@@ -574,7 +574,7 @@ fn bound_issuer(records: &[Record]) -> Option<[u8; 33]> {
 /// What this handle last verified: length + sha256 of that prefix. A store file that
 /// shrinks, or whose verified prefix changes (deleted and recreated empty, swapped),
 /// no longer matches and every claim fails closed instead of resurrecting burned state.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Seen {
     len: usize,
     prefix_hash: [u8; 32],
@@ -584,6 +584,7 @@ struct Seen {
 /// symlink/hard-link aliases by an OS-level lock (`File::try_lock`) on the store file
 /// itself — never a path-named `.lock` file, so a stale lockfile cannot block claims
 /// and two names for one file cannot take two different locks.
+#[derive(Debug)]
 pub struct SingleUseStore {
     path: PathBuf,
     issuer: Option<[u8; 33]>,
@@ -674,6 +675,42 @@ impl SingleUseStore {
             )),
             None => Err(err(
                 "SingleUseStore: registry is not bound to any issuer key",
+            )),
+        }
+    }
+
+    /// Encode a WOTS+ Merkle root as a 33-byte store binding identity
+    /// (`0x02 || root`), stored in the same bind record as an issuer pubkey.
+    /// A leaf registry created for one PQ seed therefore refuses to serve a
+    /// different seed whose file was copied over it.
+    pub fn pq_root_binding(pq_root: &[u8; 32]) -> [u8; 33] {
+        let mut id = [0u8; 33];
+        id[0] = 0x02;
+        id[1..].copy_from_slice(pq_root);
+        id
+    }
+
+    /// Explicitly create a new leaf registry bound to `pq_root`.
+    pub fn create_for_pq_root(
+        path: impl AsRef<Path>,
+        pq_root: [u8; 32],
+    ) -> Result<Self, WireError> {
+        Self::create_for_issuer(path, Self::pq_root_binding(&pq_root))
+    }
+
+    /// Open an existing leaf registry that must be bound to `pq_root`.
+    pub fn open_for_pq_root(
+        path: impl AsRef<Path>,
+        pq_root: [u8; 32],
+    ) -> Result<Self, WireError> {
+        let store = Self::open(path)?;
+        match store.issuer {
+            Some(pk) if pk == Self::pq_root_binding(&pq_root) => Ok(store),
+            Some(_) => Err(err(
+                "SingleUseStore: leaf registry is bound to a different PQ root",
+            )),
+            None => Err(err(
+                "SingleUseStore: leaf registry is not bound to any PQ root",
             )),
         }
     }
@@ -800,6 +837,68 @@ impl SingleUseStore {
         Ok(records
             .iter()
             .any(|r| matches!(r, Record::BurnNonce(n) if *n == nonce)))
+    }
+
+    /// All burned nonce points, in WAL order. Read-only; never burns anything.
+    pub fn burned_nonces(&self) -> Result<Vec<NoncePoint33>, WireError> {
+        let mut f = self.lock_store_file()?;
+        let (records, _bytes) = self.read_and_verify_locked(&mut f)?;
+        Ok(records
+            .iter()
+            .filter_map(|r| match r {
+                Record::BurnNonce(n) => Some(*n),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// All `(leaf, digest)` pins, in WAL order. Read-only; never pins anything.
+    pub fn pinned_digests(&self) -> Result<Vec<(WotsLeafKey, [u8; 32])>, WireError> {
+        let mut f = self.lock_store_file()?;
+        let (records, _bytes) = self.read_and_verify_locked(&mut f)?;
+        Ok(records
+            .iter()
+            .filter_map(|r| match r {
+                Record::PinDigest(k, d) => Some((*k, *d)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Digest `leaf` is pinned to, if any. Read-only.
+    pub fn pinned_digest(&self, leaf: WotsLeafKey) -> Result<Option<[u8; 32]>, WireError> {
+        Ok(self
+            .pinned_digests()?
+            .into_iter()
+            .find(|(k, _)| *k == leaf)
+            .map(|(_, d)| d))
+    }
+
+    /// Anti-resurrection check for recovery/rebuild: `self` (a recovered store) must
+    /// contain every burn and pin in `prior`. A recovered subset would re-issue a
+    /// consumed nonce or leaf, so any missing or conflicting record refuses. The
+    /// store is append-only and has no unwind: a reorg can never call this in reverse.
+    pub fn ensure_superset_of(&self, prior: &SingleUseStore) -> Result<(), WireError> {
+        let mine_burned = self.burned_nonces()?;
+        let mine_pins = self.pinned_digests()?;
+        for n in prior.burned_nonces()? {
+            if !mine_burned.contains(&n) {
+                return Err(err(
+                    "SingleUseStore: recovered state is missing a burned nonce (resurrection refused)",
+                ));
+            }
+        }
+        for (leaf, digest) in prior.pinned_digests()? {
+            match mine_pins.iter().find(|(k, _)| *k == leaf) {
+                Some((_, d)) if *d == digest => {}
+                _ => {
+                    return Err(err(
+                        "SingleUseStore: recovered state is missing or conflicts with a pinned WOTS leaf (resurrection refused)",
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;

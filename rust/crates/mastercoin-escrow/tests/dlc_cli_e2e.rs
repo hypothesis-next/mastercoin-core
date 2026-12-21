@@ -575,6 +575,7 @@ fn dlc_cli_full_quorum_split_refund_and_equivocation_flow() {
         o0_nonce_file.to_str().unwrap(),
         "--nonce-registry",
         rogue_registry.to_str().unwrap(),
+        "--create-nonce-registry",
         "--announcement-file",
         ann0_path.to_str().unwrap(),
         "--outcome",

@@ -49,7 +49,7 @@ fn case4_oracle_attest_second_outcome_refused_across_runs() {
     let (ok, _a, e) = run(dlc, &["oracle-attest", "--wif", &wif, "--nonce-hex", &nonce_hex, "--announcement-file", ann_p.to_str().unwrap(), "--outcome", "NO"]);
     assert!(!ok && e.contains("--nonce-registry"), "inline nonce without registry: {}", e);
     let reg = dir.join("explicit.su");
-    let hex_attest = |outcome: &str| run(dlc, &["oracle-attest", "--wif", &wif, "--nonce-hex", &nonce_hex, "--nonce-registry", reg.to_str().unwrap(), "--announcement-file", ann_p.to_str().unwrap(), "--outcome", outcome]);
+    let hex_attest = |outcome: &str| run(dlc, &["oracle-attest", "--wif", &wif, "--nonce-hex", &nonce_hex, "--nonce-registry", reg.to_str().unwrap(), "--create-nonce-registry", "--announcement-file", ann_p.to_str().unwrap(), "--outcome", outcome]);
     assert!(hex_attest("YES").0);
     assert!(!hex_attest("NO").0, "second outcome via explicit registry must be refused");
     let _ = fs::remove_dir_all(&dir);
