@@ -126,7 +126,10 @@ fn bypass714_pq_bind_leaf_cannot_be_reused_via_pq_vouch() {
     let (ok, kg, e) = run(wot, &["keygen", "--network", "regtest"]);
     assert!(ok, "keygen: {}", e);
     let wif = json_str(&kg, "wif").to_string();
-    let pubkey = json_str(&kg, "pubkey").to_string();
+    // A different subject: vouching for oneself is refused before the leaf is checked.
+    let (ok, other, e) = run(wot, &["keygen", "--network", "regtest"]);
+    assert!(ok, "keygen: {}", e);
+    let pubkey = json_str(&other, "pubkey").to_string();
     let seed = dir.join("pq.seed");
     fs::write(&seed, format!("{}\n", "77".repeat(32))).unwrap();
     let (ok, _b, e) = run(wot, &["pq-bind", "--wif", &wif, "--pq-seed-file", seed.to_str().unwrap(), "--pq-height", "2", "--pq-leaf", "0", "--role", "arbiter", "--timestamp", "1700000000"]);
