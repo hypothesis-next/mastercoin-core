@@ -418,3 +418,143 @@ fn alexis7_stale_lockfile_does_not_block_and_hardlinked_alias_shares_one_lock() 
     }
     let _ = std::fs::remove_file(&path);
 }
+
+// --- PR #714 bypass cases from the #703 review, on the OS file-lock design ---
+// Ported onto the SR-1 design agreed on #702: the lock is `File::try_lock` on
+// the store file itself, never a manual `<path>.lock` file. Cases that assumed
+// a path-named lockfile are expressed here as their OS-lock equivalents: a
+// stale `.lock` file is inert, a genuinely OS-locked store fails closed, and
+// symlink/hard-link aliases share the one lock and claim set.
+
+#[test]
+fn bypass714_racing_pin_claims_two_digests_exactly_one_wins() {
+    // The pin analogue of the burn race: two handles racing different digests
+    // at one leaf under the OS lock admit exactly one pin.
+    let path = temp_store_path("b714pinrace");
+    SingleUseStore::create(&path).unwrap();
+    let leaf = WotsLeafKey::new([0x42; 32], 0);
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for tag in [b"b714-a".as_slice(), b"b714-b".as_slice()] {
+        let p = path.clone();
+        let b = Arc::clone(&barrier);
+        let digest = sha256(tag);
+        handles.push(std::thread::spawn(move || {
+            let store = SingleUseStore::open(&p).unwrap();
+            b.wait();
+            store.claim_pin_digest(leaf, digest)
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{:?}",
+        results
+    );
+    assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn bypass714_is_nonce_burned_is_read_only_x_only_and_fail_closed() {
+    // SR-2's read-only probe must never itself burn (no check-then-burn side
+    // effect), must see R and -R as the one burn, and must fail closed once
+    // the registry is gone instead of reporting the nonce as free.
+    let path = temp_store_path("b714probe");
+    let store = SingleUseStore::create(&path).unwrap();
+    let target = nonce(0x71);
+    assert!(!store.is_nonce_burned(target).unwrap());
+    assert!(!store.is_nonce_burned(target).unwrap());
+    assert!(store.claim_burn_once(target).is_ok(), "probe must not burn");
+    assert!(store.is_nonce_burned(target).unwrap());
+
+    let mut neg = *target.as_bytes();
+    neg[0] = 0x03;
+    let neg = NoncePoint33::from_array(neg).unwrap();
+    assert!(store.is_nonce_burned(neg).unwrap(), "-R is the same burn");
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(store.is_nonce_burned(target).is_err(), "missing registry fails closed");
+    assert!(!path.exists(), "probe must not recreate a missing registry");
+}
+
+#[test]
+fn bypass714_symlink_alias_shares_the_one_os_lock_and_claim_set() {
+    // Alexis-7 covered hard links; the store doc promises the same for
+    // symlinks, because the OS lock is on the file, not on a path name.
+    let path = temp_store_path("b714symlink");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x72)).is_ok());
+    drop(store);
+
+    let alias = temp_store_path("b714symalias");
+    let _ = std::fs::remove_file(&alias);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&path, &alias).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&path, &alias).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if linked {
+        let via_alias = SingleUseStore::open(&alias).unwrap();
+        assert!(via_alias.claim_burn_once(nonce(0x72)).is_err());
+        assert!(via_alias.claim_burn_once(nonce(0x73)).is_ok());
+        let via_orig = SingleUseStore::open(&path).unwrap();
+        assert!(via_orig.is_nonce_burned(nonce(0x73)).unwrap());
+        let _ = std::fs::remove_file(&alias);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn bypass714_os_locked_store_fails_closed_while_stale_dotlock_is_inert() {
+    // Manual-lockfile expectations do not transfer: a `<path>.lock` file
+    // neither grants nor blocks anything. What blocks is a real OS lock held
+    // on the store file, and then claims fail closed rather than proceeding
+    // unlocked.
+    let path = temp_store_path("b714oslock");
+    let store = SingleUseStore::create(&path).unwrap();
+    let mut lock = path.clone().into_os_string();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    std::fs::write(&lock, b"pid=999999 stale").unwrap();
+    let leaf = WotsLeafKey::new([0x42; 32], 1);
+    assert!(store.claim_pin_digest(leaf, sha256(b"b714-pin")).is_ok());
+    let _ = std::fs::remove_file(&lock);
+
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    held.try_lock().unwrap();
+    assert!(
+        store.claim_burn_once(nonce(0x74)).is_err(),
+        "claim under a foreign OS lock must fail closed, not slip through"
+    );
+    drop(held);
+    assert!(store.claim_burn_once(nonce(0x74)).is_ok());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn bypass714_replaced_store_refuses_pin_claims_from_a_stale_handle() {
+    // Alexis-2 covered burns from a stale handle after delete-and-replace;
+    // pin claims must fail the same verified-prefix check, or a replaced
+    // empty registry would let a stale handle pin a second digest.
+    let path = temp_store_path("b714replace");
+    let store = SingleUseStore::create(&path).unwrap();
+    let leaf = WotsLeafKey::new([0x42; 32], 2);
+    let d1 = sha256(b"b714-d1");
+    assert!(store.claim_pin_digest(leaf, d1).is_ok());
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    SingleUseStore::create(&path).unwrap(); // attacker's empty replacement
+    assert!(store.claim_pin_digest(leaf, sha256(b"b714-d2")).is_err());
+    assert!(store.claim_pin_digest(leaf, d1).is_err(), "prefix check precedes idempotence");
+    std::fs::write(&path, &saved).unwrap();
+    assert!(store.claim_pin_digest(leaf, d1).is_ok());
+    assert!(store.claim_pin_digest(leaf, sha256(b"b714-d2")).is_err());
+    let _ = std::fs::remove_file(&path);
+}

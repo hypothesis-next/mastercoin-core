@@ -77,3 +77,65 @@ fn case6_pq_bind_second_role_same_leaf_refused_across_runs() {
     assert!(!ok && e.contains("--pq-registry"), "inline seed without registry: {}", e);
     let _ = fs::remove_dir_all(&dir);
 }
+
+// --- PR #714 bypass cases from the #703 review (OS file-lock design) --------
+
+// Bypass: replaying the *same* oracle outcome is still a second issuance
+// under one nonce, and a corrupted burn registry must fail closed rather
+// than be skipped so the attestation slips out unburned.
+#[test]
+fn bypass714_oracle_same_outcome_replay_and_corrupt_registry_refused() {
+    let dlc = env!("CARGO_BIN_EXE_mastercoin-dlc");
+    let dir = temp_dir("b714-oracle");
+    let (ok, kg, e) = run(dlc, &["keygen", "--network", "regtest"]);
+    assert!(ok, "keygen: {}", e);
+    let wif = json_str(&kg, "wif").to_string();
+    let nonce = dir.join("n.nonce");
+    let (ok, ann, e) = run(dlc, &["oracle-announce", "--wif", &wif, "--nonce-out", nonce.to_str().unwrap(), "--event-id", "SR2-714", "--outcomes", "YES,NO", "--maturity-height", "100"]);
+    assert!(ok, "announce: {}", e);
+    let ann_p = dir.join("ann.json");
+    fs::write(&ann_p, &ann).unwrap();
+    let attest = |outcome: &str| run(dlc, &["oracle-attest", "--wif", &wif, "--nonce-file", nonce.to_str().unwrap(), "--announcement-file", ann_p.to_str().unwrap(), "--outcome", outcome]);
+    let (ok, _a, e) = attest("YES");
+    assert!(ok, "first attest must succeed: {}", e);
+    let (ok, _a, e) = attest("YES");
+    assert!(!ok, "same-outcome replay at one nonce must be refused");
+    assert!(e.contains("already burned"), "stderr: {}", e);
+
+    // Corrupt one byte of the sibling .su burn registry: the next run must
+    // fail closed (verify-under-lock), never sign past an unreadable WAL.
+    let registry = dir.join("n.nonce.su");
+    let mut bytes = fs::read(&registry).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    fs::write(&registry, &bytes).unwrap();
+    let (ok, _a, e) = attest("YES");
+    assert!(!ok, "corrupt registry must refuse, stderr: {}", e);
+    assert!(!e.is_empty(), "corrupt registry refusal must explain itself");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Bypass: switching subcommands must not sidestep a leaf pin. `pq-bind`
+// pins (root, leaf 0) in the shared sibling .su registry, so `pq-vouch`
+// at leaf 0 of the same seed (a different digest) is refused, while the
+// same vouch at a fresh leaf still succeeds as a control.
+#[test]
+fn bypass714_pq_bind_leaf_cannot_be_reused_via_pq_vouch() {
+    let wot = env!("CARGO_BIN_EXE_mastercoin-wot");
+    let dir = temp_dir("b714-vouch");
+    let (ok, kg, e) = run(wot, &["keygen", "--network", "regtest"]);
+    assert!(ok, "keygen: {}", e);
+    let wif = json_str(&kg, "wif").to_string();
+    let pubkey = json_str(&kg, "pubkey").to_string();
+    let seed = dir.join("pq.seed");
+    fs::write(&seed, format!("{}\n", "77".repeat(32))).unwrap();
+    let (ok, _b, e) = run(wot, &["pq-bind", "--wif", &wif, "--pq-seed-file", seed.to_str().unwrap(), "--pq-height", "2", "--pq-leaf", "0", "--role", "arbiter", "--timestamp", "1700000000"]);
+    assert!(ok, "first pq-bind must succeed: {}", e);
+    let vouch = |leaf: &str| run(wot, &["pq-vouch", "--wif", &wif, "--pq-seed-file", seed.to_str().unwrap(), "--pq-height", "2", "--pq-leaf", leaf, "--subject", &pubkey, "--role", "arbiter", "--weight", "10", "--timestamp", "1700000100"]);
+    let (ok, _v, e) = vouch("0");
+    assert!(!ok, "pq-vouch at the leaf pq-bind pinned must be refused");
+    assert!(e.contains("already pinned"), "stderr: {}", e);
+    let (ok, _v, e) = vouch("1");
+    assert!(ok, "control: pq-vouch at a fresh leaf must succeed: {}", e);
+    let _ = fs::remove_dir_all(&dir);
+}
